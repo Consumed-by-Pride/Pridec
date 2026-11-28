@@ -1,0 +1,6 @@
+-- B07(b): array-literal global emits an empty C initialiser (gcc error)
+let table : [i64; 4] = [10, 20, 30, 40]
+
+fn main : () -> i64
+  | () ->
+      table[2] + table[3] - 70i64

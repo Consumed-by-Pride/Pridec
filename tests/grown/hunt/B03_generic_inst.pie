@@ -1,0 +1,15 @@
+-- B03: explicit generic instantiation `f<T>(args)` is not parsed
+-- Seen in corpus 29_generics (Bug #1). DETERMINISTIC (6/6 runs).
+-- The parser reads `pairify<i64>(3, 4)` as a comparison expression, so the
+-- type name becomes an unbound identifier:
+--   air-low: error: 14:23: name does not resolve to a local, function or global: i64
+-- (An older build reported "generic function used without type arguments"
+--  for the same construct; the feature is unsupported either way.)
+-- WORKAROUND: rely on inference `let p = pairify(3i64, 4i64)`.
+fn pairify : (i64, i64) -> (i64, i64)
+  | (a, b) -> (a, b)
+
+fn main : () -> i64
+  | () ->
+      let p = pairify<i64>(3i64, 4i64)
+      p.0 + p.1 - 7i64

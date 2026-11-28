@@ -39,8 +39,10 @@ fn run : [Step; 7] -> i64
 
 fn main : () -> i64
   | () ->
+      -- 5,3 -> add = 8; *4 -> 32; 2 -> sub = 30
       let prog : [Step; 7] = [Step.Push(5i64), Step.Push(3i64), Step.Op(1i64), Step.Push(4i64), Step.Op(3i64), Step.Push(2i64), Step.Op(2i64)]
       let mut r = run(prog)
-      if r != 24i64
-        r = r * 0i64 - 1i64
-      24i64 - r
+      let mut f : i64 = 0i64
+      if r != 30i64
+        f = f + 1i64
+      f

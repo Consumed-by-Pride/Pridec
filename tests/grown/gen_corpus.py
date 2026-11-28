@@ -916,7 +916,11 @@ fn main : () -> i64
       if buf[15i64] != 45u8
         f = f + 1i64
       free buf
-      acc + f
+      -- NB: acc is 360; do NOT return acc (exit codes are masked to 8 bits
+      -- and 360 & 255 == 104 once looked like a failure).
+      if acc != 360i64
+        f = f + 2i64
+      f
 ''')
 
 case("34_ptr_swap", 0, '''
@@ -1114,11 +1118,13 @@ fn run : [Step; 7] -> i64
 
 fn main : () -> i64
   | () ->
+      -- 5,3 -> add = 8; *4 -> 32; 2 -> sub = 30
       let prog : [Step; 7] = [Step.Push(5i64), Step.Push(3i64), Step.Op(1i64), Step.Push(4i64), Step.Op(3i64), Step.Push(2i64), Step.Op(2i64)]
       let mut r = run(prog)
-      if r != 24i64
-        r = r * 0i64 - 1i64
-      24i64 - r
+      let mut f : i64 = 0i64
+      if r != 30i64
+        f = f + 1i64
+      f
 ''')
 
 case("40_lcg_stream", 0, '''

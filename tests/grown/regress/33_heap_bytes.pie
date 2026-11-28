@@ -17,4 +17,8 @@ fn main : () -> i64
       if buf[15i64] != 45u8
         f = f + 1i64
       free buf
-      acc + f
+      -- NB: acc is 360; do NOT return acc (exit codes are masked to 8 bits
+      -- and 360 & 255 == 104 once looked like a failure).
+      if acc != 360i64
+        f = f + 2i64
+      f

@@ -1,0 +1,7 @@
+-- B11: constant division by zero is not diagnosed, traps at runtime (SIGFPE)
+-- Found by hunt probe h36. Const-eval counts overflow/div-zero elsewhere,
+-- but this folded division reaches codegen and the program dies with
+-- exit 136 at RUNTIME. Expected: a compile-time error.
+fn main : () -> i64
+  | () ->
+      1i64 / 0i64

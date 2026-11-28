@@ -1,0 +1,19 @@
+-- B02: capturing closure literal fails to lower ("function type shape")
+-- Seen in corpus 27_closures. A NON-capturing lambda returned as a fn value
+-- works (z01_fnretfn PASS, h28 fn-in-struct PASS, h29 fn-as-arg PASS).
+-- The failing ingredient is the lambda that CAPTURES a local (`n`) and is
+-- bound to a let, then called. air-low reports:
+--   not lowered yet (function type shape): ty-fn
+-- Make the counter capture something by writing to the captured cell.
+fn make_counter : () -> (fn() -> i64)
+  | () ->
+      let mut n = 0i64
+      fn () -> i64 {
+        n = n + 1i64
+        n
+      }
+
+fn main : () -> i64
+  | () ->
+      let f = make_counter()
+      f() + f()
