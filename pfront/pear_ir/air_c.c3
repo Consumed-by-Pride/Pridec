@@ -545,7 +545,11 @@ fn void Ctx.declarator(Ctx* c, Sb* o, AirTyp* t, char* nm)
         }
         c.ty(o, at);
         o.put((char*)" (*"); c.name(o, nm, false); o.putc(')');
-        for (usz di = 0; di < nd; di++) { o.putc('['); o.int_(dims[nd - 1 - di]); o.putc(']'); }
+        // B05: C row-major order is OUTER dim first: Pride `[[T; N]; M]` is M
+        // rows of N, so the declarator must print `[M][N]`. The reversed order
+        // declared `[N][M]`, the aggregate builder then wrote N-sized rows into
+        // M-sized slots, and every array-step gep read padding between rows.
+        for (usz di = 0; di < nd; di++) { o.putc('['); o.int_(dims[di]); o.putc(']'); }
         return;
     }
     if (t.tag == ATYP_ARRAY)
@@ -559,7 +563,7 @@ fn void Ctx.declarator(Ctx* c, Sb* o, AirTyp* t, char* nm)
         }
         c.ty(o, at);
         o.putc(' '); c.name(o, nm, false);
-        for (usz di = 0; di < nd; di++) { o.putc('['); o.int_(dims[nd - 1 - di]); o.putc(']'); }
+        for (usz di = 0; di < nd; di++) { o.putc('['); o.int_(dims[di]); o.putc(']'); }
         return;
     }
     c.ty(o, t); o.putc(' '); c.name(o, nm, false);
@@ -815,7 +819,31 @@ fn Val Ctx.gep(Ctx* c, AirPrd* p)
     if (p.sub_count <= 1) { acc.put(b.op); }
     else
     {
-        acc.putc('('); acc.put(b.op); acc.put((char*)" + "); acc.put(idx[1].op); acc.putc(')');
+        // B05: when the first index steps over an ARRAY, `base + i` in C
+        // scales by the declared pointee, and gep bases decay to element
+        // pointers -- so the step moved by ONE ELEMENT instead of one whole
+        // array (`for row in m` over [[i64;2];3] re-read row 0's bytes).
+        // Cast the base to a real array pointer `T (*)[N]` first so the +
+        // scales by sizeof(T[N]); for a scalar step the cast is skipped and
+        // the plain form is unchanged.
+        acc.putc('(');
+        if (cur != null && cur.tag == ATYP_ARRAY)
+        {
+            Sb cst; cst.init();
+            AirTyp* at = cur;
+            long[8] dims; usz nd = 0;
+            while (at != null && at.tag == ATYP_ARRAY && nd < 8)
+            {
+                dims[nd] = at.ival; nd = nd + 1;
+                at = at.arg_count > 0 ? at.args[0] : null;
+            }
+            cst.putc('('); c.ty(&cst, at); cst.put((char*)" (*)");
+            for (usz di = 0; di < nd; di++) { cst.putc('['); cst.int_(dims[di]); cst.putc(']'); }
+            cst.putc(')');
+            acc.put(cst.take()); acc.putc('('); acc.put(b.op); acc.putc(')');
+        }
+        else { acc.put(b.op); }
+        acc.put((char*)" + "); acc.put(idx[1].op); acc.putc(')');
         for (usz i = 2; i < p.sub_count && i < 16; i++)
         {
             if (step == null) { c.err((char*)"gep indexes past a scalar", null); break; }
