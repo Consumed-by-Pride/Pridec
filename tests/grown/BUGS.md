@@ -217,6 +217,60 @@ or harness issue, not a Pride compiler bug).
   8-element tuples + `.N`, bool→i64 cast, arrays of tuples, float edges
   (-0.0 ==, inf == inf), string syscalls: all correct.
 
+## 5c. Cross-branch validation vs `arena/ab4be01a-pridec` (2026-11-28)
+
+The 2nd most active branch (`origin/arena/ab4be01a-pridec`, tip `e747d8c`,
+git-disjoint from this line, own root) was built with c3c 0.8.6 (same Drive
+toolchain) and cross-checked against this ledger. Build note: their tip does
+NOT compile under 0.8.6 as committed — 3 braceless `else if` sites need
+mechanical braces (patched worktree-only, uncommitted).
+
+**What their branch fixed and documented (real work):**
+- `e215ebe` (Nov 28): resolver fix — inline `mod` checked before `load()` in
+  `use` resolution; import alias bound in NS_VALUE. Fixes conformance
+  58_use_alias + 59_cross_module_collision (their runner's IMPROVED hint
+  confirms both). Claimed 196→197 on their line.
+- `e747d8c` (Nov 28): `docs/status/RELEASE_001_PLAN.md` — measured release
+  path: 65 remaining failures grouped into clusters A (missing type-check
+  diagnostics ~29), B (spurious warnings ~16 + irdl gaps ~4), C (resolution/
+  parse cascades ~12), D (known limits ~4), E (opt-in lint ~4); documents
+  that `--strict-types` is inert (`Inferencer.strict` never read) — matches
+  our advisory design.
+- `docs/status/BUGFIX_ROUND.md` (Aug): 7 documented parse-layer defects
+  (e.g. the `let x = if…` virtual-block DEDENT-theft — 3 failed attempts
+  before the `prev_line` invariant fix; stale `implicit_block`; soft keyword
+  `then` misreads).
+
+**Cross-measured numbers:** their own conformance suite (262 cases) on a
+clean rebuild of their committed tip measures **168/94 here**, not the 197/65
+claimed in their release plan — a 29-case gap with the same claimed toolchain;
+their committed baselines are also stale (gate still 162/100). Caveat: their
+binary's prelude resolution is CWD/argv-relative; measured from their worktree
+root, twice, consistent.
+
+**Bug-by-bug status on their tip (`--emit-air-low`):**
+| bug | their tip |
+|---|---|
+| B01 method call | still rejected — "not lowered yet (method)" |
+| B02 closure capture | still rejected — "ty-fn" |
+| B03 `f<T>(x)` | still rejected — "i64" (their `>>` splitting covers types, not call instantiation) |
+| B04 recursive enum | still broken, different mode: ctor calls rejected ("callee that is not a function") |
+| B05 2D for-in | LOWERS on their line (runtime correctness untestable — no `--emit-c` there) |
+| B06/B06b/B06c == family | LOWERS at AIR level (mine emits `/*undef*/`); runtime untestable |
+| B07/B07b aggregate globals | LOWERS at AIR level; runtime untestable |
+| B07c/B07d enum-ctor/global-ref globals | still rejected — "ident"/"binary" |
+| B08 string ==, B11 const div0 | lower on both; runtime semantics untestable on their tip |
+| B09 alloc field-access size | still rejected — "field-access" |
+| B10 let-mut destructure | still rejected — "ident" |
+| B13 enum == payload-blind | still broken, different mode: ctor-call rejection |
+| B12 nondeterminism | not tested (would need repeated suite runs on their line) |
+
+Net: **no bug in this ledger is fixed on their branch**; their line instead
+diverged architecturally (removed `--emit-c`, separate pear2/ backend) and
+their fixes target the resolver/parse layer (conformance contracts), a
+disjoint bug surface. The two lines' remaining work is complementary, not
+overlapping.
+
 ## 6. Current status
 
 - corpus: `bash tests/grown/regress/run.sh` → pass=32 front=5 cc=0 wrong=3
