@@ -328,16 +328,42 @@ fn void Loader.load_imports_of(Loader* l, Mod* m)
     l.walk_imports(m, m.ast, 0);
 }
 
+// Search an AST tree for an inline `mod` node with the given name_id.
+// Used by the loader as a fallback when a `use` target is not found on disk.
+// (Ported from arena/ab4be01a-pridec e215ebe.)
+fn Node* Loader.find_inline_mod(Loader* l, Node* root, uint name_id)
+{
+    if (root == null) { return null; }
+    if (root.kind == Nk.N_MODULE && root.name_id == name_id) { return root; }
+    for (usz i = 0; i < root.child_count; i++)
+    {
+        Node* found = l.find_inline_mod(root.children[i], name_id);
+        if (found != null) { return found; }
+    }
+    return null;
+}
+
 fn void Loader.walk_imports(Loader* l, Mod* m, Node* n, int depth)
 {
     if (n == null || depth > 64) { return; }
     if (n.kind == Nk.N_USE)
     {
-        Mod* dep = l.load(n.name_id, n.line, n.col, m.path);
-        if (dep != null)
+        // Try an inline `mod` declared in this module's AST first. Inline
+        // mods are not on disk, so the loader can't find them; checking the
+        // AST before load() avoids a spurious E2002 for them.
+        Node* inline_mod = l.find_inline_mod(m.ast, n.name_id);
+        if (inline_mod != null)
         {
-            m.add_import(dep);
-            n.resolved = dep.ast;
+            n.resolved = inline_mod;
+        }
+        else
+        {
+            Mod* dep = l.load(n.name_id, n.line, n.col, m.path);
+            if (dep != null)
+            {
+                m.add_import(dep);
+                n.resolved = dep.ast;
+            }
         }
     }
     for (usz i = 0; i < n.child_count; i++)
@@ -726,6 +752,67 @@ fn void Resolver.bind_one_import(Resolver* r, Node* use_node)
     Mod* dep = r.loader.find_module(use_node.name_id);
     if (dep == null || dep.ast == null)
     {
+        // INLINE-MOD FALLBACK. walk_imports may have resolved this `use` to
+        // an inline `mod` declared in the same AST (not on disk). Bind the
+        // alias as a module symbol and bring the mod's declarations into
+        // scope. The alias lands in NS_TYPE, where try_resolve_qualified_call's
+        // alias path looks for SYM_MODULE candidates.
+        // (Ported from arena/ab4be01a-pridec e215ebe, adapted to this line's
+        // NS_TYPE alias lookup.)
+        Node* inline_mod = null;
+        if (use_node.resolved != null && use_node.resolved.kind == Nk.N_MODULE)
+        {
+            inline_mod = use_node.resolved;
+        }
+        if (inline_mod != null)
+        {
+            for (usz i = 0; i < inline_mod.child_count; i++)
+            {
+                Node* d = inline_mod.children[i];
+                if (d == null || !pfront_core::is_decl(d.kind) || d.name_id == 0) { continue; }
+                int ns = pfront_core::NS_VALUE;
+                pfront_core::SymKind k = pfront_core::SymKind.SYM_VALUE;
+                if (d.kind == Nk.N_DECL_FN || d.kind == Nk.N_DECL_EXTERN_FN)
+                {
+                    k = pfront_core::SymKind.SYM_FN;
+                }
+                else
+                {
+                    k = pfront_core::SymKind.SYM_TYPE;
+                    ns = pfront_core::NS_TYPE;
+                }
+                Sym* s = (Sym*)r.arena.alloc(Sym::size, 8);
+                if (s == null) { continue; }
+                s.name_id = d.name_id;
+                s.kind = k;
+                s.ns = ns;
+                s.decl = d;
+                s.owner = null;
+                s.next = null;
+                s.is_pub = true;
+                s.used = false;
+                if (r.scopes != null) { r.scopes.insert(s); }
+            }
+            if (!(use_node.flags & pfront_core::NF_GLOB))
+            {
+                uint bind_name = use_node.p.aux != 0 ? (uint)use_node.p.aux : use_node.name_id;
+                Sym* ms = (Sym*)r.arena.alloc(Sym::size, 8);
+                if (ms != null)
+                {
+                    ms.name_id = bind_name;
+                    ms.kind = pfront_core::SymKind.SYM_MODULE;
+                    ms.ns = pfront_core::NS_TYPE;
+                    ms.decl = inline_mod;
+                    ms.owner = null;
+                    ms.next = null;
+                    ms.is_pub = false;
+                    ms.used = false;
+                    if (r.scopes != null) { r.scopes.insert(ms); }
+                }
+                use_node.flags = use_node.flags | pfront_core::NF_RESOLVED;
+            }
+            return;
+        }
         // HARD ERROR. The old front end silently swallowed this and exited 0,
         // which is what let 253 broken stdlib modules look healthy.
         char* nm = r.interner.text(use_node.name_id);
@@ -1575,6 +1662,23 @@ fn bool Resolver.try_resolve_qualified_call(Resolver* r, Node* call, Node* recv)
                     }
                 }
             }
+            else if (cand.kind == pfront_core::SymKind.SYM_MODULE && cand.owner == null
+                     && cand.decl != null && cand.decl.kind == Nk.N_MODULE)
+            {
+                // INLINE MOD: no Mod* owner, the members live in the AST.
+                Node* member = find_decl_by_name(cand.decl, call.name_id, 0);
+                if (member != null)
+                {
+                    call.resolved = member;
+                    call.sym = cand;
+                    cand.used = true;
+                    call.flags = call.flags | pfront_core::NF_RESOLVED;
+                    r.resolved_count = r.resolved_count + 1;
+                    member.flags = member.flags | pfront_core::NF_USED;
+                    mark_chain_resolved(recv);
+                    return true;
+                }
+            }
             cand = cand.next;
         }
         // An alias existed but no candidate exported the member: that IS the
@@ -1596,6 +1700,21 @@ fn bool Resolver.try_resolve_qualified_call(Resolver* r, Node* call, Node* recv)
         }
     }
     return false;
+}
+
+// Find a declaration (fn/var/type) with the given name inside a module
+// subtree — the inline-`mod` analogue of Mod.find_export. Nested inline mods
+// are searched too, depth-bounded.
+fn Node* find_decl_by_name(Node* n, uint name_id, int depth)
+{
+    if (n == null || depth > 16) { return null; }
+    if (n != null && pfront_core::is_decl(n.kind) && n.name_id == name_id) { return n; }
+    for (usz i = 0; i < n.child_count; i++)
+    {
+        Node* f = find_decl_by_name(n.children[i], name_id, depth + 1);
+        if (f != null) { return f; }
+    }
+    return null;
 }
 
 // Flag every node of a receiver chain as resolved. The chain names a module,
