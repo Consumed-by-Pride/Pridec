@@ -271,6 +271,12 @@ enum NodeKind : int
     */
     N_TY_REFINE,
 
+    // B03: `f<T>(args)` explicit instantiation; parsed as its own node and
+    // rewritten to N_EXPR_CALL during resolution. Kept at the END of the
+    // enum: inserting it mid-list shifted every later NodeKind value and
+    // broke passes that depend on the numbering.
+    N_EXPR_GENERIC_CALL,
+
     N_KIND_COUNT
 }
 
@@ -1083,6 +1089,7 @@ fn char* kind_name(NodeKind k)
         case N_EXPR_BINARY:    return "binary";
         case N_EXPR_UNARY:     return "unary";
         case N_EXPR_CALL:      return "call";
+        case N_EXPR_GENERIC_CALL: return "generic-call";
         case N_EXPR_METHOD:    return "method";
         case N_EXPR_FIELD:     return "field-access";
         case N_EXPR_INDEX:     return "index";

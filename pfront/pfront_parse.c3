@@ -1834,6 +1834,48 @@ fn Node* Parser.parse_expr_prec(Parser* p, int min_prec)
     while (true)
     {
         Tk t = p.ct();
+        // EXPLICIT GENERIC INSTANTIATION (B03): `f<T>(args)` — the '<' would
+        // otherwise be read as less-than. See the comment on
+        // generic_inst_follows for the disambiguation rule.
+        if (t == Tk.TOKEN_LT && left != null
+            && (left.kind == Nk.N_EXPR_IDENT || left.kind == Nk.N_EXPR_PATH))
+        {
+        }
+        if (t == Tk.TOKEN_LT && left != null
+            && (left.kind == Nk.N_EXPR_IDENT || left.kind == Nk.N_EXPR_PATH)
+            && p.generic_inst_follows())
+        {
+            p.advance(); // '<'
+            Node* gc = p.mk_at(Nk.N_EXPR_GENERIC_CALL, p.cur());
+            p.add(gc, left);
+            Node* tg = p.mk_at(Nk.N_TY_GENERIC, p.cur());
+            if (!p.check(Tk.TOKEN_GT))
+            {
+                while (true)
+                {
+                    p.add(tg, p.parse_type());
+                    if (!p.accept(Tk.TOKEN_COMMA)) { break; }
+                    if (p.check(Tk.TOKEN_GT)) { break; }
+                }
+            }
+            p.expect(Tk.TOKEN_GT, 1032, "expected '>' to close type arguments");
+            p.add(gc, tg);
+            if (p.accept(Tk.TOKEN_LPAREN))
+            {
+                p.skip_layout();
+                while (!p.check(Tk.TOKEN_RPAREN) && !p.at_end())
+                {
+                    p.add(gc, p.parse_expr());
+                    p.skip_layout();
+                    if (!p.accept(Tk.TOKEN_COMMA)) { break; }
+                    p.skip_layout();
+                }
+                p.expect(Tk.TOKEN_RPAREN, 1030, "expected ')' to close call arguments");
+            }
+            gc.effects = gc.effects | pfront_core::EFF_IO;
+            left = gc;
+            continue;
+        }
         // Inside a clause/match/handler arm body, a bare `|` starts the NEXT
         // arm and must terminate this expression rather than parse as
         // bitwise-or. `match o | Some(_) -> true | None -> false` depends on
@@ -2300,6 +2342,44 @@ fn bool tok_is_juxta_arg(Tk t)
         default:
             return false;
     }
+}
+
+// B03 lookahead: at `name <`, decide generic-instantiation vs comparison.
+// A generic instantiation is a balanced <...> type list closed within the
+// lookahead ring and immediately followed by '('. Depth-bounded by the ring;
+// exhausting it answers false (comparison), the conservative reading.
+fn bool Parser.generic_inst_follows(Parser* p)
+{
+    // Called from parse_expr_prec with the current token at the operator
+    // position: ring[0] must be the opening '<' of a potential explicit
+    // instantiation "name< T... >(args)". C++-style rule: scan forward for
+    // the balanced close and require an immediate '(' after it; anything
+    // else (layout, EOF, a following non-'(' token) means this is an
+    // ordinary comparison chain, not an instantiation.
+    if (p.cur().type != Tk.TOKEN_LT) { return false; }
+    // ring[0] is the opening '<': we are already one level deep.
+    int depth = 1;
+    for (usz i = 1; i < LA_SIZE; i++)
+    {
+        Tk t = p.peek(i).type;
+        if (t == Tk.TOKEN_LT) { depth = depth + 1; }
+        else if (t == Tk.TOKEN_GT)
+        {
+            depth = depth - 1;
+            if (depth == 0)
+            {
+                Tk nx = p.peek(i + 1 < LA_SIZE ? i + 1 : LA_SIZE - 1).type;
+                return nx == Tk.TOKEN_LPAREN;
+            }
+            if (depth < 0) { return false; }
+        }
+        else if (t == Tk.TOKEN_EOF || t == Tk.TOKEN_NEWLINE
+            || t == Tk.TOKEN_DEDENT || t == Tk.TOKEN_INDENT)
+        {
+            return false;
+        }
+    }
+    return false;
 }
 
 fn Node* Parser.parse_postfix(Parser* p)

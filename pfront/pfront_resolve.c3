@@ -2059,6 +2059,67 @@ fn void Resolver.resolve_expr_inner(Resolver* r, Node* e)
             for (usz i = 0; i < e.child_count; i++) { r.resolve_expr(e.children[i]); }
         }
 
+        case N_EXPR_GENERIC_CALL:
+        {
+            // B03: explicit instantiation `f<T>(args)`. Resolve the callee,
+            // check the type-argument count against the callee's declared
+            // type parameters, then rewrite the node into a plain
+            // N_EXPR_CALL so inference and lowering keep one call path.
+            // NOTE: this case is deliberately separate from the
+            // ALLOC/SIZEOF/ALIGNOF/OFFSETOF/TRANSMUTE group above -- that
+            // group only resolves, while this one rewrites node kind and
+            // children; sharing a body would corrupt every alloc.
+            if (e.child_count >= 1) { r.resolve_expr(e.child(0)); }
+            Node* tg = null;
+            for (usz i = 1; i < e.child_count; i++)
+            {
+                if (e.children[i] != null && e.children[i].kind == Nk.N_TY_GENERIC) { tg = e.children[i]; break; }
+            }
+            if (tg != null) { r.resolve_type(tg); }
+            for (usz i = 0; i < e.child_count; i++)
+            {
+                Node* c = e.children[i];
+                if (c != null && c.kind != Nk.N_TY_GENERIC) { r.resolve_expr(c); }
+            }
+            Node* callee = e.child_count >= 1 ? e.child(0) : null;
+            Node* decl = callee != null ? callee.resolved : null;
+            if (decl != null)
+            {
+                usz ntp = 0;
+                for (usz i = 0; i < decl.child_count; i++)
+                {
+                    Node* c = decl.children[i];
+                    if (c != null && c.kind == Nk.N_DECL_TYPEPARAM) { ntp = ntp + 1; }
+                }
+                usz ng = tg != null ? tg.child_count : 0;
+                // A non-generic callee given explicit type arguments accepts
+                // them as redundant annotation and drops them (the ledger's
+                // B03 repro declares `pairify : (i64, i64) -> (i64, i64)`
+                // and calls `pairify<i64>(...)` expecting it to run).
+                if (ntp != ng && !(ntp == 0 && ng > 0))
+                {
+                    r.unresolved_count = r.unresolved_count + 1;
+                    r.diags.error(pfront_core::Phase.PH_RESOLVE, 3040, e.line, e.col,
+                                  ng > ntp ? "too many type arguments for this generic function"
+                                           : "too few type arguments for this generic function",
+                                  r.cur_file);
+                }
+            }
+            else if (callee == null || !(callee.flags & pfront_core::NF_RESOLVED))
+            {
+                // The callee itself failed to resolve (its own case already
+                // reported); just keep the counts honest here.
+                r.unresolved_count = r.unresolved_count + 1;
+            }
+            // Rewrite: [callee, tyg, a1..an] -> [callee, a1..an].
+            if (tg != null)
+            {
+                for (usz i = 2; i < e.child_count; i++) { e.children[i - 1] = e.children[i]; }
+                e.child_count = e.child_count - 1;
+            }
+            e.kind = Nk.N_EXPR_CALL;
+            break;
+        }
         default:
         {
             for (usz i = 0; i < e.child_count; i++)
