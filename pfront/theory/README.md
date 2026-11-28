@@ -9,6 +9,10 @@ SSA construction, size-change termination, session types, defunctionalization,
 symbolic execution, NbE, hereditary substitution, CRDT/CALM, effects-and-handlers,
 and many more.
 
+> A complete feature-by-feature tour of this layer (HOSE, unrestricted MSP,
+> the TRS stack, every diagnostic code) is in
+> [docs/design/THEORY_FEATURES.md](../../../docs/design/THEORY_FEATURES.md).
+
 ## Directory layout
 
 ```
