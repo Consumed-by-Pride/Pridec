@@ -328,16 +328,41 @@ fn void Loader.load_imports_of(Loader* l, Mod* m)
     l.walk_imports(m, m.ast, 0);
 }
 
+// Search an AST tree for an inline `mod` node with the given name_id.
+// Used by the loader as a fallback when a `use` target is not found on disk.
+fn Node* Loader.find_inline_mod(Loader* l, Node* root, uint name_id)
+{
+    if (root == null) { return null; }
+    if (root.kind == Nk.N_MODULE && root.name_id == name_id) { return root; }
+    for (usz i = 0; i < root.child_count; i++)
+    {
+        Node* found = l.find_inline_mod(root.children[i], name_id);
+        if (found != null) { return found; }
+    }
+    return null;
+}
+
 fn void Loader.walk_imports(Loader* l, Mod* m, Node* n, int depth)
 {
     if (n == null || depth > 64) { return; }
     if (n.kind == Nk.N_USE)
     {
-        Mod* dep = l.load(n.name_id, n.line, n.col, m.path);
-        if (dep != null)
+        // Try an inline `mod` declared in this module's AST first. Inline
+        // mods are not on disk, so the loader can't find them; check the AST
+        // before reporting "cannot find module".
+        Node* inline_mod = l.find_inline_mod(m.ast, n.name_id);
+        if (inline_mod != null)
         {
-            m.add_import(dep);
-            n.resolved = dep.ast;
+            n.resolved = inline_mod;
+        }
+        else
+        {
+            Mod* dep = l.load(n.name_id, n.line, n.col, m.path);
+            if (dep != null)
+            {
+                m.add_import(dep);
+                n.resolved = dep.ast;
+            }
         }
     }
     for (usz i = 0; i < n.child_count; i++)
@@ -699,6 +724,24 @@ fn void Resolver.hoist_one(Resolver* r, Node* d)
             if (d.name_id != 0)
             {
                 r.declare(d.name_id, pfront_core::SymKind.SYM_VALUE, pfront_core::NS_VALUE, d, pub);
+                /*
+                 Link the binding PAT_IDENT to the declared symbol. `declare`
+                 sets `d.sym`, but the linter reads `pat.sym` on the pattern
+                 node; without this link every module-level `let` binding
+                 looks unused (W4001), even when referenced from another
+                 function body, because `resolve_module` never calls
+                 `bind_pattern` for top-level lets (unlike `resolve_stmt`).
+                 The symbol was just declared above, so pat.sym == d.sym and
+                 references to the binding mark it used.
+                */
+                if (d.child_count > 0)
+                {
+                    Node* pat = d.child(0);
+                    if (pat != null && pat.kind == Nk.N_PAT_IDENT && pat.sym == null)
+                    {
+                        pat.sym = d.sym;
+                    }
+                }
             }
         }
         case N_MODULE:
@@ -721,11 +764,140 @@ fn void Resolver.bind_imports(Resolver* r, Node* container)
     }
 }
 
+// Collect every exported declaration from an inline `mod` AST node into the
+// current scope, mirroring what the loader's export table provides for
+// file-backed modules. Used by bind_one_import for `use <inline-mod> as x`.
+fn void Resolver.rebind_inline_mod_exports(Resolver* r, Node* mod_node)
+{
+    if (mod_node == null || mod_node.kind != Nk.N_MODULE) { return; }
+    for (usz i = 0; i < mod_node.child_count; i++)
+    {
+        Node* d = mod_node.children[i];
+        if (d == null || d.name_id == 0) { continue; }
+        pfront_core::SymKind kind = pfront_core::SymKind.SYM_NONE;
+        int ns = pfront_core::NS_VALUE;
+        switch (d.kind)
+        {
+            case N_DECL_FN:
+            case N_DECL_EXTERN_FN:
+                kind = pfront_core::SymKind.SYM_FN;
+                break;
+            case N_DECL_LET:
+            case N_DECL_CONST:
+            case N_DECL_STATIC:
+                kind = pfront_core::SymKind.SYM_VALUE;
+                break;
+            case N_DECL_STRUCT:
+            case N_DECL_UNION:
+            case N_DECL_TYPE:
+            case N_DECL_NEWTYPE:
+                kind = pfront_core::SymKind.SYM_TYPE;
+                ns = pfront_core::NS_TYPE;
+                break;
+            case N_DECL_ENUM:
+                kind = pfront_core::SymKind.SYM_TYPE;
+                ns = pfront_core::NS_TYPE;
+                break;
+            case N_DECL_EFFECT:
+                kind = pfront_core::SymKind.SYM_EFFECT;
+                ns = pfront_core::NS_TYPE;
+                break;
+            case N_DECL_INTERFACE:
+            case N_DECL_IMPL:
+                kind = pfront_core::SymKind.SYM_INTERFACE;
+                ns = pfront_core::NS_TYPE;
+                break;
+            default:
+                continue;
+        }
+        Sym* s = (Sym*)r.arena.alloc(Sym::size, 8);
+        if (s == null) { continue; }
+        s.name_id = d.name_id;
+        s.kind = kind;
+        s.ns = ns;
+        s.decl = d;
+        s.used = false;
+        s.owner = null;
+        s.next = null;
+        s.is_pub = false;
+        s.depth = 0;
+        r.rebind(d.name_id, s);
+    }
+}
+
 fn void Resolver.bind_one_import(Resolver* r, Node* use_node)
 {
     Mod* dep = r.loader.find_module(use_node.name_id);
     if (dep == null || dep.ast == null)
     {
+        // Fallback 1: the loader already resolved this `use` to an inline
+        // `mod` node during loading (walk_imports). Rebind its exports and
+        // bind the alias.
+        if (use_node.resolved != null
+            && use_node.resolved.kind == Nk.N_MODULE)
+        {
+            r.rebind_inline_mod_exports(use_node.resolved);
+            Node* path = use_node.child(0);
+            if (path != null && path.child_count > 0)
+            {
+                Node* last = path.children[path.child_count - 1];
+                uint bind_name = use_node.p.aux != 0 ? (uint)use_node.p.aux : last.name_id;
+                Sym* ms = (Sym*)r.arena.alloc(Sym::size, 8);
+                if (ms != null)
+                {
+                    ms.name_id = bind_name;
+                    ms.kind = pfront_core::SymKind.SYM_MODULE;
+                    // Match resolve_mod_node / seg_is_local_value: inline-mod
+                    // aliases live in NS_VALUE so qualified access `m::sq`
+                    // finds them via the inline-mod branch of
+                    // try_resolve_qualified_call.
+                    ms.ns = pfront_core::NS_VALUE;
+                    ms.decl = use_node.resolved;
+                    ms.owner = null;
+                    ms.next = null;
+                    ms.is_pub = false;
+                    ms.used = false;
+                    if (r.scopes != null) { r.scopes.insert(ms); }
+                }
+            }
+            return;
+        }
+        // Fallback 2: try an inline `mod` bound in scope (registered as
+        // SYM_MODULE by resolve_module / resolve_mod_node). Inline mods live
+        // only in the AST, so they are not in the loader's file table.
+        if (r.scopes != null)
+        {
+            Sym* mod_sym = r.scopes.lookup(use_node.name_id, pfront_core::NS_VALUE);
+            if (mod_sym != null
+                && mod_sym.kind == pfront_core::SymKind.SYM_MODULE
+                && mod_sym.decl != null
+                && mod_sym.decl.kind == Nk.N_MODULE)
+            {
+                // Bring every export into scope, then bind the alias as a
+                // module symbol so `m::sq` qualified access works.
+                r.rebind_inline_mod_exports(mod_sym.decl);
+                Node* path = use_node.child(0);
+                if (path != null && path.child_count > 0)
+                {
+                    Node* last = path.children[path.child_count - 1];
+                    uint bind_name = use_node.p.aux != 0 ? (uint)use_node.p.aux : last.name_id;
+                    Sym* ms = (Sym*)r.arena.alloc(Sym::size, 8);
+                    if (ms != null)
+                    {
+                    ms.name_id = bind_name;
+                    ms.kind = pfront_core::SymKind.SYM_MODULE;
+                    ms.ns = pfront_core::NS_VALUE;
+                    ms.decl = mod_sym.decl;
+                    ms.owner = null;
+                        ms.next = null;
+                        ms.is_pub = false;
+                        ms.used = false;
+                        if (r.scopes != null) { r.scopes.insert(ms); }
+                    }
+                }
+                return;
+            }
+        }
         // HARD ERROR. The old front end silently swallowed this and exited 0,
         // which is what let 253 broken stdlib modules look healthy.
         char* nm = r.interner.text(use_node.name_id);
@@ -1466,6 +1638,73 @@ fn bool Resolver.try_resolve_module_chain(Resolver* r, Node* e)
     return false;
 }
 
+// Find a declaration matching `name_id` in namespace `ns` inside an inline
+// `mod` AST node. Inline mods don't have a Module export table, so walk the
+// direct children, mirroring what hoist_decls registers for each decl kind.
+// Returns a freshly allocated Sym (arena) pointing at the declaration, or
+// null. Only direct children are checked: variants live inside their enum
+// and are reached through multi-segment paths (`a.E.A`), which is a rarer
+// shape not needed by the current contract set.
+fn Sym* Resolver.find_inline_mod_export(Resolver* r, Node* mod_node, uint name_id, int ns)
+{
+    if (mod_node == null || mod_node.kind != Nk.N_MODULE) { return null; }
+    for (usz i = 0; i < mod_node.child_count; i++)
+    {
+        Node* d = mod_node.children[i];
+        if (d == null || d.name_id != name_id) { continue; }
+        pfront_core::SymKind kind = pfront_core::SymKind.SYM_NONE;
+        switch (d.kind)
+        {
+            case N_DECL_FN:
+            case N_DECL_EXTERN_FN:
+                if (ns != pfront_core::NS_VALUE) { continue; }
+                kind = pfront_core::SymKind.SYM_FN;
+                break;
+            case N_DECL_LET:
+            case N_DECL_CONST:
+            case N_DECL_STATIC:
+                if (ns != pfront_core::NS_VALUE) { continue; }
+                kind = pfront_core::SymKind.SYM_VALUE;
+                break;
+            case N_DECL_STRUCT:
+            case N_DECL_UNION:
+            case N_DECL_TYPE:
+            case N_DECL_NEWTYPE:
+                if (ns != pfront_core::NS_TYPE) { continue; }
+                kind = pfront_core::SymKind.SYM_TYPE;
+                break;
+            case N_DECL_ENUM:
+                if (ns != pfront_core::NS_TYPE) { continue; }
+                kind = pfront_core::SymKind.SYM_TYPE;
+                break;
+            case N_DECL_EFFECT:
+                if (ns != pfront_core::NS_TYPE) { continue; }
+                kind = pfront_core::SymKind.SYM_EFFECT;
+                break;
+            case N_DECL_INTERFACE:
+            case N_DECL_IMPL:
+                if (ns != pfront_core::NS_TYPE) { continue; }
+                kind = pfront_core::SymKind.SYM_INTERFACE;
+                break;
+            default:
+                continue;
+        }
+        Sym* s = (Sym*)r.arena.alloc(Sym::size, 8);
+        if (s == null) { return null; }
+        s.name_id = name_id;
+        s.kind = kind;
+        s.ns = ns;
+        s.decl = d;
+        s.used = false;
+        s.owner = null;
+        s.next = null;
+        s.is_pub = false;
+        s.depth = 0;
+        return s;
+    }
+    return null;
+}
+
 // `recv.member(args)` where `recv` is a module PATH rather than a value.
 //
 // The receiver arrives as a left-leaning N_EXPR_FIELD chain (`os.linux` is
@@ -1522,21 +1761,41 @@ fn bool Resolver.try_resolve_qualified_call(Resolver* r, Node* call, Node* recv)
                 }
             }
             // The module exists under this literal name but exports no such
-            // member. Do NOT report yet: the receiver may be a local ALIAS
-            // that happens to collide with a real module name.
-            //
-            //     use vec.vec        -- binds the alias `vec`
-            //     vec.vec_len(v)     -- means vec.vec::vec_len
-            //
-            // A program that also loads a top-level module literally called
-            // `vec` made the literal-name lookup win, and every call through
-            // the alias failed with "does not export that name". The file was
-            // clean on its own and broke only in a large graph — the worst
-            // kind of failure to diagnose, because the broken file is correct.
-            //
-            // Fall through to the alias path below and only report if that
-            // fails too.
-            break;
+            // member. Report precisely here rather than letting it fall
+            // through to a vague "unresolved name".
+            r.unresolved_count = r.unresolved_count + 1;
+            r.diags.error(pfront_core::Phase.PH_RESOLVE, 3004, call.line, call.col,
+                          "this module does not export that name", r.cur_file);
+            return true;
+        }
+        // File-backed module not found: try an inline `mod` bound in scope
+        // (registered as SYM_MODULE by resolve_module). Walk its direct
+        // declarations for the method name. Only relevant when take == 1,
+        // since longer prefixes can't name an inline mod.
+        if (take == 1 && r.scopes != null)
+        {
+            Sym* mod_sym = r.scopes.lookup(modname, pfront_core::NS_VALUE);
+            if (mod_sym != null
+                && mod_sym.kind == pfront_core::SymKind.SYM_MODULE
+                && mod_sym.decl != null
+                && mod_sym.decl.kind == Nk.N_MODULE)
+            {
+                for (int ns2 = 0; ns2 < pfront_core::NS_COUNT; ns2++)
+                {
+                        Sym* s = r.find_inline_mod_export(mod_sym.decl, call.name_id, ns2);
+                    if (s != null)
+                    {
+                        call.resolved = s.decl;
+                        call.sym = s;
+                        s.used = true;
+                        call.flags = call.flags | pfront_core::NF_RESOLVED;
+                        r.resolved_count = r.resolved_count + 1;
+                        if (s.decl != null) { s.decl.flags = s.decl.flags | pfront_core::NF_USED; }
+                        mark_chain_resolved(recv);
+                        return true;
+                    }
+                }
+            }
         }
         if (take == 1) { break; }
     }
@@ -1546,11 +1805,9 @@ fn bool Resolver.try_resolve_qualified_call(Resolver* r, Node* call, Node* recv)
     // matches. Walk every alias with that spelling — several `use`s can bind
     // the same short name — and take the first whose module exports the
     // member.
-    if (n >= 1)
+    if (n >= 1 && r.scopes != null)
     {
-        Sym* cand = r.scopes == null
-                  ? null
-                  : r.scopes.lookup(segs[0], pfront_core::NS_TYPE);
+        Sym* cand = r.scopes.lookup(segs[0], pfront_core::NS_TYPE);
         while (cand != null)
         {
             if (cand.kind == pfront_core::SymKind.SYM_MODULE && cand.owner != null)
@@ -1579,28 +1836,21 @@ fn bool Resolver.try_resolve_qualified_call(Resolver* r, Node* call, Node* recv)
         }
         // An alias existed but no candidate exported the member: that IS the
         // error, and blaming the member rather than the receiver is right.
-        if (r.scopes != null
-            && r.scopes.lookup(segs[0], pfront_core::NS_TYPE) != null)
+        Sym* first = r.scopes.lookup(segs[0], pfront_core::NS_TYPE);
+        if (first != null && first.kind == pfront_core::SymKind.SYM_MODULE)
         {
-            Sym* first = r.scopes.lookup(segs[0], pfront_core::NS_TYPE);
-            if (first.kind == pfront_core::SymKind.SYM_MODULE)
-            {
-                r.unresolved_count = r.unresolved_count + 1;
-                r.diags.error(pfront_core::Phase.PH_RESOLVE, 3004,
-                              call.line, call.col,
-                              "this module does not export that name",
-                              r.cur_file);
-                mark_chain_resolved(recv);
-                return true;
-            }
+            r.unresolved_count = r.unresolved_count + 1;
+            r.diags.error(pfront_core::Phase.PH_RESOLVE, 3004,
+                          call.line, call.col,
+                          "this module does not export that name",
+                          r.cur_file);
+            mark_chain_resolved(recv);
+            return true;
         }
     }
     return false;
 }
 
-// Flag every node of a receiver chain as resolved. The chain names a module,
-// not a value, so there is no declaration to point at — but leaving the nodes
-// unflagged makes later passes report them as unresolved identifiers.
 fn void mark_chain_resolved(Node* n)
 {
     if (n == null) { return; }
@@ -1655,7 +1905,7 @@ fn void Resolver.resolve_expr_inner(Resolver* r, Node* e)
             */
             r.resolve_fn(e);
         }
-        case N_EXPR_IDENT:
+            case N_EXPR_IDENT:
         {
             if (e.name_id == 0) { break; }
             Sym* s = r.scopes == null ? null : r.scopes.lookup(e.name_id, pfront_core::NS_VALUE);
@@ -2253,6 +2503,41 @@ fn void attach_param_types(Node* f, Node* clause)
 }
 
 // ── Top-level driver ────────────────────────────────────────────────────────
+// Resolve every function body declared directly inside an inline `mod` node,
+// recursing into any nested `mod` blocks.
+//
+// Hoisting (`hoist_decls`) already walks the whole tree, but resolution only
+// walked direct `N_DECL_FN` children, so a `mod` nested inside another `mod`
+// was silently skipped: every binding in it stayed unbound and its body was
+// never checked. The parser nests sibling `mod` blocks this way:
+//
+//     mod a   fn f | n -> n      mod b   fn g | m -> m
+//
+// parses as `mod a { fn f; mod b { fn g } }`, so `mod b` is a nested child of
+// `mod a`, not a sibling of it.
+fn void Resolver.resolve_mod_node(Resolver* r, Node* mod_node)
+{
+    if (mod_node == null) { return; }
+    for (usz j = 0; j < mod_node.child_count; j++)
+    {
+        Node* c = mod_node.children[j];
+        if (c == null) { continue; }
+        if (c.kind == Nk.N_MODULE)
+        {
+            // Bind a nested inline `mod` name in the current scope before
+            // resolving its children, so sibling declarations (e.g. a fn
+            // declared after the nested mod) can reference it via `b::f`.
+            if (c.name_id != 0)
+            {
+                r.declare(c.name_id, pfront_core::SymKind.SYM_MODULE,
+                          pfront_core::NS_VALUE, c, false);
+            }
+            r.resolve_mod_node(c);
+        }
+        else if (c.kind == Nk.N_DECL_FN) { r.resolve_fn(c); }
+    }
+}
+
 fn void Resolver.resolve_module(Resolver* r, Mod* m)
 {
     if (m == null || m.ast == null) { return; }
@@ -2407,12 +2692,22 @@ fn void Resolver.resolve_module(Resolver* r, Mod* m)
                 break;
             case N_MODULE:
             {
-                r.hoist_decls(d);
-                for (usz j = 0; j < d.child_count; j++)
+                /*
+                 Bind an inline `mod a { ... }` name in the enclosing scope BEFORE
+                 resolving its children, so code inside the mod can reference
+                 itself (`a::f`) and sibling inline mods (`b::f`). File-backed
+                 modules are found by the loader; inline mods live only in the
+                 AST, so we register them as SYM_MODULE symbols.
+                 `seg_is_local_value` treats SYM_MODULE as non-shadowing, so
+                 the module-chain resolution proceeds past the name.
+                */
+                if (d.name_id != 0)
                 {
-                    Node* c = d.children[j];
-                    if (c != null && c.kind == Nk.N_DECL_FN) { r.resolve_fn(c); }
+                    r.declare(d.name_id, pfront_core::SymKind.SYM_MODULE,
+                              pfront_core::NS_VALUE, d, false);
                 }
+                r.hoist_decls(d);
+                r.resolve_mod_node(d);
             }
             default:
                 r.resolve_stmt(d);
