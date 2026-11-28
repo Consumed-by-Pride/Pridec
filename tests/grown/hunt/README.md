@@ -27,6 +27,9 @@ exact exit codes can wobble between runs; see the caveat below).
 | B10_letmut_destructure | FRONT — "assignment target that is not a mutable place: ident" | deterministic |
 | B11_const_divzero | SIGNAL 136 (SIGFPE at runtime; no compile-time diagnostic) | deterministic |
 | B12_nondet_resolve | usually OK; ~1/6 runs FRONT "name does not resolve ... i64" | nondeterministic — the point |
+| B13_enum_payload_eq | WRONG — exit 1 (`A(1) == A(2)` is TRUE) | deterministic |
+| B06b_tuple_eq | CC — same `/*undef*/` emission as B06 | deterministic |
+| B06c_array_eq | CC — same `/*undef*/` emission as B06 | deterministic |
 | z01_fnretfn | OK | fn value returned from fn, called through let |
 | z02_unitlet | OK | `let u = f(...)` where f returns () |
 | z03_guardpayload | OK | match guards with payload bindings, fall-through |

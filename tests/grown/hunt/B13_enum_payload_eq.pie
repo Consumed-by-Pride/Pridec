@@ -1,0 +1,17 @@
+-- B13: enum == compares ONLY the tag (payload-blind equality)
+-- Direct consequence of the enum-tag comparison workaround in Low.binop
+-- (air_low): `A(1) == A(2)` evaluates TRUE. Payload-carrying enums either
+-- need deep equality or a rejection of == (like structs, which currently
+-- fail to lower at all -- see B06).
+enum E
+  A(i64)
+  B
+
+fn main : () -> i64
+  | () ->
+      let x : E = A(1i64)
+      let y : E = A(2i64)
+      if x == y
+        1i64
+      else
+        0i64

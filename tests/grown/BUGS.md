@@ -55,13 +55,13 @@ or harness issue, not a Pride compiler bug).
   suspicion against them was an exit-mask oracle error (307 & 255 == 51).
   The iteration path feeds wrong row pointers.
 
-### B06 — struct equality emits an undefined value — OPEN
-- repro: `hunt/B06_struct_eq.pie` (hunt battery h14)
-- `a == b` on struct values lowers to `_t6 = /*undef*/;` — a literal comment
-  as an expression — which gcc rejects ("expected expression before ';'").
-  Expected: field-wise compare / memcmp, or a clean front-end rejection.
-  (Integer and enum `==` are fine; enum `==` compares tag fields since the
-  fix documented in §4.)
+### B06 — aggregate equality emits an undefined value — OPEN (family)
+- repros: `hunt/B06_struct_eq.pie`, `B06b_tuple_eq.pie`, `B06c_array_eq.pie`
+  (hunt battery h14/k04/k05)
+- `a == b` on struct, tuple, AND array values all lower to `_t6 = /*undef*/;`
+  — a literal comment as an expression — which gcc rejects ("expected
+  expression before ';'"). Expected: field-wise compare / memcmp, or a clean
+  front-end rejection. (Integer `==` is fine; see B13 for enums.)
 
 ### B07 — aggregate global initializers are broken — OPEN (family)
 - repros: `hunt/B07_global_struct.pie` (a), `B07b_global_array.pie` (b),
@@ -99,6 +99,12 @@ or harness issue, not a Pride compiler bug).
 - `1i64 / 0i64` compiles silently and traps SIGFPE (exit 136) at runtime.
   Const-eval already counts overflow/div-zero elsewhere; this fold reaches
   codegen undiagnosed.
+
+### B13 — enum == is payload-blind — OPEN (semantic)
+- repro: `hunt/B13_enum_payload_eq.pie` (hunt battery k03)
+- `A(1) == A(2)` evaluates TRUE: the tag-comparison lowering introduced as the
+  enum-`==` workaround (§4) compares only the tag field. Enums with payloads
+  need deep equality, or `==` must be rejected for them.
 
 ### B12 — NONDETERMINISTIC resolver failure — OPEN, highest priority
 - repro: `hunt/B12_nondet_resolve.pie`
@@ -195,6 +201,21 @@ or harness issue, not a Pride compiler bug).
 - corpus 33: returned acc = 360 → exit mask made it look like exit 104.
 - corpus 39: expected RPN result 24; the program's own semantics give 30
   (both the asserts and the expectation were mine).
+
+## 5b. Verified correct in round 6 (no bug — record so we do not re-litigate)
+
+- enum with 90 payload variants works; 96-variant fieldless enum at-cap works;
+  >96 variants gives a CLEAN diagnostic when a constructor is used
+  ("enum with more than 96 variants"); unused enums/constructors DCE away
+  silently (which can mask the diagnostic — not a bug).
+- match with 130 arms → clean diagnostic ("more than 128 arms").
+- 30-field structs: layout, init, field access all correct (an apparent
+  -1 was the probe's own arithmetic: f0 stores 0).
+- struct literals require every field ("field is not initialised: f1") —
+  strict-init behaviour, seemingly intentional.
+- string indexing `s[0]`, char escapes (`'\n'`, `'\\'`, `'\''`),
+  8-element tuples + `.N`, bool→i64 cast, arrays of tuples, float edges
+  (-0.0 ==, inf == inf), string syscalls: all correct.
 
 ## 6. Current status
 
