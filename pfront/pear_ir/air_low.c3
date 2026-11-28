@@ -792,17 +792,10 @@ fn Vx Low.lit_bool(Low* lw, bool b) { Vx r; r.p = air_ir::air_mk_prd_bool(lw.a, 
 fn Vx Low.binop(Low* lw, AirBinop op, Vx a, Vx b)
 {
     bool cmp = op == ABIN_EQ || op == ABIN_NEQ || op == ABIN_LT || op == ABIN_GT || op == ABIN_LE || op == ABIN_GE;
-    // enum equality compares the variant TAG, not the packed value: the low
-    // profile stores an enum as { tag, payload }, a variant value is a whole
-    // struct slot, and the C target has no struct `==` (a raw binop on the
-    // packed values was refused there and meaningless for the payload words).
-    if ((op == ABIN_EQ || op == ABIN_NEQ) && lw.enum_of_ty(a.t) != null && lw.enum_of_ty(b.t) != null)
-    {
-        Vx ta = lw.field_of(a, "tag", 0, lw.m.t_i64);
-        Vx tb = lw.field_of(b, "tag", 0, lw.m.t_i64);
-        AirPrd* tp = air_ir::air_mk_binop(lw.a, op, ta.p, tb.p);
-        return lw.let_(tp, lw.m.t_bool, "_t");
-    }
+    // ENUM EQUALITY is deep now (B13): variant_pack zero-fills every payload
+    // word, and the C backend lowers == on the enum record byte-wise
+    // (memcmp), so tag AND payload both participate. The old special case
+    // compared only the tag, which made A(1) == A(2) true.
     AirPrd* p = air_ir::air_mk_binop(lw.a, op, a.p, b.p);
     return lw.let_(p, cmp ? lw.m.t_bool : a.t, "_t");
 }
@@ -1569,6 +1562,15 @@ fn Vx Low.variant_pack(Low* lw, Enm* e, usz vi, Vx* av, usz na)
     Vx[2] ti; ti[0] = lw.lit_int(0, lw.m.t_i64); ti[1] = lw.lit_int(0, lw.m.t_i32);
     Vx tg = lw.gep(slot.p, e.ty, &ti[0], 2, lw.m.t_i64);
     lw.store(tg.p, lw.lit_int((long)vi, lw.m.t_i64));
+    // ZERO every payload word before storing the variant's fields. Unused
+    // words must read as 0, not garbage: enum == compares the whole record
+    // byte-wise (B13), and a garbage word would make A(1) != A(1).
+    for (usz w = 0; w < e.words; w++)
+    {
+        Vx[3] zx; zx[0] = lw.lit_int(0, lw.m.t_i64); zx[1] = lw.lit_int(1, lw.m.t_i32); zx[2] = lw.lit_int((long)w, lw.m.t_i64);
+        Vx zp = lw.gep(slot.p, e.ty, &zx[0], 3, lw.m.t_i64);
+        lw.store(zp.p, lw.lit_int(0, lw.m.t_i64));
+    }
     for (usz i = 0; i < na; i++)
     {
         if (lw.is_unit_t(v.ft[i])) { continue; }

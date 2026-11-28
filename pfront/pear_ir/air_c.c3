@@ -1107,7 +1107,15 @@ fn Val Ctx.binop(Ctx* c, AirPrd* p)
     Val v; v.op = (char*)"/*undef*/"; v.ty = null;
     Val a = c.prd(p.sub_count > 0 ? p.subs[0] : null);
     Val b = c.prd(p.sub_count > 1 ? p.subs[1] : null);
-    if (a.ty == null || b.ty == null) { return v; }
+    if (a.ty == null || b.ty == null)
+    {
+        // Fail closed with a reason (B06 investigation): an untyped operand
+        // reaching codegen is an AIR bug, not a legal C program.
+        char[160] buf;
+        snprintf(&buf[0], 160, "binary operand has no type (op=%s)", air_text::binop_name(p.bop));
+        c.err(&buf[0], null);
+        return v;
+    }
     if (!air_util::ty_eq(a.ty, b.ty)) { c.err((char*)"binary operands have different types", air_text::binop_name(p.bop)); return v; }
     AirTyp* t = a.ty;
     bool isi = air_util::ty_is_int(t); bool isf = air_util::ty_is_float(t);
@@ -1139,8 +1147,60 @@ fn Val Ctx.binop(Ctx* c, AirPrd* p)
     if (arith && !(isi || isf)) { c.err((char*)"arithmetic on a non-number", air_text::binop_name(p.bop)); return v; }
     if (bits && !(isi || (isb && (p.bop == ABIN_AND || p.bop == ABIN_OR || p.bop == ABIN_XOR)))) { c.err((char*)"bitwise operation on a non-integer", air_text::binop_name(p.bop)); return v; }
     if (logic && !isb) { c.err((char*)"land/lor need bool operands", null); return v; }
-    if (cmp && !(isi || isf || isb || isp)) { c.err((char*)"comparison of a type with no order", null); return v; }
+    if (cmp && !(isi || isf || isb || isp))
+    {
+        // AGGREGATE / STRING EQUALITY (B06/B06b/B06c/B08/B13). Equality is
+        // defined on every type; only ORDER is limited to numbers. Structs,
+        // tuples, arrays and enums compare byte-wise (memcmp — sound for
+        // aggregates because construction zero-fills holes: compound
+        // literals zero unlisted members, and enum ctors zero unused payload
+        // slots); strings compare by content, not by literal-pointer identity.
+        if (p.bop == ABIN_EQ || p.bop == ABIN_NEQ)
+        {
+            if (t.tag == ATYP_STR)
+            {
+                Sb s; s.init(); s.putc('(');
+                s.put((char*)"strcmp("); s.put(a.op); s.putc(','); s.putc(' '); s.put(b.op);
+                s.put((char*)") ");
+                s.put(p.bop == ABIN_EQ ? (char*)"== 0" : (char*)"!= 0");
+                s.putc(')');
+                v.op = s.take(); v.ty = c.m.t_bool;
+                return v;
+            }
+            if (t.tag == ATYP_RECORD || t.tag == ATYP_TUPLE || t.tag == ATYP_SUM || t.tag == ATYP_ARRAY
+                || t.tag == ATYP_NOMINAL)
+            {
+                Sb s; s.init(); s.putc('('); s.put((char*)"memcmp((const void *)&(");
+                s.put(a.op); s.put((char*)"), (const void *)&("); s.put(b.op);
+                s.put((char*)"), sizeof("); c.ty(&s, t); s.putc(')');
+                s.put((char*)") ");
+                s.put(p.bop == ABIN_EQ ? (char*)"== 0" : (char*)"!= 0");
+                s.putc(')');
+                v.op = s.take(); v.ty = c.m.t_bool;
+                return v;
+            }
+        }
+        c.err((char*)"comparison of a type with no order", null); return v;
+    }
     if (cmp && (isb || isp) && !(p.bop == ABIN_EQ || p.bop == ABIN_NEQ)) { c.err((char*)"ordered comparison of bool/pointer", null); return v; }
+    if (cmp && isp && (p.bop == ABIN_EQ || p.bop == ABIN_NEQ)
+        && t.arg_count > 0 && t.args[0] != null
+        && (t.args[0].tag == ATYP_U8 || t.args[0].tag == ATYP_CHAR))
+    {
+        // BYTE-POINTER EQUALITY IS CONTENT EQUALITY (B08). Pride strings are
+        // `*u8` at this level; comparing the pointer made `"abc" == "abc"`
+        // false (two distinct literals). Content comparison is the semantics
+        // the language promises for strings; pointer-identity comparison of
+        // raw byte buffers is not a pattern Pride code can rely on.
+        Sb s; s.init(); s.putc('(');
+        s.put((char*)"strcmp((const char *)"); s.put(a.op);
+        s.put((char*)", (const char *)"); s.put(b.op);
+        s.put((char*)") ");
+        s.put(p.bop == ABIN_EQ ? (char*)"== 0" : (char*)"!= 0");
+        s.putc(')');
+        v.op = s.take(); v.ty = c.m.t_bool;
+        return v;
+    }
     Sb s; s.init(); s.putc('('); s.put(a.op); s.putc(' '); s.put(opn); s.putc(' '); s.put(b.op); s.putc(')');
     v.op = s.take();
     v.ty = cmp ? c.m.t_bool : t;
