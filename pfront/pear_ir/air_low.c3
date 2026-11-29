@@ -88,7 +88,7 @@ struct Fat { AirTyp* elem; AirTyp* ty; bool is_str; }
 struct DynI { Node* iface; AirTyp* ty; }
 // an enum is the explicit record { tag: i64, payload: [words x i64] }; every payload field sits at its own
 // 8-byte word offset and is stored/loaded through a typed pointer (the layout is decided HERE, not by the consumer)
-struct VarI { char* name; Node* decl; AirTyp*[8] ft; usz nf; usz[8] off; }
+struct VarI { char* name; Node* decl; AirTyp*[8] ft; usz nf; usz[8] off; bool[8] box; }   // box[i]: a payload field whose type is the enum itself -- stored as a heap pointer word, not by value (B04)
 struct Enm { Node* decl; char* name; AirTyp* ty; VarI[96] v; usz nv; usz words; AirTyp*[8] um; usz nm; }   // nm > 0: a set-theoretic union `A ∪ B` (variants are its members)
 // effect handlers: a handler arm is a closure installed in the per-operation global `hop.E.op` for the dynamic
 // extent of the `handle` body.  A `perform` calls the installed closure.  An arm that resumes in tail position
@@ -1509,14 +1509,26 @@ fn Enm* Low.enum_for(Low* lw, Node* decl)
         if (e.nv >= 96) { lw.unsup(decl, "enum with more than 96 variants"); return null; }
         VarI* vi = &e.v[e.nv]; e.nv++;
         vi.name = lw.dname(vn); vi.decl = vn; vi.nf = 0;
+        for (usz b = 0; b < 8; b++) { vi.box[b] = false; }
         usz off = 0;
         for (usz j = 0; j < vn.child_count; j++)
         {
             Node* tn = vn.children[j]; if (tn == null || !pfront_core::is_type(tn.kind)) { continue; }
             if (vi.nf >= 8) { lw.unsup(vn, "variant with more than 8 payload fields"); return null; }
             AirTyp* ft = lw.ty(tn); if (ft == null) { return null; }
+            // B04: a payload field whose type is the enum ITSELF is stored as
+            // one heap-pointer word. Sizing it by lw.words() would ask for the
+            // size of the enum being built (its decl is only registered after
+            // this loop) and fall back to one word, so `Node(Tree, Tree)`
+            // reserved 2 words -- 16 bytes for 48 bytes of children -- and
+            // every sibling field overlapped. By-value recursion cannot be
+            // laid out at all; the box keeps the record finite and the
+            // children reachable. (Tuples/structs containing the enum are
+            // still unsized -- those need a rewrite, not a word.)
+            bool boxed = ft.tag == ATYP_NOMINAL && lw.data_of(ft) == null && seq(ft.name, nm);
+            vi.box[vi.nf] = boxed;
             vi.ft[vi.nf] = ft; vi.off[vi.nf] = off; vi.nf++;
-            off += lw.words(ft);
+            off += boxed ? 1 : lw.words(ft);
         }
         if (off > e.words) { e.words = off; }
     }
@@ -1540,6 +1552,16 @@ fn long Low.variant_index(Low* lw, Enm* e, char* name, Node* decl)
     return -1;
 }
 // typed pointer to payload field `i` of variant `vi` inside the enum stored at `slot`
+// address of the pointer WORD holding a boxed payload field: typed
+// ptr(ptr(T)) so a load through it yields the pointer VALUE (air_c's load
+// takes its form from the address's pointee, so a ptr(T)-typed address would
+// load the whole enum record instead of reading the word)
+fn Vx Low.payload_box_ptr(Low* lw, Vx slot, Enm* e, usz vi, usz i)
+{
+    Vx[3] ix; ix[0] = lw.lit_int(0, lw.m.t_i64); ix[1] = lw.lit_int(1, lw.m.t_i32); ix[2] = lw.lit_int((long)e.v[vi].off[i], lw.m.t_i64);
+    Vx g = lw.gep(slot.p, e.ty, &ix[0], 3, lw.m.t_i64);
+    return lw.coerce(g, lw.ptr(lw.ptr(e.v[vi].ft[i])));
+}
 fn Vx Low.payload_ptr(Low* lw, Vx slot, Enm* e, usz vi, usz i)
 {
     Vx[3] ix; ix[0] = lw.lit_int(0, lw.m.t_i64); ix[1] = lw.lit_int(1, lw.m.t_i32); ix[2] = lw.lit_int((long)e.v[vi].off[i], lw.m.t_i64);
@@ -1574,8 +1596,14 @@ fn Vx Low.variant_pack(Low* lw, Enm* e, usz vi, Vx* av, usz na)
     for (usz i = 0; i < na; i++)
     {
         if (lw.is_unit_t(v.ft[i])) { continue; }
-        Vx pp = lw.payload_ptr(slot, e, vi, i);
-        lw.store(pp.p, av[i]);
+        if (v.box[i])
+        {
+            Vx bb = lw.payload_box_ptr(slot, e, vi, i);
+            Vx bp = lw.heap_box(v.ft[i]);
+            lw.store(bp.p, av[i]);
+            lw.store(bb.p, bp);
+        }
+        else { Vx pp = lw.payload_ptr(slot, e, vi, i); lw.store(pp.p, av[i]); }
     }
     return lw.load(slot.p, e.ty);
 }
@@ -1687,7 +1715,17 @@ fn bool Low.pat_variant(Low* lw, Enm* e, usz vi, Node** subs, usz nsub, Vx v, us
     for (usz i = 0; i < nsub && i < vr.nf; i++)
     {
         Vx pp = lw.payload_ptr(slot, e, vi, i);
-        Vx val = lw.load(pp.p, vr.ft[i]);
+        Vx val;
+        if (vr.box[i])
+        {
+            // Read the heap-pointer WORD: through a ptr(ptr(T)) slot address,
+            // so the load yields the pointer value instead of re-typing the
+            // address (air_c's load derefs the address as its pointee).
+            Vx bb = lw.payload_box_ptr(slot, e, vi, i);
+            Vx bp = lw.load(bb.p, lw.ptr(vr.ft[i]));
+            val = lw.load(bp.p, vr.ft[i]);
+        }
+        else { val = lw.load(pp.p, vr.ft[i]); }
         if (!lw.pat(subs[i], val, fail)) { return false; }
     }
     return true;
