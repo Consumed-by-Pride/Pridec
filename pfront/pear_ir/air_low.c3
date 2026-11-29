@@ -122,6 +122,7 @@ struct Low
     int errors; int fn_errors; int fns_ok; int fail_fn; Node* entry_decl;
     bool audit;   // --air-audit: mark source nodes as the live lowerer consumes them
     bool uses_alloc;
+    bool pat_mut;   // B10: a `let mut <pattern>` is destructuring: every ident the pattern binds becomes a mutable slot
     Fat[48] fats; usz nfat;
     DynI[24] dyns; usz ndyn;
     Enm* ens; usz nen;
@@ -3506,9 +3507,15 @@ fn void Low.let_decl(Low* lw, Node* n)
         AirTyp* dh = pat.type_ann != null ? lw.ty(pat.type_ann) : (n.type_ann != null ? lw.ty(n.type_ann) : null);
         Vx dv = lw.expr(init, dh);
         if (!lw.live()) { return; }
+        // B10: `let mut (a, b) = t` — mutability propagates through the
+        // pattern: each ident pat() binds becomes a stack slot a later
+        // assignment can target (previously the components came out as
+        // immutable SSA names and `m = ...` died as "not a mutable place").
+        lw.pat_mut = ((n.flags | pat.flags) & (pfront_core::NF_MUT | pfront_core::NF_ADDR_TAKEN)) != 0;
         usz bad = lw.blk("let.fail");
         usz sv = lw.cur; lw.cur = bad; lw.t_end(T_TRAP); lw.cur = sv;
         lw.pat(pat, dv, bad);
+        lw.pat_mut = false;
         return;
     }
     if (pat.type_ann != null && pat.type_ann.kind == Nk.N_TY_NAME)   // a `Rewrite` value exists at compile time only: the theory layer applied it at every `e |> rules` site
@@ -4014,7 +4021,7 @@ fn bool Low.pat(Low* lw, Node* p, Vx v, usz fail)
         case Nk.N_PAT_IDENT:
         {
             if (lw.is_unit_t(v.t)) { return true; }
-            if ((p.flags & (pfront_core::NF_MUT | pfront_core::NF_ADDR_TAKEN)) != 0)   // `mut x` / `&x`: a stack slot
+            if (lw.pat_mut || (p.flags & (pfront_core::NF_MUT | pfront_core::NF_ADDR_TAKEN)) != 0)   // `mut x` / `&x` / `let mut (a, b)`: a stack slot
             {
                 Vx sl = lw.alloca_(v.t); lw.store(sl.p, v); lw.bind_var(p, sl.p, v.t, true); return true;
             }
