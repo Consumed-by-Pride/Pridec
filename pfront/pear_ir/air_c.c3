@@ -2272,12 +2272,69 @@ fn void Ctx.global_decl(Ctx* c, AirDecl* d, Sb* o)
         return;
     }
     if (!d.g_mut) { o.put((char*)"const "); }
-    c.ty(o, d.ret_ty); o.putc(' ');
-    c.name(o, d.name, true);
+    // declarator form, not ty()+name(): an ARRAY global must read
+    // `const int64_t name[4]`, not `const int64_t[4] name` (B07b). The name
+    // still goes through the emitter's mangling — usages cite the prefixed
+    // form, so a raw declarator name would leave them undeclared.
+    Sb gnb; gnb.init(); c.name(&gnb, d.name, true);
+    c.ty_decl(o, d.ret_ty, gnb.take());
     if (d.g_init == null) { o.put((char*)";\n"); return; }   // C zero-initialises
     o.put((char*)" = ");
-    Sb s; s.init(); c.scalar(&s, d.g_init, d.ret_ty); o.put(s.take());
+    Sb s; s.init();
+    // B07: aggregates need a real C static initialiser, not scalar(): a
+    // record prints as a designated-initialiser list, a tuple/array as a
+    // positional one, and the zeroinitializer producer as {0}.
+    c.global_init(&s, d.g_init, d.ret_ty);
+    o.put(s.take());
     o.put((char*)";\n");
+}
+
+// one C static-initialiser value for a constant producer
+fn void Ctx.global_init(Ctx* c, Sb* o, AirPrd* p, AirTyp* t)
+{
+    if (p == null) { o.put((char*)"{0}"); return; }
+    if (p.tag == APRD_UNIT)
+    {
+        // zeroinitializer: {0} zeroes any aggregate in C
+        o.put((char*)"{0}");
+        return;
+    }
+    if (p.tag == APRD_RECORD)
+    {
+        o.put((char*)"{");
+        AirDecl* dd = (t != null && t.tag == ATYP_NOMINAL) ? c.find_data(t.name) : null;
+        AirCtorDecl* ct = (dd != null && dd.ctor_count == 1) ? dd.ctors[0] : null;
+        for (usz i = 0; i < p.rec_init_count; i++)
+        {
+            AirFieldInit* fi = p.rec_inits[i];
+            if (i > 0) { o.putc(','); }
+            o.putc(' '); o.putc('.');
+            if (fi.name != null) { o.put(fi.name); }
+            o.putc('=');
+            AirTyp* ft = (ct != null && (usz)i < ct.field_count) ? ct.fields[i].ty : null;
+            c.global_init(o, fi.value, ft != null ? ft : fi.value.ty);
+        }
+        if (p.rec_init_count > 0) { o.putc(' '); }
+        o.putc('}');
+        return;
+    }
+    if (p.tag == APRD_TUPLE || p.tag == APRD_ARRAY)
+    {
+        o.put((char*)"{");
+        for (usz i = 0; i < p.sub_count; i++)
+        {
+            if (i > 0) { o.putc(','); }
+            o.putc(' ');
+            AirTyp* et = null;
+            if (p.tag == APRD_TUPLE && t != null && t.tag == ATYP_TUPLE && (usz)i < t.arg_count) { et = t.args[i]; }
+            if (p.tag == APRD_ARRAY && t != null && t.tag == ATYP_ARRAY) { et = t.args[0]; }
+            c.global_init(o, p.subs[i], et != null ? et : p.subs[i].ty);
+        }
+        if (p.sub_count > 0) { o.putc(' '); }
+        o.putc('}');
+        return;
+    }
+    c.scalar(o, p, t);
 }
 
 // Names the emitter's own includes already declare. A short, deliberate list:

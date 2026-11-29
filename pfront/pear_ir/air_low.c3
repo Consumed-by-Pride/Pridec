@@ -105,7 +105,7 @@ const usz MAXTP = 8;   // type parameters of one generic function / data type
 const usz MAXA = 64;    // parameters / arguments / tuple elements of one function, call or tuple
 const usz MAXA1 = 65;
 const usz MAXC = 64;    // variables one closure captures
-struct GlInfo { Node* decl; char* name; AirTyp* ty; bool is_ext; }
+struct GlInfo { Node* decl; char* name; AirTyp* ty; bool is_ext; AirDecl* ad; }
 
 struct Low
 {
@@ -1192,6 +1192,7 @@ fn GlInfo* Low.global_for(Low* lw, Node* d)
     }
     ad.is_pub = lw.visible(d, nm);
     lw.m.add_decl(ad);
+    g.ad = ad;
     return g;
 }
 
@@ -2147,6 +2148,46 @@ fn bool Low.place(Low* lw, Node* n, Pl* out)
 // function by name in the program (the entry module first)
 // A constant initialiser for a global, as a pure predicate tree (no instructions): scalar literals,
 // null, string literals, and struct / tuple / array literals of constants.  null = not a constant.
+// a VARIANT value as a constant record { tag, payload }: bare `Red` or
+// qualified `Color.Red` in a global initialiser. Scalar payload fields are
+// placed at their word offsets; anything non-scalar (boxed, float, array,
+// string) refuses — those need a run-time initialiser.
+fn AirPrd* Low.variant_const_of(Low* lw, Enm* e, usz vi, AirTyp* t, Node** args, usz na)
+{
+    if (e == null || t == null || t.name == null || e.name == null || !seq(t.name, e.name)) { return null; }
+    VarI* v = &e.v[vi];
+    if (na != v.nf) { return null; }
+    AirPrd* p = air_ir::air_new_AirPrd(lw.a); p.tag = APRD_RECORD; p.ty = e.ty;
+    AirFieldInit* tf = air_ir::air_new_AirFieldInit(lw.a); tf.name = lw.dup("tag");
+    AirPrd* tv = air_ir::air_mk_int(lw.a, (long)vi); tv.ty = lw.m.t_i64; tf.value = tv;
+    p.push_rec(tf);
+    AirPrd* pay = air_ir::air_new_AirPrd(lw.a); pay.tag = APRD_ARRAY;
+    pay.ty = air_ir::air_mk_typ_array(lw.a, lw.m.t_i64, (long)e.words);
+    for (usz w = 0; w < e.words; w++)
+    {
+        AirPrd* zw = air_ir::air_mk_int(lw.a, 0); zw.ty = lw.m.t_i64;
+        for (usz j = 0; j < na; j++)
+        {
+            if (v.box[j]) { return null; }   // a boxed field needs a heap box at run time
+            if (v.off[j] != w) { continue; }
+            AirPrd* fv = lw.const_init(args[j], v.ft[j]);
+            if (fv == null || (fv.tag != APRD_INT && fv.tag != APRD_BOOL && fv.tag != APRD_CHAR)) { return null; }
+            zw = fv; zw.ty = lw.m.t_i64;
+        }
+        pay.push_sub(zw);
+    }
+    AirFieldInit* pf = air_ir::air_new_AirFieldInit(lw.a); pf.name = lw.dup("payload"); pf.value = pay;
+    p.push_rec(pf);
+    return p;
+}
+fn AirPrd* Low.variant_const(Low* lw, Node* vd, AirTyp* t)
+{
+    Enm* e = lw.enum_of_variant_decl(vd);
+    if (e == null) { return null; }
+    long vi = lw.variant_index(e, null, vd);
+    if (vi < 0) { return null; }
+    return lw.variant_const_of(e, (usz)vi, t, null, 0);
+}
 fn AirPrd* Low.const_init(Low* lw, Node* e, AirTyp* t)
 {
     if (e == null || t == null) { return null; }
@@ -2242,6 +2283,52 @@ fn AirPrd* Low.const_init(Low* lw, Node* e, AirTyp* t)
                 p.push_sub(v);
             }
             return p;
+        }
+        case Nk.N_EXPR_IDENT:
+        {
+            // B07c: a bare variant name (`let base : Color = Red`)
+            if (e.resolved != null && e.resolved.kind == Nk.N_DECL_VARIANT) { return lw.variant_const(e.resolved, t); }
+            // B07d: a global referencing another global's constant value
+            if (e.resolved != null && (e.resolved.kind == Nk.N_DECL_LET || e.resolved.kind == Nk.N_DECL_STATIC))
+            {
+                GlInfo* g = lw.global_for(e.resolved);
+                if (g != null && g.ad != null && g.ad.g_init != null && g.ty != null && air_util::ty_eq(g.ty, t)) { return g.ad.g_init; }
+            }
+            return null;
+        }
+        case Nk.N_EXPR_FIELD:
+        {
+            // B07c: a qualified variant (`Color.Red`); reuses the same
+            // enum-ctor detection the lowering path uses
+            if (e.resolved != null && e.resolved.kind == Nk.N_DECL_VARIANT) { return lw.variant_const(e.resolved, t); }
+            long vi2 = -1;
+            if (e.child_count > 0 && e.children[0] != null)
+            {
+                Enm* ee = lw.enum_ctor_base(e.children[0], lw.dname(e), &vi2);
+                if (ee != null && vi2 >= 0) { return lw.variant_const_of(ee, (usz)vi2, t, null, 0); }
+            }
+            return null;
+        }
+        case Nk.N_EXPR_BINARY:
+        {
+            // B07d: `k * 2` — fold a binary over two constant operands
+            if (e.child_count != 2 || e.children[0] == null || e.children[1] == null) { return null; }
+            Tk op = (Tk)e.p.op;
+            if (op != Tk.TOKEN_PLUS && op != Tk.TOKEN_MINUS && op != Tk.TOKEN_STAR && op != Tk.TOKEN_SLASH
+                && op != Tk.TOKEN_AMP && op != Tk.TOKEN_PIPE && op != Tk.TOKEN_XOR && op != Tk.TOKEN_PERCENT) { return null; }
+            AirPrd* a = lw.const_init(e.children[0], t); if (a == null || a.tag != APRD_INT) { return null; }
+            AirPrd* b = lw.const_init(e.children[1], t); if (b == null || b.tag != APRD_INT) { return null; }
+            long va = a.ival; long vb = b.ival; long vr;
+            if (op == Tk.TOKEN_PLUS) { vr = va + vb; }
+            else if (op == Tk.TOKEN_MINUS) { vr = va - vb; }
+            else if (op == Tk.TOKEN_STAR) { vr = va * vb; }
+            else if (op == Tk.TOKEN_SLASH) { if (vb == 0) { return null; } vr = va / vb; }
+            else if (op == Tk.TOKEN_PERCENT) { if (vb == 0) { return null; } vr = va % vb; }
+            else if (op == Tk.TOKEN_AMP) { vr = va & vb; }
+            else if (op == Tk.TOKEN_PIPE) { vr = va | vb; }
+            else { vr = va ^ vb; }   // TOKEN_CARET
+            AirPrd* r = air_ir::air_mk_int(lw.a, vr); r.ty = t;
+            return r;
         }
         default: return null;
     }
