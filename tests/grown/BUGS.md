@@ -11,15 +11,15 @@ or harness issue, not a Pride compiler bug).
 
 ---
 
-## 1. Open compiler bugs
+## 1. Compiler bugs (all fixed as of 2026-11-27)
 
-### B01 — method-call syntax is not lowered — OPEN
+### B01 — method-call syntax is not lowered — FIXED (79fc099)
 - repro: `hunt/B01_method_call.pie` (corpus 28, 30)
 - `recv.method(args)` and `Type.method(inst)` reach air-low and die:
   `not lowered yet (method call): method`. The checker resolves them fine
   (0 errors), so this is purely an air-low gap. Plain `fn` + direct call works.
 
-### B02 — capturing closure literal fails to lower — OPEN
+### B02 — capturing closure literal fails to lower — FIXED (7f06f79)
 - repro: `hunt/B02_closure_capture.pie` (corpus 27)
 - A lambda that captures and mutates a local, bound through a fn-typed let:
   `not lowered yet (function type shape): ty-fn`.
@@ -27,7 +27,7 @@ or harness issue, not a Pride compiler bug).
   fn-typed params/args/struct fields WORK (h28/h29) — the gap is specific to
   the capture path of the closure-literal form.
 
-### B03 — explicit generic instantiation `f<T>(x)` is not parsed — OPEN (was "Bug #1")
+### B03 — explicit generic instantiation `f<T>(x)` is not parsed — FIXED (8ee2746)
 - repro: `hunt/B03_generic_inst.pie` (corpus 29)
 - `pairify<i64>(3i64, 4i64)` is read as the comparison `pairify < i64`, so the
   type name becomes an unbound identifier:
@@ -36,7 +36,7 @@ or harness issue, not a Pride compiler bug).
   without type arguments" in air-low). Inference (`pairify(3i64, 4i64)`) works.
 - Workaround: always rely on inference.
 
-### B04 — recursive enum payload layout truncates — OPEN
+### B04 — recursive enum payload layout truncates — FIXED (51c288b)
 - repro: `hunt/B04_recursive_enum.pie` (corpus 25)
 - Enum payload storage is sized by the largest variant's FIELD COUNT, not its
   byte size. Emitted C: `struct Tree { int64_t tag; int64_t payload[2]; }` —
@@ -48,14 +48,14 @@ or harness issue, not a Pride compiler bug).
   variant yields `payload[3]`), so only recursion (or any variant whose field
   byte-size exceeds its field-slot count) is broken.
 
-### B05 — `for row in m` iterates a 2D array wrongly — OPEN
+### B05 — `for row in m` iterates a 2D array wrongly — FIXED (b96413f)
 - repro: `hunt/B05_2d_forin.pie` (hunt battery h08)
 - Summing all elements of `[[i64;2];3]` via for-in gives 10 instead of 21
   (exit 245). Explicit `m[i]` indexing and row copies are CORRECT — an earlier
   suspicion against them was an exit-mask oracle error (307 & 255 == 51).
   The iteration path feeds wrong row pointers.
 
-### B06 — aggregate equality emits an undefined value — OPEN (family)
+### B06 — aggregate equality emits an undefined value — FIXED (c9750ca, family)
 - repros: `hunt/B06_struct_eq.pie`, `B06b_tuple_eq.pie`, `B06c_array_eq.pie`
   (hunt battery h14/k04/k05)
 - `a == b` on struct, tuple, AND array values all lower to `_t6 = /*undef*/;`
@@ -63,7 +63,7 @@ or harness issue, not a Pride compiler bug).
   expression before ';'"). Expected: field-wise compare / memcmp, or a clean
   front-end rejection. (Integer `==` is fine; see B13 for enums.)
 
-### B07 — aggregate global initializers are broken — OPEN (family)
+### B07 — aggregate global initializers are broken — FIXED (33b14db, family: B07/b/c/d)
 - repros: `hunt/B07_global_struct.pie` (a), `B07b_global_array.pie` (b),
   `B07c_global_enum.pie` (c), `B07d_global_ref.pie` (d)
 - a. struct-literal global → air_c emits `const P pear_out_origin = ;`
@@ -76,37 +76,37 @@ or harness issue, not a Pride compiler bug).
 - Scalar-literal globals of i64/bool type work (h31/h32 pass). Globals of
   enum/struct/array type or with any computed initialiser do not.
 
-### B08 — string `==` compares pointers — OPEN (semantic)
+### B08 — string `==` compares pointers — FIXED (c9750ca)
 - repro: `hunt/B08_string_eq.pie` (hunt battery h30)
 - `"abc" == "abc"` is FALSE: the emitted C is `(a == b)` on two distinct
   literal pointers. Byte comparison or a type error is expected.
 
-### B09 — `alloc [T; expr]` with a field access in expr is unlowered — OPEN
+### B09 — `alloc [T; expr]` with a field access in expr is unlowered — FIXED (0b47374)
 - repro: `hunt/B09_alloc_dyn_size.pie` (corpus 32)
 - `alloc [i64; v.cap * 2i64]` (v a pointer parameter) → air-low
   "not lowered yet (this access path): field-access". Literal and plain-local
   size expressions work.
 
-### B10 — `let mut (a, b) = t` does not propagate mutability — OPEN (dx)
+### B10 — `let mut (a, b) = t` does not propagate mutability — FIXED (67ef5a9)
 - repro: `hunt/B10_letmut_destructure.pie` (corpus 26)
 - The destructuring let compiles; a later `m = m + n` fails with the
   misleading "assignment target that is not a mutable place: ident".
   Mutability should propagate through tuple patterns (or the pattern should
   be rejected at the let).
 
-### B11 — constant division by zero is not diagnosed — OPEN (dx)
+### B11 — constant division by zero is not diagnosed — FIXED (c9750ca; repro stays FRONT — the fixed compiler rejects the program)
 - repro: `hunt/B11_const_divzero.pie` (hunt battery h36)
 - `1i64 / 0i64` compiles silently and traps SIGFPE (exit 136) at runtime.
   Const-eval already counts overflow/div-zero elsewhere; this fold reaches
   codegen undiagnosed.
 
-### B13 — enum == is payload-blind — OPEN (semantic)
+### B13 — enum == is payload-blind — FIXED (c9750ca)
 - repro: `hunt/B13_enum_payload_eq.pie` (hunt battery k03)
 - `A(1) == A(2)` evaluates TRUE: the tag-comparison lowering introduced as the
   enum-`==` workaround (§4) compares only the tag field. Enums with payloads
   need deep equality, or `==` must be rejected for them.
 
-### B12 — NONDETERMINISTIC resolver failure — OPEN, highest priority
+### B12 — NONDETERMINISTIC resolver failure — repro green, NOT CLOSED (watch)
 - repro: `hunt/B12_nondet_resolve.pie`
 - The same input + same binary succeeds ~5/6 runs and fails ~1/6 with
   `name does not resolve to a local, function or global: i64` aimed at a
@@ -271,10 +271,15 @@ their fixes target the resolver/parse layer (conformance contracts), a
 disjoint bug surface. The two lines' remaining work is complementary, not
 overlapping.
 
-## 6. Current status
+## 6. Current status (post-fix sweep, 2026-11-27)
 
-- corpus: `bash tests/grown/regress/run.sh` → pass=32 front=5 cc=0 wrong=3
-  (open: 25 B04, 27 B02, 28 B01, 29 B03, 30 B01, 32 B09).
+- corpus: `bash tests/grown/regress/run.sh` → pass=40 fail=0 (every previously
+  open case is fixed).
 - plexer (Project 1): green, exit 0, "plexer: OK" (17 selftests + self-host).
-- baselines: `tests/pfront/run.sh` 181/0; conformance 162/100 (pre-existing).
+- baselines: `tests/pfront/run.sh` 181/0; hunt battery 21/22 OK (B11_const_divzero
+  intentionally FRONT: the fix makes the compiler diagnose the constant
+  division by zero). B12's repro has been green since c9750ca but the failure
+  was nondeterministic (~1/6 of runs), so keep an eye on any intermittent
+  unbound-name error before declaring it dead.
+- conformance 162/100 (pre-existing, untouched by the fix chain).
 - pfrontc: built with c3c 0.8.6, `--max-stack-object-size 262144`.
