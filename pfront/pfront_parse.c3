@@ -1255,6 +1255,16 @@ fn Node* Parser.parse_type_atom(Parser* p)
                         if (p.check(Tk.TOKEN_RPAREN)) { break; }
                     }
                 }
+                else
+                {
+                    // B02: `fn() -> r` must carry its (empty) domain EXPLICITLY
+                    // as a unit child, exactly like the arrow form `() -> r`.
+                    // Without it the type is a single-child ty-fn and every
+                    // consumer that reads the signature refused it as "function
+                    // type shape" — a fn VALUE with zero parameters could not
+                    // exist, so returning/calling one failed.
+                    p.add(fnty, p.mk(Nk.N_TY_UNIT, t.line, t.col));
+                }
                 p.expect(Tk.TOKEN_RPAREN, 1014, "expected ')' in function type");
             }
             if (p.accept(Tk.TOKEN_ARROW) || p.accept(Tk.TOKEN_ARROW_ASCII))

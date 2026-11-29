@@ -31,6 +31,9 @@ fn main : () -> i64
       let mut f : i64 = 0i64
       if a != 1i64 || b != 2i64 || c != 3i64
         f = f + 1i64
-      if compose_test() != 118i64
+      -- 6 + 12 + 105: each closure keeps ITS OWN captured k (value capture at
+      -- creation); 118 (the generated expectation) silently dropped the +5 of
+      -- the last term, which is the capture bug this case exists to catch.
+      if compose_test() != 123i64
         f = f + 2i64
       f

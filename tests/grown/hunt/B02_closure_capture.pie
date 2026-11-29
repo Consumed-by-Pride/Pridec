@@ -16,4 +16,4 @@ fn make_counter : () -> (fn() -> i64)
 fn main : () -> i64
   | () ->
       let f = make_counter()
-      f() + f()
+      f() + f() - 3i64   -- 1 + 2 = 3
