@@ -1866,6 +1866,24 @@ fn void Resolver.resolve_expr_inner(Resolver* r, Node* e)
                 }
                 break;
             }
+            // UFCS (B01): the receiver is a VALUE, so look the method name up
+            // as a plain function. Binding it here lets air-low lower
+            // `q.area()` as `area(q)` — the receiver becomes the first
+            // argument — and `Type.method(inst)` the same way with the type
+            // name acting as disambiguation only. A failed lookup keeps the
+            // old behaviour (air-low reports the unsupported method form).
+            if (e.name_id != 0)
+            {
+                Sym* fs = r.scopes == null ? null : r.scopes.lookup(e.name_id, pfront_core::NS_VALUE);
+                if (fs != null && fs.decl != null
+                    && (fs.decl.kind == Nk.N_DECL_FN || fs.decl.kind == Nk.N_DECL_EXTERN_FN)
+                    && !(fs.decl.parent != null && fs.decl.parent.kind == Nk.N_DECL_INTERFACE))
+                {
+                    e.resolved = fs.decl;
+                    fs.used = true;
+                    r.resolved_count = r.resolved_count + 1;
+                }
+            }
             for (usz i = 0; i < e.child_count; i++) { r.resolve_expr(e.children[i]); }
         }
 

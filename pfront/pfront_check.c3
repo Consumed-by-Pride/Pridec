@@ -1135,7 +1135,20 @@ fn void Checker.check_expr(Checker* ck, Node* e, int depth)
             ck.access.method_calls = ck.access.method_calls + 1;
             Node* recv = e.child(0);
             ck.check_expr(recv, depth + 1);
-            Node* recv_ty = recv == null ? null : recv.type_ann;
+            // `Area.area(x)` (B01): the base names an INTERFACE, so the type
+            // that selects the impl is the FIRST ARGUMENT's, not the base's.
+            // The argument must be checked before the lookup so its type is
+            // known, and the arg loop below stays harmless (double check_expr
+            // on one node is fine).
+            bool iface_base = recv != null && recv.resolved != null
+                && recv.resolved.kind == Nk.N_DECL_INTERFACE;
+            Node* ty_src = recv;
+            if (iface_base && e.child_count > 1 && e.children[1] != null)
+            {
+                ck.check_expr(e.children[1], depth + 1);
+                ty_src = e.children[1];
+            }
+            Node* recv_ty = ty_src == null ? null : ty_src.type_ann;
             int m = ck.traits.lookup_method(recv_ty == null ? null : recv_ty.resolved,
                                             e.name_id);
             if (m == -2)

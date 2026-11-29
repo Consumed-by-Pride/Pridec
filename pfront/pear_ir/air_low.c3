@@ -2595,9 +2595,12 @@ fn Node* Low.impl_method(Low* lw, AirTyp* self_t, char* mname)
 // `recv.m(args)` where the receiver's type has an `impl` method m
 fn Node* Low.method_target(Low* lw, Node* n)
 {
-    if (n.child_count == 0 || n.children[0] == null || n.resolved != null) { return null; }
+    // n.resolved != null is fine now: the resolver may have bound the name as
+    // a UFCS free function (B01) while an impl method with the same name takes
+    // precedence — the receiver check below is what excludes module paths.
+    if (n.child_count == 0 || n.children[0] == null) { return null; }
     Node* rv = n.children[0];
-    if (rv.resolved != null && (rv.resolved.kind == Nk.N_DECL_EFFECT || rv.resolved.kind == Nk.N_DECL_ENUM || rv.resolved.kind == Nk.N_PROGRAM || rv.resolved.kind == Nk.N_MODULE)) { return null; }
+    if (rv.resolved != null && (rv.resolved.kind == Nk.N_DECL_EFFECT || rv.resolved.kind == Nk.N_DECL_ENUM || rv.resolved.kind == Nk.N_PROGRAM || rv.resolved.kind == Nk.N_MODULE || rv.resolved.kind == Nk.N_DECL_INTERFACE)) { return null; }
     int se = lw.errors; int sfe = lw.fn_errors;
     AirTyp* rt = lw.hint(rv);
     lw.errors = se; lw.fn_errors = sfe;
@@ -2942,11 +2945,98 @@ fn Vx Low.expr(Low* lw, Node* n, AirTyp* want)
                 if (op == null) { lw.err(n, "unknown effect operation", lw.dname(n)); return lw.unit(); }
                 return lw.perform_op(eff, op, &n.children[1], n.child_count - 1, n);
             }
-            if (n.resolved != null && (n.resolved.kind == Nk.N_DECL_FN || n.resolved.kind == Nk.N_DECL_EXTERN_FN)) { return lw.call_to(n, n.resolved, want); }   // `module.fn(args)`
-            { DynI* dm = n.child_count > 0 ? lw.dyn_recv(n.children[0]) : null; if (dm != null) { return lw.dyn_call(n, n.children[0], &n.children[1], n.child_count - 1, dm, lw.dname(n)); } }
-            Node* imm = lw.method_target(n);
-            if (imm != null) { return lw.call_method(n, imm, want); }   // `value.method(args)` through an `impl`
-            long vi = -1; char* mn = lw.dname(n);
+            // Order for a VALUE receiver: impl method first, then dyn call,
+            // then UFCS. A MODULE-path receiver keeps the qualified call.
+            bool qualified = n.child_count > 0 && n.children[0] != null
+                && n.children[0].resolved != null
+                && (n.children[0].resolved.kind == Nk.N_PROGRAM || n.children[0].resolved.kind == Nk.N_MODULE);
+            if (!qualified)
+            {
+                Node* imm = lw.method_target(n);
+                if (imm != null) { return lw.call_method(n, imm, want); }   // `value.method(args)` through an `impl`
+                { DynI* dm = lw.dyn_recv(n.children[0]); if (dm != null) { return lw.dyn_call(n, n.children[0], &n.children[1], n.child_count - 1, dm, lw.dname(n)); } }
+            }
+            // `Area.area(x)` (B01): the base names an INTERFACE. The checker
+            // has already resolved the method name to the IMPL for the first
+            // argument's type, so this is a direct call whose arguments are
+            // children[1..]. Without the checker's pick, dispatch by the
+            // first argument's type, exactly like the bare-call iface path.
+            if (n.child_count > 0 && n.children[0] != null && n.children[0].resolved != null
+                && n.children[0].resolved.kind == Nk.N_DECL_INTERFACE)
+            {
+                if (n.resolved != null && (n.resolved.kind == Nk.N_DECL_FN || n.resolved.kind == Nk.N_DECL_EXTERN_FN)
+                    && !lw.is_iface_fn(n.resolved)) { return lw.call_to(n, n.resolved, want); }
+                if (n.child_count >= 2)
+                {
+                    { DynI* dd = lw.dyn_recv(n.children[1]); if (dd != null) { return lw.dyn_call(n, n.children[1], &n.children[2], n.child_count - 2, dd, lw.dname(n)); } }
+                    // fn_by_name only scans root-level declarations; the
+                    // interface's method lives INSIDE the interface decl.
+                    Node* cr = null;
+                    Node* idl = n.children[0].resolved;
+                    for (usz j = 0; j < idl.child_count; j++)
+                    {
+                        Node* m = idl.children[j];
+                        if (m != null && m.kind == Nk.N_DECL_FN && seq(lw.text(m), lw.dname(n))) { cr = m; break; }
+                    }
+                    if (cr != null && lw.is_iface_fn(cr))
+                    {
+                        Node* im = lw.iface_impl(n, cr);
+                        if (im == null) { lw.err(n, "no impl of this interface method for the type of the first argument", lw.text(cr)); return lw.unit(); }
+                        return lw.call_to(n, im, want);
+                    }
+                }
+            }
+            if (n.resolved != null && (n.resolved.kind == Nk.N_DECL_FN || n.resolved.kind == Nk.N_DECL_EXTERN_FN))
+            {
+                if (qualified) { return lw.call_to(n, n.resolved, want); }   // `module.fn(args)`
+                // UFCS (B01): `recv.method(args)` is `method(recv, args)`;
+                // `Type.method(inst)` is `method(inst)` -- a receiver whose
+                // decl lives in the TYPE namespace is disambiguation, not a
+                // value, so it is dropped from the argument list.
+                bool ty_recv = n.children[0].resolved != null
+                    && (n.children[0].resolved.kind == Nk.N_DECL_STRUCT
+                     || n.children[0].resolved.kind == Nk.N_DECL_TYPE
+                     || n.children[0].resolved.kind == Nk.N_DECL_ENUM
+                     || n.children[0].resolved.kind == Nk.N_DECL_UNION);
+                Node*[MAXA] xs; Node** xa = &xs[0]; usz nx = 0;
+                if (!ty_recv) { xs[nx] = n.children[0]; nx = nx + 1; }
+                for (usz i = 1; i < n.child_count && nx < MAXA; i++) { xs[nx] = n.children[i]; nx = nx + 1; }
+                return lw.call_to_a(n, n.resolved, xa, nx, want);
+            }
+            // `o.f(args)` where `f` is a FUNCTION-VALUED FIELD of the
+            // receiver's struct (B01, corpus 28_fn_struct_field): a call
+            // through that field's value. `(*o).f` is loaded and invoked with
+            // the remaining arguments; a pointer receiver auto-derefs.
+            char* mn = lw.dname(n);
+            AirTyp* rt0 = n.child_count > 0 && n.children[0] != null ? lw.hint(n.children[0]) : null;
+            AirTyp* rt = (rt0 != null && rt0.tag == ATYP_PTR && rt0.arg_count > 0) ? rt0.args[0] : rt0;
+            if (rt != null && mn != null)
+            {
+                long fk = -1;
+                AirTyp* ft = lw.field_ty(rt, mn, &fk);
+                if (ft != null && fk >= 0 && lw.clo_of(ft) != null)
+                {
+                    Vx fp;
+                    if (rt0.tag == ATYP_PTR)
+                    {
+                        Vx b = lw.expr(n.children[0], null);
+                        Vx[2] fx; fx[0] = lw.lit_int(0, lw.m.t_i64); fx[1] = lw.lit_int(fk, lw.m.t_i32);
+                        Vx g = lw.gep(b.p, rt, &fx[0], 2, ft);
+                        fp = lw.load(g.p, ft);
+                    }
+                    else
+                    {
+                        Pl bp2;
+                        if (!lw.place(n.children[0], &bp2)) { lw.unsup(n, "method call"); return lw.unit(); }
+                        Vx[2] fx; fx[0] = lw.lit_int(0, lw.m.t_i64); fx[1] = lw.lit_int(fk, lw.m.t_i32);
+                        Vx g = lw.gep(bp2.ptr, rt, &fx[0], 2, ft);
+                        fp = lw.load(g.p, ft);
+                    }
+                    if (!lw.live()) { return lw.unit(); }
+                    return lw.call_clo(n, fp, lw.clo_of(fp.t));
+                }
+            }
+            long vi = -1;
             Enm* e = n.child_count > 0 ? lw.enum_ctor_base(n.children[0], mn, &vi) : null;
             if (e == null) { lw.unsup(n, "method call"); return lw.unit(); }
             return lw.variant_value(e, (usz)vi, &n.children[1], n.child_count - 1, n);
