@@ -1192,6 +1192,19 @@ fn void Resolver.resolve_type(Resolver* r, Node* t)
             // the enclosing scope.
             for (usz i = 0; i < t.child_count; i++) { r.resolve_expr(t.children[i]); }
         }
+        case N_TY_ARRAY:
+        {
+            // children[0] is the element type; every further child is a SIZE
+            // EXPRESSION (`alloc [i64; v.cap * 2i64]`, `Tensor<T; d1, d2>`).
+            // The default recursion resolved sizes as TYPES, which is a no-op
+            // for expressions, so `v` inside a computed size stayed unresolved
+            // and lowering refused the whole access path (B09).
+            if (t.child_count > 0) { r.resolve_type(t.children[0]); }
+            for (usz i = 1; i < t.child_count; i++)
+            {
+                if (t.children[i] != null) { r.resolve_expr(t.children[i]); }
+            }
+        }
         default:
         {
             for (usz i = 0; i < t.child_count; i++) { r.resolve_type(t.children[i]); }
