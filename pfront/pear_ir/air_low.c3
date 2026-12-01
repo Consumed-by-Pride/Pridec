@@ -53,12 +53,17 @@ struct Ins
     InsK k; char* name; AirPrd* a; AirPrd* b; AirPrd*[MAXA] args; usz nargs; char* fld; long idx;
     int aop; int aord; bool vol; AirTyp* rty; char* text; char* cons; int dialect;   // atomic / fence / asm / volatile store
 }
-enum TermK : int { T_NONE, T_RET, T_JUMP, T_COND, T_TRAP, T_UNREACH }
+enum TermK : int { T_NONE, T_RET, T_JUMP, T_COND, T_TRAP, T_UNREACH, T_SWITCH }
 struct Blk
 {
     char* name; char*[8] pnames; AirTyp*[8] ptys; usz np;
     Ins* ins; usz ni; usz cap;
     TermK tk; AirPrd* tp; char*[8] jargs; usz nj; usz t1; usz t2; usz npred;
+    // T_SWITCH: a certified scalar dispatch. Values/targets are the case
+    // arms in declaration order; swdef is the default block (a trap block
+    // when the front end proved exhaustiveness). swdense mirrors the
+    // match-analysis hint (NF_DENSE_SWITCH).
+    long[32] swvals; usz[32] swto; usz swdef; usz nsw; bool swdense;
 }
 struct Vx { AirPrd* p; AirTyp* t; }
 struct Pl { AirPrd* ptr; AirTyp* t; }
@@ -876,6 +881,17 @@ fn void Low.t_end(Low* lw, TermK k)
 {
     if (lw.cur == NOBLK) { return; }
     lw.blks[lw.cur].tk = k; lw.cur = NOBLK;
+}
+fn void Low.t_switch(Low* lw, AirPrd* scrut, long* vals, usz* tos, usz n, usz defb, bool dense)
+{
+    if (lw.cur == NOBLK) { return; }
+    Blk* b = &lw.blks[lw.cur];
+    b.tk = T_SWITCH; b.tp = scrut; b.nsw = 0; b.swdense = dense;
+    for (usz i = 0; i < n && i < 32; i++) { b.swvals[i] = vals[i]; b.swto[i] = tos[i]; b.nsw++; }
+    b.swdef = defb;
+    for (usz i = 0; i < n && i < 32; i++) { lw.mark_pred(tos[i]); }
+    lw.mark_pred(defb);
+    lw.cur = NOBLK;
 }
 
 // ── variables ──────────────────────────────────────────────────────────────
@@ -4349,6 +4365,113 @@ fn Vx Low.arms(Low* lw, Node** arms, usz narms, Vx* scr, usz nscr, AirTyp* want,
     return lw.unit();
 }
 
+// A scalar-literal match — every arm is an integer/char/bool literal pattern
+// (a wildcard last, optional) with no guards — lowers to ONE T_SWITCH
+// terminator instead of a chain of compare-and-branch blocks. air_c writes
+// that as a real C `switch`, and the match-analysis hint (NF_DENSE_SWITCH)
+// rides along on the command. Returns false when the shape does not qualify;
+// the caller then uses the general arm chain.
+fn Vx Low.try_switch_match(Low* lw, Node* n, Vx* s, AirTyp* want)
+{
+    Vx nope; nope.p = null; nope.t = null;
+    if (n.child_count < 3 || n.child_count - 1 > 32) { return nope; }
+    if (s.t == null || !(air_util::ty_is_int(s.t) || s.t.tag == ATYP_BOOL || s.t.tag == ATYP_CHAR)) { return nope; }
+    usz na = n.child_count - 1;
+    long[MAXA] vals; usz nvals = 0; bool has_def = false;
+    for (usz ai = 0; ai < na; ai++)
+    {
+        Node* arm = n.children[ai + 1];
+        if (arm == null || arm.child_count == 0) { return nope; }
+        Node* pat = arm.children[0];
+        bool guard = false;
+        for (usz j = 1; j < arm.child_count; j++) { if (arm.children[j] != null && arm.children[j].kind == Nk.N_GUARD) { guard = true; } }
+        if (guard) { return nope; }
+        if (pat.kind == Nk.N_PAT_WILDCARD)
+        {
+            if (ai + 1 != na) { return nope; }   // only a trailing wildcard becomes the default
+            has_def = true;
+            continue;
+        }
+        if (pat.kind != Nk.N_PAT_LITERAL || pat.child_count == 0) { return nope; }
+        Node* lit = pat.children[0];
+        if (lit == null) { return nope; }
+        long v;
+        if (lit.kind == Nk.N_EXPR_INT) { v = (long)lit.p.ival; }
+        else if (lit.kind == Nk.N_EXPR_CHAR) { v = (long)lit.p.ival; }
+        else if (lit.kind == Nk.N_EXPR_BOOL) { v = (long)lit.p.ival; }
+        else { return nope; }   // float/string/expr patterns stay on the chain
+        if (v < -2147483648L || v > 2147483647L) { return nope; }   // a C case label is an int
+        for (usz k = 0; k < nvals; k++) { if (vals[k] == v) { return nope; } }   // duplicate case label is not C
+        if (nvals >= MAXA) { return nope; }
+        vals[nvals] = v; nvals++;
+    }
+    if (nvals < 3) { return nope; }
+    // density: a sparse table the C compiler would refuse to tabulate still
+    // compiles, so this only records the hint — the switch is emitted either way
+    long mn = vals[0]; long mx = vals[0];
+    for (usz k = 1; k < nvals; k++) { if (vals[k] < mn) { mn = vals[k]; } if (vals[k] > mx) { mx = vals[k]; } }
+    bool dense = (mx - mn) < 512 && ((long)nvals * 2) >= ((mx - mn) + 1);
+    if ((n.flags & pfront_core::NF_DENSE_SWITCH) != 0) { dense = true; }
+
+    // ── commit: lower the arm bodies into their own blocks ──
+    usz[MAXA] bodyb; usz[MAXA] endb; Vx[MAXA] endv; usz nend = 0;
+    char* pn = null; AirTyp* jt = null; bool carry_known = false; bool carry = false;
+    usz entry = lw.cur;   // the block holding the scrutinee gets the dispatch
+    usz defb = lw.blk("sw.trap");
+    usz litidx = 0;
+    for (usz ai = 0; ai < na; ai++)
+    {
+        Node* arm = n.children[ai + 1];
+        if (lw.audit && arm != null) { air_audit::mark(arm); }
+        Node* pat = arm.children[0];
+        Node* body = null;
+        for (usz j = 1; j < arm.child_count; j++)
+        {
+            Node* c = arm.children[j]; if (c != null && c.kind != Nk.N_GUARD) { body = c; }
+        }
+        bool isdef = pat.kind == Nk.N_PAT_WILDCARD;
+        if (!isdef) { bodyb[litidx] = lw.blk("sw.arm"); lw.cur = bodyb[litidx]; litidx++; }
+        else { lw.cur = defb; }
+        usz nv0 = lw.nvars;
+        Vx bv = body != null ? lw.expr(body, (carry_known && carry) ? jt : want) : lw.unit();
+        if (lw.fn_errors > 0) { return lw.unit(); }   // failing anyway; do not re-run the chain
+        if (lw.live())
+        {
+            endb[nend] = lw.cur; endv[nend] = bv; nend++;
+            if (!carry_known) { carry_known = true; jt = bv.t; carry = lw.carries(bv.t); }
+            lw.cur = NOBLK;
+        }
+        lw.nvars = nv0;
+    }
+    // no wildcard: the front end proved exhaustiveness (the chain traps here too)
+    if (!has_def) { lw.cur = defb; lw.t_end(T_TRAP); }
+    // install the dispatch on the block holding the scrutinee
+    lw.cur = entry;
+    lw.t_switch(s.p, &vals[0], &bodyb[0], nvals, defb, dense);
+    // join plumbing, identical to the arm chain
+    usz jb = lw.blk("m.join");
+    if (carry_known && carry) { pn = lw.fresh("_m"); lw.blks[jb].pnames[0] = pn; lw.blks[jb].ptys[0] = jt; lw.blks[jb].np = 1; }
+    for (usz i = 0; i < nend; i++)
+    {
+        lw.cur = endb[i];
+        Vx ev = endv[i];
+        if (carry)
+        {
+            if (ev.t != null && !air_util::ty_eq(ev.t, jt))
+            {
+                if (ev.p != null && ev.p.tag == APRD_INT && air_util::ty_is_int(jt)) { ev = lw.lit_int(ev.p.ival, jt); }
+                else { lw.err(null, "match arms have different types", null); return lw.unit(); }
+            }
+            Vx[1] a; a[0] = ev; lw.t_jump(jb, &a[0], 1);
+        }
+        else { lw.t_jump0(jb); }
+    }
+    if (lw.blks[jb].npred == 0) { lw.cur = NOBLK; return lw.unit(); }
+    lw.cur = jb;
+    if (carry) { return lw.vref(pn, jt); }
+    return lw.unit();
+}
+
 fn Vx Low.match_(Low* lw, Node* n, AirTyp* want)
 {
     if (n.child_count < 2) { return lw.unit(); }
@@ -4356,6 +4479,10 @@ fn Vx Low.match_(Low* lw, Node* n, AirTyp* want)
     Vx s = lw.expr(n.children[0], h);
     if (!lw.live()) { return lw.unit(); }
     Vx[1] sv; sv[0] = s;
+    Vx swr = lw.try_switch_match(n, &sv[0], want);
+    // "not this shape" is the one Vx with a null type; everything the switch
+    // path produced (a join value or unit) has a type, as does an error path
+    if (swr.t != null || lw.fn_errors > 0) { return swr; }
     return lw.arms(&n.children[1], n.child_count - 1, &sv[0], 1, want, false);
 }
 
@@ -5934,6 +6061,26 @@ fn AirCmd* Low.blk_cmd(Low* lw, Blk* b)
         case T_COND:
             c = air_ir::air_mk_if(lw.a, b.tp, air_ir::air_mk_jump0(lw.a, lw.blks[b.t1].name), air_ir::air_mk_jump0(lw.a, lw.blks[b.t2].name)); break;
         case T_TRAP: c = air_ir::air_mk_trap(lw.a); break;
+        case T_SWITCH:
+        {
+            AirBranch*[33] bs; usz nb = 0;
+            for (usz i = 0; i < b.nsw && i < 32; i++)
+            {
+                AirPat* p = air_ir::air_mk_pat_int(lw.a, b.swvals[i]);
+                if (b.swvals[i] < -2147483648L || b.swvals[i] > 2147483647L) { p = null; }   // out of int range: refuse this dispatch
+                if (p != null && nb < 33) { bs[nb] = air_ir::air_mk_branch(lw.a, p, air_ir::air_mk_jump0(lw.a, lw.blks[b.swto[i]].name)); nb++; }
+                else { c = air_ir::air_mk_ub(lw.a, null); break; }
+            }
+            if (c != null) { break; }
+            if (b.nsw + 1 <= 33)
+            {
+                bs[nb] = air_ir::air_mk_branch(lw.a, air_ir::air_mk_pat_wild(lw.a), air_ir::air_mk_jump0(lw.a, lw.blks[b.swdef].name));
+                nb++;
+            }
+            c = air_ir::air_mk_match(lw.a, b.tp, &bs[0], nb);
+            c.dense_switch = b.swdense;
+            break;
+        }
         default: c = air_ir::air_mk_ub(lw.a, null); break;
     }
     for (usz ii = b.ni; ii > 0; ii--)
