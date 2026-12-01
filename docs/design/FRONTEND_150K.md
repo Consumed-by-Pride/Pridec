@@ -1,0 +1,72 @@
+# The frontend >150k LoC campaign
+
+Scope per the owner: **the frontend is everything that emits AIR** —
+`pfront/*.c3` (front end + theory layer) and `pfront/pear_ir/*.c3` (AIR and its
+emitters). The separate backend consumes AIR → `.lair` (`lairc`); the
+`.lair → .ll` vs "rewrite LLVM in Pride" decision stays with the owner and is
+out of scope here.
+
+## Where we are
+
+| date | frontend `.c3` LoC | commit |
+|---|---:|---|
+| 2026-11-27 start | 104,486 | 4a83481 |
+| theory-to-work pass 1 (switch dispatch, bounds elision, LICM, strength reduction) | ~104,900 | ee178fe, fe7b0d9, ae880e5 |
+| **target** | **>150,000** | — |
+
+Rules of the campaign: every line is a running capability with a probe and a
+gate run (tests/pfront 181/0, grown regress 40/40, hunt battery, selftests).
+No padding, no stubs — the owner's metric is "more lines = more cases handled,
+matured", and the reality audit (docs/audits/theory-2026-11-27-REALITY.md)
+already shamed the stubs once.
+
+## Work queue (largest first, each lands with probes + gates)
+
+1. **§11.9 zero-cost structural polymorphism** — `anytype`-style duck typing
+   resolved at compile time to concrete field offsets; no runtime cost. Needs
+   records lattice + rowinfer to drive air_low's member access. (~3-5k)
+2. **§11.7 compiled effect handlers on the C line** — handlers lower now;
+   deepen: multi-shot resumption, handler stacks, effect-row polymorphism in
+   air_low. (~2-4k)
+3. **IRDL becomes a real dialect compiler** — `add_lowering` gets callers:
+   user-registered `D.op(args) -> body` rules rewrite the AST at the `D.op`
+   site (elaborate already runs mandatory). (~1.5-3k)
+4. **Dormant-fact consumers** (each is a shipped feature):
+   - NF_DENSE_SWITCH → jump-table C emission when density ≥ threshold
+     (switch exists; table selection does not) (~0.4k)
+   - NF_NOESCAPE → closure env elision in air_low (escape analysis exists) (~1-2k)
+   - NF_TAIL → musttail-shaped `return f(x);` recognition in air_c (~0.3k)
+   - NF_INDEPENDENT/NF_REDUCTION → statement reordering within a block when
+     CRDT proved independence (~0.8k)
+   - NF_RECURSIVE_TY → forward-declared C structs for recursive types (~0.5k)
+5. **CPS/cont-tree become the handler lowering** instead of parallel models —
+   deletes duplication AND makes the models real. (~2-3k net)
+6. **§11.10 custom calling conventions** — `#abi(...)` attribute plumbing from
+   AIR decls through air_c to GCC attributes (callee-cleaned, interrupt,
+   naked). (~1-2k)
+7. **More semantic passes in pfront proper** (each ~0.4-0.8k, real checks):
+   definite assignment, unreachable-code detection (absint-backed), useless
+   pure-call results, string-switch dispatch, `for` loop unrolling for
+   static ranges (comptime already partial), integer overflow narrowing notes.
+8. **stdlib-facing conveniences that live in the frontend**: string formatting
+   lowering (printf-style interp → air_c string builder), array literals with
+   computed elements, slice operations (copy/clone semantics). (~2-3k)
+9. **Round out the C emitter**: while→goto structured emission options,
+   label-scoped blocks, switch on strings via two-level dispatch, better
+   aggregate initializers (nested designated init). (~1-2k)
+
+## Session hygiene (this sandbox resets often)
+
+- Re-anchor git first: `git fetch origin arena/587b0851-pridec && git diff
+  origin/arena/587b0851-pridec --stat` — if the diff is all deletions the
+  disk is stale; `git reset --hard origin/arena/587b0851-pridec` (verified
+  safe: the pre-reset diff shows only what the reset removes).
+- Toolchain: google_drive connector → `c3-linux-static.tar.gz`
+  (id `1bQYniHyrAtdGHwslsOv4WcST7YAN4Qod`) → `~/.cache/c3tool/c3c086` +
+  `~/c3lib086`; build from repo root:
+  `~/.cache/c3tool/c3c086 compile --max-stack-object-size 262144 --stdlib
+  ~/c3lib086 pfront/*.c3 pfront/pear_ir/*.c3 -o /tmp/build086/pfrontc && cp
+  /tmp/build086/pfrontc pfrontc` (theory is core now — no theory paths).
+- Probes: run pfrontc from /tmp (artifacts land in CWD); pfrontc exits 1 on
+  warnings — do not chain it with `&&`.
+- The theory report is huge; grep specific lines, never dump it whole.
