@@ -76,6 +76,7 @@ const uint NF_RECURSIVE_TY = 8388608; // type decl in a recursive definition cyc
 const uint NF_READONLY_PARAM = 1048576; // parameter never written through nor retained (theory_quals)
 const uint NF_QUALS_COMPLETE = 16777216; // conservative qualifier analysis finished on this final AST
 const uint NF_STRUCTURAL  = 33554432; // synthesized structural record type: equality is shape, not name (§11.9)
+const uint NF_OPENROW     = 67108864; // structural record with a row tail: `{ x : i64, .. }` (§11.9)
 
 // ── AST vocabulary ──────────────────────────────────────────────────────────
 // Grouped so range checks (is_decl / is_expr / is_pattern / is_type) are

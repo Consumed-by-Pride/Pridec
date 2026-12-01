@@ -286,6 +286,14 @@ fn Node* Low.sts_decl(Low* lw, AirTyp* t)
  syntax); a named parameter keeps nominal identity. Both types must already
  be materialized (struct_inst ran), because the comparison reads the
  declarations through the instance table.
+
+ OPEN rows (`{ x : i64, .. }`): the required fields must be exactly the
+ given struct's LEADING fields — same names, same types, same order. That
+ constraint is what makes the pass zero-cost AND sound: the callee's C type
+ is the prefix struct, and the address pun then reads the required fields at
+ the offsets the written declaration implies. A subset that is not a prefix
+ (or any reordered one) would read wrong bytes and is refused; a
+ field-wise re-pack would be a conversion, not a zero-cost flow.
 */
 fn bool Low.struct_match(Low* lw, AirTyp* g, AirTyp* w)
 {
@@ -307,10 +315,13 @@ fn bool Low.struct_match(Low* lw, AirTyp* g, AirTyp* w)
         Node* f = wd.children[i];
         if (f != null && f.kind == Nk.N_DECL_FIELD) { wf[wn] = f; wn++; }
     }
-    if (gn != wn) { return false; }
+    bool open = (wd.flags & pfront_core::NF_OPENROW) != 0;
+    if (open) { if (gn < wn) { return false; } }
+    else if (gn != wn) { return false; }
+    usz kn9 = open ? wn : gn;
     lw.sm_depth++;
     bool ok = true;
-    for (usz i = 0; i < gn; i++)
+    for (usz i = 0; i < kn9; i++)
     {
         char* gnm = lw.text(gf[i]);
         char* wnm = lw.text(wf[i]);

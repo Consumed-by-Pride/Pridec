@@ -1122,6 +1122,19 @@ fn void Checker.check_expr(Checker* ck, Node* e, int depth)
                 usz idx = 0;
                 Node* f = ck.access.lookup_field(bdecl, e.name_id, &idx);
                 if (f != null) { e.resolved = f; }
+                else if (bdecl != null && (bdecl.flags & pfront_core::NF_STRUCTURAL) != 0)
+                {
+                    // A structural parameter's field list IS the contract:
+                    // the callee sees exactly the written fields, and the
+                    // zero-cost pass reads them at their declared offsets.
+                    // No later pass can know more than the row says, so a
+                    // miss here is an error even with strict mode off.
+                    ck.errors = ck.errors + 1;
+                    ck.diags.error_hint(pfront_core::Phase.PH_RESOLVE, 3353, e.line, e.col,
+                                        "no field with this name is known on the required row",
+                                        "name it in the row type { x : i64, .. } at the fn signature",
+                                        ck.file);
+                }
                 else if (ck.strict)
                 {
                     ck.errors = ck.errors + 1;

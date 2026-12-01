@@ -1235,8 +1235,11 @@ fn void Resolver.resolve_type(Resolver* r, Node* t)
                 Node* f = t.children[i];
                 if (f != null && f.type_ann != null) { r.resolve_type(f.type_ann); }
             }
-            // structural signature: every field name and its full type shape
+            // structural signature: every field name and its full type shape.
+            // Openness is part of the shape: `{ x : i64, .. }` and the closed
+            // `{ x : i64 }` are different parameters and never share a decl.
             char[512] kb; usz kn = 0;
+            if ((t.flags & pfront_core::NF_OPENROW) != 0 && kn + 1 < 480) { kb[kn] = '.'; kn++; kb[kn] = '.'; kn++; }
             for (usz i = 0; i < t.child_count && kn < 480; i++)
             {
                 Node* f = t.children[i];
@@ -1261,6 +1264,7 @@ fn void Resolver.resolve_type(Resolver* r, Node* t)
                 if (decl == null) { break; }
                 decl.name_id = r.interner.intern(&kb[0], kn);
                 decl.flags = decl.flags | pfront_core::NF_STRUCTURAL;
+                decl.flags = decl.flags | (t.flags & pfront_core::NF_OPENROW);
                 for (usz i = 0; i < t.child_count; i++)
                 {
                     Node* f = t.children[i];

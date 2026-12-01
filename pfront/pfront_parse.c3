@@ -1096,6 +1096,23 @@ fn Node* Parser.parse_type_atom(Parser* p)
                 p.skip_newlines();
                 if (!p.accept(Tk.TOKEN_COMMA)) { break; }
                 p.skip_newlines();
+                // row tail: `{ x : i64, .. }` -- an OPEN record. The
+                // parameter accepts any struct whose LEADING fields match the
+                // written ones (see struct_match); the callee sees exactly
+                // those fields. A NAMED tail (`..r`) would need row-variable
+                // unification and is refused honestly.
+                if (p.check(Tk.TOKEN_DOTDOT))
+                {
+                    p.advance();
+                    Tok nx9 = p.cur();
+                    if (tok_is_member_name(nx9.type))
+                    {
+                        p.err(1092, "a named row tail is not supported; use a bare `..`");
+                        p.advance();
+                    }
+                    n.flags = n.flags | pfront_core::NF_OPENROW;
+                    break;   // the tail closes the field list
+                }
             }
             p.skip_newlines();
             if (!p.accept(Tk.TOKEN_RBRACE)) { p.err(1090, "expected '}' to close the record type"); }
