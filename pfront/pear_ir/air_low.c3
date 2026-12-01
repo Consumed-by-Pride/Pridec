@@ -1283,7 +1283,17 @@ fn Vx Low.array_to_slice(Low* lw, Vx arr, AirTyp* sl)
     lw.store(slot.p, arr);
     return lw.slice_at(slot.p, arr.t, sl);
 }
-// trap unless 0 <= i < len (one unsigned compare); `unchecked { }` removes the test
+// trap unless 0 <= i < len (one unsigned compare); `unchecked { }` removes the
+// test, and an index the abstract interpreter PROVED in range (the
+// NF_BOUNDS_PROVEN flag it writes on the index node) removes it too: the
+// analysis fact has a codegen consumer, so proven-safe indexes cost nothing
+// at run time and unproven ones still get checked.
+fn void Low.bounds_n(Low* lw, Node* src, Vx i, Vx len)
+{
+    if (lw.unchecked > 0 || !lw.live()) { return; }
+    if (src != null && (src.flags & pfront_core::NF_BOUNDS_PROVEN) != 0) { return; }
+    lw.bounds(i, len);
+}
 fn void Low.bounds(Low* lw, Vx i, Vx len)
 {
     if (lw.unchecked > 0 || !lw.live()) { return; }
@@ -2092,7 +2102,7 @@ fn bool Low.place(Low* lw, Node* n, Pl* out)
                     bp.ptr = sl.p; bp.t = bt;
                 }
                 Vx z = lw.lit_int(0, lw.m.t_i64); Vx[2] ix; ix[0] = z; ix[1] = lw.coerce(i, lw.m.t_i64);
-                if (!(i.p != null && i.p.tag == APRD_INT && i.p.ival >= 0 && i.p.ival < bt.ival)) { lw.bounds(ix[1], lw.lit_int(bt.ival, lw.m.t_i64)); }
+                if (!(i.p != null && i.p.tag == APRD_INT && i.p.ival >= 0 && i.p.ival < bt.ival)) { lw.bounds_n(n.children[1], ix[1], lw.lit_int(bt.ival, lw.m.t_i64)); }
                 Vx g = lw.gep(bp.ptr, bp.t, &ix[0], 2, bt.args[0]);
                 out.ptr = g.p; out.t = bt.args[0]; return true;
             }
@@ -2102,7 +2112,7 @@ fn bool Low.place(Low* lw, Node* n, Pl* out)
                 Vx sv = lw.expr(n.children[0], null);
                 Vx sp = lw.field_of(sv, "ptr", 0, lw.ptr(se)); Vx sn = lw.coerce(lw.field_of(sv, "len", 1, lw.m.t_usz), lw.m.t_i64);
                 Vx ii = lw.coerce(i, lw.m.t_i64);
-                lw.bounds(ii, sn);
+                lw.bounds_n(n.children[1], ii, sn);
                 Vx[1] ix1; ix1[0] = ii;
                 Vx g = lw.gep(sp.p, se, &ix1[0], 1, se);
                 out.ptr = g.p; out.t = se; return true;
