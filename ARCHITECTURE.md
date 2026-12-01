@@ -47,7 +47,7 @@ pfront_resolve.c3   ModuleLoader + Resolver:
 ─────────────────────────────────────────────
   │
   ▼
-theory_check.c3     TheoryPipeline (pfront/theory/), ~40 passes in a fixed
+theory_check.c3     TheoryPipeline (theory_*.c3 in pfront/), ~40 passes in a fixed
                     order over the PNode tree:
                       0.  feature scan + audit
                       1.  register IRDL dialects + effect ops; validate uses

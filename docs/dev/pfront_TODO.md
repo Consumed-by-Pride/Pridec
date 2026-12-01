@@ -83,5 +83,5 @@ Current milestone checkboxes:
 4. When a pfront crash/miscompile is found, add a MINIMAL repro to
    tests/pfront/bug/known/ with a comment describing the trigger.
 5. Periodically take a stab at fixing the actual pfront bug — fix in
-   pfront/pfront_parse.c3, rebuild with `c3c compile pfront/*.c3 pfront/theory/*.c3 -o pfrontc`,
+   pfront/pfront_parse.c3, rebuild with `c3c compile pfront/*.c3 pfront/pear_ir/*.c3 -o pfrontc`,
    rerun regression.

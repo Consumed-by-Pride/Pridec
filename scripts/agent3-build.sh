@@ -4,9 +4,8 @@ set -eu
 cd "$(dirname "$0")/.."
 export LD_LIBRARY_PATH="$HOME/.cache/llvm23:/usr/lib/x86_64-linux-gnu"
 ~/.cache/c3tool/c3c compile --stdlib "$HOME/c3lib" \
-    pfront/*.c3 pfront/pear_ir/*.c3 pfront/theory/*.c3 \
-    pfront/theory/types/*.c3 pfront/theory/meta/*.c3 pfront/theory/effects/*.c3 \
-    pfront/theory/rewrite/*.c3 pfront/theory/lower/*.c3 pfront/theory/analysis/*.c3 \
+    pfront/*.c3 pfront/pear_ir/*.c3 \
+    # theory is core: pfront/*.c3 already covers every theory_*.c3 module \
     --max-stack-object-size 262144 -o pfrontc
 ~/.cache/c3tool/c3c compile --stdlib "$HOME/c3lib" \
     legacy/pear1/pear.c3 legacy/pear1/pear_link.c3 legacy/pear1/pear1c_main.c3 \

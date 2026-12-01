@@ -1,13 +1,13 @@
 # The Pride theory layer — complete feature documentation
 
-One page describing **every feature** implemented under `pfront/theory/` — the
+One page describing **every feature** implemented in the core `pfront/` sources — the
 analysis/rewrite/type-system layer of the Pride front end (`pfrontc`). Covers
 HOSE, unrestricted MSP, the TRS stack, and everything else, with the module
 that implements it, the papers it follows, its wiring in the pipeline, and its
 diagnostic codes.
 
-Sources of truth: the file headers in `pfront/theory/**` (each cites its
-papers and its exact behaviour), `pfront/theory/theory_check.c3` (the
+Sources of truth: the file headers in `pfront/theory_*.c3` (each cites its
+papers and its exact behaviour), `pfront/theory_check.c3` (the
 pipeline), `docs/design/HOSE_AND_EFFECTS.md` (the runtime half of HOSE), and
 the spec sections referenced by the code (§14 UB, §16 rewrite values,
 §18/§20 MSP).
@@ -91,7 +91,7 @@ HOSE is Pride's effect model, in two halves that compose:
 
 ### 2.1 The language half (theory side)
 
-**Scoped effects** (`theory/meta/theory_modal.c3` PART A). An ordinary
+**Scoped effects** (theory_modal.c3` PART A). An ordinary
 algebraic effect operation takes values and returns a value. A *scoped*
 operation takes a **computation**: `catch`, `bracket`, `local`, `nursery`,
 `with_timeout` delimit a region rather than occurring at a point. Their
@@ -114,13 +114,13 @@ normalises to one whose `k_out` is `Id`, the whole scope lowers to direct
 calls — no prompt installation, no stack slicing at runtime.** The
 `TheoryPipeline` builds and normalises the tree (step 5, 16 rounds).
 
-**Plain algebraic effects** (`theory/effects/theory_effects.c3`): row-based
+**Plain algebraic effects** (theory_effects.c3`): row-based
 effect types `![IO, State]` (closed) and `![IO, ..r]` (open) with unordered-row
 unification (`r := [State]` solving, occurs check), handler coverage
 (residual row after handling; uncovered operations reported W4070–W4072), and
 generic monomorphisation that is row-aware.
 
-**perform/resume discipline** (`theory/effects/theory_effcont.c3`): a lexical
+**perform/resume discipline** (theory_effcont.c3`): a lexical
 model of the delimited continuation stack per function — handler entry pushes a
 prompt, *arm* entry pops it (a deep handler re-handles only the continuation,
 never the arm body), lambda bodies are fresh frames. `resume` is counted along
@@ -152,7 +152,7 @@ nested inline `handle` syntax, untested fiber path) are listed there.
 - **Deep vs shallow handlers** — deep handlers reinstall themselves in the
   continuation; shallow handlers do not; `forward` relays outward; `abort`
   discards the continuation (Kammar/Lindley/Oury model, tracked per arm).
-- **CPS** (`theory/effects/theory_cps.c3`): Danvy–Filinski one-pass
+- **CPS** (theory_cps.c3`): Danvy–Filinski one-pass
   call-by-value CPS into an explicit continuation IR (Kennedy 2007) —
   *administrative redexes are never built*. Tail position branches straight to
   `k`; value position introduces `letk` joins only when there is something to
@@ -161,13 +161,13 @@ nested inline `handle` syntax, untested fiber path) are listed there.
   of the effect operation with the current continuation. Analyses + rewrites
   run on the resulting terms (W4200/N4201/N4203), including contification
   candidates.
-- **Explicit UB** (`theory/effects/theory_ub.c3`, spec §14): the
+- **Explicit UB** (theory_ub.c3`, spec §14): the
   Lee/Kim/Park/Song poison lattice — DEFINED → POISON (UB *if used*) → UB
   (immediate, `ub!`). Sources: `poison` literal, shift by ≥ width or by a
   negative amount, any POISON operand. Uses that demand a defined value —
   branches, derefs, call args, returns, divisors, memory writes, assert
   operands — promote to UB and report origin (W4140/W4141/N4142).
-- **Linearity / ownership** (`theory/effects/theory_linearity.c3`): the
+- **Linearity / ownership** (theory_linearity.c3`): the
   linear-logic disciplines (linear/affine/relevant/unrestricted) applied to
   the one resource that is linear by construction — the result of `alloc`.
   Flow-sensitive, statement-ordered, alias-aware (`let q = p` shares the
@@ -180,7 +180,7 @@ nested inline `handle` syntax, untested fiber path) are listed there.
 
 ## 3. Multi-stage programming (MSP) — and why it is "unrestricted"
 
-**`theory/meta/theory_msp.c3`** implements Taha/Sheard-style staging on the
+**theory_msp.c3`** implements Taha/Sheard-style staging on the
 CMTT model. Features:
 
 1. **Stage lattice** — stage levels with `quote`/`stage`/`splice` boundaries
@@ -211,7 +211,7 @@ walk their body **at the current stage** and bump nothing; only `quote` and
 anything in scope — the MSP stage is deliberately unrestricted. (Sigils are
 still interned into the quote-sharing table, at the current stage.)
 
-**CMTT, the typing side** (`theory/meta/theory_cmtt.c3` +
+**CMTT, the typing side** (theory_cmtt.c3` +
 `theory_cmtt_meta.c3`; Nanevski/Pfenning/Pientka TOCL'08): the judgment
 
 ```
@@ -227,7 +227,7 @@ adds the modal context Δ of meta-variables `u::A[Ψ]` and the **simultaneous
 substitution** σ with domain Ψ — hereditary substitution is what makes CMTT
 typechecking decidable (Thm 5.2).
 
-**Staged partial evaluation** (`theory/meta/theory_stage.c3`): MSP is only
+**Staged partial evaluation** (theory_stage.c3`): MSP is only
 useful if stage-0 code actually *runs*. Binding-time analysis classifies every
 expression STATIC (all inputs static, operation total) or DYNAMIC; static
 subexpressions are evaluated, dynamic ones are **residualised** with their
@@ -236,7 +236,7 @@ interpreter is small and total: fuel on every reduction (divergent stage-0
 code is a diagnostic, never a hung compiler), no heap/pointers/IO, proper
 shadowing. `comptime` blocks are forced here, static loops unrolled.
 
-**Companion meta-theory** (all in `theory/meta/`):
+**Companion meta-theory** (all in ):
 
 - `theory_hered.c3` — **hereditary substitution** (Watkins et al. 2002;
   Harper/Licata 2007) as a real decision procedure for **βη-equivalence of
@@ -276,7 +276,7 @@ shadowing. `comptime` blocks are forced here, static loops unrolled.
 
 Pride has a *full* rewriting stack, four layers deep:
 
-### 4.1 The engine — `theory/rewrite/theory_trs.c3`
+### 4.1 The engine — theory_trs.c3`
 
 A confluence-aware, terminating term rewriter over AST fragments. Rules come
 from `rewrite { lhs ↦ rhs }` blocks and `rule` declarations. Four structural
@@ -290,7 +290,7 @@ options were "bound it" or "hang"; running out is a diagnostic. **Confluence
 is checked, not assumed**: `critical_pairs()` finds rule pairs whose LHSs
 overlap (the source of order-dependent behaviour) and reports them.
 
-### 4.2 The theory — `theory/rewrite/theory_trs_proof.c3`
+### 4.2 The theory — theory_trs_proof.c3`
 
 The engine is bounded; this file upgrades "bounded" to *proved*:
 
@@ -307,7 +307,7 @@ The engine is bounded; this file upgrades "bounded" to *proved*:
   order-independent. A non-joinable pair is printed as a witness. **Guarded
   (conditional) rules are reported "not decided", never claimed confluent.**
 
-### 4.3 Rules as values — `theory/rewrite/theory_rwsite.c3` (spec §16)
+### 4.3 Rules as values — theory_rwsite.c3` (spec §16)
 
 Rewrite rules are **first-class values**: built by a `rewrite` block or `rule`
 declaration, composed with `++`, applied **only** where written —
@@ -320,7 +320,7 @@ definition*. (Scoping is the semantics: the previous global-rewriter design
 fired rules inside their own definitions and unrelated functions — on the
 spec's own example `x + 0 ↦ x` degraded to `x ↦ x`.)
 
-### 4.4 Equality saturation — `theory/rewrite/theory_egraph.c3` + `theory_eclass.c3`
+### 4.4 Equality saturation — theory_egraph.c3` + `theory_eclass.c3`
 
 An **e-graph** (Willsey et al. "egg") keeps every equivalent form
 simultaneously: e-classes of e-nodes (children are class ids, not terms),
@@ -338,7 +338,7 @@ the e-graph proving `1 = 0`: reported W4034 at the `|>*` site (error under
 `--strict-types`), never extracted. The contradiction literal is *added* to
 its class so extraction picks it.
 
-### 4.5 The fixpoint optimizer — `theory/rewrite/theory_opt.c3`
+### 4.5 The fixpoint optimizer — theory_opt.c3`
 
 Runs last among analyses (step 7f) so it consumes every fact upstream.
 Passes, in `OptPipeline.run` order: constant folding (arith/cmp/logic/bitwise/
@@ -351,7 +351,7 @@ expressions, dead stores) → copy propagation → CSE within a block.
 effects" — calls, assignments, asm, volatile, performs are impure and never
 removed.
 
-### 4.6 Commutativity / CALM / CRDT — `theory/rewrite/theory_crdt.c3`
+### 4.6 Commutativity / CALM / CRDT — theory_crdt.c3`
 
 The CALM question (Hellerstein & Alvaro 2010): which parts of a program are
 *order-insensitive*? Per statement: effect summaries over locations
@@ -366,7 +366,7 @@ distributed without coordination. Non-monotonic ops need coordination
 
 ---
 
-## 5. Type systems (`theory/types/`)
+## 5. Type systems ()
 
 - **`theory_setops.c3`** — the **Boolean algebra of types** everything rests
   on: atoms vs union/intersection/negation nodes, normalisation to **DNF**
@@ -432,7 +432,7 @@ distributed without coordination. Non-monotonic ops need coordination
 
 ---
 
-## 6. Lowering & IR (`theory/lower/`)
+## 6. Lowering & IR ()
 
 - **`theory_irdl.c3`** — **IRDL dialects** (after MLIR, Fehr et al. 2022): a
   program may *declare* opcodes (`dialect GpuD … opcode gadd`) and lowering
@@ -488,7 +488,7 @@ distributed without coordination. Non-monotonic ops need coordination
 
 ---
 
-## 7. Whole-program analyses (`theory/analysis/`)
+## 7. Whole-program analyses ()
 
 - **`theory_absint.c3`** — **abstract interpretation** (Cousot & Cousot) as
   the *framework* the other analyses are instances of: lattice + transfer
@@ -594,8 +594,8 @@ distributed without coordination. Non-monotonic ops need coordination
    no consumer in AIR/PEAR yet (§2.1 status note); HOSE fibers and
    `effect_async` are untested end-to-end; nested inline `handle` and
    handler-arm outer-local mutation have the runtime limitations listed in
-   `docs/design/HOSE_AND_EFFECTS.md`. Note also that `pfront/theory/types/README.md`
-   and `pfront/theory/effects/README.md` are slightly stale: `subtype_engine`
+   `docs/design/HOSE_AND_EFFECTS.md`. Note also that `pfront/README.md`
+   and `pfront/README.md` are slightly stale: `subtype_engine`
    exists but is unlisted there, and `effects_full` is listed but does not
    exist (its content lives in `effcont`); `rewrite/README.md` omits
    `rwsite` and `trs_proof`. This file reflects the actual files.
@@ -617,7 +617,6 @@ entry below says exactly which.
 
 | Concept | Layer | Core Mechanism | Iconic Examples | Pride seed |
 | :--- | :--- | :--- | :--- | :--- |
-| **Self-Modifying Code (SMC)** | Hardware / Machine Code | Mutates live instructions in RWX RAM | JITs, shellcode, demoscene | asm + raw pointers + alloc (§11.1) |
 | **Reader Macros** | Lexer / Parser | Hijacks character-level tokenization & grammar | Common Lisp, Racket `#lang` | `~Tree/~Data/~Bytes` sigils (§11.2) |
 | **Unrestricted MSP** | Compile / Runtime codegen | Generates, splices, executes ASTs across stages | MetaOCaml, Lisp `eval`, Terra | **largely built** (§11.3) |
 | **Metaobject Protocols (MOP)** | Object System / Dispatch | Classes/inheritance/dispatch as overrideable objects | CLOS | records lattice + poly (§11.4) |
@@ -629,53 +628,9 @@ entry below says exactly which.
 | **Custom Calling Conventions / ABI Hijacking** | Hardware / ABI | Per-function register mapping & stack framing | LLVM `preserve_most`/`naked`, GHC ABI | lair → LLVM attr plumbing (§11.10) |
 
 Recommended build order (dependency-driven): **9 → 10 → 7 → 5 → 2 → 6 → 8 →
-1 → 3-runtime → 4**; rationale in §11.11.
+3-runtime → 4**; rationale in §11.11.
 
 ---
-
-### 11.1 Self-Modifying Code (SMC)
-
-Standard metaprogramming alters code at compile time; self-modifying code
-overwrites its own machine instructions in RAM while executing.
-
-- **How it works:** allocate an executable page (`RWX`), write raw opcodes
-  into those addresses at runtime, order the store properly (on x86-64 no
-  explicit icache flush is required but the store→call sequence must not be
-  reordered by the optimizer; on ARM an `__builtin___clear_cache`-equivalent
-  intrinsic is mandatory), then jump RIP into the new bytes.
-- **Why it's extreme:** it erases the code/data boundary at the silicon
-  level — static disassembly is unreliable because the instructions on disk
-  are not the instructions the CPU executes.
-
-**In Pride today.** The escape-hatch ingredients all exist: raw pointers with
-casts (`as *u8`, verified in the hunt battery), byte-wise stores through
-pointers, dynamic-size heap allocation (`alloc [u8; n]`, with the known
-field-access-in-size limitation B09), inline `asm`, atomics and fences (the
-quals pass already treats asm/atomic/fence as opaque impurity, and the UB
-lattice treats asm results as HAVOC). There is no `mmap` binding yet, but
-syscall wrappers exist (stdlib/pride/effects.pie binds the `__pride_*`
-runtime the same way).
-
-**To add.**
-1. An `exec` allocator: `exec_alloc(n) -> *code u8` over
-   `mmap(PROT_READ|PROT_WRITE|PROT_EXEC)` with a `seal` intrinsic that flips
-   the page to RX (W^X discipline: writable *or* executing, not both at once
-   unless explicitly overridden).
-2. Distinct pointer types `*code T` vs `*data T` so the optimizer never
-   assumes code pages are immutable (a `*data` store through a `*code`
-   address is a lint), and so the backend emits `mprotect`-aware alias
-   facts.
-3. Patchable trampolines: `hot fn` reserves a 14-byte x86-64 `jmp rel64`
-   hole in the prologue; patching is a typed operation
-   `patch(f, target: *code u8)` that atomically rewrites the hole.
-4. UB-tracker integration: writing to an executing page is POISON unless the
-   program proves page ≠ current page (the symexe already keeps per-variable
-   intervals — page identity is just another atom).
-
-**Lowering to AOT.** None needed — SMC *is* machine code. The compiler's
-contribution is typing and ordering: the `patch` intrinsic lowers to an
-atomic store plus the platform ordering sequence, and everything else is an
-ordinary indirect call. Zero overhead over hand-written assembly.
 
 ### 11.2 Reader Macros & Programmable Parsers
 
@@ -1084,11 +1039,13 @@ a mapping, not a runtime.
 - **§11.6 (checkers)** rides the advisory frame — no pipeline re-architecture;
   the constant-time checker (§11.8's validation app) is also a §11.6 checker
   pack; build them together and they validate each other.
-- **§11.1 (SMC) + §11.3-runtime (`eval`)** are the systems endgame: exec
-  pages are the shared substrate (quote materialization *is* an exec-page
-  write). Build the `exec` allocator + `*code T` typing once, serve both.
-  W^X policy and the UB/poison rules are the guard rails to design first,
-  not last.
+- **§11.1 (SMC) — CUT (2026-11-27).** Was a doc-only concept: nothing in the
+  compiler implements exec pages, `*code T`, or `patch`, and no measurement
+  ever showed a gain the project needs. The surviving half of the old
+  systems-endgame bullet is §11.3-runtime (`eval`), which stands on its own.
+  If the exec-page substrate is ever re-proposed (quote materialization *is*
+  an exec-page write), bring the W^X policy and the UB/poison rules as the
+  design's first deliverable, not its last.
 - **§11.4 (MOP)** is the largest green-field item and deliberately last: it
   needs §11.9's structural machinery, the B01 method-call fix, and a
   lexically-scoped override story to stay AOT-honest. A runtime-wide CLOS

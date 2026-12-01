@@ -35,7 +35,7 @@ same run counted:
 | `tests/` | 573 | 28,368 | 25,469 | 1,457 | 1,442 | 0 |
 | `examples/` | 47 | 7,875 | 6,650 | 322 | 903 | 2 |
 | `docs/` | 16 | 284 | 246 | 24 | 14 | 0 |
-| `pfront/`, `tools/` | 131 `.c3` | 103,471 | — | — | — | — |
+| `pfront/`, `tools/` | 131 `.c3` | 104,769 | — | — | — | — |
 
 The compiler itself is written in **C3**, so tokei does not count it as Pride
 (`.c3` is not in its 189-extension table) — that last row is `find | wc -l`,
@@ -116,27 +116,28 @@ both unaddressable, and callers take the producer's address.
 # `pfront/` — the compiler itself
 
 Measured separately because it is **C3, not Pride**: 129 `.c3` files, and `.c3`
-is not in tokei's 189-extension table, so tokei reports only the 8 Markdown
-files under that directory. These are the counts a classifier over `//` and
-`/* */` gives; `wc -l` agrees to within the final-line convention.
+is not in tokei's 189-extension table, so tokei reports only the Markdown files
+under that directory. These are the counts a classifier over `//` and `/* */`
+gives; `wc -l` agrees to within the final-line convention. Refreshed
+2026-11-27, after the theory layer was folded into the core sources.
 
 | | Files | Lines | Code | Comments | Blanks |
 |---|---:|---:|---:|---:|---:|
-| `pfront/` total | 129 | 103,277 | 84,262 | 13,149 | 5,866 |
+| `pfront/` total | 129 | 104,486 | 85,169 | 13,437 | 5,880 |
 
 | Directory | Files | Code | Comments | Blanks | Total |
 |---|---:|---:|---:|---:|---:|
-| `pfront/` (front end) | 61 | 28,802 | 5,226 | 2,369 | 36,397 |
-| `pfront/pear_ir/` (AIR) | 21 | 19,508 | 2,720 | 636 | 22,864 |
-| `pfront/theory/types/` | 11 | 8,874 | 1,180 | 657 | 10,711 |
-| `pfront/theory/lower/` | 9 | 7,253 | 902 | 576 | 8,731 |
-| `pfront/theory/meta/` | 10 | 6,215 | 1,145 | 565 | 7,925 |
-| `pfront/theory/rewrite/` | 7 | 4,954 | 891 | 433 | 6,278 |
-| `pfront/theory/effects/` | 5 | 4,603 | 518 | 314 | 5,435 |
-| `pfront/theory/analysis/` | 4 | 3,107 | 377 | 240 | 3,724 |
-| `pfront/theory/` (top) | 1 | 946 | 190 | 76 | 1,212 |
+| `pfront/` (front end + theory layer, flat) | 108 | 65,054 | 10,530 | 5,237 | 80,821 |
+| `pfront/pear_ir/` (AIR) | 21 | 20,115 | 2,907 | 643 | 23,665 |
 
-16% of it is commentary, which is the number that matters for a compiler that
+The theory layer is no longer a subfolder: the former `pfront/theory/`
+subfolders (types, meta, effects, rewrite, lower, analysis — 47 files,
+44,051 lines at the last count) are `pfront/theory_*.c3` core sources now.
+The thematic module map lives in `pfront/README.md`; the pipeline is wired in
+`pfront/theory_check.c3` and constructed per file by
+`pfront_main.c3:compile_one()` like any other front-end stage.
+
+13% of it is commentary, which is the number that matters for a compiler that
 has to be read before it can be changed.
 
 ## Largest single files, by code (not by raw lines)

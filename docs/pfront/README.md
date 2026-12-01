@@ -30,7 +30,7 @@ comparison rather than a `memcmp`.
 ## Build and test
 
 ```sh
-/tmp/c3/c3c compile pfront/*.c3 pfront/theory/*.c3 -o pfrontc
+/tmp/c3/c3c compile pfront/*.c3 pfront/pear_ir/*.c3 -o pfrontc
 chmod +x pfrontc                # snapshots drop the exec bit
 bash pfront_tests/run.sh        # 100 pass / 0 fail
 ```

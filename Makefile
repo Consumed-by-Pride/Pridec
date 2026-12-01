@@ -93,13 +93,10 @@ AIR_USE   := pfront/pear_ir/air_read.c3 pfront/pear_ir/air_verify.c3 \
 AIR_MID   := pfront/pear_ir/air_pass.c3 pfront/pear_ir/air_facts.c3 \
              pfront/pear_ir/air_roundtrip.c3
 PEAR_IR   := $(AIR_CORE) $(AIR_EMIT) $(AIR_MID) $(AIR_USE)
-THEORY    := $(wildcard pfront/theory/*.c3) \
-             $(wildcard pfront/theory/types/*.c3) \
-             $(wildcard pfront/theory/meta/*.c3) \
-             $(wildcard pfront/theory/effects/*.c3) \
-             $(wildcard pfront/theory/rewrite/*.c3) \
-             $(wildcard pfront/theory/lower/*.c3) \
-             $(wildcard pfront/theory/analysis/*.c3)
+# The theory layer is core: its modules (theory_*.c3) live directly in pfront/
+# and are picked up by PFRONT's wildcard. There is no separate theory source
+# list any more -- TheoryPipeline is wired in pfront_main.c3 like any other
+# front-end stage.
 # The union of both sides. Only the harness builds want this: they exercise the
 # emitter and the consumer in one process on purpose. The two shipped binaries do
 # NOT use it -- pfrontc is PFRONT_SRC, pear2c is PEAR2_SRC, and that difference is

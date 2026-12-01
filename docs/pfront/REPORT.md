@@ -218,7 +218,7 @@ deletions.
 ## Reproducing
 
 ```sh
-/tmp/c3/c3c compile pfront/*.c3 pfront/theory/*.c3 -o pfrontc
+/tmp/c3/c3c compile pfront/*.c3 pfront/pear_ir/*.c3 -o pfrontc
 chmod +x pfrontc                  # workspace snapshots drop the exec bit
 bash pfront_tests/run.sh          # 100/100, then the 258-module sweep
 bash experiments/run.sh           # 14/14

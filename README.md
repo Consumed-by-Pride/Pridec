@@ -95,7 +95,7 @@ Pridec/
 │   │   ├── air_lower.c3         # PNode → AirModule (λ̄μμ̃)
 │   │   ├── air_emit.c3          # legacy diagnostic AIR 1.0-style dump (--emit-air-pretty)
 │   │   └── README.md            # calculus, invariants, C3 gotchas
-│   └── theory/                  # theory pipeline (~40 passes)
+│   └── (theory pipeline: theory_*.c3 modules are core pfront sources)
 │       ├── theory_check.c3      # orchestrator (registration → opt → verify)
 │       ├── types/               # μ-types, set-theoretic subtyping
 │       ├── meta/                # CMTT contextual meta-theory
@@ -144,7 +144,7 @@ pfront_sema / pfront_infer / pfront_narrow / pfront_check / pfront_flow
    (SCC, visibility, exhaustiveness, HM inference, coercions, call graph)
    │
    ▼
-theory pipeline  (~40 passes — see pfront/theory/theory_check.c3)
+theory pipeline  (~40 passes — see pfront/theory_check.c3, theory_*.c3)
    0. scan + audit
    1. register dialects + effects
    2. stage check → μ-types/CMTT/effect rows/bidi/rowinfer/polymorphism

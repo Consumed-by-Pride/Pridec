@@ -92,7 +92,7 @@ closed the last 4 failures.
 a single compilation unit with **0 errors** in 164 ms.
 
 ```sh
-/tmp/c3/c3c compile pfront/*.c3 pfront/theory/*.c3 -o pfrontc
+/tmp/c3/c3c compile pfront/*.c3 pfront/pear_ir/*.c3 -o pfrontc
 chmod +x pfrontc
 bash pfront_tests/run.sh   # 100/100
 ```
