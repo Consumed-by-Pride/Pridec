@@ -49,6 +49,7 @@
 module theory_opt;
 
 import pfront_lex;
+import air_text;
 import pfront_core;
 import theory_live;
 
@@ -96,6 +97,18 @@ fn ulong hash_ptr(void* p)
 // The interlock that makes deletion safe. Answers "definitely no side effect".
 // Anything unknown answers false, so the optimizer leaves it alone.
 
+// An unsigned operand type: only then is `x / 2^k` the same value as
+// `x >> k` for every input, because unsigned division truncates the same
+// way a logical right shift does.
+fn bool Optimizer.unsigned_operand(Optimizer* o, Node* n)
+{
+    if (n == null || n.type_ann == null || n.type_ann.kind != Nk.N_TY_NAME) { return false; }
+    char* tn = o.interner.text(n.type_ann.name_id);
+    if (tn == null) { return false; }
+    // the written primitive names; usize is spelled both ways in the sources
+    return air_text::streq(tn, (char*)"u8") || air_text::streq(tn, (char*)"u16") || air_text::streq(tn, (char*)"u32") || air_text::streq(tn, (char*)"u64")
+        || air_text::streq(tn, (char*)"usize") || air_text::streq(tn, (char*)"usz");
+}
 fn bool is_pure_kind(Nk k)
 {
     switch (k)
@@ -811,6 +824,8 @@ struct Optimizer
     usz copies_propagated;
     usz cse_found;
     usz loops_removed;
+    usz licm_hoisted;        // loop-invariant lets lifted out of while bodies
+    usz shifts_made;         // unsigned mul/div by 2^k rewritten as a shift
     usz live_dead_stores;    // removed using CFG liveness, not just use counts
     usz blocks_flattened;
     usz empty_dropped;
@@ -841,6 +856,8 @@ fn bool Optimizer.init(Optimizer* o, Arena* a, pfront_core::DiagBag* d,
     o.copies_propagated = 0;
     o.cse_found = 0;
     o.loops_removed = 0;
+    o.licm_hoisted = 0;
+    o.shifts_made = 0;
     o.live_dead_stores = 0;
     o.blocks_flattened = 0;
     o.empty_dropped = 0;
@@ -997,6 +1014,27 @@ fn bool Optimizer.fold_expr(Optimizer* o, Node* e, int depth)
                 {
                     become_copy_of(e, r);
                     o.simplified = o.simplified + 1;
+                    return true;
+                }
+            }
+
+            // unsigned x * 2^k  ->  x << k,  unsigned x / 2^k  ->  x >> k.
+            // Signed division is NOT a shift for negative operands, so this
+            // fires only on an unsigned operand type.
+            if ((op == Tk.TOKEN_STAR || op == Tk.TOKEN_SLASH)
+                && b.known && !b.is_float && b.i > 1 && (b.i & (b.i - 1)) == 0
+                && (o.unsigned_operand(l) || o.unsigned_operand(r)
+                    || (r != null && !r.p.is_signed)))   // an unsigned literal suffix (4u64) fixes the binary's signedness
+            {
+                usz k = 0; long m = b.i;
+                while ((m & 1) == 0) { m = m >> 1; k = k + 1; }
+                PNode* sh = o.arena.node(Nk.N_EXPR_INT, l == null ? 0 : l.line, l == null ? 0 : l.col);
+                if (sh != null)
+                {
+                    sh.p.ival = (long)k;
+                    e.set_child(1, sh);
+                    e.p.op = (long)(op == Tk.TOKEN_STAR ? Tk.TOKEN_LSHIFT : Tk.TOKEN_RSHIFT);
+                    o.shifts_made = o.shifts_made + 1;
                     return true;
                 }
             }
@@ -1578,6 +1616,151 @@ fn bool Optimizer.drop_empty(Optimizer* o, Node* n, int depth)
 }
 
 // ── Driver ──────────────────────────────────────────────────────────────────
+// ── Pass 3c: loop-invariant code motion ─────────────────────────────────────
+//
+// The leading `let`s of a loop body whose initialiser is invariant and
+// side-effect-free are computed once instead of every iteration. Invariant
+// means: every identifier it reads is NOT assigned anywhere in the loop
+// (condition included), every call in it is to a function the qualifier
+// pass proved pure (NF_PURE_FN), and it contains nothing that can fault or
+// allocate — indexing, deref, ref, alloc, perform, asm all stay where they
+// are. The transform splices the lets in front of the loop by rebuilding
+// the statement list through the arena, so parent links and effect bits
+// stay consistent for the verifier.
+fn void Optimizer.collect_mutated(Optimizer* o, Node* n, Node** out, usz* no, int depth)
+{
+    if (n == null || depth > OPT_MAX_DEPTH || *no >= 64) { return; }
+    if (n.kind == Nk.N_STMT_ASSIGN || n.kind == Nk.N_EXPR_ASSIGN)
+    {
+        Node* lhs = n.child(0);
+        if (lhs != null && lhs.kind == Nk.N_EXPR_IDENT && lhs.resolved != null)
+        {
+            bool seen = false;
+            for (usz i = 0; i < *no; i++) { if (out[i] == lhs.resolved) { seen = true; } }
+            if (!seen && *no < 64) { out[*no] = lhs.resolved; *no = *no + 1; }
+        }
+    }
+    for (usz i = 0; i < n.child_count; i++) { o.collect_mutated(n.children[i], out, no, depth + 1); }
+}
+
+fn bool Optimizer.inv_expr(Optimizer* o, Node* e, Node** muts, usz nm, int depth)
+{
+    if (e == null || depth > OPT_MAX_DEPTH) { return false; }
+    switch (e.kind)
+    {
+        case Nk.N_EXPR_INT: case Nk.N_EXPR_FLOAT: case Nk.N_EXPR_BOOL:
+        case Nk.N_EXPR_CHAR: case Nk.N_EXPR_STRING: case Nk.N_EXPR_NULL:
+        case Nk.N_EXPR_UNIT: case Nk.N_EXPR_SIZEOF: case Nk.N_EXPR_ALIGNOF:
+            return true;
+        case Nk.N_EXPR_IDENT:
+        {
+            if (e.resolved == null) { return false; }
+            for (usz i = 0; i < nm; i++) { if (muts[i] == e.resolved) { return false; } }
+            return true;
+        }
+        case Nk.N_EXPR_BINARY: case Nk.N_EXPR_UNARY: case Nk.N_EXPR_FIELD:
+        case Nk.N_EXPR_CAST: case Nk.N_EXPR_TUPLE: case Nk.N_EXPR_STRUCT_LIT:
+        case Nk.N_EXPR_FIELD_INIT: case Nk.N_EXPR_RANGE: case Nk.N_EXPR_ARRAY:
+        {
+            for (usz i = 0; i < e.child_count; i++)
+            {
+                if (!o.inv_expr(e.children[i], muts, nm, depth + 1)) { return false; }
+            }
+            return true;
+        }
+        case Nk.N_EXPR_CALL:
+        {
+            Node* callee = e.child(0);
+            if (callee == null || callee.resolved == null || callee.resolved.kind != Nk.N_DECL_FN) { return false; }
+            if ((callee.resolved.flags & pfront_core::NF_PURE_FN) == 0) { return false; }
+            for (usz i = 1; i < e.child_count; i++)
+            {
+                if (!o.inv_expr(e.children[i], muts, nm, depth + 1)) { return false; }
+            }
+            return true;
+        }
+        default: return false;
+    }
+}
+
+fn bool Optimizer.licm(Optimizer* o, Node* n, int depth)
+{
+    if (n == null || depth > OPT_MAX_DEPTH) { return false; }
+    bool changed = false;
+    for (usz i = 0; i < n.child_count; i++)
+    {
+        if (o.licm(n.children[i], depth + 1)) { changed = true; }
+    }
+    if (n.kind != Nk.N_EXPR_WHILE && n.kind != Nk.N_EXPR_FOR) { return changed; }
+    Node* body = n.kind == Nk.N_EXPR_WHILE ? n.child(1) : n.child(2);
+    if (body == null || body.kind != Nk.N_BLOCK) { return changed; }
+    Node*[64] muts; usz nm = 0;
+    if (n.kind == Nk.N_EXPR_WHILE)
+    {
+        o.collect_mutated(n.child(0), &muts[0], &nm, 0);
+        o.collect_mutated(body, &muts[0], &nm, 0);
+    }
+    else
+    {
+        Node* pat = n.child(0);   // the induction binding is rewritten every iteration
+        if (pat != null && pat.kind == Nk.N_PAT_IDENT && pat.resolved != null) { muts[nm] = pat.resolved; nm++; }
+        o.collect_mutated(body, &muts[0], &nm, 0);
+    }
+    // find the loop's statement slot in its parent block: the hoisted lets
+    // splice in right before it. (The loop node itself must stay put -- making
+    // it a copy of a block that contains itself would loop every walk.)
+    Node* parent = n.parent;
+    if (parent == null || parent.kind != Nk.N_BLOCK) { return changed; }
+    usz slot = parent.child_count;
+    for (usz i = 0; i < parent.child_count; i++) { if (parent.children[i] == n) { slot = i; break; } }
+    if (slot == parent.child_count) { return changed; }
+    usz k = 0;
+    while (k < body.child_count)
+    {
+        Node* st = body.children[k];
+        if (st == null || st.kind != Nk.N_DECL_LET || st.child_count < 2) { break; }
+        Node* patn = st.child(0);
+        Node* init = st.child(1);
+        if (patn == null || patn.kind != Nk.N_PAT_IDENT) { break; }
+        if (((st.flags | patn.flags) & pfront_core::NF_MUT) != 0) { break; }   // a rebound binding: conservative
+        if (!o.inv_expr(init, &muts[0], nm, 0)) { break; }
+        if (k >= 16) { break; }
+        k = k + 1;
+    }
+    if (k == 0) { return changed; }
+    Node*[16] adds;
+    for (usz i = 0; i < k; i++) { adds[i] = body.children[i]; }
+    if (!o.insert_before(parent, slot, &adds[0], k)) { return changed; }
+    // body keeps the remainder; the compacted children keep their order
+    usz w = 0;
+    for (usz i = k; i < body.child_count; i++) { body.children[w] = body.children[i]; w = w + 1; }
+    body.child_count = w;
+    o.licm_hoisted = o.licm_hoisted + k;
+    return true;
+}
+
+// splice `na` nodes into parent's child list at `idx`, allocating a fresh
+// children array so the tail can shift right even when the old array is full
+fn bool Optimizer.insert_before(Optimizer* o, Node* parent, usz idx, Node** adds, usz na)
+{
+    if (parent == null || idx > parent.child_count || na == 0 || o.arena == null) { return false; }
+    usz ncnt = parent.child_count + na;
+    usz ncap = ncnt > parent.child_cap ? (parent.child_cap == 0 ? 4 : ncnt) : parent.child_cap;
+    PNode** arr = (PNode**)o.arena.alloc(ncap * (usz)8, 8);
+    if (arr == null) { return false; }
+    for (usz i = 0; i < idx; i++) { arr[i] = parent.children[i]; }
+    for (usz i = 0; i < na; i++)
+    {
+        arr[idx + i] = adds[i];
+        if (arr[idx + i] != null) { arr[idx + i].parent = parent; }
+    }
+    for (usz i = idx; i < parent.child_count; i++) { arr[na + i] = parent.children[i]; }
+    parent.children = arr;
+    parent.child_count = ncnt;
+    parent.child_cap = ncap;
+    return true;
+}
+
 fn Node* Optimizer.run(Optimizer* o, Node* root)
 {
     if (root == null || o.level <= 0) { return root; }
@@ -1599,6 +1782,9 @@ fn Node* Optimizer.run(Optimizer* o, Node* root)
 
         if (o.level >= 2)
         {
+            // Hoist first: DCE then sees the loop-body let as the dead store
+            // it has become, and the next round folds the hoisted lets too.
+            if (o.licm(root, 0)) { changed = true; }
             // Recount after folding — a folded branch just deleted uses.
             o.uses.init();
             o.uses.scan(root, 0);
@@ -1646,6 +1832,8 @@ fn void Optimizer.report(Optimizer* o)
     printf("  algebraic        : %d identities\n", (int)o.simplified);
     printf("  branches         : %d folded, %d loops removed\n",
            (int)o.branches_folded, (int)o.loops_removed);
+    printf("  loops            : %d invariant lets hoisted, %d mul/div -> shift\n",
+           (int)o.licm_hoisted, (int)o.shifts_made);
     printf("  dead code        : %d unreachable, %d useless, %d dead stores\n",
            (int)o.dead_unreachable, (int)o.dead_useless, (int)o.dead_stores);
     if (o.live_dead_stores > 0)
