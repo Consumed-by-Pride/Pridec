@@ -786,6 +786,8 @@ fn bool AccessChecker.check_assignable(AccessChecker* a, Node* lhs)
 
 fn void AccessChecker.report(AccessChecker* a)
 {
+    printf("  structural       : %d anytype params absorbed, %d anon shapes, %d zero-cost matches\n",
+           (int)pfront_core::g_st_absorbed, (int)pfront_core::g_anon_n, (int)pfront_core::g_st_match);
     printf("  field access     : %d lookups (%d hit, %d miss), %d auto-deref\n",
            (int)a.field_lookups, (int)a.field_hits,
            (int)a.field_misses, (int)a.auto_derefs);

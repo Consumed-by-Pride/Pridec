@@ -27,7 +27,9 @@
 module pfront_resolve;
 
 import pfront_lex;
+import libc;
 import pfront_core;
+import air_text;
 import pfront_source;
 import pfront_parse;
 
@@ -1140,6 +1142,20 @@ fn void Resolver.resolve_type(Resolver* r, Node* t)
                                    r.cur_file);
             }
         }
+        case N_TY_ANYTYPE:
+        {
+            // §11.9: parse_fn_decl absorbs anytype in a signature into a
+            // fresh type parameter, so a marker that still exists here sat in
+            // a non-parameter position (a let annotation, a struct field, a
+            // fn return outside the two fn forms). Refuse it here, not in
+            // lowering: the position, not the type, is the mistake.
+            r.unresolved_count = r.unresolved_count + 1;
+            r.diags.error_hint(pfront_core::Phase.PH_RESOLVE, 3011, t.line, t.col,
+                               "anytype is only valid as a function parameter type",
+                               "write the record shape { x : i64, ... } here, or move anytype into a fn signature",
+                               r.cur_file);
+            break;
+        }
         case N_TY_PATH:
             r.resolve_path_type(t, t);
         case N_TY_EFFECT_ROW:
@@ -1205,11 +1221,118 @@ fn void Resolver.resolve_type(Resolver* r, Node* t)
                 if (t.children[i] != null) { r.resolve_expr(t.children[i]); }
             }
         }
+        case N_TY_STRUCT:
+        {
+            // §11.9: `{ x : i64, y : i64 }` -- resolve every field's type,
+            // then synthesize ONE private nominal struct declaration for the
+            // record shape (cached by structural signature, so the same shape
+            // written twice is one declaration) and rewrite this node into a
+            // plain N_TY_NAME bound to it. Downstream, the parameter is an
+            // ordinary struct; only the registry knows it is structural, and
+            // the monomorphiser uses that to specialise per call site.
+            for (usz i = 0; i < t.child_count; i++)
+            {
+                Node* f = t.children[i];
+                if (f != null && f.type_ann != null) { r.resolve_type(f.type_ann); }
+            }
+            // structural signature: every field name and its full type shape
+            char[512] kb; usz kn = 0;
+            for (usz i = 0; i < t.child_count && kn < 480; i++)
+            {
+                Node* f = t.children[i];
+                if (f == null) { continue; }
+                char* fnm = r.interner.text(f.name_id);
+                for (usz j = 0; fnm != null && fnm[j] != 0 && kn < 480; j++) { kb[kn] = fnm[j]; kn++; }
+                if (kn < 480) { kb[kn] = ':'; kn++; }
+                kn = r.ty_sig(f.type_ann, &kb[0], kn, 480, 0);
+                if (kn < 480) { kb[kn] = ';'; kn++; }
+            }
+            kb[kn < 512 ? kn : 511] = 0;
+            // already synthesized for this shape?
+            PNode* decl = null;
+            for (usz i = 0; i < pfront_core::g_anon_n; i++)
+            {
+                char* en = r.interner.text(pfront_core::g_anon_decl[i].name_id);
+                if (en != null && air_text::streq(en, &kb[0])) { decl = pfront_core::g_anon_decl[i]; break; }
+            }
+            if (decl == null)
+            {
+                decl = r.arena.node(Nk.N_DECL_STRUCT, t.line, t.col);
+                if (decl == null) { break; }
+                decl.name_id = r.interner.intern(&kb[0], kn);
+                decl.flags = decl.flags | pfront_core::NF_STRUCTURAL;
+                for (usz i = 0; i < t.child_count; i++)
+                {
+                    Node* f = t.children[i];
+                    if (f == null || f.kind != Nk.N_DECL_FIELD) { continue; }
+                    Node* fc = r.arena.node(Nk.N_DECL_FIELD, f.line, f.col);
+                    if (fc == null) { continue; }
+                    fc.name_id = f.name_id;
+                    fc.flags = f.flags;
+                    fc.type_ann = f.type_ann;   // type nodes are immutable and shared
+                    r.arena.add_child(decl, fc);
+                }
+                // attach to the file root so every pass sees a real
+                // declaration. The module's AST root is the authority here: a
+                // parent walk from `t` stops at the N_TY_FN because type
+                // annotations carry no parent link, and appending to that made
+                // sig_of read the synthesized struct as a second parameter.
+                Node* root = r.cur_module != null ? r.cur_module.ast : t;
+                if (root == t)
+                {
+                    int hops = 0;
+                    while (root.parent != null && hops < 64) { root = root.parent; hops++; }
+                }
+                r.arena.add_child(root, decl);
+                pfront_core::anon_register(t, decl);
+            }
+            // the type node becomes a plain name bound to the declaration
+            t.kind = NodeKind.N_TY_NAME;
+            t.name_id = decl.name_id;
+            t.resolved = decl;
+            t.flags = t.flags | pfront_core::NF_RESOLVED;
+            t.child_count = 0;
+            t.children = null;
+            t.child_cap = 0;
+            t.type_slot = null;
+            break;
+        }
         default:
         {
             for (usz i = 0; i < t.child_count; i++) { r.resolve_type(t.children[i]); }
         }
     }
+}
+
+// the structural signature of a TYPE NODE: kind letter, the bound name for
+// N_TY_NAME (so [i64;4] and [i64;8] differ), and the children recursively
+fn usz Resolver.ty_sig(Resolver* r, Node* ty, char* buf, usz kn, usz cap, int depth)
+{
+    if (ty == null || depth > 12) { if (kn < cap) { buf[kn] = '?'; kn++; } return kn; }
+    if (kn >= cap - 2) { return kn; }
+    buf[kn] = (char)('('); kn++;
+    buf[kn] = (char)((int)ty.kind & 0xFF); kn++;
+    if (ty.kind == Nk.N_TY_NAME && ty.resolved != null)
+    {
+        char* tn = r.interner.text(ty.resolved.name_id);
+        for (usz j = 0; tn != null && tn[j] != 0 && kn < cap; j++) { buf[kn] = tn[j]; kn++; }
+    }
+    for (usz i = 0; i < ty.child_count && kn < cap; i++)
+    {
+        kn = r.ty_sig(ty.children[i], buf, kn, cap, depth + 1);
+        if (ty.children[i] == null) { continue; }
+        // a fixed array's size expression: only a literal's VALUE is part of
+        // the shape; anything else makes the two types incomparable
+        if (ty.kind == Nk.N_TY_ARRAY && i >= 1)
+        {
+            Node* sze = ty.children[i];
+            if (kn < cap) { buf[kn] = '='; kn++; }
+            if (sze.kind == Nk.N_EXPR_INT && kn < cap) { kn += (usz)libc::snprintf(&buf[kn], cap - kn, "%ld", sze.p.ival); }
+            else if (kn < cap) { buf[kn] = 'e'; kn++; }
+        }
+    }
+    if (kn < cap) { buf[kn] = (char)(')'); kn++; }
+    return kn;
 }
 
 

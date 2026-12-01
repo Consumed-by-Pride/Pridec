@@ -140,6 +140,7 @@ struct Low
     Node* ty_root;
     Node*[64] litd; AirTyp*[64] litt; usz nlit; bool lit_retry; bool lit_final;   // variables initialised with an unsuffixed literal: their type is decided by their first typed use (a function is lowered again)
     int unchecked; bool discard; bool if_discard; bool blk_discard;
+    int sm_depth;   // §11.9 structural-match recursion guard
 }
 
 // ── small utilities ────────────────────────────────────────────────────────
@@ -262,6 +263,67 @@ fn AirTyp* Low.struct_ty(Low* lw, Node* decl)
     Node*[MAXTP] tps;
     if (lw.typarams(decl, &tps[0]) > 0) { lw.unsup(decl, "generic struct used without type arguments"); return null; }
     return lw.struct_inst(decl, null, 0);
+}
+// §11.9 structural polymorphism ────────────────────────────────────────────
+// The declaration an AIR nominal type was materialized from, via the
+// struct-instance table. Null for prims, pointers, slices — anything that
+// never went through struct_inst.
+fn Node* Low.sts_decl(Low* lw, AirTyp* t)
+{
+    if (t == null || t.tag != ATYP_NOMINAL || t.name == null) { return null; }
+    for (usz i = 0; i < lw.nst; i++)
+    {
+        if (seq(lw.sts[i].name, t.name)) { return lw.sts[i].decl; }
+    }
+    return null;
+}
+
+/*
+ Shape equality for §11.9: a NAMED struct flows into a STRUCTURAL parameter
+ when field names and field types agree pairwise — the memory layout is the
+ same, so passing it needs no conversion and costs nothing. Only the
+ parameter side must be structural (declared with the `{ ... }` record
+ syntax); a named parameter keeps nominal identity. Both types must already
+ be materialized (struct_inst ran), because the comparison reads the
+ declarations through the instance table.
+*/
+fn bool Low.struct_match(Low* lw, AirTyp* g, AirTyp* w)
+{
+    if (g == null || w == null) { return false; }
+    if (lw.sm_depth > 8) { return false; }
+    Node* gd = lw.sts_decl(g);
+    Node* wd = lw.sts_decl(w);
+    if (gd == null || wd == null || gd == wd) { return false; }
+    if ((wd.flags & pfront_core::NF_STRUCTURAL) == 0) { return false; }
+    Node*[64] gf; usz gn = 0;
+    Node*[64] wf; usz wn = 0;
+    for (usz i = 0; i < gd.child_count && gn < 64; i++)
+    {
+        Node* f = gd.children[i];
+        if (f != null && f.kind == Nk.N_DECL_FIELD) { gf[gn] = f; gn++; }
+    }
+    for (usz i = 0; i < wd.child_count && wn < 64; i++)
+    {
+        Node* f = wd.children[i];
+        if (f != null && f.kind == Nk.N_DECL_FIELD) { wf[wn] = f; wn++; }
+    }
+    if (gn != wn) { return false; }
+    lw.sm_depth++;
+    bool ok = true;
+    for (usz i = 0; i < gn; i++)
+    {
+        char* gnm = lw.text(gf[i]);
+        char* wnm = lw.text(wf[i]);
+        if (gnm == null || wnm == null || !seq(gnm, wnm)) { ok = false; break; }
+        AirTyp* t1 = lw.ty(gf[i].type_ann);
+        AirTyp* t2 = lw.ty(wf[i].type_ann);
+        if (t1 == null || t2 == null) { ok = false; break; }
+        if (t1 == t2 || air_util::ty_eq(t1, t2)) { continue; }
+        if (t1.tag == ATYP_NOMINAL && t2.tag == ATYP_NOMINAL && lw.struct_match(t1, t2)) { continue; }
+        ok = false; break;
+    }
+    lw.sm_depth--;
+    return ok;
 }
 // Declaration attributes the low profile carries: section("x"), align(N), packed, naked, noinline, inline, cold.
 // Anything else (and a malformed argument) is dropped, never invented.
@@ -2860,6 +2922,13 @@ fn Vx Low.coerce_arg(Low* lw, Node* at, Vx a, AirTyp* want)
         if (ab == wb) { return lw.cast(a, want); }         // same width: reinterpret, as `as` would
     }
     if (lw.lit_note(at, want)) { return a; }
+    // §11.9 zero-cost structural polymorphism: a named struct whose shape
+    // matches a `{ ... }`-declared parameter flows in unchanged.
+    if (a.t.tag == ATYP_NOMINAL && want.tag == ATYP_NOMINAL && lw.struct_match(a.t, want))
+    {
+        pfront_core::g_st_match = pfront_core::g_st_match + 1;
+        return lw.coerce(a, want);   // zero-cost: air_c re-types through the address, no conversion
+    }
     { char[200] lb; usz ln = mang(a.t, &lb[0], 0, 90); lb[ln] = 0; char[100] rb; usz rn = mang(want, &rb[0], 0, 90); rb[rn] = 0; char[320] mb; snprintf(&mb[0], 320, "%s given, %s wanted", &lb[0], &rb[0]); lw.err(at, "argument type differs from the parameter type", lw.dup(&mb[0])); }
     return a;
 }

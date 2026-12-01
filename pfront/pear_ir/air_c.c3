@@ -1295,6 +1295,16 @@ fn Val Ctx.coerce(Ctx* c, AirPrd* p)
         v.op = ps.take(); return v;
     }
     else if ((f.tag == ATYP_ARROW && air_util::ty_is_ptr(to)) || (air_util::ty_is_ptr(f) && to.tag == ATYP_ARROW)) { v.op = a.op; return v; }
+    else if (f.tag == ATYP_NOMINAL && to.tag == ATYP_NOMINAL)
+    {
+        // §11.9 structural polymorphism: air_low emits this only for a
+        // layout-identical structural match, so the bytes are the same and no
+        // conversion runs. C has no structural typing, so re-type the operand
+        // through its address; the operand is an lvalue temp or a compound
+        // literal, both addressable.
+        Sb ps; ps.init(); ps.put((char*)"(*("); c.ty(&ps, to); ps.put((char*)"*)&("); ps.put(a.op); ps.put((char*)"))");
+        v.op = ps.take(); return v;
+    }
     if (!legal) { c.err((char*)"coerce between these types is not defined", null); return v; }
     // One cast. Ctx picks the signed/unsigned and truncate/extend path from the
     // source type, which is exactly what AIR's coerce means; LLVM needs a

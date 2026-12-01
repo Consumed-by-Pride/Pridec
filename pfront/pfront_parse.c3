@@ -1062,10 +1062,59 @@ fn Node* Parser.parse_type_atom(Parser* p)
     Tok t = p.cur();
     switch (t.type)
     {
+        /*
+         §11.9 structural parameter: `{ x : i64, y : i64 }` in a type
+         position. A brace in TYPE context cannot be a struct LITERAL (that
+         is expression context), so the whole record type is unambiguous
+         here. Fields are `name : type` separated by commas; at least one is
+         required (a `{}` record type is not a thing -- `unit` is).
+         The RESOLVER turns the node into a private nominal struct, so this
+         is pure sugar with a real declaration behind it.
+        */
+        case TOKEN_LBRACE:
+        {
+            p.advance();
+            p.skip_newlines();
+            Node* n = p.mk_at(Nk.N_TY_STRUCT, t);
+            while (true)
+            {
+                if (p.check(Tk.TOKEN_RBRACE)) { break; }
+                Tok f = p.cur();
+                if (!tok_is_member_name(f.type))
+                {
+                    p.err(1088, "expected a field name inside a record type");
+                    break;
+                }
+                p.advance();
+                Node* fld = p.mk_at(Nk.N_DECL_FIELD, f);
+                fld.name_id = p.interner.intern(f.start, f.len);
+                fld.p.sptr = f.start;
+                fld.p.slen = f.len;
+                if (p.accept(Tk.TOKEN_COLON)) { fld.type_ann = p.parse_type(); }
+                else { p.err(1089, "expected ':' and a type after a record field name"); }
+                p.add(n, fld);
+                p.skip_newlines();
+                if (!p.accept(Tk.TOKEN_COMMA)) { break; }
+                p.skip_newlines();
+            }
+            p.skip_newlines();
+            if (!p.accept(Tk.TOKEN_RBRACE)) { p.err(1090, "expected '}' to close the record type"); }
+            if (n.child_count == 0) { p.err(1091, "a record type needs at least one field"); }
+            return n;
+        }
         case TOKEN_IDENT:
         case TOKEN_TYPEVAR:
         {
             p.advance();
+            // `anytype` -- §11.9 duck-typed parameter. parse_fn_decl absorbs
+            // the marker into a fresh function type parameter; a marker that
+            // survives to lowering is refused there (anytype is a parameter
+            // concept, not a first-class type).
+            if (t.len == 7 && t.start[0] == 'a' && t.start[1] == 'n' && t.start[2] == 'y'
+                && t.start[3] == 't' && t.start[4] == 'y' && t.start[5] == 'p' && t.start[6] == 'e')
+            {
+                return p.mk_at(Nk.N_TY_ANYTYPE, t);
+            }
             // `Tensor<T; d1, d2, ...>` is a ranked array: the nested fixed arrays [[T; dk] ...; d1]
             if (t.len == 6 && t.start[0] == 'T' && t.start[1] == 'e' && t.start[2] == 'n' && t.start[3] == 's' && t.start[4] == 'o' && t.start[5] == 'r' && p.check(Tk.TOKEN_LT))
             {
@@ -4812,6 +4861,101 @@ fn Node* Parser.parse_param(Parser* p)
     return prm;
 }
 
+// ── §11.9 `anytype` absorption ──────────────────────────────────────────────
+fn bool pseq9(char* a, char* b)
+{
+    if (a == null || b == null) { return false; }
+    usz i = 0;
+    while (a[i] != 0 && b[i] != 0 && a[i] == b[i]) { i++; }
+    return a[i] == 0 && b[i] == 0;
+}
+
+// does any type NAME spelled in this subtree collide with `nm`?
+fn bool ty_uses_name9(Parser* p, Node* ty, char* nm)
+{
+    if (ty == null) { return false; }
+    if (ty.kind == Nk.N_TY_NAME && ty.name_id != 0)
+    {
+        char* et = p.interner.text(ty.name_id);
+        if (pseq9(et, nm)) { return true; }
+    }
+    for (usz i = 0; i < ty.child_count; i++)
+    {
+        if (ty_uses_name9(p, ty.children[i], nm)) { return true; }
+    }
+    return false;
+}
+
+// names are minted against the fn's declared typarams AND every type name the
+// signature already spells, so `fn f<A> : (A, anytype) -> i64` never lets the
+// absorbed parameter capture a use of struct `A`.
+fn bool any_name_free9(Parser* p, Node* fn_node, char* nm)
+{
+    for (usz i = 0; i < fn_node.child_count; i++)
+    {
+        Node* c = fn_node.children[i];
+        if (c != null && c.kind == Nk.N_DECL_TYPEPARAM && c.name_id != 0)
+        {
+            char* et = p.interner.text(c.name_id);
+            if (pseq9(et, nm)) { return false; }
+        }
+    }
+    return !ty_uses_name9(p, fn_node.type_ann, nm);
+}
+
+fn void Parser.absorb_any_in(Parser* p, Node* ty, Node* fn_node)
+{
+    if (ty == null || fn_node == null) { return; }
+    if (ty.kind == Nk.N_TY_ANYTYPE)
+    {
+        char[24] nb; usz nl = 0;
+        for (usz k = 0; k < 60; k++)
+        {
+            if (k == 0) { nb[0] = 'A'; nb[1] = 0; nl = 1; }
+            else
+            {
+                nb[0] = 'A';
+                usz v = k; usz i2 = 1;
+                char[20] dg;
+                usz nd2 = 0;
+                while (v > 0) { dg[nd2] = (char)('0' + (char)(v % 10)); v = v / 10; nd2++; }
+                for (usz j = nd2; j > 0; j--) { nb[i2] = dg[j - 1]; i2++; }
+                nb[i2] = 0; nl = i2;
+            }
+            if (any_name_free9(p, fn_node, &nb[0])) { break; }
+        }
+        Node* tp = p.mk(Nk.N_DECL_TYPEPARAM, ty.line, ty.col);
+        tp.name_id = p.interner.intern(&nb[0], nl);
+        p.add(fn_node, tp);
+        // the marker becomes a plain name bound to the fresh parameter
+        ty.kind = Nk.N_TY_NAME;
+        ty.name_id = tp.name_id;
+        ty.flags = ty.flags | pfront_core::NF_RESOLVED;
+        ty.resolved = tp;
+        pfront_core::g_st_absorbed = pfront_core::g_st_absorbed + 1;
+        return;
+    }
+    for (usz i = 0; i < ty.child_count; i++) { p.absorb_any_in(ty.children[i], fn_node); }
+}
+
+/*
+ Absorb `anytype` markers in a function signature into fresh function type
+ parameters: `fn size : (anytype) -> i64` parses into the same shape
+ `fn size<A> : (A) -> i64` produces, so ONE lowering path serves both. Both
+ fn forms are covered -- the signature form (`fn f : (T) -> r`) and the
+ parameter-list form (`fn f(a : anytype) -> r`).
+*/
+fn void Parser.absorb_anytype(Parser* p, Node* fn_node)
+{
+    if (fn_node == null) { return; }
+    p.absorb_any_in(fn_node.type_ann, fn_node);
+    for (usz i = 0; i < fn_node.child_count; i++)
+    {
+        Node* c = fn_node.children[i];
+        if (c != null && c.kind == Nk.N_DECL_PARAM) { p.absorb_any_in(c.type_ann, fn_node); }
+    }
+}
+
 fn void Parser.parse_typarams(Parser* p, Node* owner)
 {
     if (!p.check(Tk.TOKEN_LT)) { return; }
@@ -5063,6 +5207,7 @@ fn Node* Parser.parse_fn_decl(Parser* p, bool is_pub)
             p.add(n, cl);
             p.skip_newlines();
         }
+        p.absorb_anytype(n);
         if (indented) { while (p.accept(Tk.TOKEN_DEDENT)) {} }
         return n;
     }
@@ -5098,6 +5243,7 @@ fn Node* Parser.parse_fn_decl(Parser* p, bool is_pub)
         }
         p.add(n, w);
     }
+    p.absorb_anytype(n);
     p.skip_newlines();
     if (p.check(Tk.TOKEN_INDENT) || p.check(Tk.TOKEN_LBRACE))
     {

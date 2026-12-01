@@ -75,6 +75,7 @@ const uint NF_REDUCTION   = 4194304; // loop is a commutative reduction (theory_
 const uint NF_RECURSIVE_TY = 8388608; // type decl in a recursive definition cycle (theory_stratified)
 const uint NF_READONLY_PARAM = 1048576; // parameter never written through nor retained (theory_quals)
 const uint NF_QUALS_COMPLETE = 16777216; // conservative qualifier analysis finished on this final AST
+const uint NF_STRUCTURAL  = 33554432; // synthesized structural record type: equality is shape, not name (§11.9)
 
 // ── AST vocabulary ──────────────────────────────────────────────────────────
 // Grouped so range checks (is_decl / is_expr / is_pattern / is_type) are
@@ -277,6 +278,28 @@ enum NodeKind : int
     // broke passes that depend on the numbering.
     N_EXPR_GENERIC_CALL,
 
+    /*
+     §11.9 structural parameter sugar: `{ x : i64, y : i64 }` written in a
+     type position. The RESOLVER immediately rewrites the node into an
+     N_TY_NAME bound to a synthesized private struct declaration, so no
+     pass downstream ever sees this kind -- it exists so the parser can
+     hand the resolver a record-type literal with its fields attached.
+     Appended at the END of the enum, like every late kind: inserting one
+     mid-list shifted every later NodeKind value once already.
+    */
+    N_TY_STRUCT,
+
+    /*
+     §11.9 `anytype`: duck-typed parameter marker. The parser emits it; only
+     parse_fn_decl absorbs it (into a fresh function type parameter), so
+     `fn size : (anytype) -> i64` is exactly `fn size<A> : (A) -> i64` after
+     parsing, and the records engine solves the parameter structurally at
+     each call site. A marker anywhere else is refused by lowering -- anytype
+     is a parameter concept, not a first-class type. Appended at the END of
+     the enum like every late kind.
+    */
+    N_TY_ANYTYPE,
+
     N_KIND_COUNT
 }
 
@@ -363,6 +386,53 @@ struct PNode
 
 // `fn f : T -> U  #extern("symbol")`: the attribute is not an AST node; the symbol is kept in a side table keyed by the
 // declaration (the parser fills it, the AIR lowering reads it).
+// ── §11.9 structural polymorphism side tables ──────────────────────────────
+// Anonymous record types (`{ x : i64, y : i64 }`) synthesize a private
+// N_DECL_STRUCT; the resolver caches them by structural signature so the
+// same record shape written twice is ONE declaration, and the registry
+// below is how the monomorphiser recognises a structural parameter.
+const usz MAX_ANON_TYS = 4096;
+PNode*[MAX_ANON_TYS] g_anon_decl;
+PNode*[MAX_ANON_TYS] g_anon_of;     // the N_TY_STRUCT node the decl came from
+usz                  g_anon_n;
+usz                  g_st_absorbed;   // §11.9: `anytype` markers absorbed into fn type parameters
+usz                  g_st_match;      // §11.9: zero-cost structural matches accepted at call boundaries
+fn void anon_register(PNode* ty_node, PNode* decl)
+{
+    if (g_anon_n >= MAX_ANON_TYS) { return; }
+    g_anon_of[g_anon_n] = ty_node;
+    g_anon_decl[g_anon_n] = decl;
+    g_anon_n++;
+}
+fn bool anon_is_structural(PNode* decl)
+{
+    for (usz i = 0; i < g_anon_n; i++) { if (g_anon_decl[i] == decl) { return true; } }
+    return false;
+}
+fn PNode* anon_of_param(PNode* param_ty)
+{
+    if (param_ty == null || param_ty.resolved == null) { return null; }
+    for (usz i = 0; i < g_anon_n; i++) { if (g_anon_decl[i] == param_ty.resolved) { return g_anon_decl[i]; } }
+    return null;
+}
+// Instantiation cache: one structural fn specialised per concrete record
+// shape. Keyed by the (original fn, concrete struct decl) pair of pointers.
+const usz MAX_MONO_INST = 2048;
+PNode*[MAX_MONO_INST] g_mono_fn;
+PNode*[MAX_MONO_INST] g_mono_ty;
+PNode*[MAX_MONO_INST] g_mono_clone;
+usz                   g_mono_n;
+fn PNode* mono_find(PNode* fnd, PNode* ty)
+{
+    for (usz i = 0; i < g_mono_n; i++) { if (g_mono_fn[i] == fnd && g_mono_ty[i] == ty) { return g_mono_clone[i]; } }
+    return null;
+}
+fn void mono_add(PNode* fnd, PNode* ty, PNode* clone)
+{
+    if (g_mono_n >= MAX_MONO_INST) { return; }
+    g_mono_fn[g_mono_n] = fnd; g_mono_ty[g_mono_n] = ty; g_mono_clone[g_mono_n] = clone; g_mono_n++;
+}
+
 const usz MAX_EXT_SYMS = 16384;
 PNode*[MAX_EXT_SYMS] g_ext_node;
 char*[MAX_EXT_SYMS]  g_ext_ptr;
@@ -1173,6 +1243,8 @@ fn char* kind_name(NodeKind k)
         case N_TY_EXISTS:      return "ty-exists";
         case N_TY_TYPEOF:      return "ty-typeof";
         case N_TY_REFINE:      return "ty-refine";
+        case N_TY_STRUCT:      return "ty-struct";
+        case N_TY_ANYTYPE:     return "ty-anytype";
         case N_KIND_COUNT:     return "?";
     }
 }
