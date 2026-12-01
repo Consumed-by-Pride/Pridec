@@ -438,17 +438,24 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
         dump_node(entry.ast, it, 0);
     }
 
-    if (verify && entry != null && entry.ast != null)
+    // Only the AST VERIFIER is optional (`--no-verify`). Everything below —
+    // effect inference, semantics, the theory layer, lowering, emission — is
+    // mandatory and used to sit inside this guard, which made --no-verify
+    // silently skip compilation while still reporting success (audit H5).
+    if (entry != null && entry.ast != null)
     {
-        Verifier v;
-        v.init();
-        v.walk(entry.ast, null, 0);
-        if (!quiet)
+        if (verify)
         {
-            printf("=== AST verification ===\n");
-            v.report();
+            Verifier v;
+            v.init();
+            v.walk(entry.ast, null, 0);
+            if (!quiet)
+            {
+                printf("=== AST verification ===\n");
+                v.report();
+            }
+            rr.nodes = v.nodes;
         }
-        rr.nodes = v.nodes;
 
         // Effect inference, lints and exhaustiveness run over the resolved
         // tree. They need `.resolved` populated, hence their position here.
