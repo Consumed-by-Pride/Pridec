@@ -133,6 +133,7 @@ struct Low
     DynI[24] dyns; usz ndyn;
     Enm* ens; usz nen;
     CloI* clos; usz nclo; usz nlam;
+    usz unroll_trip;   // §semantic: iterations inlined by static-range `for` unrolling
     DeferR[16] defers; usz ndefer; bool in_replay;
     TSub[64] tsub; usz ntsub;
     Node** roots; usz nroots;
@@ -4166,6 +4167,38 @@ fn Vx Low.for_(Low* lw, Node* n)
     if (lo.t != null && !air_util::ty_is_int(lo.t)) { lw.err(n, "for range bounds are not integers", null); return lw.unit(); }
     if (hi.t != null && !air_util::ty_eq(lo.t, hi.t)) { hi = lw.coerce(hi, lo.t); }
     AirTyp* t = lo.t;
+    // Static-range unrolling: when BOTH bounds lowered to integer constants
+    // and the trip count is small, the `for` becomes its body inlined once
+    // per trip with the counter bound to a fresh constant each time -- no
+    // header block, no compare, no backedge. `find_var` answers the LATEST
+    // binding of the pattern, so each trip's rebinding is exactly what the
+    // loop header's reload would have produced. A body with `break` /
+    // `continue` has no loop blocks to target and keeps the real loop, as
+    // does a mutable or address-taken counter (a slot must survive across
+    // trips) and a body with `defer` (it reads the counter at replay time).
+    if (lo.p != null && lo.p.tag == APRD_INT && hi.p != null && hi.p.tag == APRD_INT
+        && pat != null && pat.kind == Nk.N_PAT_IDENT
+        && (pat.flags & (pfront_core::NF_MUT | pfront_core::NF_ADDR_TAKEN)) == 0
+        && !lw.has_defer(body) && !lw.has_loop_ctl(body))
+    {
+        long vlo = lo.p.ival; long vhi = hi.p.ival;
+        long ntrip = incl ? (vhi - vlo + 1) : (vhi - vlo);
+        if (ntrip >= 0 && ntrip <= 8)
+        {
+            for (long k = vlo; k < (incl ? vhi + 1 : vhi); k++)
+            {
+                Vx ik = lw.lit_int(k, t);
+                char* nm = lw.uname(lw.text(pat));
+                Ins* ins = lw.push(I_LET);
+                if (ins != null) { ins.name = nm; ins.a = ik.p; ik.p.ty = t; }
+                lw.bind_var(pat, air_ir::air_mk_var(lw.a, nm), t, false);
+                lw.expr(body, null);
+                if (!lw.live()) { return lw.unit(); }   // the body returned
+            }
+            lw.unroll_trip = lw.unroll_trip + (usz)(ntrip < 0 ? 0 : ntrip);
+            return lw.unit();
+        }
+    }
     Vx slot = lw.alloca_(t);
     lw.store(slot.p, lo);
     usz head = lw.blk("for.head"); usz body_b = lw.blk("for.body"); usz step = lw.blk("for.step"); usz exit = lw.blk("for.exit");
@@ -4581,6 +4614,16 @@ fn Vx Low.match_(Low* lw, Node* n, AirTyp* want)
 // ── functions ──────────────────────────────────────────────────────────────
 
 // ── defer ─────────────────────────────────────────────────────────────────
+// `break` / `continue` in the subtree: these target loop blocks, and a
+// statically unrolled `for` has none -- the body must keep the real loop.
+fn bool Low.has_loop_ctl(Low* lw, Node* n)
+{
+    if (n == null) { return false; }
+    if (n.kind == Nk.N_STMT_BREAK || n.kind == Nk.N_STMT_CONTINUE) { return true; }
+    if (n.kind == Nk.N_EXPR_LAMBDA || n.kind == Nk.N_DECL_FN) { return false; }
+    for (usz i = 0; i < n.child_count; i++) { if (lw.has_loop_ctl(n.children[i])) { return true; } }
+    return false;
+}
 fn bool Low.has_defer(Low* lw, Node* n)
 {
     if (n == null) { return false; }
@@ -6480,7 +6523,11 @@ fn int emit_low_program(Node** roots, usz root_count, Node* entry_root, pfront_c
     {
         int w = air_write::write_module(&mod, out_path);
         if (w != 0) { printf("air-low: %d writer error(s)\n", w); errs = w; }
-        else { printf("air-low: %d function(s) lowered -> %s\n", lw.fns_ok, out_path); }
+        else
+        {
+            printf("air-low: %d function(s) lowered -> %s\n", lw.fns_ok, out_path);
+            if (lw.unroll_trip > 0) { printf("air-low:   %llu trip(s) inlined by static-range for unrolling\n", (ulong)lw.unroll_trip); }
+        }
     }
     else { printf("air-low: %d error(s) in %d function(s); no .air written\n", errs, lw.fail_fn); }
     // The audit answers "did every source construct reach AIR?". It walks the same

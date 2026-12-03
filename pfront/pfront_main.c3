@@ -19,6 +19,8 @@ module pfront_main;
 
 import pfront_lex;
 import pfront_core;
+import pfront_defassign;
+import pfront_pureresult;
 import pfront_parse;
 import pfront_resolve;
 import pfront_ext;
@@ -635,6 +637,23 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
                    cf_folded, cf_identities, cf_killed);
             printf("  sccp             : %d consts, %d substituted, %d ifs folded, %d dead loops\n",
                    sccp_consts, sccp_subs, sccp_ifs, sccp_loops);
+        }
+
+        // ---- semantic batch: definite assignment + pure-result ----
+        // Both run on the FINAL tree (post-SCCP/constfold): they must see the
+        // program that will be lowered, not a pre-rewrite approximation.
+        if (entry.ast != null && diags.error_count == 0)
+        {
+            pfront_defassign::DefAssign da;
+            da.init(arena, diags, it, path);
+            da.run(entry.ast);
+            if (!quiet) { da.report(); }
+
+            pfront_pureresult::PureResult pr;
+            pr.init(arena, diags, it, path);
+            pr.lint = lint;
+            pr.run(entry.ast);
+            if (!quiet) { pr.report(); }
         }
 
         // Recompute effect/capture facts after the LAST AST mutation.
