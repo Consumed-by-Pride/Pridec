@@ -104,8 +104,9 @@ struct Enm { Node* decl; char* name; AirTyp* ty; VarI[96] v; usz nv; usz words; 
 struct HndI { usz id; AirTyp* frame; AirTyp* th; usz nops; char*[8] g; AirTyp*[8] hty; AirTyp*[8] cty;
     // fiber mode (an arm resumes in non-tail position): the handled computation runs on its own fiber, the arms on the handler's stack
     bool fib; AirTyp* bt; usz f_bres; usz f_fib; usz f_st; usz f_live; usz f_gen; usz f_op; usz[10] f_env; usz[8] f_arg; usz[8] f_rv; usz[8] np; AirTyp*[8] rty;
+    usz f_site; usz f_rp; usz f_rsite;   // §11.7 multi-shot replay: `site` counts perform entries in the current run; `rp`/`rsite` carry a pending replay (which site gets the stored answer)
     Node* retarm; FnInfo*[8] fy; FnInfo*[8] farm; FnInfo* fret; FnInfo* fdrv; FnInfo* fthk; }
-struct ArmCx { Node* kdecl; AirPrd* flag; AirPrd* rv; AirTyp* opret; AirTyp* th; bool on; bool fib; AirPrd* frame; AirPrd* kgen; usz hix; usz j; }
+struct ArmCx { Node* kdecl; AirPrd* flag; AirPrd* rv; AirTyp* opret; AirTyp* th; bool on; bool fib; AirPrd* frame; AirPrd* kgen; AirPrd* ksite; usz hix; usz j; }
 const usz MAXTP = 8;   // type parameters of one generic function / data type
 const usz MAXA = 64;    // parameters / arguments / tuple elements of one function, call or tuple
 const usz MAXA1 = 65;
@@ -5232,9 +5233,53 @@ fn Vx Low.resume_do(Low* lw, Node* arg, Node* at)
         Vx frame; frame.p = lw.arm.frame; frame.t = lw.ptr(h.frame);
         Vx gp = lw.hfield(frame, h, h.f_gen, i64t); Vx g0 = lw.load(gp.p, i64t); Vx kg = lw.load(lw.arm.kgen, i64t);
         Vx fresh = lw.binop(ABIN_EQ, g0, kg);
-        usz go = lw.blk("resume"); usz bad = lw.blk("resumed_twice");
-        lw.t_cond(fresh, go, bad);
-        lw.cur = bad; lw.t_end(T_TRAP);   // one-shot continuations: a second resume (or one after a later request) traps
+        usz go = lw.blk("resume"); usz rp0 = lw.blk("reshot"); usz rj = lw.blk("rjoin");
+        lw.t_cond(fresh, go, rp0);
+        // Both resumption forms run the driver again and their value is the
+        // value of `resume`; the join block carries whichever ran to the arm's
+        // continuation. The two arms are lowered FULLY before either is closed
+        // and the join's parameter is set -- the exact discipline of if_ -- so
+        // the C emitter never sees a half-wired merge.
+        //
+        // §11.7 multi-shot resumption: a LATER resume of the same captured
+        // continuation re-runs the handled computation from its beginning with
+        // the new answer planted at the captured perform site (frame.rp /
+        // frame.rsite; the yielder consumes it there and no dispatch happens).
+        // The replay is honest work: the continuation's machine state lived on
+        // a fiber stack that a completed run has consumed, so the only way to
+        // answer again is to reach the same site again. Scope: the captured
+        // site must be the FIRST site the run executed -- a continuation
+        // captured behind earlier answered requests has moved on and stays
+        // one-shot (trap), because replaying past other arms' answers would
+        // silently change what those requests meant.
+        // arm A: the replay path (rp0)
+        lw.cur = rp0;
+        AirTyp* pu9 = lw.ptr(lw.m.t_u8);
+        Vx kg9 = lw.load(lw.arm.ksite, i64t);
+        Vx first = lw.binop(ABIN_EQ, kg9, lw.lit_int(1, i64t));
+        usz rgo = lw.blk("respawn"); usz bad = lw.blk("resumed_stale");
+        lw.t_cond(first, rgo, bad);
+        lw.cur = bad; lw.t_end(T_TRAP);
+        lw.cur = rgo;
+        lw.store(lw.hfield(frame, h, h.f_rp, i64t).p, lw.lit_int(1, i64t));
+        lw.store(lw.hfield(frame, h, h.f_rsite, i64t).p, kg9);
+        lw.store(lw.hfield(frame, h, h.f_site, i64t).p, lw.lit_int(0, i64t));
+        lw.store(lw.hfield(frame, h, h.f_st, i64t).p, lw.lit_int(0, i64t));
+        if (hv) { lw.store(lw.hfield(frame, h, h.f_rv[j], lw.arm.opret).p, v); }
+        lw.store(lw.hfield(frame, h, h.f_live, i64t).p, lw.lit_int(1, i64t));
+        usz nenv9 = h.nops + (h.retarm != null ? (usz)1 : (usz)0);
+        Vx tenv9 = lw.load(lw.hfield(frame, h, h.f_env[nenv9], pu9).p, pu9);
+        Vx tfn9; tfn9.p = air_ir::air_mk_var(lw.a, h.fthk.name); tfn9.t = h.fthk.fnty;
+        Vx tfp9 = lw.coerce(tfn9, pu9);
+        Vx[2] sa9; sa9[0] = tfp9; sa9[1] = tenv9;
+        Vx fib9 = lw.call_rt("__pride_fiber_spawn", &sa9[0], 2, pu9);
+        lw.store(lw.hfield(frame, h, h.f_fib, pu9).p, fib9);
+        Ins* ins9 = lw.push(I_CALL); if (ins9 == null) { return lw.unit(); }
+        ins9.name = lw.fresh("_r"); ins9.a = air_ir::air_mk_var(lw.a, h.fdrv.name); ins9.nargs = 1; ins9.args[0] = frame.p;
+        Vx r9 = lw.vref(ins9.name, h.th);
+        lw.check_unw();
+        usz a_end = lw.cur; Vx a_val = r9; bool a_live = lw.live();
+        // arm B: the fresh path (go)
         lw.cur = go;
         lw.store(gp.p, lw.binop(ABIN_ADD, g0, lw.lit_int(1, i64t)));
         if (hv) { lw.store(lw.hfield(frame, h, h.f_rv[j], lw.arm.opret).p, v); }
@@ -5242,7 +5287,27 @@ fn Vx Low.resume_do(Low* lw, Node* arg, Node* at)
         ins.name = lw.fresh("_r"); ins.a = air_ir::air_mk_var(lw.a, h.fdrv.name); ins.nargs = 1; ins.args[0] = frame.p;
         Vx r = lw.vref(ins.name, h.th);
         lw.check_unw();
-        return r;
+        usz b_end = lw.cur; Vx b_val = r; bool b_live = lw.live();
+        // the join, wired exactly like if_ wires its own
+        char* rjn = null;
+        bool carry = lw.carries(h.th);
+        if (carry)
+        {
+            rjn = lw.fresh("_rj");
+            lw.blks[rj].pnames[0] = rjn; lw.blks[rj].ptys[0] = h.th; lw.blks[rj].np = 1;
+        }
+        if (a_live)
+        {
+            lw.cur = a_end;
+            if (carry) { Vx[1] a9; a9[0] = a_val; lw.t_jump(rj, &a9[0], 1); } else { lw.t_jump0(rj); }
+        }
+        if (b_live)
+        {
+            lw.cur = b_end;
+            if (carry) { Vx[1] a1; a1[0] = b_val; lw.t_jump(rj, &a1[0], 1); } else { lw.t_jump0(rj); }
+        }
+        lw.cur = rj;
+        return carry ? lw.vref(rjn, h.th) : lw.unit();
     }
     if (arg != null)
     {
@@ -5688,6 +5753,9 @@ fn Vx Low.handle_fib(Low* lw, HndI* h, Node* n, Node* body, AirTyp* bt, Node** a
     h.f_live = fi; fc.add_field(air_ir::air_mk_field(lw.a, lw.dup("live"), i64t, AMULT_UNR)); fi++;
     h.f_gen = fi; fc.add_field(air_ir::air_mk_field(lw.a, lw.dup("gen"), i64t, AMULT_UNR)); fi++;
     h.f_op = fi; fc.add_field(air_ir::air_mk_field(lw.a, lw.dup("op"), i64t, AMULT_UNR)); fi++;
+    h.f_site = fi; fc.add_field(air_ir::air_mk_field(lw.a, lw.dup("site"), i64t, AMULT_UNR)); fi++;
+    h.f_rp = fi; fc.add_field(air_ir::air_mk_field(lw.a, lw.dup("rp"), i64t, AMULT_UNR)); fi++;
+    h.f_rsite = fi; fc.add_field(air_ir::air_mk_field(lw.a, lw.dup("rsite"), i64t, AMULT_UNR)); fi++;
     usz nenv = h.nops + (retarm != null ? (usz)1 : (usz)0);
     for (usz j = 0; j <= nenv; j++)   // the last slot holds the fiber body's environment: the runtime hands the FIRST resume's argument to the entry function
     {
@@ -5757,6 +5825,9 @@ fn Vx Low.handle_fib(Low* lw, HndI* h, Node* n, Node* body, AirTyp* bt, Node** a
     lw.store(lw.hfield(fslot, h, h.f_live, i64t).p, lw.lit_int(1, i64t));
     lw.store(lw.hfield(fslot, h, h.f_gen, i64t).p, lw.lit_int(0, i64t));
     lw.store(lw.hfield(fslot, h, h.f_op, i64t).p, lw.lit_int(0, i64t));
+    lw.store(lw.hfield(fslot, h, h.f_site, i64t).p, lw.lit_int(0, i64t));
+    lw.store(lw.hfield(fslot, h, h.f_rp, i64t).p, lw.lit_int(0, i64t));
+    lw.store(lw.hfield(fslot, h, h.f_rsite, i64t).p, lw.lit_int(0, i64t));
     for (usz j = 0; j < h.nops; j++) { Vx ev = lw.fill_genv(h.farm[j], fslot, h); lw.store(lw.hfield(fslot, h, h.f_env[j], pu).p, ev); }
     if (retarm != null) { Vx ev = lw.fill_genv(h.fret, fslot, h); lw.store(lw.hfield(fslot, h, h.f_env[h.nops], pu).p, ev); }
     Vx tenv = lw.fill_genv(tk, fslot, h);
@@ -5805,6 +5876,25 @@ fn void Low.lower_yielder(Low* lw, FnInfo* f)
     Vx frame = lw.coerce(pv[0], lw.ptr(h.frame));
     for (usz i = 0; i < h.np[j]; i++) { lw.store(lw.hfield(frame, h, h.f_arg[j] + i, f.pty[i + 1]).p, pv[i + 1]); }
     lw.store(lw.hfield(frame, h, h.f_op, i64t).p, lw.lit_int((long)j, i64t));
+    // §11.7 multi-shot: a replay run re-enters the yielder for every perform
+    // site. The captured site consumes the replayed answer and the computation
+    // continues WITHOUT yielding; every other site asks for a handler as usual.
+    Vx spv = lw.hfield(frame, h, h.f_site, i64t); Vx s0v = lw.load(spv.p, i64t);
+    Vx s1v = lw.binop(ABIN_ADD, s0v, lw.lit_int(1, i64t));
+    lw.store(spv.p, s1v);
+    Vx rpv = lw.load(lw.hfield(frame, h, h.f_rp, i64t).p, i64t);
+    usz ychk = lw.blk("rchk"); usz yld0 = lw.blk("ask");
+    lw.t_cond(rpv, ychk, yld0);
+    lw.cur = ychk;
+    Vx rsv = lw.load(lw.hfield(frame, h, h.f_rsite, i64t).p, i64t);
+    Vx smatch = lw.binop(ABIN_EQ, s1v, rsv);
+    usz ycons = lw.blk("replay"); usz yld = lw.blk("ask2");
+    lw.t_cond(smatch, ycons, yld);
+    lw.cur = yld; lw.t_jump0(yld0);
+    lw.cur = ycons;
+    lw.store(lw.hfield(frame, h, h.f_rp, i64t).p, lw.lit_int(0, i64t));
+    if (lw.carries(f.ret)) { Vx rv = lw.load(lw.hfield(frame, h, h.f_rv[j], f.ret).p, f.ret); lw.t_ret(rv); } else { lw.t_ret(lw.unit()); }
+    lw.cur = yld0;
     Vx gp = lw.hfield(frame, h, h.f_gen, i64t); Vx g0 = lw.load(gp.p, i64t);
     lw.store(gp.p, lw.binop(ABIN_ADD, g0, lw.lit_int(1, i64t)));
     Vx hq = lw.gptr(lw.hreq_global(), i64t); lw.store(hq.p, lw.lit_int((long)h.id, i64t));
@@ -5922,6 +6012,9 @@ fn void Low.lower_arm_fib(Low* lw, FnInfo* f)
         Vx ks = lw.alloca_(lw.m.t_i64);
         Vx g0 = lw.load(lw.hfield(frame, h, h.f_gen, lw.m.t_i64).p, lw.m.t_i64);
         lw.store(ks.p, g0); lw.arm.kgen = ks.p;
+        Vx kss = lw.alloca_(lw.m.t_i64);
+        Vx ksv = lw.load(lw.hfield(frame, h, h.f_site, lw.m.t_i64).p, lw.m.t_i64);
+        lw.store(kss.p, ksv); lw.arm.ksite = kss.p;
         lw.arm.on = true;
         if (bodyseq != null) { lw.expr(bodyseq, null); }
     }
