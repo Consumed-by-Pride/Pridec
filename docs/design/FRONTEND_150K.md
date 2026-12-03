@@ -12,6 +12,11 @@ out of scope here.
 |---|---:|---|
 | 2026-11-27 start | 104,486 | 4a83481 |
 | theory-to-work pass 1 (switch dispatch, bounds elision, LICM, strength reduction) | ~104,900 | ee178fe, fe7b0d9, ae880e5 |
+| §11.9 phase 1 (record params, anytype, zero-cost coercion) | 105,106 | 19acf08 |
+| §11.9 open rows + field checking | 105,306 | 889eded |
+| §11.7 multi-shot resumption (replay + stale trap) | 105,399 | d9a13b4 |
+| dormant-fact consumers (NF_TAIL fuse, NF_RECURSIVE_TY fwd typedefs, NF_NOESCAPE env elision) | 105,530 | 5583e1f |
+| semantic batch (definite assignment E3060, static-range for unroll, pure-result W4200) | 106,353 | cf16fa4 |
 | **target** | **>150,000** | — |
 
 Rules of the campaign: every line is a running capability with a probe and a
