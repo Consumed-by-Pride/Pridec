@@ -788,6 +788,8 @@ fn void AccessChecker.report(AccessChecker* a)
 {
     printf("  structural       : %d anytype params absorbed, %d anon shapes, %d zero-cost matches\n",
            (int)pfront_core::g_st_absorbed, (int)pfront_core::g_anon_n, (int)pfront_core::g_st_match);
+    printf("  dormant facts    : %d noescape envs kept on stack, %d recursive fwd typedefs, %d tail calls fused\n",
+           (int)pfront_core::g_st_noescape, (int)pfront_core::g_rec_fwd, (int)pfront_core::g_tail_fused);
     printf("  field access     : %d lookups (%d hit, %d miss), %d auto-deref\n",
            (int)a.field_lookups, (int)a.field_hits,
            (int)a.field_misses, (int)a.auto_derefs);

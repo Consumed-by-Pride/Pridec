@@ -398,6 +398,9 @@ PNode*[MAX_ANON_TYS] g_anon_of;     // the N_TY_STRUCT node the decl came from
 usz                  g_anon_n;
 usz                  g_st_absorbed;   // §11.9: `anytype` markers absorbed into fn type parameters
 usz                  g_st_match;      // §11.9: zero-cost structural matches accepted at call boundaries
+usz                  g_st_noescape;   // §dormant: NF_NOESCAPE lambdas whose env stayed on the stack
+usz                  g_rec_fwd;       // §dormant: NF_RECURSIVE_TY structs that got a forward typedef
+usz                  g_tail_fused;    // §dormant: calls fused into `return f(x);` by the C emitter
 fn void anon_register(PNode* ty_node, PNode* decl)
 {
     if (g_anon_n >= MAX_ANON_TYS) { return; }

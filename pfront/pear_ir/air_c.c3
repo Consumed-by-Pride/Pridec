@@ -29,6 +29,7 @@
 // ============================================================================
 module air_c;
 import air_ir;
+import pfront_core;
 import air_text;
 import air_util;
 
@@ -1654,6 +1655,83 @@ fn void Ctx.cmd(Ctx* c, AirCmd* cmd, Sb* o)
                 if (k.tag == ACNS_COVAR) { c.stmt_ret(o, x.prd); return; }
                 if (k.tag == ACNS_CALL)
                 {
+                    // NF_TAIL consumer: a call whose ONLY continuation is the
+                    // return of its own result is rendered fused --
+                    // `return f(x);` -- instead of `_rN = f(x); return _rN;`.
+                    // Same meaning, one instruction fewer on the C level, and
+                    // gcc/clang turn the shape into a real tail call. A void
+                    // callee keeps the two-line form (C11 forbids a return
+                    // with an expression in a void function), and an
+                    // array-returning callee keeps it too (the value lives in
+                    // the ret-wrapper struct, not in the binder).
+                    AirCns* cm = k.tail;
+                    while (cm != null && cm.tag == ACNS_STACK) { cm = cm.tail; }
+                    // Shape 1: call -> ret(bind). Shape 2 (the match-arm
+                    // shape): call -> comu(_r) -> let(p = _r) -> ret(p) --
+                    // the arm's tail flows through the function's join
+                    // parameter, and returning the call result directly is
+                    // the same value the join would return.
+                    AirCmd* r1 = null;
+                    if (cm != null && cm.tag == ACNS_COMU && cm.bind != null && cm.body != null
+                        && cm.body.tag == ACMD_RET && cm.body.prd != null && cm.body.prd.tag == APRD_VAR
+                        && air_text::streq(cm.body.prd.name, cm.bind))
+                    { r1 = cm.body; }
+                    if (r1 == null && cm != null && cm.tag == ACNS_COMU && cm.bind != null && cm.body != null
+                        && cm.body.tag == ACMD_LET && cm.body.prd != null && cm.body.prd.tag == APRD_VAR
+                        && air_text::streq(cm.body.prd.name, cm.bind) && cm.body.binder != null
+                        && cm.body.body != null && cm.body.body.tag == ACMD_RET
+                        && cm.body.body.prd != null && cm.body.body.prd.tag == APRD_VAR
+                        && air_text::streq(cm.body.body.prd.name, cm.body.binder))
+                    { r1 = cm.body.body; }
+                    // Shape 3: call -> comu(_r) -> jump(J, _r) where J is a
+                    // ret-join: a one-parameter label whose whole body is
+                    // `ret(param)`. The jump hands the call result to the
+                    // function's exit; returning it directly is the same
+                    // value, with the join's round trip removed.
+                    if (r1 == null && cm != null && cm.tag == ACNS_COMU && cm.bind != null && cm.body != null
+                        && cm.body.tag == ACMD_JUMP && cm.body.jump_arg_count == 1
+                        && cm.body.jump_args[0] != null && air_text::streq(cm.body.jump_args[0], cm.bind)
+                        && cm.body.target_label != null)
+                    {
+                        for (usz li = 0; li < c.nl && r1 == null; li++)
+                        {
+                            Lbl* lb = &c.lbls[li];
+                            if (lb.name == null || !air_text::streq(lb.name, cm.body.target_label)) { continue; }
+                            if (lb.np == 1 && lb.params[0] != null && lb.body != null
+                                && lb.body.tag == ACMD_RET && lb.body.prd != null
+                                && lb.body.prd.tag == APRD_VAR && lb.body.prd.name != null
+                                && air_text::streq(lb.body.prd.name, lb.params[0].name))
+                            { r1 = lb.body; }
+                        }
+                    }
+                    if (r1 != null)
+                    {
+                        AirTyp* rty = c.cur_ret;
+                        if (rty != null && !ty_is_void(rty) && rty.tag != ATYP_ARRAY)
+                        {
+                            Val f9 = c.prd(x.prd);
+                            Val[64] args; usz na9 = 0;
+                            AirCns* cur9 = k.tail;
+                            while (cur9 != null && cur9.tag == ACNS_STACK) { args[na9] = c.prd(cur9.prd); na9++; cur9 = cur9.tail; }
+                            if (cur9 == null || cur9.tag == ACNS_COMU)
+                            {
+                                if (!c.declared(cm.bind))
+                                {
+                                    c.decls.put((char*)"    ");
+                                    c.ty_decl(&c.decls, rty, cm.bind);
+                                    c.decls.put((char*)";\n");
+                                    c.mark_declared(cm.bind);
+                                }
+                                c.bind(cm.bind, cm.bind, rty);
+                                c.pad(o);
+                                o.put((char*)"return ("); o.put(f9.op); o.putc('(');
+                                for (usz i = 0; i < na9; i++) { if (i > 0) { o.put((char*)", "); } o.put(args[i].op); }
+                                o.putc(')'); o.put((char*)");\n");
+                                pfront_core::g_tail_fused = pfront_core::g_tail_fused + 1;
+                                return;   // the ret was the block's end
+                            }
+                        }
+                    }
                     AirCmd* nx = null;
                     c.call(x.prd, k, &nx, o);
                     if (nx == null) { c.err((char*)"call continuation is empty", null); return; }
@@ -2184,13 +2262,34 @@ fn bool typ_mentions(AirTyp* t, char* nm, int depth)
     return false;
 }
 
+/*
+ NF_RECURSIVE_TY consumer, part 1: a mention behind a POINTER is not a
+ definition-order dependency. C only needs the pointee complete for
+ by-value fields and sizeof; `List *next` inside List's own definition is
+ exactly what the language's incomplete-type rule was made for, given a
+ forward typedef. Ordering by VALUE mentions only is what makes
+     struct List { val: i64, next: *List }
+ emit at all -- before this, the cycle fell into the "dependency cycle;
+ emitted last" error path and the type never reached the output.
+*/
+fn bool dep_through_values(AirTyp* t, char* nm, int depth)
+{
+    if (t == null || depth > 12) { return false; }
+    if (t.tag == ATYP_PTR) { return false; }
+    if (t.tag == ATYP_NOMINAL && t.name != null && air_text::streq(t.name, nm)) { return true; }
+    for (usz i = 0; i < t.arg_count; i++) { if (dep_through_values(t.args[i], nm, depth + 1)) { return true; } }
+    return false;
+}
+
 fn bool data_mentions(AirDecl* d, char* nm)
 {
     if (d == null || d.ctor_count < 1 || d.ctors[0] == null) { return false; }
     AirCtorDecl* ct = d.ctors[0];
-    for (usz j = 0; j < ct.field_count; j++) { if (typ_mentions(ct.fields[j].ty, nm, 0)) { return true; } }
+    for (usz j = 0; j < ct.field_count; j++) { if (dep_through_values(ct.fields[j].ty, nm, 0)) { return true; } }
     return false;
 }
+
+
 
 // A tuple has no `data` declaration in AIR -- air_low synthesizes the type, so
 // nothing tells the emitter to define it, and `struct __tup_i64_i64` was used as a
@@ -2447,6 +2546,18 @@ fn int to_c(AirModule* m, char** result, bool want_text)
     c.decls.init(); c.types_out.init(); c.pre.init();
 
     Sb body; body.init();
+    // NF_RECURSIVE_TY consumer, part 2: forward typedefs for every struct the
+    // stratified-types analysis proved recursive. `typedef struct List List;`
+    // before the definitions makes the incomplete type nameable anywhere, so
+    // `List *next` inside List's own body compiles even though the typedef
+    // normally only enters scope after the definition.
+    for (usz i = 0; i < m.decl_count && i < 4096; i++)
+    {
+        AirDecl* d = m.decls[i];
+        if (d == null || d.tag != ADECL_DATA || !d.s_recursive) { continue; }
+        c.types_out.put((char*)"typedef struct "); c.name(&c.types_out, d.name, false); c.types_out.put((char*)" "); c.name(&c.types_out, d.name, false); c.types_out.put((char*)";\n");
+        pfront_core::g_rec_fwd = pfront_core::g_rec_fwd + 1;
+    }
     // Dependency order (see typ_mentions). `done` records what has been written;
     // a cycle would leave a gap, and a gap is reported rather than emitted as a
     // struct that refers to a name C does not have yet.

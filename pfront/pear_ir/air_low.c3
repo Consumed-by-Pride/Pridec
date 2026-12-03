@@ -407,6 +407,7 @@ fn AirTyp* Low.struct_inst(Low* lw, Node* decl, AirTyp** targs, usz nt)
     for (usz j = 0; j < nt; j++) { lw.sts[lw.nst].targs[j] = targs[j]; }
     lw.nst++;
     AirDecl* d = air_ir::air_mk_decl(lw.a, ADECL_DATA, nm);
+    d.s_recursive = (decl.flags & pfront_core::NF_RECURSIVE_TY) != 0;   // §dormant: the C emitter forward-declares this one
     lw.copy_attrs(d, decl);
     AirCtorDecl* c = air_ir::air_mk_ctor_decl(lw.a, nm);
     c.result_ty = t;
@@ -4818,6 +4819,19 @@ fn bool Low.lam_sig(Low* lw, Node* n, AirTyp* want, AirTyp** ps, usz* np, AirTyp
 // and the callee is trusted not to keep it); every other position -- let, return, field, assignment -- heap-allocates.
 fn bool Low.lam_escapes(Low* lw, Node* n)
 {
+    // theory_defun's verdict first: NF_NOESCAPE is a whole-function escape
+    // analysis (captures, calls it flows into, stores it reaches), not a
+    // shape guess. A lambda it proved local keeps its environment on the
+    // creating frame -- no heap box, no ownership move of captured `mut`
+    // variables -- which is the zero-cost part of zero-cost closures. When
+    // the analysis has not marked the node (level below its threshold) the
+    // old parent heuristic still answers, so the consumer can only ever be
+    // as strong as the proof it was given.
+    if ((n.flags & pfront_core::NF_NOESCAPE) != 0)
+    {
+        if (lw.nlam > 0) { pfront_core::g_st_noescape = pfront_core::g_st_noescape + 1; }
+        return false;
+    }
     Node* p = n.parent;
     if (p != null && p.kind == Nk.N_EXPR_CALL) { return false; }
     return true;

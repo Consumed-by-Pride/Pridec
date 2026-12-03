@@ -209,6 +209,7 @@ struct AirCmd {
 }
 struct AirDecl {
     uint id; int source_line; int source_col; AirDeclTag tag; char* name;
+    bool s_recursive;   // the source decl is in a recursive definition cycle: the C emitter forward-declares it
     AirBinder*[16] typarams; usz typaram_count; AirMult mult;
     AirCtorDecl*[64] ctors; usz ctor_count;
     AirDtorDecl*[64] dtors; usz dtor_count;
