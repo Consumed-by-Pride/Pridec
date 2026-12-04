@@ -101,11 +101,11 @@ struct Enm { Node* decl; char* name; AirTyp* ty; VarI[96] v; usz nv; usz words; 
 // the handler's result slot and raises the unwinding flag `__unw` (= the handler id), and every call site checks
 // the flag and unwinds (jump to the enclosing handler exit, or return).  Non-tail / multi-shot resumption needs
 // continuations and is reported as unsupported.
-struct HndI { usz id; AirTyp* frame; AirTyp* th; usz nops; char*[8] g; AirTyp*[8] hty; AirTyp*[8] cty;
+struct HndI { usz id; AirTyp* frame; AirTyp* th; usz nops; char*[16] g; AirTyp*[16] hty; AirTyp*[16] cty;
     // fiber mode (an arm resumes in non-tail position): the handled computation runs on its own fiber, the arms on the handler's stack
-    bool fib; AirTyp* bt; usz f_bres; usz f_fib; usz f_st; usz f_live; usz f_gen; usz f_op; usz[10] f_env; usz[8] f_arg; usz[8] f_rv; usz[8] np; AirTyp*[8] rty;
+    bool fib; AirTyp* bt; usz f_bres; usz f_fib; usz f_st; usz f_live; usz f_gen; usz f_op; usz[20] f_env; usz[16] f_arg; usz[16] f_rv; usz[16] np; AirTyp*[16] rty;
     usz f_site; usz f_rp; usz f_rsite;   // §11.7 multi-shot replay: `site` counts perform entries in the current run; `rp`/`rsite` carry a pending replay (which site gets the stored answer)
-    Node* retarm; FnInfo*[8] fy; FnInfo*[8] farm; FnInfo* fret; FnInfo* fdrv; FnInfo* fthk; }
+    Node* retarm; FnInfo*[16] fy; FnInfo*[16] farm; FnInfo* fret; FnInfo* fdrv; FnInfo* fthk; }
 struct ArmCx { Node* kdecl; AirPrd* flag; AirPrd* rv; AirTyp* opret; AirTyp* th; bool on; bool fib; AirPrd* frame; AirPrd* kgen; AirPrd* ksite; usz hix; usz j; }
 const usz MAXTP = 8;   // type parameters of one generic function / data type
 const usz MAXA = 64;    // parameters / arguments / tuple elements of one function, call or tuple
@@ -114,7 +114,7 @@ const usz MAXC = 64;    // variables one closure captures
 struct GlInfo { Node* decl; char* name; AirTyp* ty; bool is_ext; AirDecl* ad; }
 
 // compile-time handler stack entry (file scope: C3 inner structs need lowercase names)
-struct LexH { HndI* h; Node*[8] ops; char*[8] fnm; Vx[8] env; usz nops; }
+struct LexH { HndI* h; Node*[16] ops; char*[16] fnm; Vx[16] env; usz nops; }
 
 struct Low
 {
@@ -137,11 +137,11 @@ struct Low
     Enm* ens; usz nen;
     CloI* clos; usz nclo; usz nlam;
     usz unroll_trip;   // §semantic: iterations inlined by static-range `for` unrolling
-    DeferR[16] defers; usz ndefer; bool in_replay;
+    DeferR[32] defers; usz ndefer; bool in_replay;
     TSub[64] tsub; usz ntsub;
     Node** roots; usz nroots;
     UniI[32] unis; usz nuni;
-    HndI[256] hnds; usz nhnd; ArmCx arm; usz[16] hx; AirTyp*[16] hxt; usz nhx; bool eff_on; bool unw_made; char*[64] hopn; AirTyp*[64] hopt; usz nhop;
+    HndI[256] hnds; usz nhnd; ArmCx arm; usz[32] hx; AirTyp*[32] hxt; usz nhx; bool eff_on; bool unw_made; char*[64] hopn; AirTyp*[64] hopt; usz nhop;
     // compile-time handler stack (§11.7 handler stacks, lexical half): while a
     // cells-mode handle body is being lowered in THIS function, its arm entry
     // points and environments are stack-resolvable, so a perform inside the
@@ -3370,9 +3370,9 @@ fn Vx Low.struct_lit(Low* lw, Node* n, AirTyp* want)
     AirDecl* d = lw.data_of(st);
     if (st == null || d == null) { return lw.unit(); }
     AirCtorDecl* c = d.ctors[0];
-    if (c.field_count > 64) { lw.unsup(n, "struct literal with more than 64 fields"); return lw.unit(); }
-    Vx[64] vals; bool[64] seen;
-    for (usz i = 0; i < 64; i++) { seen[i] = false; }
+    if (c.field_count > 128) { lw.unsup(n, "struct literal with more than 128 fields"); return lw.unit(); }
+    Vx[128] vals; bool[128] seen;
+    for (usz i = 0; i < 128; i++) { seen[i] = false; }
     for (usz i = 0; i < n.child_count; i++)
     {
         Node* fi = n.children[i];
@@ -4004,7 +4004,7 @@ fn Vx Low.asm_(Low* lw, Node* n)
             {
                 if (operand == null) { lw.err(n, "asm input without an operand", null); return lw.unit(); }
                 Vx v = lw.expr(operand, null); if (!lw.live()) { return lw.unit(); }
-                if (ni >= 16) { lw.unsup(n, "asm with more than 16 inputs"); return lw.unit(); }
+                if (ni >= 32) { lw.unsup(n, "asm with more than 32 inputs"); return lw.unit(); }
                 iv[ni] = v; ni++; inputs_seen = true;
                 if (cons.n > 0) { cons.putc(','); }
                 cons.put(raw);
@@ -4015,7 +4015,7 @@ fn Vx Low.asm_(Low* lw, Node* n)
     for (usz k = 0; k < no; k++)   // the hidden inputs of `+` operands come after the explicit ones: each is tied to its output by number
     {
         if (!plus[k]) { continue; }
-        if (ni >= 16) { lw.unsup(n, "asm with more than 16 inputs"); return lw.unit(); }
+        if (ni >= 32) { lw.unsup(n, "asm with more than 32 inputs"); return lw.unit(); }
         iv[ni] = lw.load(outps[k].ptr, outps[k].t); ni++;
         cons.putc(','); cons.putc((char)('0' + k));
     }
@@ -4464,7 +4464,7 @@ fn Vx Low.arms(Low* lw, Node** arms, usz narms, Vx* scr, usz nscr, AirTyp* want,
         if (lw.fn_errors > 0) { return lw.unit(); }
         if (lw.live())
         {
-            if (nend >= 128) { lw.unsup(arm, "more than 128 arms"); return lw.unit(); }
+            if (nend >= 256) { lw.unsup(arm, "more than 256 arms"); return lw.unit(); }
             end_blk[nend] = lw.cur; end_val[nend] = bv; nend++;
             if (!carry_known) { carry_known = true; jt = bv.t; carry = lw.carries(bv.t); }
             lw.cur = NOBLK;
@@ -4827,7 +4827,7 @@ fn void Low.scan_defers(Low* lw, Node* n, Node* top)
     if (n != top && (n.kind == Nk.N_EXPR_LAMBDA || n.kind == Nk.N_DECL_FN)) { return; }
     if (n.kind == Nk.N_STMT_DEFER)
     {
-        if (lw.ndefer >= 16) { lw.unsup(n, "more than 16 defer statements in one function"); return; }
+        if (lw.ndefer >= 32) { lw.unsup(n, "more than 32 defer statements in one function"); return; }
         DeferR* d = &lw.defers[lw.ndefer]; lw.ndefer++;
         d.node = n; d.nsnap = 0;
         Vx fl = lw.alloca_(lw.m.t_bool);
@@ -5732,7 +5732,7 @@ fn Vx Low.handle(Low* lw, Node* n, AirTyp* want)
     if (lw.nhnd >= 256) { lw.unsup(n, "more than 256 handle expressions"); return lw.unit(); }
     HndI* h = &lw.hnds[lw.nhnd]; h.id = lw.nhnd + 1; lw.nhnd++;
     h.th = th; h.nops = 0;
-    Node*[8] arms; Node*[8] ops; Node*[8] effs; Node* retarm = null;
+    Node*[16] arms; Node*[16] ops; Node*[16] effs; Node* retarm = null;
     for (usz i = 1; i < n.child_count; i++)
     {
         Node* arm = n.children[i]; if (arm == null) { continue; }
@@ -5744,7 +5744,7 @@ fn Vx Low.handle(Low* lw, Node* n, AirTyp* want)
             retarm = arm; continue;
         }
         if (op == null || op.kind != Nk.N_DECL_EFFECT_OP) { lw.unsup(arm, "handler arm that is neither an effect operation nor a return arm"); return lw.unit(); }
-        if (h.nops >= 8) { lw.unsup(n, "handler with more than 8 operations"); return lw.unit(); }
+        if (h.nops >= 16) { lw.unsup(n, "handler with more than 16 operations"); return lw.unit(); }
         for (usz j = 0; j < h.nops; j++) { if (ops[j] == op) { lw.err(arm, "two arms for one operation", null); return lw.unit(); } }
         arms[h.nops] = arm; ops[h.nops] = op; effs[h.nops] = op.parent; h.nops++;
     }
@@ -5811,8 +5811,8 @@ fn Vx Low.handle(Low* lw, Node* n, AirTyp* want)
     h.frame = lw.nominal(lw.dup(&fnm[0]));
     AirDecl* fd = air_ir::air_mk_decl(lw.a, ADECL_DATA, h.frame.name);
     AirCtorDecl* fc = air_ir::air_mk_ctor_decl(lw.a, h.frame.name); fc.result_ty = h.frame; fd.add_ctor(fc);
-    FnInfo*[8] afs;
-    char*[8] lex_fnm; Vx[8] lex_env;
+    FnInfo*[16] afs;
+    char*[16] lex_fnm; Vx[16] lex_env;
     for (usz j = 0; j < h.nops; j++)
     {
         AirTyp*[MAXA] ps; usz np = 0; AirTyp* ret = null;
@@ -5899,7 +5899,7 @@ fn Vx Low.handle(Low* lw, Node* n, AirTyp* want)
     usz hx = lw.blk("hexit");
     char* hpn = lw.fresh("_hx");
     lw.blks[hx].pnames[0] = hpn; lw.blks[hx].ptys[0] = bt; lw.blks[hx].np = lw.carries(bt) ? 1 : 0;
-    if (lw.nhx >= 16) { lw.unsup(n, "handle nested deeper than 16 in one function"); return lw.unit(); }
+    if (lw.nhx >= 32) { lw.unsup(n, "handle nested deeper than 32 in one function"); return lw.unit(); }
     lw.hx[lw.nhx] = hx; lw.hxt[lw.nhx] = bt; lw.nhx++;
     Vx bv = lw.expr(body, bt);
     if (lex_pushed) { lw.nlexh = lw.nlexh - 1; }   // the entry is only valid while the body is in this frame
@@ -6158,7 +6158,7 @@ fn Vx Low.handle_fib(Low* lw, HndI* h, Node* n, Node* body, AirTyp* bt, Node** a
     h.frame = lw.nominal(lw.dup(&fnm[0]));
     AirDecl* fd = air_ir::air_mk_decl(lw.a, ADECL_DATA, h.frame.name);
     AirCtorDecl* fc = air_ir::air_mk_ctor_decl(lw.a, h.frame.name); fc.result_ty = h.frame; fd.add_ctor(fc);
-    AirTyp*[8][MAXA] pty2;
+    AirTyp*[16][MAXA] pty2;
     usz fi = 0;
     for (usz j = 0; j < h.nops; j++)
     {
@@ -6485,7 +6485,7 @@ fn void Low.lower_arm(Low* lw, FnInfo* f)
         frame = lw.load(g.p, lw.ptr(h.frame));
     }
     // run in the handler's outer context: install what the handle displaced, remember what is installed now
-    Vx[8] saved;
+    Vx[16] saved;
     for (usz j = 0; j < h.nops; j++)
     {
         Vx gp = lw.gptr(h.g[j], h.hty[j]);
