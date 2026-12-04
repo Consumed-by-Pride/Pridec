@@ -18,6 +18,7 @@ out of scope here.
 | dormant-fact consumers (NF_TAIL fuse, NF_RECURSIVE_TY fwd typedefs, NF_NOESCAPE env elision) | 105,530 | 5583e1f |
 | semantic batch (definite assignment E3060, static-range for unroll, pure-result W4200) | 106,353 | cf16fa4 |
 | string-switch dispatch + fat-equality fix (str compares by content, length jump table, PGL W4040 fix) | 106,586 | 9c53199 |
+| §11.10 callconv plumbing (attrs ride source -> AIR -> GCC attrs, prototype ABI fix) | 106,622 | eb39b02 |
 | **target** | **>150,000** | — |
 
 Rules of the campaign: every line is a running capability with a probe and a
