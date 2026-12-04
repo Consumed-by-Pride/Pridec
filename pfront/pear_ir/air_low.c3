@@ -107,7 +107,7 @@ struct HndI { usz id; AirTyp* frame; AirTyp* th; usz nops; char*[16] g; AirTyp*[
     usz f_site; usz f_rp; usz f_rsite;   // §11.7 multi-shot replay: `site` counts perform entries in the current run; `rp`/`rsite` carry a pending replay (which site gets the stored answer)
     Node* retarm; FnInfo*[16] fy; FnInfo*[16] farm; FnInfo* fret; FnInfo* fdrv; FnInfo* fthk; }
 struct ArmCx { Node* kdecl; AirPrd* flag; AirPrd* rv; AirTyp* opret; AirTyp* th; bool on; bool fib; AirPrd* frame; AirPrd* kgen; AirPrd* ksite; usz hix; usz j; }
-const usz MAXTP = 8;   // type parameters of one generic function / data type
+const usz MAXTP = 16;  // type parameters of one generic function / data type
 const usz MAXA = 64;    // parameters / arguments / tuple elements of one function, call or tuple
 const usz MAXA1 = 65;
 const usz MAXC = 64;    // variables one closure captures
@@ -132,7 +132,7 @@ struct Low
     bool audit;   // --air-audit: mark source nodes as the live lowerer consumes them
     bool uses_alloc;
     bool pat_mut;   // B10: a `let mut <pattern>` is destructuring: every ident the pattern binds becomes a mutable slot
-    Fat[48] fats; usz nfat;
+    Fat[128] fats; usz nfat;
     DynI[24] dyns; usz ndyn;
     Enm* ens; usz nen;
     CloI* clos; usz nclo; usz nlam;
@@ -140,8 +140,8 @@ struct Low
     DeferR[32] defers; usz ndefer; bool in_replay;
     TSub[64] tsub; usz ntsub;
     Node** roots; usz nroots;
-    UniI[32] unis; usz nuni;
-    HndI[256] hnds; usz nhnd; ArmCx arm; usz[32] hx; AirTyp*[32] hxt; usz nhx; bool eff_on; bool unw_made; char*[64] hopn; AirTyp*[64] hopt; usz nhop;
+    UniI[64] unis; usz nuni;
+    HndI[256] hnds; usz nhnd; ArmCx arm; usz[32] hx; AirTyp*[32] hxt; usz nhx; bool eff_on; bool unw_made; char*[256] hopn; AirTyp*[256] hopt; usz nhop;
     // compile-time handler stack (§11.7 handler stacks, lexical half): while a
     // cells-mode handle body is being lowered in THIS function, its arm entry
     // points and environments are stack-resolvable, so a perform inside the
@@ -251,7 +251,7 @@ fn usz Low.typarams(Low* lw, Node* d, Node** out)
     {
         Node* c = d.children[i];
         if (c == null || c.kind != Nk.N_DECL_TYPEPARAM) { continue; }
-        if (n >= MAXTP) { lw.unsup(d, "more than 8 type parameters"); break; }
+        if (n >= MAXTP) { lw.unsup(d, "more than 16 type parameters"); break; }
         out[n] = c; n++;
     }
     return n;
@@ -1318,7 +1318,7 @@ fn AirTyp* Low.fat_ty(Low* lw, AirTyp* elem, bool is_str)
     {
         if (lw.fats[i].is_str == is_str && (is_str || air_util::ty_eq(lw.fats[i].elem, elem))) { return lw.fats[i].ty; }
     }
-    if (lw.nfat >= 48) { lw.unsup(null, "more than 48 slice types"); return null; }
+    if (lw.nfat >= 128) { lw.unsup(null, "more than 128 slice types"); return null; }
     if (is_str) { elem = lw.m.t_u8; }
     char[200] nm; usz n = 0;
     if (is_str) { snprintf(&nm[0], 200, "str"); }
@@ -1505,7 +1505,7 @@ fn bool Low.is_str_t(Low* lw, AirTyp* t)
 fn AirTyp* Low.union_ty(Low* lw, Node* decl)
 {
     for (usz i = 0; i < lw.nuni; i++) { if (lw.unis[i].decl == decl) { return lw.unis[i].ty; } }
-    if (lw.nuni >= 32) { lw.unsup(decl, "more than 32 union types"); return null; }
+    if (lw.nuni >= 64) { lw.unsup(decl, "more than 64 union types"); return null; }
     UniI* u = &lw.unis[lw.nuni]; lw.nuni++;
     u.decl = decl; u.nf = 0; u.words = 1;
     char* base = lw.dname(decl); if (base == null) { base = "Union"; }
@@ -1604,7 +1604,7 @@ fn Enm* Low.enum_for(Low* lw, Node* decl)
 {
     if (lw.audit && decl != null) { air_audit::mark_tree(decl); }
     for (usz i = 0; i < lw.nen; i++) { if (lw.ens[i].decl == decl) { return &lw.ens[i]; } }
-    if (lw.nen >= 64) { lw.unsup(decl, "more than 64 enum types"); return null; }
+    if (lw.nen >= 256) { lw.unsup(decl, "more than 256 enum types"); return null; }
     Enm* e = &lw.ens[lw.nen]; lw.nen++;
     e.decl = decl; e.nv = 0; e.words = 1; e.nm = 0;
     char* base = lw.dname(decl); if (base == null) { base = "Enum"; }
@@ -1748,7 +1748,7 @@ fn AirTyp* Low.union_enum_ty(Low* lw, AirTyp** ms, usz nm)
         for (usz j = 0; j < nm; j++) { if (!air_util::ty_eq(e.um[j], ms[j])) { same = false; } }
         if (same) { return e.ty; }
     }
-    if (lw.nen >= 64) { lw.unsup(null, "more than 64 enum/union types"); return null; }
+    if (lw.nen >= 256) { lw.unsup(null, "more than 256 enum/union types"); return null; }
     Enm* e = &lw.ens[lw.nen]; lw.nen++;
     e.decl = null; e.nv = 0; e.words = 1; e.nm = nm;
     char[300] bb; usz bn = (usz)snprintf(&bb[0], 300, "Union");
@@ -5376,7 +5376,7 @@ fn AirTyp* Low.hop_ty(Low* lw, AirTyp* cty)
     CloI* ci = lw.clo_of(cty); if (ci == null) { return null; }
     char[300] b; snprintf(&b[0], 300, "Hop.%s", cty.name);
     for (usz i = 0; i < lw.nhop; i++) { if (seq(lw.hopn[i], &b[0])) { return lw.hopt[i]; } }
-    if (lw.nhop >= 64) { lw.unsup(null, "more than 64 handler cell types"); return null; }
+    if (lw.nhop >= 256) { lw.unsup(null, "more than 256 handler cell types"); return null; }
     char* nm = lw.dup(&b[0]); AirTyp* t = lw.nominal(nm);
     lw.hopn[lw.nhop] = nm; lw.hopt[lw.nhop] = t; lw.nhop++;
     AirDecl* d = air_ir::air_mk_decl(lw.a, ADECL_DATA, nm);
@@ -6859,7 +6859,7 @@ fn int emit_low_program(Node** roots, usz root_count, Node* entry_root, pfront_c
     lw.vars = (VarB*)calloc(MAXVAR, VarB::size); lw.nvars = 0;
     lw.names = (char**)calloc(MAXNM, 8); lw.nnames = 0;
     lw.nfat = 0; lw.unchecked = 0; lw.nuni = 0;
-    lw.ens = (Enm*)calloc(64, Enm::size); lw.nen = 0;
+    lw.ens = (Enm*)calloc(256, Enm::size); lw.nen = 0;
     lw.clos = (CloI*)calloc(128, CloI::size); lw.nclo = 0; lw.nlam = 0;
     lw.errors = 0; lw.fn_errors = 0; lw.fns_ok = 0; lw.fail_fn = 0; lw.cur = NOBLK;
     lw.audit = air_audit::enabled();
