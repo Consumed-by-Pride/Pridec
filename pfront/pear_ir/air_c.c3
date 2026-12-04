@@ -1963,6 +1963,33 @@ fn void Ctx.fn_attrs(Ctx* c, AirDecl* d, Sb* o)
         // compiler cannot see across the module boundary and AIR can.
         o.put((char*)"__attribute__((pure)) ");
     }
+    /*
+     §11.10: the declaration attributes the source wrote ride the whole way
+     -- the parser records them, air_low validates and copies them (callconv
+     is checked against the cc registry there) -- and here they become GCC
+     attributes. Only conventions GCC can spell are emitted; the ones C has
+     no attribute for (fast, aapcs*, win64's opposite, preserve_all) stay
+     AIR metadata for the .lair path. An attribute GCC does not know is a
+     hard error, so emitting a guess is worse than emitting nothing.
+    */
+    char* cc = decl_attr_str(d, "callconv");
+    if (cc != null)
+    {
+        if (air_text::streq(cc, "win64")) { o.put((char*)"__attribute__((ms_abi)) "); pfront_core::g_cc_plumb = pfront_core::g_cc_plumb + 1; }
+        else if (air_text::streq(cc, "sysv64")) { o.put((char*)"__attribute__((sysv_abi)) "); pfront_core::g_cc_plumb = pfront_core::g_cc_plumb + 1; }
+        else if (air_text::streq(cc, "x86_intr")) { o.put((char*)"__attribute__((interrupt)) "); pfront_core::g_cc_plumb = pfront_core::g_cc_plumb + 1; }
+        else if (air_text::streq(cc, "preserve_most")) { o.put((char*)"__attribute__((preserve_most)) "); pfront_core::g_cc_plumb = pfront_core::g_cc_plumb + 1; }
+        // fast / aapcs / aapcs_vfp / preserve_all: no GCC attribute; skipped
+    }
+    if (decl_has_attr(d, "naked")) { o.put((char*)"__attribute__((naked)) "); }
+    if (decl_has_attr(d, "cold")) { o.put((char*)"__attribute__((cold)) "); }
+    if (decl_has_attr(d, "used")) { o.put((char*)"__attribute__((used)) "); }
+    if (decl_has_attr(d, "noinline")) { o.put((char*)"PRIDE_NOINLINE "); }
+    if (decl_has_attr(d, "inline")) { o.put((char*)"PRIDE_INLINE "); }
+    char* fsec = decl_attr_str(d, "section");
+    if (fsec != null) { o.put((char*)"PRIDE_SECTION(\""); o.put(fsec); o.put((char*)"\") "); }
+    long fal = decl_attr_int(d, "align");
+    if (fal > 0) { o.put((char*)"PRIDE_ALIGN("); o.int_(fal); o.put((char*)") "); }
 }
 
 fn void Ctx.header(Ctx* c, AirDecl* d, Sb* o, bool as_main_wrapper)
@@ -2671,6 +2698,13 @@ fn int to_c(AirModule* m, char** result, bool want_text)
         c.decls.n = 0;
         c.tuple_defs(d.ret_ty, 0);
         for (usz pi = 0; pi < d.param_count; pi++) { if (d.params[pi] != null) { c.tuple_defs(d.params[pi].ty, 0); } }
+        // The prototype carries the SAME attribute prefix as the definition.
+        // C calls through the FIRST declared type: a prototype without the
+        // calling-convention attribute makes every call use the default ABI
+        // while the body was compiled for the declared one -- silent
+        // corruption on any convention that actually differs (ms_abi vs the
+        // default). fastadd's prototype must say sysv_abi if its body does.
+        c.fn_attrs(d, &c.pre);
         if (!air_text::streq(d.name, "main")) { c.header(d, &c.pre, false); }
         else { c.header(d, &c.pre, true); }
         c.pre.put((char*)";\n");

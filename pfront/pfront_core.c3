@@ -401,6 +401,7 @@ usz                  g_st_match;      // §11.9: zero-cost structural matches ac
 usz                  g_st_noescape;   // §dormant: NF_NOESCAPE lambdas whose env stayed on the stack
 usz                  g_rec_fwd;       // §dormant: NF_RECURSIVE_TY structs that got a forward typedef
 usz                  g_tail_fused;    // §dormant: calls fused into `return f(x);` by the C emitter
+usz                  g_cc_plumb;      // §11.10: callconv attributes carried to GCC attributes
 fn void anon_register(PNode* ty_node, PNode* decl)
 {
     if (g_anon_n >= MAX_ANON_TYS) { return; }
