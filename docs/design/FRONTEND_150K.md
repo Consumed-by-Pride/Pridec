@@ -21,6 +21,7 @@ out of scope here.
 | §11.10 callconv plumbing (attrs ride source -> AIR -> GCC attrs, prototype ABI fix) | 106,622 | eb39b02 |
 | AIR 3.1 lambda-text refresh (mu/mu~ to Greek, infer to ?, result dot to `to`, explicit `low`; +generic reader fix, nop covar name) | 106,647 | 6e293cc |
 | IRDL real lowering (guarded rules on literal operands, variadic `..rest` sequence splicing, wider template fragment, per-rule arity) | 106,991 | ba79546 |
+| NF_INDEPENDENT consumer (CRDT scheduler: conflict-checked sinking of pure local assigns toward first use; +B14 dead-store bug row) | 107,111 | c1ef5cc |
 | **target** | **200,000** | — |
 
 Rules of the campaign: every line is a running capability with a probe and a
