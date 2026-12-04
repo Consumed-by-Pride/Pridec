@@ -842,7 +842,7 @@ fn Node* TheoryPipeline.run(TheoryPipeline* tp, Node* root)
     if (tp.uba != null) { tp.uba.walk(root, 0); tp.passes_run = tp.passes_run + 1; }
     if (tp.strat != null) { tp.strat.scan(root, 0); tp.passes_run = tp.passes_run + 1; }
     if (tp.defun != null) { tp.defun.run(root); tp.passes_run = tp.passes_run + 1; }
-    if (tp.cps != null) { tp.cps.emit = tp.emit_cps; tp.cps.walk(root, 0); tp.passes_run = tp.passes_run + 1; }
+    if (tp.cps != null) { tp.cps.emit = tp.emit_cps; tp.cps.walk(root, 0); tp.cps.classify(root, 0); tp.passes_run = tp.passes_run + 1; }   // classify stamps NF_HND_* for the AIR lowerer
     if (tp.nbe != null) { tp.nbe.walk(root, 0); tp.passes_run = tp.passes_run + 1; }
     if (tp.lin != null) { tp.lin.run(root); tp.passes_run = tp.passes_run + 1; }
     if (tp.sym != null) { tp.sym.run_on(root); tp.passes_run = tp.passes_run + 1; }

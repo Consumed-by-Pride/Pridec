@@ -113,6 +113,9 @@ const usz MAXA1 = 65;
 const usz MAXC = 64;    // variables one closure captures
 struct GlInfo { Node* decl; char* name; AirTyp* ty; bool is_ext; AirDecl* ad; }
 
+// compile-time handler stack entry (file scope: C3 inner structs need lowercase names)
+struct LexH { HndI* h; Node*[8] ops; char*[8] fnm; Vx[8] env; usz nops; }
+
 struct Low
 {
     AirArena* a; AirModule* m; pfront_core::Interner* it;
@@ -139,6 +142,15 @@ struct Low
     Node** roots; usz nroots;
     UniI[32] unis; usz nuni;
     HndI[256] hnds; usz nhnd; ArmCx arm; usz[16] hx; AirTyp*[16] hxt; usz nhx; bool eff_on; bool unw_made; char*[64] hopn; AirTyp*[64] hopt; usz nhop;
+    // compile-time handler stack (§11.7 handler stacks, lexical half): while a
+    // cells-mode handle body is being lowered in THIS function, its arm entry
+    // points and environments are stack-resolvable, so a perform inside the
+    // body calls the arm directly instead of loading the per-operation global
+    // cell. Entries exist only for handlers whose body is being walked inline
+    // (fiber bodies lower later, in their own thunk, with an empty stack), so
+    // an entry's env alloca is always in the current frame.
+    LexH[16] lexh; usz nlexh;
+    usz n_hnd_sites, n_hnd_inert, n_hnd_direct, n_hnd_cell, n_hnd_fiber, n_hnd_agree, n_hnd_disagree;
     Node* ty_root;
     Node*[64] litd; AirTyp*[64] litt; usz nlit; bool lit_retry; bool lit_final;   // variables initialised with an unsuffixed literal: their type is decided by their first typed use (a function is lowered again)
     int unchecked; bool discard; bool if_discard; bool blk_discard;
@@ -2628,7 +2640,7 @@ fn FnInfo* Low.dyn_thunk(Low* lw, Node* iface, Node* m, AirTyp* t, Node* at)
 fn void Low.lower_dynthunk(Low* lw, FnInfo* f)
 {
     lw.cur_fn = f.name; lw.fn_errors = 0; lw.cur_node = null;
-    lw.nb = 0; lw.nvars = 0; lw.nloops = 0; lw.nhx = 0; lw.arm.on = false; lw.nnames = 0; lw.tmpn = 0;
+    lw.nb = 0; lw.nvars = 0; lw.nloops = 0; lw.nhx = 0; lw.arm.on = false; lw.nnames = 0; lw.tmpn = 0; lw.nlexh = 0;
     lw.ret_ty = f.ret; lw.ndefer = 0; lw.in_replay = false;
     usz entry = lw.blk("entry"); lw.cur = entry;
     AirBinder*[MAXA] pb; Vx[MAXA] pv;
@@ -5143,7 +5155,7 @@ fn void Low.lower_lambda(Low* lw, FnInfo* f)
 {
     Node* n = f.decl;
     lw.cur_fn = f.name; lw.fn_errors = 0; lw.cur_node = n;
-    lw.nb = 0; lw.nvars = 0; lw.nloops = 0; lw.nhx = 0; lw.arm.on = false; lw.nnames = 0; lw.tmpn = 0; lw.unchecked = 0;
+    lw.nb = 0; lw.nvars = 0; lw.nloops = 0; lw.nhx = 0; lw.arm.on = false; lw.nnames = 0; lw.tmpn = 0; lw.nlexh = 0; lw.unchecked = 0;
     lw.ret_ty = f.ret; lw.ndefer = 0; lw.in_replay = false;
     usz entry = lw.blk("entry"); lw.cur = entry;
     lw.scan_defers(n, n);
@@ -5215,7 +5227,7 @@ fn Vx Low.raw_clo(Low* lw, Vx code, AirTyp* want)
 fn void Low.lower_ind(Low* lw, FnInfo* f)
 {
     lw.cur_fn = f.name; lw.fn_errors = 0; lw.cur_node = null;
-    lw.nb = 0; lw.nvars = 0; lw.nloops = 0; lw.nhx = 0; lw.arm.on = false; lw.nnames = 0; lw.tmpn = 0;
+    lw.nb = 0; lw.nvars = 0; lw.nloops = 0; lw.nhx = 0; lw.arm.on = false; lw.nnames = 0; lw.tmpn = 0; lw.nlexh = 0;
     lw.ret_ty = f.ret; lw.ndefer = 0; lw.in_replay = false;
     usz entry = lw.blk("entry"); lw.cur = entry;
     AirBinder*[MAXA] pb; Vx[MAXA] pv;
@@ -5241,7 +5253,7 @@ fn void Low.lower_ind(Low* lw, FnInfo* f)
 fn void Low.lower_adapter(Low* lw, FnInfo* f)
 {
     lw.cur_fn = f.name; lw.fn_errors = 0; lw.cur_node = null;
-    lw.nb = 0; lw.nvars = 0; lw.nloops = 0; lw.nhx = 0; lw.arm.on = false; lw.nnames = 0; lw.tmpn = 0;
+    lw.nb = 0; lw.nvars = 0; lw.nloops = 0; lw.nhx = 0; lw.arm.on = false; lw.nnames = 0; lw.tmpn = 0; lw.nlexh = 0;
     lw.ret_ty = f.ret; lw.ndefer = 0; lw.in_replay = false;
     usz entry = lw.blk("entry"); lw.cur = entry;
     AirBinder*[MAXA] pb; Vx[MAXA] pv;
@@ -5414,6 +5426,32 @@ fn Vx Low.perform_op(Low* lw, Node* eff, Node* op, Node** args, usz na, Node* at
     Vx[MAXA] av;
     for (usz i = 0; i < na; i++) { av[i] = lw.expr(args[i], ps[i]); av[i] = lw.coerce_arg(args[i], av[i], ps[i]); }
     if (!lw.live()) { return lw.unit(); }
+    // §11.7 handler stacks, lexical half: the innermost enclosing cells-mode
+    // handle whose body is being lowered in THIS function covers the op --
+    // call its arm directly. The entry exists exactly while the handler is
+    // installed (pushed after the cells are written, popped before they are
+    // restored), so no on-flag check is needed; abort arms still raise __unw,
+    // which check_unw() dispatches to the handler exit.
+    if (lw.nlexh > 0)
+    {
+        for (usz e = lw.nlexh; e > 0; e--)
+        {
+            LexH* le = &lw.lexh[e - 1];
+            for (usz j = 0; j < le.nops; j++)
+            {
+                if (le.ops[j] != op) { continue; }
+                Ins* ins = lw.push(I_CALL); if (ins == null) { return lw.unit(); }
+                ins.name = lw.fresh("_r"); ins.a = air_ir::air_mk_var(lw.a, le.fnm[j]); ins.nargs = na + 1;
+                ins.args[0] = le.env[j].p;
+                for (usz i = 0; i < na; i++) { ins.args[i + 1] = av[i].p; }
+                lw.n_hnd_direct = lw.n_hnd_direct + 1;
+                Vx r = lw.vref(ins.name, ret);
+                lw.check_unw();
+                return r;
+            }
+        }
+    }
+    lw.n_hnd_cell = lw.n_hnd_cell + 1;
     char* g = lw.hop_global(lw.dname(eff), lw.dname(op), hty);
     Vx gp = lw.gptr(g, hty);
     Vx h = lw.load(gp.p, hty);
@@ -5594,6 +5632,95 @@ fn bool Low.tail_ok(Low* lw, Node* n, Node* kdecl, bool tail)
     for (usz i = 0; i < n.child_count; i++) { if (!lw.tail_ok(n.children[i], kdecl, false)) { return false; } }
     return true;
 }
+// ── handle census (the lowerer's own half of the §11.7 classification) ──
+// Can this subtree perform one of the handled ops? A callee may perform when
+// its declared effect row intersects the handled effects, cannot be read, or
+// the callee is computed. Lambdas and nested fns are separate functions: they
+// make the site non-lexical (their performs dispatch through the cell) but
+// they still count as reachable (they may run in the body's extent). A
+// theory_cps classifier stamps the same facts as NF_HND_* flags; handle()
+// compares and counts disagreements, so the two models audit each other.
+fn bool Low.hnd_fn_performs(Low* lw, Node* cd, Node** effs, usz nops)
+{
+    if (cd == null) { return true; }
+    if ((cd.flags & pfront_core::NF_PURE_FN) != 0) { return false; }
+    Node* t = cd.type_ann;
+    if (t == null) { return cd.kind != Nk.N_DECL_EXTERN_FN; }   // an extern without a row cannot perform Pride effects
+    bool saw_row = false;
+    for (usz i = 0; i < t.child_count && !saw_row; i++)
+    {
+        Node* c = t.children[i];
+        if (c != null && c.kind == Nk.N_TY_EFFECT_ROW) { saw_row = true; }
+    }
+    if (!saw_row) { return false; }   // declared with an empty row: cannot perform
+    for (usz i = 0; i < t.child_count; i++)
+    {
+        Node* row = t.children[i];
+        if (row == null || row.kind != Nk.N_TY_EFFECT_ROW) { continue; }
+        for (usz j = 0; j < row.child_count; j++)
+        {
+            Node* el = row.children[j];
+            if (el == null) { continue; }
+            for (usz k = 0; k < nops; k++)
+            {
+                if (effs[k] == null) { continue; }
+                if (el.resolved == effs[k]) { return true; }
+                if (el.name_id != 0 && el.name_id == effs[k].name_id) { return true; }
+            }
+        }
+    }
+    return false;
+}
+
+fn void Low.hnd_scan(Low* lw, Node* n, Node** ops, Node** effs, usz nops, bool* perf, bool* lex, int depth)
+{
+    if (n == null || depth > 400) { return; }
+    if (n.kind == Nk.N_EXPR_PERFORM)
+    {
+        // the perform's operation path resolves through eff_path by NAME at the
+        // dispatch site; the census matches the same way: (effect, op) names
+        Node* pth = n.child_count > 0 ? n.children[0] : null;
+        if (pth != null && pth.child_count >= 2)
+        {
+            char* en = lw.dname(pth.children[0]);
+            char* on = lw.dname(pth.children[pth.child_count - 1]);
+            for (usz i = 0; i < nops; i++)
+            {
+                if (ops[i] == null || effs[i] == null) { continue; }
+                if (seq(on, lw.dname(ops[i])) && seq(en, lw.dname(effs[i]))) { *perf = true; }
+            }
+        }
+        else { *perf = true; *lex = false; }   // unreadable perform path: assume the worst
+    }
+    else if (n.kind == Nk.N_EXPR_CALL || n.kind == Nk.N_EXPR_METHOD)
+    {
+        // `Ask.ask(x)` parses as a METHOD call whose receiver resolves to the
+        // effect: that IS the perform, lexically in this function
+        if (n.kind == Nk.N_EXPR_METHOD && n.child_count > 0 && n.children[0] != null
+            && n.children[0].resolved != null && n.children[0].resolved.kind == Nk.N_DECL_EFFECT)
+        {
+            Node* effd = n.children[0].resolved;
+            char* on = lw.dname(n);
+            for (usz i = 0; i < nops; i++)
+            {
+                if (effs[i] == effd && seq(on, lw.dname(ops[i]))) { *perf = true; }
+            }
+        }
+        else
+        {
+            Node* cd = n.kind == Nk.N_EXPR_CALL ? (n.child_count > 0 && n.children[0] != null ? n.children[0].resolved : null) : n.resolved;
+            if (cd == null) { *perf = true; *lex = false; }   // computed callee
+            else if (lw.hnd_fn_performs(cd, effs, nops)) { *perf = true; *lex = false; }
+        }
+    }
+    else if (n.kind == Nk.N_EXPR_LAMBDA || n.kind == Nk.N_DECL_FN)
+    {
+        for (usz i = 0; i < n.child_count; i++) { lw.hnd_scan(n.children[i], ops, effs, nops, perf, lex, depth + 1); }
+        return;
+    }
+    for (usz i = 0; i < n.child_count; i++) { lw.hnd_scan(n.children[i], ops, effs, nops, perf, lex, depth + 1); }
+}
+
 // ── handle ──
 fn Vx Low.handle(Low* lw, Node* n, AirTyp* want)
 {
@@ -5624,15 +5751,68 @@ fn Vx Low.handle(Low* lw, Node* n, AirTyp* want)
     // the value of the handled computation: the handle's own type unless a return arm maps it
     AirTyp* bt = th;
     if (retarm != null) { AirTyp* hb = lw.hint(body); if (hb != null) { bt = hb; } }
+    lw.n_hnd_sites = lw.n_hnd_sites + 1;
+    // census: can the handled computation perform one of the handled ops? If
+    // it cannot, the arms are dead weight: no cell is ever loaded, so the
+    // whole frame/env/closure installation is elided.
+    bool perf = false; bool lex = true;
+    lw.hnd_scan(body, &ops[0], &effs[0], h.nops, &perf, &lex, 0);
+    // cross-model check: theory_cps stamped what ITS census concluded. Two
+    // independent models of one site must agree; neither flag present means
+    // the theory layer did not run (the lowerer's census is the primary).
+    uint st = n.flags & (pfront_core::NF_HND_INERT | pfront_core::NF_HND_PERFORMS);
+    if (st != 0)
+    {
+        lw.n_hnd_agree = lw.n_hnd_agree + 1;
+        if ((n.flags & pfront_core::NF_HND_INERT) != 0 && perf) { lw.n_hnd_disagree = lw.n_hnd_disagree + 1; }
+        if ((n.flags & pfront_core::NF_HND_PERFORMS) != 0 && !perf) { lw.n_hnd_disagree = lw.n_hnd_disagree + 1; }
+    }
+    if (!perf)
+    {
+        lw.n_hnd_inert = lw.n_hnd_inert + 1;
+        if (retarm == null)
+        {
+            Vx bv = lw.expr(body, th);
+            if (lw.live()) { bv = lw.coerce_arg(body, bv, th); }
+            return lw.carries(th) ? bv : lw.unit();
+        }
+        // inert + a return arm: the arm still maps the body's value, but no
+        // unwinding is possible (nothing can abort), so no frame, no check.
+        usz hx = lw.blk("hexit");
+        char* hpn = lw.fresh("_hx");
+        lw.blks[hx].pnames[0] = hpn; lw.blks[hx].ptys[0] = bt; lw.blks[hx].np = lw.carries(bt) ? 1 : 0;
+        Vx bv = lw.expr(body, bt);
+        if (lw.live())
+        {
+            bv = lw.coerce_arg(body, bv, bt);
+            if (lw.carries(bt)) { Vx[1] a; a[0] = bv; lw.t_jump(hx, &a[0], 1); } else { lw.t_jump0(hx); }
+        }
+        if (lw.blks[hx].npred == 0) { lw.cur = NOBLK; return lw.unit(); }
+        lw.cur = hx;
+        usz done = lw.blk("hdone");
+        char* dpn = lw.fresh("_hd");
+        lw.blks[done].pnames[0] = dpn; lw.blks[done].ptys[0] = th; lw.blks[done].np = lw.carries(th) ? 1 : 0;
+        Node* rp = null; Node* rb = null; lw.ret_arm_parts(retarm, &rp, &rb);
+        Vx hval = lw.vref(hpn, bt);
+        if (rp != null) { lw.pat(rp, hval, NOBLK); }
+        Vx rv2 = rb != null ? lw.expr(rb, th) : lw.unit();
+        if (lw.live())
+        {
+            if (lw.carries(th)) { rv2 = lw.coerce_arg(rb, rv2, th); Vx[1] a; a[0] = rv2; lw.t_jump(done, &a[0], 1); } else { lw.t_jump0(done); }
+        }
+        lw.cur = done;
+        return lw.carries(th) ? lw.vref(dpn, th) : lw.unit();
+    }
     bool fibm = false;
     for (usz j = 0; j < h.nops; j++) { if (!lw.arm_tail(arms[j], ops[j])) { fibm = true; } }
-    if (fibm) { return lw.handle_fib(h, n, body, bt, &arms[0], &ops[0], &effs[0], retarm); }
+    if (fibm) { lw.n_hnd_fiber = lw.n_hnd_fiber + 1; return lw.handle_fib(h, n, body, bt, &arms[0], &ops[0], &effs[0], retarm); }
     // one frame on this function's stack: the displaced handler cells and the result slot
     char[64] fnm; snprintf(&fnm[0], 64, "Frame.%d", (int)h.id);
     h.frame = lw.nominal(lw.dup(&fnm[0]));
     AirDecl* fd = air_ir::air_mk_decl(lw.a, ADECL_DATA, h.frame.name);
     AirCtorDecl* fc = air_ir::air_mk_ctor_decl(lw.a, h.frame.name); fc.result_ty = h.frame; fd.add_ctor(fc);
     FnInfo*[8] afs;
+    char*[8] lex_fnm; Vx[8] lex_env;
     for (usz j = 0; j < h.nops; j++)
     {
         AirTyp*[MAXA] ps; usz np = 0; AirTyp* ret = null;
@@ -5702,7 +5882,19 @@ fn Vx Low.handle(Low* lw, Node* n, AirTyp* want)
         Vx gp = lw.gptr(h.g[j], h.hty[j]);
         lw.store(gp.p, hv);
         afs[j] = f;
+        lex_fnm[j] = f.name;
+        lex_env[j] = env;
     }
+    // push the compile-time handler stack entry: while THIS function's body is
+    // walked, performs of these ops call the arm functions directly
+    if (lw.nlexh < 16)
+    {
+        LexH* le = &lw.lexh[lw.nlexh];
+        le.h = h; le.nops = h.nops;
+        for (usz j = 0; j < h.nops; j++) { le.ops[j] = ops[j]; le.fnm[j] = lex_fnm[j]; le.env[j] = lex_env[j]; }
+        lw.nlexh = lw.nlexh + 1;
+    }
+    bool lex_pushed = lw.nlexh > 0 && lw.lexh[lw.nlexh - 1].h == h;
     // the handled computation, with an exit block for abort-unwinding
     usz hx = lw.blk("hexit");
     char* hpn = lw.fresh("_hx");
@@ -5710,6 +5902,7 @@ fn Vx Low.handle(Low* lw, Node* n, AirTyp* want)
     if (lw.nhx >= 16) { lw.unsup(n, "handle nested deeper than 16 in one function"); return lw.unit(); }
     lw.hx[lw.nhx] = hx; lw.hxt[lw.nhx] = bt; lw.nhx++;
     Vx bv = lw.expr(body, bt);
+    if (lex_pushed) { lw.nlexh = lw.nlexh - 1; }   // the entry is only valid while the body is in this frame
     lw.nhx--;
     if (lw.live())
     {
@@ -6359,7 +6552,7 @@ fn void Low.lower_const(Low* lw, FnInfo* f)
     // Per-function state must be reset exactly as lower_fn does it. Without the
     // block list reset, a const lowered after another function reused that
     // function's blocks and emitted a body calling itself.
-    lw.nb = 0; lw.nvars = 0; lw.nloops = 0; lw.nhx = 0; lw.arm.on = false; lw.nnames = 0; lw.tmpn = 0; lw.unchecked = 0;
+    lw.nb = 0; lw.nvars = 0; lw.nloops = 0; lw.nhx = 0; lw.arm.on = false; lw.nnames = 0; lw.tmpn = 0; lw.nlexh = 0; lw.unchecked = 0;
     usz b = lw.blk("entry");
     lw.cur = b; lw.cur_fn = f.name;
     lw.fn_errors = 0; lw.ret_ty = f.ret; lw.ndefer = 0; lw.in_replay = false;
@@ -6407,7 +6600,7 @@ fn void Low.lower_fn1(Low* lw, FnInfo* f)
     Node* d = f.decl;
     lw.ntsub = 0; for (usz j = 0; j < f.nts; j++) { lw.tsub_push(f.ts[j].tp, f.ts[j].t); }
     lw.cur_fn = f.name; lw.fn_errors = 0; lw.cur_node = d;
-    lw.nb = 0; lw.nvars = 0; lw.nloops = 0; lw.nhx = 0; lw.arm.on = false; lw.nnames = 0; lw.tmpn = 0;
+    lw.nb = 0; lw.nvars = 0; lw.nloops = 0; lw.nhx = 0; lw.arm.on = false; lw.nnames = 0; lw.tmpn = 0; lw.nlexh = 0;
     lw.ret_ty = f.ret; lw.ndefer = 0; lw.in_replay = false;
     usz entry = lw.blk("entry");
     lw.cur = entry;
@@ -6712,6 +6905,11 @@ fn int emit_low_program(Node** roots, usz root_count, Node* entry_root, pfront_c
         {
             printf("air-low: %d function(s) lowered -> %s\n", lw.fns_ok, out_path);
             if (lw.unroll_trip > 0) { printf("air-low:   %llu trip(s) inlined by static-range for unrolling\n", (ulong)lw.unroll_trip); }
+            if (lw.n_hnd_sites > 0)
+            {
+                printf("air-low:   handles: %d site(s): %d inert elided, %d direct lexical dispatch(es), %d cell dispatch(es), %d on fibers; cps flags: %d checked, %d disagree\n",
+                       (int)lw.n_hnd_sites, (int)lw.n_hnd_inert, (int)lw.n_hnd_direct, (int)lw.n_hnd_cell, (int)lw.n_hnd_fiber, (int)lw.n_hnd_agree, (int)lw.n_hnd_disagree);
+            }
         }
     }
     else { printf("air-low: %d error(s) in %d function(s); no .air written\n", errs, lw.fail_fn); }

@@ -249,6 +249,7 @@ struct CpsXform
     usz n_joins, n_joins_avoided, n_loops_total, n_letf, n_contified;
     usz n_effect_pts, n_eta, n_beta, n_dead_k, n_marked_tail;
     usz n_w4200, n_n4201, n_n4203, n_loop_fns, n_rec_fns;
+    usz n_hnd_sites, n_hnd_inert, n_hnd_lex, n_hnd_cross, n_hnd_unstamped;   // handle-site census (NF_HND_* flags for air_low)
     usz max_frames_all;
     uint max_frames_fn;
     usz n_terms;
@@ -269,6 +270,7 @@ fn void CpsXform.init(CpsXform* cx, Arena* a)
     cx.n_joins = 0; cx.n_joins_avoided = 0; cx.n_loops_total = 0; cx.n_letf = 0; cx.n_contified = 0;
     cx.n_effect_pts = 0; cx.n_eta = 0; cx.n_beta = 0; cx.n_dead_k = 0; cx.n_marked_tail = 0;
     cx.n_w4200 = 0; cx.n_n4201 = 0; cx.n_n4203 = 0; cx.n_loop_fns = 0; cx.n_rec_fns = 0;
+    cx.n_hnd_sites = 0; cx.n_hnd_inert = 0; cx.n_hnd_lex = 0; cx.n_hnd_cross = 0; cx.n_hnd_unstamped = 0;
     cx.max_frames_all = 0; cx.max_frames_fn = 0; cx.n_terms = 0;
 }
 
@@ -1857,6 +1859,152 @@ fn void CpsXform.print_fn(CpsXform* cx, FnFacts* ff)
     cx.print_term(ff.term, 1, 0);
 }
 
+// ── Handle-site classification (the CPS model speaks to the lowerer) ────
+// air_low decides per handle site whether the arms must exist at all (the
+// body can perform a handled op) and how performs dispatch (lexical direct
+// call vs the per-operation cell vs a fiber). This classifier derives the
+// same facts from the CPS model and stamps them as NF_HND_* flags on the
+// handle node. air_low re-derives them itself when the theory layer is off;
+// when both run, the report counts disagreements: two independent models of
+// one handle site must agree, or one of them is wrong.
+//
+// A body is INERT when no handled op is reachable: no lexical perform of a
+// handled op, no call (or lambda, or nested handler arm) that may perform
+// one. A callee may perform when its declared effect row intersects the
+// handled effects, is unreadable, or the callee is computed. Lexical means
+// every reachable perform sits in this function's own control flow (lambdas
+// and nested declarations are separate functions: their performs go through
+// the cell, so they make the site cross-fn for dispatch purposes).
+fn bool streq2(char* a, char* b)
+{
+    if (a == null || b == null) { return a == b; }
+    usz i = 0;
+    while (a[i] != 0 && b[i] != 0) { if (a[i] != b[i]) { return false; } i++; }
+    return a[i] == b[i];
+}
+
+fn bool cps_row_may_perform(Node* fndecl, Node** effs, usz neffs)
+{
+    if (fndecl == null) { return true; }
+    if ((fndecl.flags & pfront_core::NF_PURE_FN) != 0) { return false; }
+    Node* t = fndecl.type_ann;
+    if (t == null) { return fndecl.kind != Nk.N_DECL_EXTERN_FN; }   // an extern without a row cannot perform Pride effects
+    bool saw_row = false;
+    // find the effect row anywhere in the fn's type
+    for (usz i = 0; i < t.child_count && !saw_row; i++)
+    {
+        Node* c = t.children[i];
+        if (c != null && c.kind == Nk.N_TY_EFFECT_ROW) { saw_row = true; }
+    }
+    if (!saw_row) { return false; }   // declared with an empty row: cannot perform
+    for (usz i = 0; i < t.child_count; i++)
+    {
+        Node* row = t.children[i];
+        if (row == null || row.kind != Nk.N_TY_EFFECT_ROW) { continue; }
+        for (usz j = 0; j < row.child_count; j++)
+        {
+            Node* el = row.children[j];
+            if (el == null) { continue; }
+            bool matched = false;
+            for (usz k = 0; k < neffs; k++)
+            {
+                if (effs[k] == null) { continue; }
+                if (el.resolved == effs[k]) { matched = true; break; }
+                if (el.name_id != 0 && el.name_id == effs[k].name_id) { matched = true; break; }
+            }
+            if (matched) { return true; }
+        }
+    }
+    return false;
+}
+
+fn void cps_hnd_scan(CpsXform* cx, Node* n, Node** ops, Node** effs, usz nops, bool* perf, bool* lex, int depth)
+{
+    if (n == null || depth > CPS_MAX_DEPTH) { return; }
+    if (n.kind == Nk.N_EXPR_PERFORM)
+    {
+        // (effect, op) name matching, mirroring the lowerer's census
+        Node* pth = n.child_count > 0 ? n.children[0] : null;
+        if (pth != null && pth.child_count >= 2)
+        {
+            char* en = cx.name(pth.children[0].name_id);
+            char* on = cx.name(pth.children[pth.child_count - 1].name_id);
+            for (usz i = 0; i < nops; i++)
+            {
+                if (ops[i] == null || effs[i] == null) { continue; }
+                if (streq2(on, cx.name(ops[i].name_id)) && streq2(en, cx.name(effs[i].name_id))) { *perf = true; }
+            }
+        }
+        else { *perf = true; *lex = false; }   // unreadable perform path: assume the worst
+    }
+    else if (n.kind == Nk.N_EXPR_CALL || n.kind == Nk.N_EXPR_METHOD)
+    {
+        // `Ask.ask(x)` parses as a METHOD call whose receiver resolves to the
+        // effect: that IS the perform, lexically in this function
+        if (n.kind == Nk.N_EXPR_METHOD && n.child_count > 0 && n.children[0] != null
+            && n.children[0].resolved != null && n.children[0].resolved.kind == Nk.N_DECL_EFFECT)
+        {
+            Node* effd = n.children[0].resolved;
+            char* on = cx.name(n.name_id);
+            for (usz i = 0; i < nops; i++)
+            {
+                if (effs[i] == effd && streq2(on, cx.name(ops[i].name_id))) { *perf = true; }
+            }
+        }
+        else
+        {
+            Node* cd = n.child_count > 0 && n.kind == Nk.N_EXPR_CALL ? (n.children[0] != null ? n.children[0].resolved : null) : n.resolved;
+            if (cd == null) { *perf = true; *lex = false; }   // computed callee
+            else if (cps_row_may_perform(cd, effs, nops)) { *perf = true; *lex = false; }
+        }
+    }
+    else if (n.kind == Nk.N_EXPR_LAMBDA || n.kind == Nk.N_DECL_FN)
+    {
+        // a separate function: its performs dispatch through the cell, never
+        // lexically, but they still make the site non-inert
+        for (usz i = 0; i < n.child_count; i++) { cps_hnd_scan(cx, n.children[i], ops, effs, nops, perf, lex, depth + 1); }
+        return;
+    }
+    for (usz i = 0; i < n.child_count; i++) { cps_hnd_scan(cx, n.children[i], ops, effs, nops, perf, lex, depth + 1); }
+}
+
+fn void CpsXform.classify(CpsXform* cx, Node* n, int depth)
+{
+    if (n == null || depth > CPS_MAX_DEPTH) { return; }
+    if (n.kind == Nk.N_EXPR_HANDLE && n.child_count > 0)
+    {
+        Node*[8] ops; Node*[8] effs; usz nops = 0;
+        for (usz i = 1; i < n.child_count && nops < 8; i++)
+        {
+            Node* arm = n.children[i];
+            if (arm != null && arm.resolved != null && arm.resolved.kind == Nk.N_DECL_EFFECT_OP)
+            {
+                ops[nops] = arm.resolved;
+                effs[nops] = arm.resolved.parent;
+                nops++;
+            }
+        }
+        if (nops > 0)
+        {
+            cx.n_hnd_sites = cx.n_hnd_sites + 1;
+            bool perf = false; bool lex = true;
+            cps_hnd_scan(cx, n.children[0], &ops[0], &effs[0], nops, &perf, &lex, 0);
+            if (!perf)
+            {
+                cx.n_hnd_inert = cx.n_hnd_inert + 1;
+                n.flags = n.flags | pfront_core::NF_HND_INERT;
+            }
+            else
+            {
+                n.flags = n.flags | pfront_core::NF_HND_PERFORMS;
+                if (lex) { cx.n_hnd_lex = cx.n_hnd_lex + 1; } else { cx.n_hnd_cross = cx.n_hnd_cross + 1; }
+            }
+        }
+        // nested handles classify themselves when the walk reaches them
+    }
+    for (usz i = 0; i < n.child_count; i++) { cx.classify(n.children[i], depth + 1); }
+}
+
 // ── Driver ──────────────────────────────────────────────────────────────
 fn void CpsXform.walk(CpsXform* cx, Node* n, int depth)
 {
@@ -1880,4 +2028,9 @@ fn void CpsXform.report(CpsXform* cx)
     printf("  cps-frames       : largest continuation %d live values (%s), %d fns loop by self tail call, %d truly recursive, %d calls marked tail\n",
            (int)cx.max_frames_all, cx.name(cx.max_frames_fn), (int)cx.n_loop_fns, (int)cx.n_rec_fns, (int)cx.n_marked_tail);
     if (cx.n_w4200 > 0) { printf("  cps-hazards      : %d `tail` annotations on non-tail calls (W4200)\n", (int)cx.n_w4200); }
+    if (cx.n_hnd_sites > 0)
+    {
+        printf("  cps-handle       : %d site(s) classified: %d inert (no handled op reachable), %d lexical-only, %d cross-fn performs; NF_HND_* flags stamped for the lowerer\n",
+               (int)cx.n_hnd_sites, (int)cx.n_hnd_inert, (int)cx.n_hnd_lex, (int)cx.n_hnd_cross);
+    }
 }

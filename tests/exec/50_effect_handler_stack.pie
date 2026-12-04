@@ -1,0 +1,15 @@
+-- EXPECT: 42\n
+-- §11.7 handler stacks + CPS-as-handler: a perform lexically inside the handle
+-- body dispatches DIRECTLY to the arm through the compile-time handler stack
+-- (no per-operation global cell load, no on-flag check). Cross-function
+-- performs keep the cell path, inert handlers are elided, and theory_cps
+-- stamps NF_HND_* flags that the lowerer cross-checks (disagreements counted).
+-- Runtime result pins the semantics: perform 41, tail-resume delivers it.
+effect Ask
+  ask : i64 -> i64
+
+fn main : () -> i64
+  | () ->
+      let v : i64 = handle Ask.ask(41)
+        | Ask.ask n k -> k n
+      v + 1

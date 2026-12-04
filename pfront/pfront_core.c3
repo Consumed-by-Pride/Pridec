@@ -77,6 +77,8 @@ const uint NF_READONLY_PARAM = 1048576; // parameter never written through nor r
 const uint NF_QUALS_COMPLETE = 16777216; // conservative qualifier analysis finished on this final AST
 const uint NF_STRUCTURAL  = 33554432; // synthesized structural record type: equality is shape, not name (§11.9)
 const uint NF_OPENROW     = 67108864; // structural record with a row tail: `{ x : i64, .. }` (§11.9)
+const uint NF_HND_INERT   = 134217728; // handle site whose body cannot perform any handled op (theory_cps census; air_low elides the handler)
+const uint NF_HND_PERFORMS = 268435456; // handle site whose body CAN perform a handled op (theory_cps census; pairs with NF_HND_INERT for the cross-model check)
 
 // ── AST vocabulary ──────────────────────────────────────────────────────────
 // Grouped so range checks (is_decl / is_expr / is_pattern / is_type) are
