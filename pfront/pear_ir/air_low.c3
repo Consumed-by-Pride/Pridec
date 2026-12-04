@@ -87,13 +87,13 @@ struct CloI { AirTyp* ty; AirTyp* fnty; AirTyp*[MAXA] ps; usz np; AirTyp* ret; }
 struct TSub { Node* tp; AirTyp* t; }
 struct StInfo { Node* decl; char* name; AirTyp* ty; AirTyp*[MAXTP] targs; usz nt; }
 // an untagged `union` is a block of words; every field is a typed view of offset 0
-struct UniI { Node* decl; AirTyp* ty; char*[8] fnames; AirTyp*[8] ft; usz nf; usz words; }
+struct UniI { Node* decl; AirTyp* ty; char*[12] fnames; AirTyp*[12] ft; usz nf; usz words; }
 struct Fat { AirTyp* elem; AirTyp* ty; bool is_str; }
 // `dyn I`: a trait object {data: ptr(u8), vt: ptr(u8)}; the vtable is a constant array of thunk addresses, one per interface method
 struct DynI { Node* iface; AirTyp* ty; }
 // an enum is the explicit record { tag: i64, payload: [words x i64] }; every payload field sits at its own
 // 8-byte word offset and is stored/loaded through a typed pointer (the layout is decided HERE, not by the consumer)
-struct VarI { char* name; Node* decl; AirTyp*[8] ft; usz nf; usz[8] off; bool[8] box; }   // box[i]: a payload field whose type is the enum itself -- stored as a heap pointer word, not by value (B04)
+struct VarI { char* name; Node* decl; AirTyp*[12] ft; usz nf; usz[12] off; bool[12] box; }   // box[i]: a payload field whose type is the enum itself -- stored as a heap pointer word, not by value (B04)
 struct Enm { Node* decl; char* name; AirTyp* ty; VarI[96] v; usz nv; usz words; AirTyp*[8] um; usz nm; }   // nm > 0: a set-theoretic union `A ∪ B` (variants are its members)
 // effect handlers: a handler arm is a closure installed in the per-operation global `hop.E.op` for the dynamic
 // extent of the `handle` body.  A `perform` calls the installed closure.  An arm that resumes in tail position
@@ -1523,7 +1523,7 @@ fn AirTyp* Low.union_ty(Low* lw, Node* decl)
     for (usz i = 0; i < decl.child_count; i++)
     {
         Node* f = decl.children[i]; if (f == null || f.kind != Nk.N_DECL_FIELD) { continue; }
-        if (u.nf >= 8) { lw.unsup(decl, "union with more than 8 fields"); return null; }
+        if (u.nf >= 12) { lw.unsup(decl, "union with more than 12 fields"); return null; }
         AirTyp* ft = lw.ty(f.type_ann); if (ft == null) { return null; }
         u.fnames[u.nf] = lw.dup(lw.text(f)); u.ft[u.nf] = ft; u.nf++;
         usz w = lw.words(ft); if (w > u.words) { u.words = w; }
@@ -1625,12 +1625,12 @@ fn Enm* Low.enum_for(Low* lw, Node* decl)
         if (e.nv >= 96) { lw.unsup(decl, "enum with more than 96 variants"); return null; }
         VarI* vi = &e.v[e.nv]; e.nv++;
         vi.name = lw.dname(vn); vi.decl = vn; vi.nf = 0;
-        for (usz b = 0; b < 8; b++) { vi.box[b] = false; }
+        for (usz b = 0; b < 12; b++) { vi.box[b] = false; }
         usz off = 0;
         for (usz j = 0; j < vn.child_count; j++)
         {
             Node* tn = vn.children[j]; if (tn == null || !pfront_core::is_type(tn.kind)) { continue; }
-            if (vi.nf >= 8) { lw.unsup(vn, "variant with more than 8 payload fields"); return null; }
+            if (vi.nf >= 12) { lw.unsup(vn, "variant with more than 12 payload fields"); return null; }
             AirTyp* ft = lw.ty(tn); if (ft == null) { return null; }
             // B04: a payload field whose type is the enum ITSELF is stored as
             // one heap-pointer word. Sizing it by lw.words() would ask for the
@@ -4317,12 +4317,12 @@ fn bool Low.pat(Low* lw, Node* p, Vx v, usz fail)
         case Nk.N_PAT_VARIANT: case Nk.N_PAT_STRUCT:
         {
             Enm* e = lw.enum_of_ty(v.t);
-            Node*[8] subs; usz ns = 0;
+            Node*[12] subs; usz ns = 0;
             if (e != null && p.kind == Nk.N_PAT_VARIANT)
             {
                 long vi = lw.variant_index(e, lw.dname(p), p.resolved);
                 if (vi < 0) { lw.err(p, "pattern names no variant of the scrutinee's enum", lw.dname(p)); return false; }
-                for (usz i = 0; i < p.child_count && ns < 8; i++) { Node* c = p.children[i]; if (c != null && pfront_core::is_pattern(c.kind)) { subs[ns] = c; ns++; } }
+                for (usz i = 0; i < p.child_count && ns < 12; i++) { Node* c = p.children[i]; if (c != null && pfront_core::is_pattern(c.kind)) { subs[ns] = c; ns++; } }
                 return lw.pat_variant(e, (usz)vi, &subs[0], ns, v, fail);
             }
             if (e != null)    // `{ A: a }` / `{ B }` on an enum
