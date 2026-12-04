@@ -20,6 +20,7 @@ out of scope here.
 | string-switch dispatch + fat-equality fix (str compares by content, length jump table, PGL W4040 fix) | 106,586 | 9c53199 |
 | §11.10 callconv plumbing (attrs ride source -> AIR -> GCC attrs, prototype ABI fix) | 106,622 | eb39b02 |
 | AIR 3.1 lambda-text refresh (mu/mu~ to Greek, infer to ?, result dot to `to`, explicit `low`; +generic reader fix, nop covar name) | 106,647 | 6e293cc |
+| IRDL real lowering (guarded rules on literal operands, variadic `..rest` sequence splicing, wider template fragment, per-rule arity) | 106,991 | ba79546 |
 | **target** | **200,000** | — |
 
 Rules of the campaign: every line is a running capability with a probe and a
