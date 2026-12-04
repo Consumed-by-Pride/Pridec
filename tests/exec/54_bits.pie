@@ -1,0 +1,46 @@
+-- EXPECT: 8\n63\n3\n16\n9223372036854775807\n6\n35\n1024\n1\n
+
+-- stdlib/bits: the SWAR popcount, zero counting, rotates, saturating
+-- arithmetic, and Newton isqrt all agree with their definitions on these
+-- inputs. popcount(0xff)=8; ctlz(1)=63; cttz(8)=3; rotl(1,4)=16;
+-- sat_add clips at i64 max; gcd(48,18)=6; isqrt(1225)=35; ipow(2,10)=1024;
+-- parity(7) prints as 1.
+use bits
+
+fn print_i64_nl : i64 -> () ! [IO, Alloc]
+  | n ->
+      let buf : *u8 = alloc [u8; 25]
+      let mut pos : i64 = 0
+      let mut x : i64 = n
+      if x == 0
+        buf[pos] = 48u8
+        pos = pos + 1
+      else
+        let tmp : *u8 = alloc [u8; 21]
+        let mut tlen : i64 = 0
+        while x > 0
+          tmp[tlen] = (x % 10 + 48) as u8
+          x = x / 10
+          tlen = tlen + 1
+        let mut k : i64 = tlen - 1
+        while k >= 0
+          buf[pos] = tmp[k]
+          pos = pos + 1
+          k = k - 1
+        free tmp
+      buf[pos] = 10u8
+      pos = pos + 1
+      syscall(1, 1, buf as i64, pos)
+      free buf
+
+fn main : () -> () ! [IO, Alloc]
+  | () ->
+      print_i64_nl(popcount(0xffu64))
+      print_i64_nl(ctlz(1u64))
+      print_i64_nl(cttz(8u64))
+      print_i64_nl(rotl(1u64, 4i64) as i64)
+      print_i64_nl(sat_add(9223372036854775807i64, 1i64))
+      print_i64_nl(gcd(48i64, 18i64))
+      print_i64_nl(isqrt(1225i64))
+      print_i64_nl(ipow(2i64, 10i64))
+      print_i64_nl(if parity(7u64) then 1i64 else 0i64)
