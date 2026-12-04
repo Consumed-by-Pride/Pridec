@@ -301,6 +301,36 @@ fn bool Subst.bind(Subst* s, uint name, Node* term)
     return true;
 }
 
+// Bind a SEQUENCE (a variadic tail such as irdl's `..rest`): the term is a
+// synthetic node whose children are the bound elements, and the binding is
+// marked so instantiators know to splice the elements rather than substitute
+// the node. A sequence name may be bound only once per match.
+fn bool Subst.bind_seq(Subst* s, uint name, Node* list)
+{
+    for (usz i = 0; i < s.count; i++)
+    {
+        if (s.items[i].var_name != name) { continue; }
+        s.conflicts = s.conflicts + 1;
+        return false;
+    }
+    if (s.count >= SUBST_CAP) { return false; }
+    s.items[s.count].var_name = name;
+    s.items[s.count].term = list;
+    s.items[s.count].is_sequence = true;
+    s.count = s.count + 1;
+    return true;
+}
+
+// Is this name bound as a sequence (`..rest`) rather than as a plain term?
+fn bool Subst.is_seq(Subst* s, uint name)
+{
+    for (usz i = 0; i < s.count; i++)
+    {
+        if (s.items[i].var_name == name) { return s.items[i].is_sequence; }
+    }
+    return false;
+}
+
 fn usz Subst.mark(Subst* s) { return s.count; }
 fn void Subst.reset(Subst* s, usz mark) { if (mark <= s.count) { s.count = mark; } }
 

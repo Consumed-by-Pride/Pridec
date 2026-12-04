@@ -42,6 +42,7 @@ module theory_irdl;
 import pfront_lex;
 import pfront_core;
 import theory_term;
+import theory_trs;   // guard_eval / GVal: guarded irdl rules share the TRS guard interpreter
 
 alias Tk    = pfront_lex::TokenType;
 alias Node  = pfront_core::PNode;
@@ -70,10 +71,12 @@ const usz MAX_LOCALS      = 1024;
 // ════════════════════════════════════════════════════════════════════════════
 struct LowerRule
 {
-    Node* pattern_args;   // binder list  [a, b]
+    Node* pattern_args;   // binder list  [a, b] (a trailing `..rest` binder included)
     Node* action;         // template     a + b
-    usz   arity;
+    Node* guard;          // `D.op [a], a > 0 ↦ x`: statically decidable guard, or null
+    usz   arity;          // exact arity; for a variadic rule the MINIMUM arity (binders before `..rest`)
     usz   fire_count;
+    bool  variadic;       // last binder is `..rest`: binds every operand after the named ones
     bool  asm_only;       // template is `emit_asm(..)`: registered, but no native lowering exists
 }
 
@@ -119,6 +122,12 @@ struct DialectTable
     usz unlowered;
     usz guard_blocked;
     usz asm_templates;
+    usz guarded_rules;       // rules carrying a statically decidable guard
+    usz variadic_rules;      // rules with a trailing `..rest` operand
+    usz guard_evals_false;   // rule evaluations whose guard decided false at a use site
+    usz guard_evals_undef;   // rule evaluations whose guard stayed undecided at a use site
+    usz guard_no_fire;       // use sites where every structural match was guard-blocked
+    usz rest_spliced;        // operands spliced from `..rest` sequences into template calls
     uint[MAX_GLOBALS] globals;      // names declared at module top level
     usz  global_count;
     uint[MAX_LOCALS]  locals;       // binders (params/patterns) inside the item being lowered
@@ -146,6 +155,12 @@ fn void DialectTable.init(DialectTable* dt, Arena* a, pfront_core::DiagBag* d,
     dt.unlowered = 0;
     dt.guard_blocked = 0;
     dt.asm_templates = 0;
+    dt.guarded_rules = 0;
+    dt.variadic_rules = 0;
+    dt.guard_evals_false = 0;
+    dt.guard_evals_undef = 0;
+    dt.guard_no_fire = 0;
+    dt.rest_spliced = 0;
     dt.global_count = 0;
     dt.local_count = 0;
     dt.locals_unknown = false;
@@ -229,7 +244,8 @@ fn void DialectTable.register_dialects(DialectTable* dt, Node* n, int depth)
 
 // Attach a lowering rule to an opcode.
 fn bool DialectTable.add_lowering(DialectTable* dt, uint dialect_name,
-                                  uint opcode_name, Node* args, Node* action)
+                                  uint opcode_name, Node* args, Node* action,
+                                  Node* guard, bool variadic)
 {
     int did = dt.find_dialect(dialect_name);
     if (did < 0)
@@ -248,12 +264,18 @@ fn bool DialectTable.add_lowering(DialectTable* dt, uint dialect_name,
     LowerRule* r = &op.rules[op.rule_count];
     r.pattern_args = args;
     r.action = action;
-    r.arity = args == null ? 0 : args.child_count;
+    r.guard = guard;
     r.fire_count = 0;
+    r.variadic = variadic;
+    // A variadic rule's pattern list still holds the `..rest` binder; its arity
+    // is the number of MANDATORY operands before it.
+    r.arity = args == null ? 0
+        : (variadic && args.child_count > 0 ? args.child_count - 1 : args.child_count);
     r.asm_only = false;
     op.rule_count = op.rule_count + 1;
-    // The first rule fixes the opcode's arity.
-    if (!op.arity_known) { op.arity = r.arity; op.arity_known = true; }
+    // The first EXACT rule fixes the opcode's arity; a variadic rule only
+    // promises a minimum, which per-use validation checks against the rules.
+    if (!op.arity_known && !variadic) { op.arity = r.arity; op.arity_known = true; }
     return true;
 }
 
@@ -444,6 +466,9 @@ fn bool template_construct_ok(Node* n, int depth)
         case N_EXPR_FIELD:
         case N_EXPR_INDEX:
         case N_EXPR_TUPLE:
+        case N_EXPR_ARRAY:      // `[a, b]` literal in a template
+        case N_EXPR_SLICE:      // `a[lo:hi]` over a substituted term
+        case N_EXPR_NULL:
         case N_EXPR_CAST:
             break;
         default:
@@ -503,6 +528,98 @@ fn bool binder_is_name(Node* b)
     return b != null && b.kind == Nk.N_EXPR_IDENT && b.name_id != 0 && !binder_is_wild(b);
 }
 
+// A `..rest` binder: an identifier the parser marks with IRDL_VARIADIC_AUX.
+fn bool binder_is_rest(Node* b)
+{
+    return b != null && b.kind == Nk.N_EXPR_IDENT && b.p.aux == IRDL_VARIADIC_AUX_T;
+}
+
+// The index of the `..rest` binder in this binder list, or -1.
+fn int binds_rest_index(Node* binds)
+{
+    if (binds == null) { return -1; }
+    for (usz i = 0; i < binds.child_count; i++)
+    {
+        if (binder_is_rest(binds.children[i])) { return (int)i; }
+    }
+    return -1;
+}
+
+// ── Guards ───────────────────────────────────────────────────────────────────
+// `D.op [a, b], a > 0 && b < 10 ↦ action` — a rule fires only when its guard
+// decides TRUE at the use site. Guards are evaluated by the TRS guard
+// interpreter over LITERAL operands: a use site passing a non-literal operand
+// leaves the guard undecided, and an undecided rule does not fire (later
+// rules still get their turn; if none fires the use is diagnosed as E3423).
+// The fragment here is narrower than the evaluator's vocabulary so a rule
+// that can NEVER fire is a registration error, not a silent one.
+fn bool guard_construct_ok(Node* g, int depth)
+{
+    if (g == null || depth > LOWER_MAX_DEPTH) { return false; }
+    switch (g.kind)
+    {
+        case N_EXPR_INT:
+        case N_EXPR_BOOL:
+        case N_EXPR_CHAR:
+        case N_EXPR_IDENT:
+        case N_EXPR_BINARY:
+        case N_EXPR_UNARY:
+            break;
+        default:
+            return false;
+    }
+    for (usz i = 0; i < g.child_count; i++)
+    {
+        if (!guard_construct_ok(g.children[i], depth + 1)) { return false; }
+    }
+    return true;
+}
+
+// Every name in a guard must be an operand of the rule (`true`/`false` count
+// as literals; the evaluator resolves them before the substitution).
+fn bool guard_names_ok(Node* g, Node* binds, int depth)
+{
+    if (g == null || depth > LOWER_MAX_DEPTH) { return false; }
+    if (g.kind == Nk.N_EXPR_IDENT && g.name_id != 0)
+    {
+        if (g.p.slen == 4 && g.p.sptr != null
+            && g.p.sptr[0] == 't' && g.p.sptr[1] == 'r' && g.p.sptr[2] == 'u' && g.p.sptr[3] == 'e') { return true; }
+        if (g.p.slen == 5 && g.p.sptr != null
+            && g.p.sptr[0] == 'f' && g.p.sptr[1] == 'a' && g.p.sptr[2] == 'l'
+            && g.p.sptr[3] == 's' && g.p.sptr[4] == 'e') { return true; }
+        for (usz i = 0; i < binds.child_count; i++)
+        {
+            Node* b = binds.children[i];
+            if (binder_is_name(b) && b.name_id == g.name_id) { return true; }
+        }
+        return false;
+    }
+    for (usz i = 0; i < g.child_count; i++)
+    {
+        if (!guard_names_ok(g.children[i], binds, depth + 1)) { return false; }
+    }
+    return true;
+}
+
+// A `..rest` binder may appear in a template ONLY as a direct call argument:
+// `f(a, rest)` splices the remaining operands into the argument list. Any
+// other position (nested value, callee, receiver) would need a tuple value
+// the dialect layer does not define, so it is a registration error.
+fn bool template_rest_ok(Node* n, uint rest_name, int depth)
+{
+    if (n == null || depth > LOWER_MAX_DEPTH) { return false; }
+    if (n.kind == Nk.N_EXPR_IDENT && n.name_id == rest_name) { return false; }  // reached only outside an arg slot
+    bool call_like = (n.kind == Nk.N_EXPR_CALL || n.kind == Nk.N_EXPR_METHOD) && n.child_count > 0;
+    for (usz i = 0; i < n.child_count; i++)
+    {
+        Node* ch = n.children[i];
+        if (call_like && i > 0 && ch != null && ch.kind == Nk.N_EXPR_IDENT
+            && ch.name_id == rest_name) { continue; }   // spliced argument slot: OK
+        if (!template_rest_ok(ch, rest_name, depth + 1)) { return false; }
+    }
+    return true;
+}
+
 // Records the evaluation-order skeleton of a template: which binder (by index)
 // is read, and where a call completes. Operands are evaluated left to right
 // BEFORE the dialect op, so an operand with effects may only be moved if no
@@ -546,7 +663,11 @@ fn void tpl_events(Node* tmpl, Node* binds, TplEvents* out, int depth)
 // in source order, with no template call completing before it.)
 fn bool rule_guard_ok(LowerRule* r, Node* call)
 {
-    usz n = r.arity;
+    // A variadic rule's call may carry more operands than its pattern list:
+    // everything after the mandatory binders rides in `..rest`.
+    usz argc = call.child_count > 0 ? call.child_count - 1 : 0;
+    usz n = r.variadic ? argc : r.arity;
+    if (!r.variadic && argc != r.arity) { return true; }   // not this rule's shape; try_rule checks first
     bool any_impure = false;
     for (usz i = 0; i < n; i++)
     {
@@ -563,10 +684,28 @@ fn bool rule_guard_ok(LowerRule* r, Node* call)
     usz[32] reads;
     for (usz i = 0; i < 32; i++) { reads[i] = 0; }
     if (n > 32) { return false; }
+    // A `..rest` read in the template covers EVERY remaining operand at once,
+    // in order: splicing preserves source order, so the whole range is one
+    // event that reads operands rest_index..n-1.
+    int rest_idx = r.variadic ? (int)(r.pattern_args.child_count - 1) : -1;
     for (usz k = 0; k < te.count; k++)
     {
         int e = te.ev[k];
         if (e < 0) { seen_call = true; continue; }
+        if (e == rest_idx)
+        {
+            for (usz i = (usz)rest_idx; i < n; i++)
+            {
+                reads[i] = reads[i] + 1;
+                if (!operand_is_pure(call.children[i + 1], 0))
+                {
+                    if (seen_call) { return false; }        // a call runs before these operands
+                    if ((int)i <= last) { return false; }   // reordered relative to another impure operand
+                    last = (int)i;
+                }
+            }
+            continue;
+        }
         reads[(usz)e] = reads[(usz)e] + 1;
         if (!operand_is_pure(call.children[(usz)e + 1], 0))
         {
@@ -585,19 +724,37 @@ fn bool rule_guard_ok(LowerRule* r, Node* call)
 // 0 = no rule matches, 1 = rule matches and is safe, 2 = matches but the
 // operand-effect guard forbids substituting these operands, 3 = the rule is
 // an `emit_asm` template (no native lowering), 4 = a template name would be
-// captured by a binder of the using item.
+// captured by a binder of the using item, 5 = a rule matched structurally but
+// its guard decided false (or stayed undecided) at this use site.
+// Rules are tried in declaration order; the FIRST rule whose binders and
+// guard both accept the call wins.
 fn int DialectTable.try_rule(DialectTable* dt, Opcode* op, Node* call, Subst* s, LowerRule** out)
 {
     usz argc = call.child_count > 0 ? call.child_count - 1 : 0;
+    int blocked = 0;
     for (usz ri = 0; ri < op.rule_count; ri++)
     {
         LowerRule* r = &op.rules[ri];
-        if (r.arity != argc) { continue; }
+        if (r.variadic) { if (argc < r.arity) { continue; } }
+        else if (r.arity != argc) { continue; }
         s.clear();
         bool ok = true;
-        for (usz i = 0; i < argc && ok; i++)
+        usz nb = r.pattern_args.child_count;
+        for (usz i = 0; i < nb && ok; i++)
         {
             Node* binder = r.pattern_args.children[i];
+            if (r.variadic && i == nb - 1)
+            {
+                // `..rest`: bind every remaining operand as one sequence. The
+                // template splices it back only in call-argument slots
+                // (checked at registration); instantiate_tpl does the splicing.
+                Node* seq = dt.arena.node(Nk.N_EXPR_TUPLE, call.line, call.col);
+                if (seq == null) { ok = false; break; }
+                for (usz j = i + 1; j <= argc; j++) { dt.arena.add_child(seq, call.children[j]); }
+                ok = s.bind_seq(binder.name_id, seq);
+                break;
+            }
+            if (i >= argc) { ok = false; break; }
             Node* arg = call.children[i + 1];
             if (binder_is_wild(binder)) { continue; }
             if (binder_is_literal(binder))
@@ -610,13 +767,28 @@ fn int DialectTable.try_rule(DialectTable* dt, Opcode* op, Node* call, Subst* s,
             ok = s.bind(binder.name_id, arg);
         }
         if (!ok) { continue; }
+        if (r.guard != null)
+        {
+            // Undecided != false for the caller only in the DIAGNOSIS wording;
+            // for firing, both mean "this rule does not run here".
+            theory_trs::GVal v = theory_trs::guard_eval(r.guard, s, 0);
+            bool decided = v.kind == theory_trs::GV_BOOL || v.kind == theory_trs::GV_INT;
+            bool decided_true = decided && v.i != 0;
+            if (!decided_true)
+            {
+                blocked = 5;
+                if (decided) { dt.guard_evals_false = dt.guard_evals_false + 1; }
+                else         { dt.guard_evals_undef = dt.guard_evals_undef + 1; }
+                continue;
+            }
+        }
         *out = r;
         if (r.asm_only) { return 3; }
         if (!dt.free_names_unshadowed(r.action, r.pattern_args, 0)) { return 4; }
         if (!rule_guard_ok(r, call)) { return 2; }
         return 1;
     }
-    return 0;
+    return blocked;
 }
 
 // Register every `irdl` lowering rule in the tree against its opcode.
@@ -667,15 +839,17 @@ fn void DialectTable.register_one_lowering(DialectTable* dt, Node* rule)
     }
     Node* binds = null;
     Node* action = null;
+    Node* guard = null;
+    // Rule shapes: `D.op ↦ a` (2), `D.op [x, y] ↦ a` (3), `D.op [x, y], g ↦ a` (4).
+    // The parser puts the guard BEFORE the action, so child 2 of a 4-child rule
+    // is the guard.
     if (rule.child_count == 4)
     {
-        dt.rules_rejected = dt.rules_rejected + 1;
-        dt.diags.error(pfront_core::Phase.PH_RESOLVE, 3422, rule.line, rule.col,
-                       "guarded irdl rules are not supported: a guard needs a statically decidable condition, and silently ignoring it would change which rule fires",
-                       dt.file);
-        return;
+        binds = rule.children[1];
+        guard = rule.children[2];
+        action = rule.children[3];
     }
-    if (rule.child_count == 3 && rule.children[1] != null
+    else if (rule.child_count == 3 && rule.children[1] != null
         && rule.children[1].kind == Nk.N_EXPR_ARRAY)
     {
         binds = rule.children[1];
@@ -693,15 +867,25 @@ fn void DialectTable.register_one_lowering(DialectTable* dt, Node* rule)
         return;
     }
     usz arity = binds == null ? 0 : binds.child_count;
+    bool variadic_rule = false;
+    int rest_idx = -1;
     for (usz i = 0; i < arity; i++)
     {
         Node* b = binds.children[i];
-        if (b != null && b.kind == Nk.N_EXPR_IDENT && b.p.aux == IRDL_VARIADIC_AUX_T)
+        if (binder_is_rest(b))
         {
-            dt.rules_rejected = dt.rules_rejected + 1;
-            dt.diags.error(pfront_core::Phase.PH_RESOLVE, 3422, rule.line, rule.col,
-                           "variadic irdl operands (`..rest`) are not supported", dt.file);
-            return;
+            // `..rest` binds every operand after the named ones. It must be
+            // the LAST binder: anything after it could never match.
+            if (i != arity - 1)
+            {
+                dt.rules_rejected = dt.rules_rejected + 1;
+                dt.diags.error(pfront_core::Phase.PH_RESOLVE, 3426, rule.line, rule.col,
+                               "a `..rest` operand must be the last operand of an irdl rule", dt.file);
+                return;
+            }
+            variadic_rule = true;
+            rest_idx = (int)i;
+            continue;
         }
         if (!binder_is_name(b) && !binder_is_wild(b) && !binder_is_literal(b))
         {
@@ -730,6 +914,50 @@ fn void DialectTable.register_one_lowering(DialectTable* dt, Node* rule)
                        dt.file);
         return;
     }
+    // A variadic template may reference `..rest` only as a direct call
+    // argument; anything else would need a tuple value the dialect layer
+    // does not define.
+    if (variadic_rule && binds != null && binds.children[rest_idx] != null)
+    {
+        uint rest_name = binds.children[rest_idx].name_id;
+        if (rest_name != 0 && !template_rest_ok(action, rest_name, 0))
+        {
+            dt.rules_rejected = dt.rules_rejected + 1;
+            dt.diags.error(pfront_core::Phase.PH_RESOLVE, 3427, rule.line, rule.col,
+                           "a `..rest` operand binds only as a call argument: write `f(a, rest)`, not `rest` alone or in a nested value",
+                           dt.file);
+            return;
+        }
+    }
+    // Guarded rules: the guard must be statically decidable over the rule's
+    // own operands. `try_rule` evaluates it with the TRS guard interpreter;
+    // a guard that stays undecided never fires, so an undecidable-by-shape
+    // fragment is rejected here rather than silently dead.
+    if (guard != null)
+    {
+        if (binds == null)
+        {
+            dt.rules_rejected = dt.rules_rejected + 1;
+            dt.diags.error(pfront_core::Phase.PH_RESOLVE, 3424, rule.line, rule.col,
+                           "a guard needs operands to decide over: write `D.op [x, y], guard ↦ action`", dt.file);
+            return;
+        }
+        if (!guard_construct_ok(guard, 0))
+        {
+            dt.rules_rejected = dt.rules_rejected + 1;
+            dt.diags.error(pfront_core::Phase.PH_RESOLVE, 3424, rule.line, rule.col,
+                           "irdl guard uses a construct that cannot be statically decided (allowed: operand names, literals, comparisons, arithmetic, !, &&, ||)",
+                           dt.file);
+            return;
+        }
+        if (!guard_names_ok(guard, binds, 0))
+        {
+            dt.rules_rejected = dt.rules_rejected + 1;
+            dt.diags.error(pfront_core::Phase.PH_RESOLVE, 3424, rule.line, rule.col,
+                           "irdl guard names something that is not an operand of this rule", dt.file);
+            return;
+        }
+    }
     // `emit_asm("...")` is the spec's target-assembly template, but the
     // frontend defines no such function and AIR/PEAR have no inline-asm
     // lowering for it. Declaring such a rule is allowed (warning); USING it is
@@ -752,14 +980,17 @@ fn void DialectTable.register_one_lowering(DialectTable* dt, Node* rule)
         return;
     }
     Opcode* op = &dt.opcodes[oid];
-    if (op.arity_known && op.arity != arity)
+    // An exact rule must agree with earlier EXACT rules; a variadic rule
+    // promises a minimum and coexists with exact rules (per-use validation
+    // picks whichever rule the operand count satisfies).
+    if (!variadic_rule && op.arity_known && op.arity != arity)
     {
         dt.rules_rejected = dt.rules_rejected + 1;
         dt.diags.error(pfront_core::Phase.PH_RESOLVE, 3416, rule.line, rule.col,
                        "irdl rule operand count differs from this opcode's earlier rules", dt.file);
         return;
     }
-    if (!dt.add_lowering(dn, on, binds == null ? dt.empty_binds() : binds, action))
+    if (!dt.add_lowering(dn, on, binds == null ? dt.empty_binds() : binds, action, guard, variadic_rule))
     {
         dt.rules_rejected = dt.rules_rejected + 1;
         dt.diags.error(pfront_core::Phase.PH_RESOLVE, 3416, rule.line, rule.col,
@@ -768,6 +999,8 @@ fn void DialectTable.register_one_lowering(DialectTable* dt, Node* rule)
     }
     op.rules[op.rule_count - 1].asm_only = asm_rule;
     dt.rules_registered = dt.rules_registered + 1;
+    if (guard != null) { dt.guarded_rules = dt.guarded_rules + 1; }
+    if (variadic_rule) { dt.variadic_rules = dt.variadic_rules + 1; }
 }
 
 fn Node* DialectTable.empty_binds(DialectTable* dt)
@@ -799,7 +1032,23 @@ fn void DialectTable.validate_uses(DialectTable* dt, Node* n, int depth)
                 Opcode* op = &dt.opcodes[oid];
                 op.use_count = op.use_count + 1;
                 usz argc = n.child_count > 0 ? n.child_count - 1 : 0;
-                if (op.arity_known && argc != op.arity)
+                bool ok_arity = false;
+                if (op.rule_count == 0)
+                {
+                    // No rules registered (or rejected): fall back to the declared arity.
+                    ok_arity = !op.arity_known || argc == op.arity;
+                }
+                else
+                {
+                    // The use must satisfy SOME rule: an exact rule by equality,
+                    // a variadic rule by minimum.
+                    for (usz ri = 0; ri < op.rule_count && !ok_arity; ri++)
+                    {
+                        LowerRule* rr = &op.rules[ri];
+                        ok_arity = rr.variadic ? argc >= rr.arity : argc == rr.arity;
+                    }
+                }
+                if (!ok_arity)
                 {
                     dt.arity_mismatch = dt.arity_mismatch + 1;
                     dt.diags.error(pfront_core::Phase.PH_RESOLVE, 3211, n.line, n.col,
@@ -810,6 +1059,53 @@ fn void DialectTable.validate_uses(DialectTable* dt, Node* n, int depth)
         }
     }
     for (usz i = 0; i < n.child_count; i++) { dt.validate_uses(n.children[i], depth + 1); }
+}
+
+// Instantiate a rule template, splicing `..rest` sequences into call
+// argument slots. Identical to Subst.instantiate except that an identifier
+// bound as a SEQUENCE disappears in favour of its elements when it names a
+// direct argument of a call/method, and is never substituted as a value.
+fn Node* DialectTable.instantiate_tpl(DialectTable* dt, Subst* s, Node* tmpl, int depth)
+{
+    if (tmpl == null || depth > LOWER_MAX_DEPTH) { return null; }
+    if (tmpl.kind == Nk.N_EXPR_IDENT && tmpl.name_id != 0)
+    {
+        Node* bound = s.lookup(tmpl.name_id);
+        if (bound != null)
+        {
+            if (s.is_seq(tmpl.name_id)) { return null; }   // only reachable outside an arg slot; rejected at registration
+            // Clone rather than share: the same variable may appear twice in
+            // the right-hand side, and later passes mutate nodes in place.
+            return theory_term::clone_term(dt.arena, bound, depth + 1);
+        }
+    }
+    bool call_like = (tmpl.kind == Nk.N_EXPR_CALL || tmpl.kind == Nk.N_EXPR_METHOD) && tmpl.child_count > 0;
+    Node* c = dt.arena.node(tmpl.kind, tmpl.line, tmpl.col);
+    if (c == null) { return null; }
+    c.name_id = tmpl.name_id;
+    c.flags = tmpl.flags | pfront_core::NF_SYNTHETIC;
+    c.effects = tmpl.effects;
+    c.type_ann = tmpl.type_ann;
+    c.resolved = tmpl.resolved;
+    c.owner = tmpl.owner;
+    c.p = tmpl.p;
+    for (usz i = 0; i < tmpl.child_count; i++)
+    {
+        Node* ch = tmpl.children[i];
+        if (call_like && i > 0 && ch != null && ch.kind == Nk.N_EXPR_IDENT
+            && ch.name_id != 0 && s.is_seq(ch.name_id))
+        {
+            Node* seq = s.lookup(ch.name_id);
+            for (usz j = 0; seq != null && j < seq.child_count; j++)
+            {
+                dt.arena.add_child(c, theory_term::clone_term(dt.arena, seq.children[j], depth + 1));
+                dt.rest_spliced = dt.rest_spliced + 1;
+            }
+            continue;
+        }
+        dt.arena.add_child(c, dt.instantiate_tpl(s, ch, depth + 1));
+    }
+    return c;
 }
 
 // Lower one dialect call by instantiating its rule template.
@@ -832,7 +1128,7 @@ fn Node* DialectTable.lower_call(DialectTable* dt, Node* call)
     dt.fuel = dt.fuel - 1;
     r.fire_count = r.fire_count + 1;
     dt.lowered = dt.lowered + 1;
-    return s.instantiate(dt.arena, r.action, 0);
+    return dt.instantiate_tpl(&s, r.action, 0);
 }
 
 // After lowering, a surviving use of a declared opcode has NO executable
@@ -876,6 +1172,13 @@ fn void DialectTable.diagnose_unlowered(DialectTable* dt, Node* n, int depth)
                 dt.guard_blocked = dt.guard_blocked + 1;
                 dt.diags.error(pfront_core::Phase.PH_RESOLVE, 3417, n.line, n.col,
                                "dialect lowering would duplicate, drop or reorder an operand with effects; bind it to a name first",
+                               dt.file);
+            }
+            else if (st == 5)
+            {
+                dt.guard_no_fire = dt.guard_no_fire + 1;
+                dt.diags.error(pfront_core::Phase.PH_RESOLVE, 3423, n.line, n.col,
+                               "no irdl rule fired for this use: the rule(s) matching these operands have guards that decided false or could not be decided (a guard decides only on literal operands)",
                                dt.file);
             }
             else
@@ -954,6 +1257,12 @@ fn void DialectTable.report(DialectTable* dt)
     printf("  irdl lowering    : %d rules registered (%d rejected), %d uses lowered, %d unlowered, %d unknown-op, %d arity errors\n",
            (int)dt.rules_registered, (int)dt.rules_rejected, (int)dt.lowered,
            (int)dt.unlowered, (int)dt.unknown_opcode, (int)dt.arity_mismatch);
+    if (dt.guarded_rules > 0 || dt.variadic_rules > 0)
+    {
+        printf("  irdl guarded/var : %d guarded rules, %d variadic rules; guard verdicts: %d false, %d undecided, %d use(s) with no rule fired; %d operand(s) spliced from ..rest\n",
+               (int)dt.guarded_rules, (int)dt.variadic_rules, (int)dt.guard_evals_false,
+               (int)dt.guard_evals_undef, (int)dt.guard_no_fire, (int)dt.rest_spliced);
+    }
 }
 
 // ════════════════════════════════════════════════════════════════════════════

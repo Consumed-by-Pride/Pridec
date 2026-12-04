@@ -622,6 +622,17 @@ fn GVal literal_of(Node* t)
             return gv_int((long)t.p.ival);
         case N_EXPR_BOOL:
             return gv_bool(t.p.ival != 0);
+        case N_EXPR_UNARY:
+            // `-5` parses as unary minus over an int literal; both guard
+            // dispatch (TRS rules) and irdl rule guards must see it as the
+            // literal it is, or a rule keyed on a negative operand never fires.
+            if (t.child_count == 1 && t.children[0] != null
+                && t.children[0].kind == Nk.N_EXPR_INT
+                && t.p.op == (int)Tk.TOKEN_MINUS)
+            {
+                return gv_int(-(long)t.children[0].p.ival);
+            }
+            return gv_undef();
         default:
             return gv_undef();
     }
