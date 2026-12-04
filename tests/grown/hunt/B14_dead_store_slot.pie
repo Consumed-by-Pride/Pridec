@@ -1,0 +1,14 @@
+-- B14: a `let mut` whose value is NEVER READ loses its stack slot somewhere
+-- between resolve and air-low, and the plain-ident reassignment that remains
+-- dies as "not lowered yet (assignment target that is not a mutable place)".
+-- p must be written and then never read; q's live write proves the shape is
+-- not the problem. Expected today: FRONT (air-low refusal). Fix: either keep
+-- the slot for never-read mutables, or drop their assignments with them.
+fn main : () -> () ! [IO]
+  | () ->
+      let mut p : i64 = 0
+      let mut q : i64 = 0
+      p = 5
+      q = 6
+      syscall(1, 1, (&((q + 64) as u8)) as i64, 1)
+      syscall(231, 0)

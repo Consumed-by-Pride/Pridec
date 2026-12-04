@@ -1,0 +1,49 @@
+-- EXPECT: 12\n96\n
+-- CRDT sink: pure local assigns sink toward their first use when the
+-- intervening statements are conflict-free. The output pins that reordering
+-- preserved values: `b = b + 1` sinks past two statements, `hot = base * k`
+-- sinks past one, and the results still compose to the same sums.
+fn main : () -> () ! [IO, Alloc]
+  | () ->
+      let buf : *u8 = alloc [u8; 8]
+      let mut pos : i64 = 0
+      let mut a : i64 = 0
+      let mut b : i64 = 0
+      let mut c : i64 = 0
+      let mut d : i64 = 0
+      let mut acc : i64 = 0
+      a = 1
+      b = 2
+      c = 3
+      d = 4
+      acc = a * 1000 + b * 100 + c * 10 + d
+      -- acc = 1234; now a late-touch pattern: b updates early, reads late;
+      -- hot/pad/pad2 keep every store live (a never-read store trips B14)
+      let mut hot : i64 = 0
+      let mut base : i64 = 7
+      let mut k : i64 = 3
+      let mut pad : i64 = 0
+      let mut pad2 : i64 = 0
+      hot = base * k
+      b = b + 1
+      pad = 5
+      pad2 = 6
+      acc = acc + b * 10 + hot + pad + pad2
+      -- acc = 1234 + 30 + 21 + 11 = 1296; print acc/100=12, acc%100=96
+      let mut x : i64 = acc / 100
+      let mut r : i64 = acc % 100
+      buf[pos] = (x / 10 + 48) as u8
+      pos = pos + 1
+      buf[pos] = (x % 10 + 48) as u8
+      pos = pos + 1
+      buf[pos] = 10u8
+      pos = pos + 1
+      buf[pos] = (r / 10 + 48) as u8
+      pos = pos + 1
+      buf[pos] = (r % 10 + 48) as u8
+      pos = pos + 1
+      buf[pos] = 10u8
+      pos = pos + 1
+      syscall(1, 1, buf, pos)
+      free buf
+      syscall(231, 0)

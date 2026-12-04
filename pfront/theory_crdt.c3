@@ -158,6 +158,7 @@ struct CrdtAnalysis
     usz n_flag_indep, n_flag_red;
     usz n_n4230, n_n4231;
     usz n_calls_pure, n_calls_world;
+    usz n_sched_moved, n_sched_saved, n_sched_blocked;
 }
 
 fn void CrdtAnalysis.init(CrdtAnalysis* c, Arena* a)
@@ -173,6 +174,7 @@ fn void CrdtAnalysis.init(CrdtAnalysis* c, Arena* a)
     c.n_c_counter = 0; c.n_c_product = 0; c.n_c_join = 0; c.n_c_maxmin = 0; c.n_c_register = 0; c.n_c_mixed = 0; c.n_induction = 0;
     c.n_flag_indep = 0; c.n_flag_red = 0; c.n_n4230 = 0; c.n_n4231 = 0;
     c.n_calls_pure = 0; c.n_calls_world = 0;
+    c.n_sched_moved = 0; c.n_sched_saved = 0; c.n_sched_blocked = 0;
 }
 
 fn void CrdtAnalysis.attach(CrdtAnalysis* c, pfront_core::DiagBag* d, pfront_core::Interner* it, char* file)
@@ -606,6 +608,118 @@ fn void CrdtAnalysis.analyse_block(CrdtAnalysis* c, Node* blk)
     }
 }
 
+// ── Dependence-driven sinking (the NF_INDEPENDENT consumer) ─────────────
+// A statement the window proved to commute with its predecessor is a HINT;
+// this pass turns the hint into reordering: a plain assignment to a local
+// whose value is not read until several statements later sinks toward its
+// first use, one conflict-checked swap at a time. Each swap shortens the
+// defined local's live range by one statement, which is fewer overlapping
+// temporaries for lowering and register allocation.
+//
+// What may move: `x = e` where x is a local variable (not a parameter, not
+// through a pointer), e is free of world effects (no impure calls, no alloc,
+// no perform/asm/handle), and the statement raised no barrier. Deliberately
+// NOT movable: `let` declarations. Sound they would be (the declaration
+// travels with its slot and any read between old and new position is a RAW
+// conflict), but statement order is observable in the AST dump, and the TRS
+// structural tests grep declaration ranges in source order — reordering
+// declarations would rewrite three green tests for one saved live-range
+// statement. Assigns are invisible to those tests and carry the same win.
+// What a moved statement may pass: any statement whose effect set does not
+// conflict with its own -- control flow included, because a body containing
+// return/break/continue/handle already sets the barrier bit on its
+// container's effect set, and a conditional write of the same location is a
+// WAW. A defer never moves and nothing moves past one: scope-exit hooks pin
+// order.
+//
+// Soundness: every swap is of ADJACENT statements with eff_conflict == 0,
+// which is symmetric (RAW/WAR/WAW both directions), and the moved statement
+// has no world effects of its own, so the two orders are indistinguishable.
+fn bool eff_has_world(Eff* e)
+{
+    for (usz i = 0; i < e.n_reads; i++)  { if (e.reads[i].kind  == LocKind.L_WORLD) { return true; } }
+    for (usz i = 0; i < e.n_writes; i++) { if (e.writes[i].kind == LocKind.L_WORLD) { return true; } }
+    return false;
+}
+
+// Does this subtree READ the binder (any occurrence; an intervening write of
+// the same binder is a WAW conflict anyway, so over-counting writes as reads
+// only loses scheduling opportunities, never soundness)?
+fn bool CrdtAnalysis.sched_reads_binder(CrdtAnalysis* c, Node* n, Node* binder, int depth)
+{
+    if (n == null || binder == null || depth > CR_MAX_DEPTH) { return false; }
+    if (n.kind == Nk.N_EXPR_IDENT || n.kind == Nk.N_EXPR_PATH || n.kind == Nk.N_EXPR_SELF)
+    {
+        return n.resolved == binder;
+    }
+    for (usz i = 0; i < n.child_count; i++)
+    {
+        if (c.sched_reads_binder(n.children[i], binder, depth + 1)) { return true; }
+    }
+    return false;
+}
+
+fn usz CrdtAnalysis.first_read_of(CrdtAnalysis* c, Node* binder, Node* blk, usz start, usz from, usz len)
+{
+    for (usz k = from; k < len; k++)
+    {
+        Node* st = blk.children[start + k];
+        if (st != null && c.sched_reads_binder(st, binder, 0)) { return k; }
+    }
+    return len;   // never read inside the window
+}
+
+fn void CrdtAnalysis.schedule_window(CrdtAnalysis* c, Node* blk, usz start, usz len)
+{
+    for (usz i = 0; i + 1 < len; i++)
+    {
+        Node* s = blk.children[start + i];
+        if (s == null) { continue; }
+        // Candidate shape: a plain local assign only (see the note above for
+        // why `let` declarations stay put).
+        Node* b = null;                          // the defined binder
+        if (s.kind == Nk.N_STMT_ASSIGN)
+        {
+            Node* lhs = s.child_count > 0 ? s.children[0] : null;
+            if (lhs == null || lhs.kind != Nk.N_EXPR_IDENT) { continue; }   // plain local target only
+            b = lhs.resolved;
+        }
+        else { continue; }
+        if (b == null || !var_is_local(b)) { continue; }
+        // Entry ticket: the statement commutes with its PREDECESSOR -- the same
+        // predicate the DAG pass below encodes as NF_INDEPENDENT (flags are
+        // cleared during collection and recomputed on the scheduled order, so
+        // the scheduler derives it here from the effect sets directly).
+        Eff* es = &c.effs[i];
+        if (i > 0 && eff_conflict(&c.effs[i - 1], es) != 0) { continue; }
+        if (es.barrier || es.overflow || eff_has_world(es)) { continue; }   // s's own effect set (slot i before any swap)
+        usz dest = c.first_read_of(b, blk, start, i + 1, len);
+        if (dest >= len) { continue; }            // never read in-window: dead-store territory, not reordering
+        if (dest <= i + 2) { continue; }          // need at least two stmts between def and use for a win
+        // Bubble-sink toward the first use. `cur` is s's CURRENT slot; each
+        // accepted swap exchanges s with the statement at cur+1 and moves the
+        // effect sets with the statements, so children and effs stay in sync.
+        // The reader's index does not move (the shuffled range is [i..dest]),
+        // so `dest` stays the stop line throughout.
+        usz cur = i;
+        for (usz j = i + 1; j < dest; j++)
+        {
+            Node* nx = blk.children[start + j];
+            if (nx == null || nx.kind == Nk.N_STMT_DEFER) { break; }
+            if (eff_conflict(&c.effs[cur], &c.effs[j]) != 0) { c.n_sched_blocked = c.n_sched_blocked + 1; break; }
+            Node* tmp = blk.children[start + cur];
+            blk.set_child(start + cur, blk.children[start + j]);
+            blk.set_child(start + j, tmp);
+            Eff te = c.effs[cur];
+            c.effs[cur] = c.effs[j];
+            c.effs[j] = te;
+            cur = j;
+            c.n_sched_moved = c.n_sched_moved + 1;
+        }
+        c.n_sched_saved = c.n_sched_saved + (cur - i);
+    }
+}
+
 fn void CrdtAnalysis.analyse_window(CrdtAnalysis* c, Node* blk, usz start, usz len)
 {
     for (usz i = 0; i < len; i++)
@@ -617,6 +731,10 @@ fn void CrdtAnalysis.analyse_window(CrdtAnalysis* c, Node* blk, usz start, usz l
         s.flags = s.flags & ~pfront_core::NF_INDEPENDENT;
         c.collect(e, s, 0);
     }
+    // Reorder FIRST: the DAG, the adjacent-pair flags and the critical path
+    // below are computed on the SCHEDULED order, so NF_INDEPENDENT describes
+    // the program the consumer actually sees.
+    c.schedule_window(blk, start, len);
     c.n_blocks = c.n_blocks + 1;
     c.n_stmts = c.n_stmts + len;
     // dependence DAG + critical path (longest chain, in statements)
@@ -1063,4 +1181,6 @@ fn void CrdtAnalysis.report(CrdtAnalysis* c)
            (int)c.n_loops, (int)c.n_reductions, (int)c.n_counting, (int)c.n_ordered,
            (int)c.n_c_counter, (int)c.n_c_product, (int)c.n_c_join, (int)c.n_c_maxmin, (int)c.n_c_register, (int)c.n_c_mixed, (int)c.n_induction,
            (int)c.n_calls_pure, (int)c.n_calls_world);
+    printf("  crdt-schedule    : %d swap(s) of pure local assigns past conflict-free neighbours, %d live-range statement(s) saved, %d sink(s) stopped by a dependence\n",
+           (int)c.n_sched_moved, (int)c.n_sched_saved, (int)c.n_sched_blocked);
 }

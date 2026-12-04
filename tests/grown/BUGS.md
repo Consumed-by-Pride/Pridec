@@ -276,6 +276,14 @@ overlapping.
 - corpus: `bash tests/grown/regress/run.sh` → pass=40 fail=0 (every previously
   open case is fixed).
 - plexer (Project 1): green, exit 0, "plexer: OK" (17 selftests + self-host).
+- B14 (2026-11-27): a `let mut` whose value is never read loses its binding
+  between the resolve/check phases and air-low -- the plain-ident reassignment
+  that remains then dies as "not lowered yet (assignment target that is not a
+  mutable place): ident" (repro `hunt/B14_dead_store_slot.pie`, FRONT,
+  deterministic; confirmed present at the pre-crdt-scheduler tip, so it is not
+  caused by the NF_INDEPENDENT reordering). Suspect: a pass between the AST
+  dump (which still shows the let) and air_low rewrites blocks without let
+  statements whose locals are never read, leaving orphan assigns.
 - baselines: `tests/pfront/run.sh` 181/0; hunt battery 21/22 OK (B11_const_divzero
   intentionally FRONT: the fix makes the compiler diagnose the constant
   division by zero). B12's repro has been green since c9750ca but the failure
