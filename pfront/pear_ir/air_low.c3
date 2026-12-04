@@ -4496,6 +4496,180 @@ fn Vx Low.arms(Low* lw, Node** arms, usz narms, Vx* scr, usz nscr, AirTyp* want,
 // that as a real C `switch`, and the match-analysis hint (NF_DENSE_SWITCH)
 // rides along on the command. Returns false when the shape does not qualify;
 // the caller then uses the general arm chain.
+/*
+ String-switch dispatch (two-level). A `match` on a `str` with string-literal
+ arms lowered through the general arm chain runs one full comparison PER ARM.
+ This lowerer dispatches on the scrutinee's LENGTH through a real jump table
+ (t_switch -- 32 slots, the same machinery the scalar switch uses) and runs
+ the byte comparison only inside the matching length's group: for k arms that
+ is one field read plus a table jump plus at most one memcmp, instead of k
+ comparisons. Arms whose literals share a length chain within their group;
+ the empty-string arm is length 0 and an empty scrutinee dispatches there. A
+ trailing wildcard or binder is the default, and without one the dispatch
+ falls to a trap block, exactly like the scalar switch. The comparison inside
+ the group is the fat equality -- length first, then memcmp -- so a string
+ built at runtime matches its literal by content, not by pointer identity.
+*/
+fn Vx Low.try_str_switch(Low* lw, Node** armsx, usz narmsx, Vx* s, AirTyp* want)
+{
+    Vx nope; nope.p = null; nope.t = null;
+    if (narmsx < 3 || narmsx > 64) { return nope; }
+    if (s.t == null || !lw.is_str_t(s.t)) { return nope; }   // str is the fat NOMINAL type, not the ATYP_STR tag
+    usz na = narmsx;
+
+    // qualify: string-literal arms (+ trailing wildcard/binder), no guards
+    Node*[64] arms; char[64] b0; usz[64] armix; usz nb = 0;
+    Node* defpat = null; Node* defarm = null;
+    for (usz ai = 0; ai < na; ai++)
+    {
+        Node* arm = armsx[ai];
+        if (arm == null || arm.child_count == 0) { return nope; }
+        bool guarded = false;
+        for (usz j = 1; j < arm.child_count; j++) { if (arm.children[j] != null && arm.children[j].kind == Nk.N_GUARD) { guarded = true; } }
+        if (guarded) { return nope; }
+        Node* pat = arm.children[0];
+        if (pat == null) { return nope; }
+        if (pat.kind == Nk.N_PAT_WILDCARD || pat.kind == Nk.N_PAT_IDENT)
+        {
+            if (ai + 1 != na) { return nope; }   // binder/wildcard only as the last arm
+            defpat = pat; defarm = arm;
+            continue;
+        }
+        if (pat.kind != Nk.N_PAT_LITERAL || pat.child_count == 0) { return nope; }
+        Node* lit = pat.children[0];
+        if (lit == null || lit.kind != Nk.N_EXPR_STRING || lit.p.sptr == null) { return nope; }
+        // the DECODED LENGTH of the literal: the dispatch groups by it. Two
+        // arms of the same length land in one group and chain there. A
+        // literal longer than the measurement window stays on the general
+        // chain -- a capped length would name a group that cannot match it.
+        if ((usz)lit.p.slen > 64) { return nope; }
+        usz dl0 = (usz)lit.p.slen;
+        char* raw = lw.a.dup(lit.p.sptr, dl0); usz dlen = air_lower::lit_decode(lit.p.sptr, dl0, raw);
+        if (nb >= 64) { return nope; }
+        arms[nb] = arm; b0[nb] = (char)(long)dlen; armix[nb] = ai; nb++;
+    }
+    if (nb < 2) { return nope; }
+    // distinct lengths -> case labels (duplicate labels are not C); too many
+    // distinct lengths would spill the table
+    char[64] cases; usz nc = 0;
+    for (usz i = 0; i < nb; i++)
+    {
+        bool seen = false;
+        for (usz j = 0; j < nc; j++) { if (cases[j] == b0[i]) { seen = true; } }
+        if (!seen) { if (nc >= 32) { return nope; } cases[nc] = b0[i]; nc++; }
+    }
+
+    // commit: lower every arm body into its own block, then the group chains.
+    // `entry` is captured BEFORE the bodies: it is the block that holds the
+    // scrutinee, and it gets the dispatch terminator at the end.
+    usz entry = lw.cur;
+    usz[MAXA] bodyb; usz[MAXA] endb; Vx[MAXA] endv; usz nend = 0;
+    for (usz i = 0; i < nb; i++)
+    {
+        Node* arm = arms[i];
+        Node* body = null;
+        for (usz j = 1; j < arm.child_count; j++)
+        {
+            Node* c = arm.children[j]; if (c != null && c.kind != Nk.N_GUARD) { body = c; }
+        }
+        bodyb[i] = lw.blk("ss.arm"); lw.cur = bodyb[i];
+        usz nv0 = lw.nvars;
+        Vx bv = body != null ? lw.expr(body, want) : lw.unit();
+        if (lw.fn_errors > 0) { return lw.unit(); }
+        if (lw.live()) { endb[nend] = lw.cur; endv[nend] = bv; nend++; lw.cur = NOBLK; }
+        lw.nvars = nv0;
+    }
+    // the default: the wildcard arm's body, or a trap when the front end has
+    // every leading byte covered... it usually has not, so a missing wildcard
+    // falls to the trap the scalar switch uses
+    usz defb = lw.blk("ss.def"); lw.cur = defb;
+    if (defarm != null)
+    {
+        Node* body = null;
+        for (usz j = 1; j < defarm.child_count; j++)
+        {
+            Node* c = defarm.children[j]; if (c != null && c.kind != Nk.N_GUARD) { body = c; }
+        }
+        usz nv0 = lw.nvars;
+        Vx bv = body != null ? lw.expr(body, want) : lw.unit();
+        if (lw.fn_errors > 0) { return lw.unit(); }
+        if (lw.live())
+        {
+            endb[nend] = lw.cur; endv[nend] = bv; nend++;
+            if (defpat != null && defpat.kind == Nk.N_PAT_IDENT)
+            {
+                char* nm = lw.uname(lw.text(defpat));
+                Ins* ins = lw.push(I_LET); if (ins != null) { ins.name = nm; ins.a = s.p; s.p.ty = s.t; }
+                lw.bind_var(defpat, air_ir::air_mk_var(lw.a, nm), s.t, false);
+            }
+            lw.cur = NOBLK;
+        }
+        lw.nvars = nv0;
+    }
+    else { lw.t_end(T_TRAP); }
+
+    // the LENGTH dispatch on the block that holds the scrutinee: one field
+    // read, then a jump table over the literals' lengths. `entry` was captured
+    // before the arm bodies were lowered -- after them cur is NOBLK.
+    lw.cur = entry;
+    Vx slen = lw.field_of(s[0], "len", 1, lw.m.t_usz);
+    if (!lw.live()) { return lw.unit(); }
+
+    long[32] vals; usz[32] tos; usz nv = 0;
+    for (usz ci = 0; ci < nc; ci++)
+    {
+        // the group: chain every arm whose literal has this length; inside,
+        // the fat equality compares length again (one i64) and then the bytes
+        usz grp = lw.blk("ss.grp"); lw.cur = grp;
+        long cv = (long)cases[ci] & 0xFF;
+        for (usz i = 0; i < nb; i++)
+        {
+            if (((long)b0[i] & 0xFF) != cv) { continue; }
+            Node* arm = arms[i];
+            Node* pat = arm.children[0];
+            Node* lit = pat.children[0];
+            Vx lv = lw.expr(lit, s.t);
+            if (!lw.live()) { return lw.unit(); }
+            Vx eq = lw.binop(ABIN_EQ, s[0], lv);
+            usz ok = bodyb[i];
+            usz nx = lw.blk("ss.nx");
+            lw.t_cond(eq, ok, nx);
+            lw.cur = nx;
+        }
+        // every arm of this length missed: the default
+        lw.t_jump0(defb);
+        vals[nv] = cv; tos[nv] = grp; nv++;
+    }
+    lw.cur = entry;
+    lw.t_switch(slen.p, &vals[0], &tos[0], nv, defb, true);
+
+    // join plumbing, identical to the scalar switch
+    usz jb = lw.blk("ss.join");
+    char* pn = null; AirTyp* jt = null; bool carry_known = false; bool carry = false;
+    for (usz i = 0; i < nend; i++)
+    {
+        lw.cur = endb[i];
+        Vx ev = endv[i];
+        if (!carry_known) { carry_known = true; jt = ev.t; carry = lw.carries(ev.t); }
+        if (carry)
+        {
+            if (jt == null || !air_util::ty_eq(ev.t, jt))
+            {
+                if (ev.p != null && ev.p.tag == APRD_INT && jt != null && air_util::ty_is_int(jt)) { ev = lw.lit_int(ev.p.ival, jt); }
+                else { lw.err(null, "match arms have different types", null); return lw.unit(); }
+            }
+            Vx[1] a; a[0] = ev;
+            if (lw.blks[jb].np == 0) { pn = lw.fresh("_m"); lw.blks[jb].pnames[0] = pn; lw.blks[jb].ptys[0] = jt; lw.blks[jb].np = 1; }
+            lw.t_jump(jb, &a[0], 1);
+        }
+        else { lw.t_jump0(jb); }
+    }
+    if (lw.blks[jb].npred == 0) { lw.cur = NOBLK; return lw.unit(); }
+    lw.cur = jb;
+    if (carry && pn != null) { return lw.vref(pn, jt); }
+    return lw.unit();
+}
+
 fn Vx Low.try_switch_match(Low* lw, Node* n, Vx* s, AirTyp* want)
 {
     Vx nope; nope.p = null; nope.t = null;
@@ -4604,6 +4778,8 @@ fn Vx Low.match_(Low* lw, Node* n, AirTyp* want)
     Vx s = lw.expr(n.children[0], h);
     if (!lw.live()) { return lw.unit(); }
     Vx[1] sv; sv[0] = s;
+    Vx ssr = lw.try_str_switch(&n.children[1], n.child_count - 1, &sv[0], want);
+    if (ssr.t != null || lw.fn_errors > 0) { return ssr; }
     Vx swr = lw.try_switch_match(n, &sv[0], want);
     // "not this shape" is the one Vx with a null type; everything the switch
     // path produced (a join value or unit) has a type, as does an error path
@@ -6275,8 +6451,17 @@ fn void Low.lower_fn1(Low* lw, FnInfo* f)
     else if (narms == 0) { lw.unsup(d, "function without clauses"); }
     else
     {
-        // a single irrefutable clause binds names directly; several clauses are an arm chain
-        rv = lw.arms(&arms[0], narms, &pv[0], f.np, f.ret, true);
+        // a single irrefutable clause binds names directly; several clauses are an arm chain.
+        // A one-parameter fn whose clauses are string literals (>= 3, no guards) gets the
+        // two-level dispatch first -- the same shape rule as the scalar switch, which the
+        // fn-clause path likewise shares through arms.
+        bool strsw_done = false;
+        if (narms >= 3 && f.np == 1 && pv[0].t != null && lw.is_str_t(pv[0].t))
+        {
+            rv = lw.try_str_switch(&arms[0], narms, &pv[0], f.ret);
+            strsw_done = rv.t != null || lw.fn_errors > 0;   // the dispatch claims the shape, or the lower already failed
+        }
+        if (!strsw_done) { rv = lw.arms(&arms[0], narms, &pv[0], f.np, f.ret, true); }
         lw.finish_ret(rv, d);
     }
     if (lw.live() && lw.fn_errors == 0) { lw.t_end(T_TRAP); }

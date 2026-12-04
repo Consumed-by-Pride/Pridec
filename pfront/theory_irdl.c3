@@ -1383,6 +1383,25 @@ fn int PgenCompiler.compile(PgenCompiler* c, PgMatrix* m, int depth)
 fn int PgenCompiler.build_from_clauses(PgenCompiler* c, Node* owner)
 {
     if (owner == null) { return -1; }
+    /*
+     String-literal patterns cannot sit in a decision tree: top_key gives
+     every non-integer literal the same kind key, so "hi", "yo" and "hey"
+     are one constructor, and the sub-matrix holds all their rows under
+     that key -- the first matches, the rest are counted redundant, and a
+     correct clause set is reported as W4040. A content-derived key would
+     need collision-free equality downstream, which the key/arity protocol
+     does not carry. Refuse the tree: no decision tree, no redundancy
+     verdict, and the air-low dispatch (which compares by content) does
+     the real work.
+    */
+    for (usz i = 0; i < owner.child_count; i++)
+    {
+        Node* cl = owner.children[i];
+        if (cl == null || (cl.kind != Nk.N_CLAUSE && cl.kind != Nk.N_MATCH_ARM)) { continue; }
+        Node* pat = cl.child(0);
+        if (pat != null && pat.kind == Nk.N_PAT_LITERAL && pat.child_count > 0
+            && pat.children[0] != null && pat.children[0].kind == Nk.N_EXPR_STRING) { return -1; }
+    }
     PgMatrix* m = (PgMatrix*)malloc(PgMatrix::size);
     if (m == null) { return -1; }
     m.init(1);

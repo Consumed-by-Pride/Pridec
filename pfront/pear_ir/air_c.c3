@@ -1196,6 +1196,27 @@ fn Val Ctx.binop(Ctx* c, AirPrd* p)
                 v.op = s.take(); v.ty = c.m.t_bool;
                 return v;
             }
+            if (t.tag == ATYP_NOMINAL)
+            {
+                // A FAT type (str, slice: {ptr, len}) must compare by CONTENT.
+                // memcmp over the fat struct compared the POINTER, so a string
+                // built at runtime never equaled a literal unless the C
+                // compiler happened to merge the two constant arrays -- the
+                // probe greet("yo") == "YO" passed only by that accident, and
+                // any runtime-built string failed. Length first (one i64
+                // compare, cheap), then memcmp over the bytes.
+                AirDecl* dd = c.find_data(t.name);
+                if (dd != null && dd.ctor_count == 1 && dd.ctors[0] != null && dd.ctors[0].field_count == 2
+                    && dd.ctors[0].fields[0] != null && dd.ctors[0].fields[1] != null
+                    && air_text::streq(dd.ctors[0].fields[0].name, "ptr") && air_text::streq(dd.ctors[0].fields[1].name, "len"))
+                {
+                    char* fbuf = (char*)malloc(512);
+                    snprintf(fbuf, 512, (char*)"((%s.len == (%s.len)) && (memcmp((const void *)(%s.ptr), (const void *)(%s.ptr), (%s.len)) %s 0))",
+                             a.op, b.op, a.op, b.op, a.op, p.bop == ABIN_EQ ? (char*)"==" : (char*)"!=");
+                    v.op = fbuf; v.ty = c.m.t_bool;
+                    return v;
+                }
+            }
             if (t.tag == ATYP_RECORD || t.tag == ATYP_TUPLE || t.tag == ATYP_SUM || t.tag == ATYP_ARRAY
                 || t.tag == ATYP_NOMINAL)
             {
@@ -1296,6 +1317,14 @@ fn Val Ctx.coerce(Ctx* c, AirPrd* p)
         v.op = ps.take(); return v;
     }
     else if ((f.tag == ATYP_ARROW && air_util::ty_is_ptr(to)) || (air_util::ty_is_ptr(f) && to.tag == ATYP_ARROW)) { v.op = a.op; return v; }
+    else if (f.tag == ATYP_STR && air_util::ty_is_ptr(to))
+    {
+        // A C string IS a char pointer in this profile; air_low's string-switch
+        // dispatch borrows the first byte through this cast. Render it as the
+        // pointer cast it is, so the byte load type-checks.
+        Sb ps; ps.init(); ps.put((char*)"((u8 *)("); ps.put(a.op); ps.put((char*)"))");
+        v.op = ps.take(); return v;
+    }
     else if (f.tag == ATYP_NOMINAL && to.tag == ATYP_NOMINAL)
     {
         // §11.9 structural polymorphism: air_low emits this only for a
