@@ -29,6 +29,7 @@ out of scope here.
 | stdlib/bits (15 pure-Pride primitives), prelude stubs real, assert/todo trap via ub! | 107,498 | see git log |
 | Module-qualified calls lower correctly (recv.resolved = N_MODULE root; UFCS no longer eats module paths as arg 0) | 107,509 | see git log |
 | Type-capacity lifts II: 16 type params, 128 slice types, 64 unions, 256 enums, 256 handler cells (was refusals) | 107,509 | see git log |
+| Perfect .air emission I: variant/struct/range/ref/rest patterns port to the canonical lowerer (corpus 237->254 emit; ctor fields 64->256); PIR_ROADMAP.md | 107,647 | see git log |
 | **target** | **200,000** | — |
 
 Rules of the campaign: every line is a running capability with a probe and a
