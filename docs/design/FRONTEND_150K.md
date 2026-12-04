@@ -28,6 +28,7 @@ out of scope here.
 | Do-while (post-test) lowering + for-over-string iteration; hunt B15 (optimizer deletes live let after static-cond loop) | 107,498 | see git log |
 | stdlib/bits (15 pure-Pride primitives), prelude stubs real, assert/todo trap via ub! | 107,498 | see git log |
 | Module-qualified calls lower correctly (recv.resolved = N_MODULE root; UFCS no longer eats module paths as arg 0) | 107,509 | see git log |
+| Type-capacity lifts II: 16 type params, 128 slice types, 64 unions, 256 enums, 256 handler cells (was refusals) | 107,509 | see git log |
 | **target** | **200,000** | — |
 
 Rules of the campaign: every line is a running capability with a probe and a
