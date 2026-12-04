@@ -713,10 +713,88 @@ fn AirPat* AirLower.pat_node(AirLower* lr, Node* p)
             AirPat*[64] subs; usz n = 0;
             for (usz i = 0; i < p.child_count && i < 64; i++)
             {
-                subs[n] = lr.pat_node(p.children[i]);
+                // children[0] of BOTH spellings (parser `E.A(x)` and the
+                // resolver's rewrite of a bare `A(x)`) is the PATH naming the
+                // variant -- a value node, not a sub-pattern. Recursing into
+                // it hit pat_node's refusal branch and blocked every
+                // payload-carrying variant pattern from emitting .air at all
+                // (the resolver comment at N_PAT_VARIANT says exactly this
+                // layout: "First child is the path; the rest are
+                // subpatterns").
+                Node* c = p.children[i];
+                if (c == null || !pfront_core::is_pattern(c.kind)) { continue; }
+                subs[n] = lr.pat_node(c);
                 n = n + 1;
             }
             return air_ir::air_mk_pat_variant(lr.arena, lr.dup(vnm), &subs[0], n);
+        }
+        case Nk.N_PAT_STRUCT:
+        {
+            /*
+             `{ x: p1, y, .. }` (anonymous or `Type { .. }`): APAT_RECORD.
+             Every field carries a payload pattern -- the shorthand `{ y }`
+             parses to an N_PAT_IDENT child, so it is a bind(y) payload, not
+             a bare field -- and the payloads ride sub[] 1:1 with fields[]
+             (all-or-none; enforced by the writer and reader too, so the
+             alignment is recoverable from the text alone). children[0] of
+             the named form is the type path, skipped like the variant's. A
+             bare `..` child is the subset marker: the record pattern already
+             checks exactly the fields it mentions and leaves the rest
+             alone, so the marker carries no extra meaning and is dropped.
+            */
+            AirPat*[64] subs; usz n = 0;
+            AirFieldInit*[64] flds; usz nf = 0;
+            for (usz i = 0; i < p.child_count && i < 64; i++)
+            {
+                Node* c = p.children[i];
+                if (c == null || c.kind != Nk.N_PAT_FIELD) { continue; }
+                AirFieldInit* f = air_ir::air_new_AirFieldInit(lr.arena);
+                f.name = lr.dup(node_text(c, lr.it));
+                flds[nf] = f; nf = nf + 1;
+                if (c.child_count > 0 && c.children[0] != null) { subs[n] = lr.pat_node(c.children[0]); }
+                else { subs[n] = lr.mod.pat_wild; }
+                n = n + 1;
+            }
+            AirPat* pp = air_ir::air_mk_pat(lr.arena, APAT_RECORD);
+            for (usz i = 0; i < nf && i < 64; i++) { pp.fields[i] = flds[i]; pp.field_count = pp.field_count + 1; }
+            for (usz i = 0; i < n && i < 64; i++) { pp.sub[i] = subs[i]; pp.sub_count = pp.sub_count + 1; }
+            return pp;
+        }
+        case Nk.N_PAT_RANGE:
+        {
+            /*
+             `1..=9` / `1..9`: APAT_RANGE, bounds as full sub-patterns
+             (sub[0] lo, sub[1] hi -- the parser always closes both ends in
+             pattern position). Inclusivity rides ival: 1 = `..=`, 0 = `..`.
+             air_low lowers the same node as a two-sided compare; here the
+             range is carried intact for the consumer to compile.
+            */
+            AirPat* pp = air_ir::air_mk_pat(lr.arena, APAT_RANGE);
+            pp.ival = (p.flags & pfront_core::NF_INCLUSIVE) != 0 ? 1 : 0;
+            for (usz i = 0; i < p.child_count && i < 2; i++)
+            {
+                Node* c = p.children[i];
+                if (c == null) { continue; }
+                pp.sub[pp.sub_count] = lr.pat_node(c);
+                pp.sub_count = pp.sub_count + 1;
+            }
+            return pp;
+        }
+        case Nk.N_PAT_REF:
+        {
+            // `&p`: APAT_REF wraps the inner pattern (sub[0]). The `mut`
+            // spelling shares the node; the mutability flag is surface
+            // detail the pattern itself does not need.
+            AirPat* pp = air_ir::air_mk_pat(lr.arena, APAT_REF);
+            if (p.child_count > 0 && p.children[0] != null) { pp.sub[0] = lr.pat_node(p.children[0]); pp.sub_count = 1; }
+            return pp;
+        }
+        case Nk.N_PAT_REST:
+        {
+            // `..` in an ARRAY pattern (first/last elements pinned, middle
+            // unspecified). In struct patterns the lowerer never sees it:
+            // N_PAT_STRUCT consumes it above as the subset marker.
+            return air_ir::air_mk_pat(lr.arena, APAT_REST);
         }
         case Nk.N_PAT_OR:
         {
@@ -4512,9 +4590,9 @@ fn AirDecl* AirLower.decl_struct(AirLower* lr, Node* n)
     {
         if (n.children[i] != null && n.children[i].kind == Nk.N_DECL_FIELD) { nfields = nfields + 1; }
     }
-    if (nfields > 64)
+    if (nfields > 256)
     {
-        lr.note_bad((char*)"struct has more than 64 fields; AIR 2.2 cannot represent them");
+        lr.note_bad((char*)"struct has more than 256 fields; AIR 2.2 cannot represent them");
         lr.total_decl++;
         return d;
     }

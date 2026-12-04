@@ -196,14 +196,26 @@ fn void AirW.pat(AirW* w, AirPat* p)
         }
         case APAT_RECORD:
         {
+            // Payload patterns ride sub[] 1:1 with fields[] -- either every
+            // field carries one (compiler output: the shorthand `{ y }` is a
+            // bind(y) payload) or none does (legacy name-only records). The
+            // mixed middle would make the alignment unrecoverable from the
+            // text, so it is refused on both sides.
             w.s("record{");
+            if (p.sub_count > 0 && p.sub_count != p.field_count) { w.err("record-pattern payloads must cover every field"); }
             for (usz i = 0; i < p.field_count; i++)
             {
                 if (i > 0) { w.s(", "); }
                 AirFieldInit* f = p.fields[i];
                 if (f == null) { w.err("null record-pattern field"); w.s("nil"); continue; }
-                w.name(f.name);
-                if (f.value != null) { w.err("record-pattern field with a payload"); }
+                if (i < p.sub_count && p.sub[i] != null)
+                {
+                    w.name(f.name); w.s(": "); w.pat(p.sub[i]);
+                }
+                else
+                {
+                    w.name(f.name);
+                }
             }
             w.c('}');
             return;
@@ -237,8 +249,19 @@ fn void AirW.pat(AirW* w, AirPat* p)
             return;
         }
         case APAT_REST:   w.s("rest"); return;
+        case APAT_RANGE:
+        {
+            // Bounds are sub[0] / sub[1] as full patterns; ival 1 = `..=`
+            // (inclusive), 0 = `..` (exclusive).
+            w.s(p.ival != 0 ? "range(" : "rangeex(");
+            w.pat(p.sub_count > 0 ? p.sub[0] : null);
+            w.s(", ");
+            w.pat(p.sub_count > 1 ? p.sub[1] : null);
+            w.c(')');
+            return;
+        }
         default:
-            w.err("pattern tag not representable in AIR 2.0 (range/invalid)");
+            w.err("pattern tag not representable in AIR 2.0 (invalid)");
             w.c('_');
             return;
     }

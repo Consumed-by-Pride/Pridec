@@ -444,11 +444,33 @@ fn AirPat* Rd.pat(Rd* r)
                 AirFieldInit* f = air_ir::air_new_AirFieldInit(a);
                 f.name = r.name();
                 p.fields[p.field_count] = f; p.field_count++;
+                if (r.eat_p(':'))
+                {
+                    // Payload patterns append to sub[] in field order; the
+                    // writer guarantees all-or-none coverage, so on output
+                    // sub_count == field_count and the 1:1 alignment holds.
+                    if (p.sub_count >= 64) { r.fail("more than 64 record-pattern payloads"); return null; }
+                    p.sub[p.sub_count] = r.pat(); p.sub_count++;
+                }
                 if (r.eat_p(',')) { continue; }
                 break;
             }
         }
+        if (p.sub_count > 0 && p.sub_count != p.field_count) { r.fail("record-pattern payloads must cover every field"); return null; }
         r.expect_p('}');
+        return p;
+    }
+    if (r.is_kw("range") || r.is_kw("rangeex"))
+    {
+        bool incl = r.is_kw("range");
+        r.next();
+        AirPat* p = air_ir::air_mk_pat(a, APAT_RANGE);
+        p.ival = incl ? 1 : 0;
+        r.expect_p('(');
+        p.sub[0] = r.pat(); p.sub_count = 1;
+        r.expect_p(',');
+        p.sub[1] = r.pat(); p.sub_count = 2;
+        r.expect_p(')');
         return p;
     }
     if (r.is_kw("ctor"))
@@ -1307,7 +1329,7 @@ fn bool Rd.decl(Rd* r, AirModule* m)
                 if (d.ctor_count >= 64) { r.fail("more than 64 constructors"); return false; }
                 AirCtorDecl* c = air_ir::air_new_AirCtorDecl(a);
                 c.name = r.name();
-                r.fields(&c.fields[0], &c.field_count, 64);
+                r.fields(&c.fields[0], &c.field_count, 256);
                 if (r.eat_p(':')) { c.result_ty = r.typ(); }
                 r.expect_p(';');
                 d.ctors[d.ctor_count] = c; d.ctor_count++;
@@ -1318,7 +1340,7 @@ fn bool Rd.decl(Rd* r, AirModule* m)
                 if (d.dtor_count >= 64) { r.fail("more than 64 destructors"); return false; }
                 AirDtorDecl* x = air_ir::air_new_AirDtorDecl(a);
                 x.name = r.name();
-                r.fields(&x.params[0], &x.param_count, 64);
+                r.fields(&x.params[0], &x.param_count, 256);
                 if (r.eat_p(':')) { x.return_ty = r.typ(); }
                 r.expect_p(';');
                 d.dtors[d.dtor_count] = x; d.dtor_count++;

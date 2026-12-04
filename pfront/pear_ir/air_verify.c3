@@ -128,7 +128,20 @@ fn void Verify.collect_pat(Verify* v, AirPat* p)
     for (usz i = 0; i < p.sub_count; i++) { v.collect_pat(p.sub[i]); }
     v.collect_pat(p.or_alt);
     // Record-pattern fields introduce binders by name (`Name { x, y }`).
-    if (p.tag == APAT_RECORD) { for (usz i = 0; i < p.field_count; i++) { if (p.fields[i] != null) { v.bind_var(p.fields[i].name); } } }
+    if (p.tag == APAT_RECORD)
+    {
+        // A field with a payload pattern does not itself bind: `{ x: 5 }`
+        // binds nothing (the payload is a literal), `{ x }` binds x through
+        // its bind(x) payload, walked by the sub loop above. Name-only
+        // records (sub_count 0) keep the shorthand reading: every field
+        // name binds.
+        for (usz i = 0; i < p.field_count; i++)
+        {
+            if (p.fields[i] == null) { continue; }
+            if (i < p.sub_count && p.sub[i] != null) { continue; }
+            v.bind_var(p.fields[i].name);
+        }
+    }
 }
 fn void Verify.collect_prd(Verify* v, AirPrd* p)
 {

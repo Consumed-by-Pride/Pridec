@@ -153,8 +153,8 @@ struct AirField { uint id; char* name; AirMult mult; AirTyp* ty; bool is_mut; }
 struct AirBranch { uint id; AirPat* pat; AirCmd* body; AirCmd* guard; }
 struct AirCoBranch { uint id; char* dtor_name; char*[16] binders; usz binder_count; AirCmd* body; }
 struct AirFieldInit { uint id; char* name; AirPrd* value; }
-struct AirCtorDecl { uint id; char* name; AirField*[64] fields; usz field_count; AirTyp* result_ty; }
-struct AirDtorDecl { uint id; char* name; AirField*[64] params; usz param_count; AirTyp* return_ty; }
+struct AirCtorDecl { uint id; char* name; AirField*[256] fields; usz field_count; AirTyp* result_ty; }
+struct AirDtorDecl { uint id; char* name; AirField*[256] params; usz param_count; AirTyp* return_ty; }
 struct AirEffectOp { uint id; char* name; AirTyp* op_ty; }
 
 // ── Core AST nodes ────────────────────────────────────────────────────────
@@ -664,7 +664,9 @@ fn AirTyp* air_mk_typ_effrow_open(AirArena* a, char** effs, usz n, AirTyp* tail)
 fn AirCtorDecl* air_mk_ctor_decl(AirArena* a, char* nm)
     { AirCtorDecl* c=air_new_AirCtorDecl(a); if(c==null)return null; c.name=nm; c.field_count=0; c.result_ty=null; return c; }
 fn void AirCtorDecl.add_field(AirCtorDecl* c, AirField* f)
-    { if(c==null||f==null)return; if(c.field_count>=64)return; c.fields[c.field_count]=f; c.field_count++; }
+    { if(c==null||f==null)return;
+      if(c.field_count>=256) return;   // the lowerer pre-counts and refuses past the cap; this guard must never be the thing that silently drops a field
+      c.fields[c.field_count]=f; c.field_count++; }
 fn AirDtorDecl* air_mk_dtor_decl(AirArena* a, char* nm)
     { AirDtorDecl* d=air_new_AirDtorDecl(a); if(d==null)return null; d.name=nm; d.param_count=0; d.return_ty=null; return d; }
 fn void AirDtorDecl.add_param(AirDtorDecl* d, AirField* f)
