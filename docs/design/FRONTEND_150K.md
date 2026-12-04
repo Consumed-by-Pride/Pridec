@@ -23,6 +23,7 @@ out of scope here.
 | IRDL real lowering (guarded rules on literal operands, variadic `..rest` sequence splicing, wider template fragment, per-rule arity) | 106,991 | ba79546 |
 | NF_INDEPENDENT consumer (CRDT scheduler: conflict-checked sinking of pure local assigns toward first use; +B14 dead-store bug row) | 107,111 | c1ef5cc |
 | §11.7 handler stacks + CPS-as-handler (lexical direct dispatch via compile-time stack, inert-handler elision, NF_HND_* census cross-checked theory<->lowerer) | 107,464 | 9d0a41d |
+| Capability lifts: 10-op handlers, 32-deep handle nesting, 32 defers, 128-field struct literals, 32 asm inputs, 256 arms (was refusals) | 107,470 | 565a4f7 |
 | **target** | **200,000** | — |
 
 Rules of the campaign: every line is a running capability with a probe and a
