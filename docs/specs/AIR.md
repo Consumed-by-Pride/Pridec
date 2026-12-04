@@ -1,4 +1,4 @@
-# AIR 2.2 — the `.air` text format
+# AIR 3.1 — the `.air` text format (λμμ̃)
 
 **Status: normative and implemented.** `pfrontc FILE.pie --emit-air` writes it, `airtool` and the legacy
 backend `pear1c` read it, and `tests/air/run.sh` checks it. Where this document and the code disagree the
@@ -40,23 +40,28 @@ standard library), in load order, as a flat sequence of declarations. The entry 
 
 ```
 // comment to end of line
-air 2.2 Main "tests/exec/p03_fib.pie";    // header: format version, entry-module name, source path (or nil)
+air 3.1 Main "tests/exec/p03_fib.pie";    // header: format version [low], entry-module name, source path (or nil)
 
 extern declare malloc(_ : i64) : ptr(u8); // declaration without a body (provided by the host / libc)
 
 def fib(n : i64) : i64 =                  // definition
-  mu~ %ret_2.
+  μ̃ %ret_2.
     ...;
 
 module prelude;                           // marks where the next loaded module's declarations begin
-def id_i64(x : infer) : infer = ...;
+def id_i64(x : ?) : ? = ...;
 ```
 
 Rules:
 
-* The header is mandatory and must be `air 2.2` (a reader also accepts `air 2.1` and `air 2.0` files, except that a 2.0 `syscall P(args)` is not
-  accepted: 2.1 spells it `syscall(P, args) · k`; `asm`/`atomic` without `· k` are read as discarding in 2.0, and `perform` without `· k`
-  is read as discarding in 2.0/2.1 — see §7a/§7b). Any other version is **rejected** (no best-effort).
+* The header is mandatory and must be `air 3.1` — or `air 3.1 low` for the low profile (alloca/load/gep/store/global
+  are legal there; the emitter's contract). A reader also accepts the legacy spellings: `air 3.0` (low, rules of 2.2),
+  `air 2.2`, `air 2.1` and `air 2.0`, with the old syntax: a 2.0 `syscall P(args)` is not accepted, 2.1 spells the result
+  continuation `syscall(P, args) · k`, and in 2.0 (2.0/2.1 for `perform`) a missing continuation is read as discarding —
+  see §7a/§7b). Any other version is **rejected** (no best-effort).
+* Version 3.1 changed the spelling, not the calculus: `μ`/`μ̃` instead of `mu`/`mu~` (ASCII still accepted), `?` instead of
+  `infer`, `to k` instead of `· k` for the result continuation, and an explicit `low` keyword instead of version-number
+  overload. The reader accepts the 2.x spellings in every version, so old artifacts keep parsing.
 * `module NAME;` is a marker only; it opens no scope. All names live in **one flat top-level namespace**.
 * **Duplicate top-level names:** the *first* definition wins and later ones are ignored. The producer emits such
   duplicates today (e.g. `getpid` is defined by two library modules); backend 1 reports them and keeps the first.
@@ -78,10 +83,13 @@ Rules:
 | float | `-?[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?` with a `.` or exponent; written with `%.17g` so it round-trips |
 | string | `"…"` — bytes, escapes `\\ \" \n \t \xHH`; no raw newline |
 | bytes | `b"…"` — same escapes; a byte-string literal (no terminating NUL implied) |
-| `·` | U+00B7 (UTF-8 `C2 B7`): the **stack separator** in consumers |
+| `·` | U+00B7 (UTF-8 `C2 B7`): the **stack separator** in consumers; the legacy (2.x) result continuation |
+| `to` | the result continuation in 3.1: `perform OP(args) to k` |
+| `?` | the gradual/unspecified type (3.1; legacy spelling `infer`, still read) |
+| `low` | header keyword marking the low profile: `air 3.1 low NAME SRC ;` |
 | `->` | arrow token |
-| punctuation | `# ( ) { } [ ] < > \| , ; : . =` |
-| `mu` / `mu~` | the ASCII words; the reader also accepts `μ` and `μ̃` (UTF-8) but the printer always writes ASCII |
+| punctuation | `# ( ) { } [ ] < > \| , ; : . = ?` |
+| `μ` / `μ̃` | U+03BC / U+03BC+U+0303 (UTF-8 `CE BC`, `CE BC CC 83`): the canonical binder spellings; the reader also accepts the ASCII words `mu` / `mu~` |
 
 A name that is a reserved word is always printed quoted. The reserved words are the keywords of the grammar below
 plus the type keywords; the exact list is `air_text::is_reserved`. `nil` stands for an absent name/type/string.
@@ -114,12 +122,12 @@ type      ::= nil | TYPEKW [NAME] [# INT] [ "(" type,* ")" ] [tail "(" type ")"]
               -- NAME only for nominal path tvar forall exists generic
               -- "# INT" only for array (length), effrow, refine
               -- TYPEKW ∈ i8 i16 i32 i64 i128 isz u8 u16 u32 u64 u128 usz f16 f32 f64 f128 bool char str bytes
-              --          unit bottom infer self nominal path tvar arrow tuple array slice ptr ref refmut sum union
+              --          unit bottom ? self nominal path tvar arrow tuple array slice ptr ref refmut sum union
               --          intersect neg forall exists bang query effrow typeof refine generic
 
 cmd       ::= nil
             | "<" prd "|" cns ">"                                  -- cut: the only way a value meets a continuation
-            | mu NAME . cmd | mu~ NAME . cmd                       -- bind a covariable / a variable to "the rest"
+            | μ NAME . cmd | μ̃ NAME . cmd                         -- bind a covariable / a variable to "the rest" (ASCII `mu` / `mu~` accepted)
             | seq "{" cmd ; cmd "}"                                -- do the first, then the second
             | let NAME = prd in cmd
             | letrec "(" binder = prd ,* ")" in cmd
@@ -132,7 +140,8 @@ cmd       ::= nil
             | (assert|assume|ret) "(" prd ")"  |  ub (STRING|nil)  |  trap  |  nop
             | syscall "(" prd,+ ")" result  |  asm [intel|att] (STRING|nil) "(" prd,* ")" result
             | atomic ATOMICOP ORDER "(" prd,+ ")" result  |  fence ORDER
-result    ::= "·" cns          -- syscall/asm/atomic: required since 2.1 (2.0: absent, discarded); perform: required since 2.2
+result    ::= "to" cns          -- syscall/asm/atomic: required since 2.1 (2.0: absent, discarded); perform: required since 2.2
+                                -- 2.x spelled the continuation `· cns`; the reader still accepts it in every version
 branch    ::= pat [guard "{" cmd "}"] -> cmd ;
 ORDER     ::= relaxed | acquire | release | acq_rel | seq_cst
 ATOMICOP  ::= load store xchg add sub and or xor nand max min umax umin

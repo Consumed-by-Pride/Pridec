@@ -260,7 +260,9 @@ fn void AirW.float_lit(AirW* w, double v)
 fn void AirW.result(AirW* w, AirCns* k, int d)
 {
     if (k == null) { w.err("syscall/asm/atomic/perform without a result continuation (AIR 2.1/2.2)"); return; }
-    w.s(" \xc2\xb7 "); w.cns(k, d);
+    // v3.1: the result continuation reads `to k` -- perform OP(args) TO x. BODY.
+    // The middle dot stays where it belongs: separating stack arguments.
+    w.s(" to "); w.cns(k, d);
 }
 fn void AirW.prds(AirW* w, AirPrd** ps, usz n, int d)
 {
@@ -345,7 +347,7 @@ fn void AirW.prd_core(AirW* w, AirPrd* p, int d)
         }
         case APRD_MU:
         {
-            w.s("mu "); w.name(p.name); w.s(".");
+            w.s("\xce\xbc "); w.name(p.name); w.s(".");
             w.nl(d + 1); w.cmd(p.body, d + 1);
             return;
         }
@@ -523,8 +525,8 @@ fn void AirW.cmd(AirW* w, AirCmd* c, int d)
             w.c('<'); w.prd(c.prd, d); w.s(" | "); w.cns(c.cns, d); w.c('>');
             return;
         }
-        case ACMD_MU:      w.s("mu ");  w.name(c.binder); w.s("."); w.nl(d + 1); w.cmd(c.body, d + 1); return;
-        case ACMD_MUTILDE: w.s("mu~ "); w.name(c.binder); w.s("."); w.nl(d + 1); w.cmd(c.body, d + 1); return;
+        case ACMD_MU:      w.s("\xce\xbc "); w.name(c.binder); w.s("."); w.nl(d + 1); w.cmd(c.body, d + 1); return;      // v3.1: μ (the reader also takes ASCII mu)
+        case ACMD_MUTILDE: w.s("\xce\xbc\xcc\x83 "); w.name(c.binder); w.s("."); w.nl(d + 1); w.cmd(c.body, d + 1); return;   // v3.1: μ̃ (μ + combining tilde)
         case ACMD_JUMP:
         {
             w.s("jump "); w.name(c.target_label);
@@ -853,14 +855,17 @@ fn int write_module(AirModule* m, char* path)
     void* f = (path != null) ? fopen(path, "w") : fdopen(1, "w");
     if (f == null) { return -1; }
     w.out = f;
-    w.s(m.low ? "// AIR 3.0 -- Abstractive Intermediate Representation (lambda-bar mu mu-tilde), low profile\n" : "// AIR 2.2 -- Abstractive Intermediate Representation (lambda-bar mu mu-tilde)\n");
-    w.s("// canonical text; grammar in docs/specs/AIR.md; do not hand-edit\n");
+    // v3.1 syntax: μ/μ~ in Unicode, `?` for the gradual type, `to` for the result
+    // continuation, and an explicit `low` marker in the header. The reader still
+    // accepts the 2.x/3.0 spellings so old artifacts keep parsing.
+    w.s(m.low ? "// AIR 3.1 low -- \xce\xbb\xce\xbc\xce\xbc\xcc\x83 canonical text, low profile (the emitter contract)\n" : "// AIR 3.1 -- \xce\xbb\xce\xbc\xce\xbc\xcc\x83 canonical text (the .air contract)\n");
+    w.s("// grammar: docs/specs/AIR.md; produced by air_write; do not hand-edit\n");
     w.dg_on = (getenv("AIR_DIGEST") != null);
     w.dg_quiet = false;
     w.dg_total = 0;
     w.dg_verbose = (getenv("AIR_DIGEST_V") != null);
     w.dg = 0;
-    w.s(m.low ? "air 3.0 " : "air 2.2 "); w.name(m.name); w.c(' '); w.opt_str(m.source_path); w.s(";\n\n");
+    w.s(m.low ? "air 3.1 low " : "air 3.1 "); w.name(m.name); w.c(' '); w.opt_str(m.source_path); w.s(";\n\n");
     for (usz i = 0; i < m.decl_count; i++) { w.decl(m.decls[i]); }
     /*
      The return value of fclose/fflush IS the write result.

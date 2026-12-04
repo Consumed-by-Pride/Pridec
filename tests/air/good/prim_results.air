@@ -1,14 +1,14 @@
-// AIR 2.2 -- Abstractive Intermediate Representation (lambda-bar mu mu-tilde)
-// canonical text; grammar in docs/specs/AIR.md; do not hand-edit
-air 2.2 Main "prim.pie";
+// AIR 3.1 -- λμμ̃ canonical text (the .air contract)
+// grammar: docs/specs/AIR.md; produced by air_write; do not hand-edit
+air 3.1 Main "prim.pie";
 
 def main() : i64 =
-  mu~ %ret_2.
+  μ̃ %ret_2.
     match unit {
       tuple() ->
-        syscall(39) · comu pid.
-          atomic add seq_cst(pid, 1) · comu old.
-            asm "nop"(old) · comu r.
+        syscall(39) to comu pid.
+          atomic add seq_cst(pid, 1) to comu old.
+            asm "nop"(old) to comu r.
               <r | %ret_2>;
     };
 

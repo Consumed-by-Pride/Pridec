@@ -159,7 +159,7 @@ fn char* typ_kw(AirTypTag t)
         case ATYP_NEGATION:    return "neg";
         case ATYP_BOTTOM:      return "bottom";
         case ATYP_UNIT:        return "unit";
-        case ATYP_INFER:       return "infer";
+        case ATYP_INFER:       return "?";   // v3.1: the gradual/unspecified type wears Pride's `?` (was `infer`)
         case ATYP_FORALL:      return "forall";
         case ATYP_EXISTS:      return "exists";
         case ATYP_BANG:        return "bang";
@@ -194,7 +194,10 @@ fn char* typ_kw(AirTypTag t)
 }
 fn int typ_from_kw(char* s)
 {
-    for (int i = 0; i <= 47; i++)
+    if (streq(s, "infer")) { return 18; }   // legacy spelling of `?` (ATYP_INFER, tag 18 in AirTypTag); literal avoids a module cycle
+    // 0..48 covers every spelled type tag; 48 = ATYP_GENERIC_APP (`generic`), which
+    // sat outside the old 0..47 loop so the writer's output could not be re-read.
+    for (int i = 0; i <= 48; i++)
     {
         if (streq(typ_kw((AirTypTag)i), s)) { return i; }
     }

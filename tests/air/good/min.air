@@ -1,18 +1,18 @@
-// AIR 2.2 -- Abstractive Intermediate Representation (lambda-bar mu mu-tilde)
-// canonical text; grammar in docs/specs/AIR.md; do not hand-edit
-air 2.2 Main "min.pie";
+// AIR 3.1 -- λμμ̃ canonical text (the .air contract)
+// grammar: docs/specs/AIR.md; produced by air_write; do not hand-edit
+air 3.1 Main "min.pie";
 
 extern declare write(_ : i32, _ : ptr(u8), _ : i64) : i64;
 
 def add1(x : i64) : i64 =
-  mu~ %ret_2.
+  μ̃ %ret_2.
     match x {
       bind x_1 ->
         <(add x_1 1 : i64) | %ret_2>;
     };
 
 def main() : i64 =
-  mu~ %ret_2.
+  μ̃ %ret_2.
     match unit {
       tuple() ->
         <add1 | call · 41 : i64 · %ret_2>;

@@ -220,7 +220,7 @@ fn void Rd.next(Rd* r)
         return;
     }
     if (c == '#' || c == '(' || c == ')' || c == '{' || c == '}' || c == '[' || c == ']' || c == '<' || c == '>'
-        || c == '|' || c == ',' || c == ';' || c == ':' || c == '.' || c == '=')
+        || c == '|' || c == ',' || c == ';' || c == ':' || c == '.' || c == '=' || c == '?')
     {
         r.punct = c; r.kind = T_PUNCT; r.adv(); return;
     }
@@ -274,6 +274,8 @@ fn long Rd.int_(Rd* r)
 fn AirTyp* Rd.typ(Rd* r)
 {
     if (r.failed) { return null; }
+    // v3.1: the gradual/unspecified type is `?` (a punctuation token, no name).
+    if (r.kind == T_PUNCT && r.punct == '?') { r.next(); return air_ir::air_mk_typ(r.a, ATYP_INFER); }
     if (r.kind != T_ID) { r.fail("expected a type"); return null; }
     if (air_text::streq(r.tb, "nil")) { r.next(); return null; }
     int tg = air_text::typ_from_kw(r.tb);
@@ -912,8 +914,10 @@ fn int Rd.order(Rd* r)
 // and means "result discarded" (cns stays null); a 2.1 file must carry one.
 fn void Rd.result(Rd* r, AirCmd* c)
 {
+    // v3.1 spells the result continuation `to k`; 2.x spelled it `\xc2\xb7 k`.
     if (r.kind == T_MID) { r.next(); c.cns = r.cns(); }
-    else if (r.ver_minor >= 1) { r.fail("expected ` \xc2\xb7 continuation` after a syscall/asm/atomic (AIR 2.1)"); }
+    else if (r.is_kw("to") && r.ver_minor >= 1) { r.next(); c.cns = r.cns(); }
+    else if (r.ver_minor >= 1) { r.fail("expected `to continuation` (or legacy `\xc2\xb7`) after a syscall/asm/atomic"); }
 }
 fn AirCmd* Rd.cmd(Rd* r)
 {
@@ -1026,9 +1030,11 @@ fn AirCmd* Rd.cmd(Rd* r)
         r.next();
         AirCmd* c = r.new_cmd(ACMD_PERFORM); if (c == null) { return null; }
         c.eff_op = r.name(); r.expect_p('('); c.prd = r.prd(); r.expect_p(')');
-        // AIR 2.2: ` \xc2\xb7 k` receives the value the handler resumes with (2.0/2.1 files have none)
+        // AIR 2.2: the continuation receives the value the handler resumes with.
+        // v3.1 spells it `to k`; 2.x spelled it `\xc2\xb7 k`.
         if (r.kind == T_MID) { r.next(); c.cns = r.cns(); }
-        else if (r.ver_minor >= 2) { r.fail("expected ` \xc2\xb7 continuation` after a perform (AIR 2.2)"); }
+        else if (r.is_kw("to") && r.ver_minor >= 2) { r.next(); c.cns = r.cns(); }
+        else if (r.ver_minor >= 2) { r.fail("expected `to continuation` (or legacy `\xc2\xb7`) after a perform"); }
         return c;
     }
     if (r.is_kw("resume") || r.is_kw("assert") || r.is_kw("assume") || r.is_kw("ret"))
@@ -1367,9 +1373,14 @@ fn bool read_text(char* text, usz len, char* path, AirArena* a, AirModule* m, bo
         else if (r.fval == 2.0) { r.ver_minor = 0; r.next(); }
         else if (r.fval == 2.1) { r.ver_minor = 1; r.next(); }
         else if (r.fval == 2.2) { r.ver_minor = 2; r.next(); }
-        else if (r.fval == 3.0) { r.ver_major = 3; r.ver_minor = 2; r.next(); }   // 3.0 keeps every 2.2 rule
-        else { r.fail("unsupported AIR version (this reader implements 2.0, 2.1, 2.2 and 3.0)"); }
+        else if (r.fval == 3.0) { r.ver_major = 3; r.ver_minor = 2; r.next(); }   // legacy 3.0: low, keeps every 2.2 rule
+        else if (r.fval == 3.1) { r.ver_minor = 2; r.next(); }   // v3.1: new syntax below, 2.2 rules; `low` only via the header keyword
+        else { r.fail("unsupported AIR version (this reader implements 2.x, 3.0 and 3.1)"); }
     }
+    // v3.1 marks the low profile with an explicit keyword instead of the version
+    // number: `air 3.1 low NAME SRC ;`
+    bool low_kw = false;
+    if (!r.failed && r.is_kw("low")) { low_kw = true; r.ver_major = 3; r.next(); }   // explicit low marker (v3.1); ver_major 3 also re-enables alloca/load/gep/store/global
     char* mname = r.name();
     char* msrc = null;
     if (r.kind == T_STR) { msrc = r.dup_tok(); r.next(); }
@@ -1381,7 +1392,7 @@ fn bool read_text(char* text, usz len, char* path, AirArena* a, AirModule* m, bo
     {
         if (!m.init(a, mname == null ? "" : mname, msrc)) { r.fail("module init failed"); }
         m.decl_count = 0;    // the file lists every decl, including the libc declares
-        m.low = (r.ver_major == 3);
+        m.low = low_kw || (r.ver_major == 3);
     }
     while (!r.failed && r.kind != T_EOF)
     {

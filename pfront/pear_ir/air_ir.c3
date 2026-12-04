@@ -310,7 +310,7 @@ fn bool AirModule.init(AirModule* m, AirArena* a, char* name, char* src_path) {
     m.p_unit=air_mk_prd_unit(a); m.c_ret=air_mk_cns_covar(a,a.dup("%ret",4));
     m.pat_wild=air_mk_pat_wild(a); m.p_true=air_mk_prd_bool(a,true);
     m.p_false=air_mk_prd_bool(a,false); m.p_null=air_mk_prd_null(a);
-    m.nop=air_mk_cmd_nop(a,m.p_unit,air_mk_cns_covar(a,a.dup("·",3)));
+    m.nop=air_mk_cmd_nop(a,m.p_unit,air_mk_cns_covar(a,a.dup("%nop",4)));   // v3.1: the discard continuation is a NAME, not the separator glyph
     if (a.oom || m.name == null || m.t_unit == null || m.t_i64 == null
         || m.t_usz == null || m.t_bool == null || m.t_infer == null
         || m.p_unit == null || m.c_ret == null || m.p_true == null
