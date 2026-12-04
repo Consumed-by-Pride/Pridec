@@ -35,12 +35,12 @@ fn print_i64_nl : i64 -> () ! [IO, Alloc]
 
 fn main : () -> () ! [IO, Alloc]
   | () ->
-      print_i64_nl(popcount(0xffu64))
-      print_i64_nl(ctlz(1u64))
-      print_i64_nl(cttz(8u64))
-      print_i64_nl(rotl(1u64, 4i64) as i64)
-      print_i64_nl(sat_add(9223372036854775807i64, 1i64))
-      print_i64_nl(gcd(48i64, 18i64))
-      print_i64_nl(isqrt(1225i64))
-      print_i64_nl(ipow(2i64, 10i64))
-      print_i64_nl(if parity(7u64) then 1i64 else 0i64)
+      print_i64_nl(bits.popcount(0xffu64))
+      print_i64_nl(bits.ctlz(1u64))
+      print_i64_nl(bits.cttz(8u64))
+      print_i64_nl(bits.rotl(1u64, 4i64) as i64)
+      print_i64_nl(bits.sat_add(9223372036854775807i64, 1i64))
+      print_i64_nl(bits.gcd(48i64, 18i64))
+      print_i64_nl(bits.isqrt(1225i64))
+      print_i64_nl(bits.ipow(2i64, 10i64))
+      print_i64_nl(if bits.parity(7u64) then 1i64 else 0i64)

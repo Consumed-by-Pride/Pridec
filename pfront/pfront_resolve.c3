@@ -1742,6 +1742,17 @@ fn bool Resolver.try_resolve_qualified_call(Resolver* r, Node* call, Node* recv)
                     {
                         s.decl.flags = s.decl.flags | pfront_core::NF_USED;
                     }
+                    // The receiver chain must ALSO carry a value: air_low's
+                    // qualified-call test reads `recv.resolved.kind ==
+                    // N_MODULE` to keep the module path out of the argument
+                    // list. Leaving it null sent every `module.fn(args)`
+                    // through the UFCS path, which prepends the module path
+                    // as argument 0 -- "wrong number of arguments: fn" for
+                    // anything with a fixed arity (bits.gcd(48, 18) was the
+                    // report; every zero-arg call looked fine by accident).
+                    // dep.ast is the N_MODULE root: exactly the marker the
+                    // lowerer already understood.
+                    if (dep.ast != null) { recv.resolved = dep.ast; }
                     // Mark the receiver chain resolved too, so the unresolved
                     // sweep and the did-you-mean pass skip it.
                     mark_chain_resolved(recv);
