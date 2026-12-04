@@ -17,6 +17,7 @@ out of scope here.
 | §11.7 multi-shot resumption (replay + stale trap) | 105,399 | d9a13b4 |
 | dormant-fact consumers (NF_TAIL fuse, NF_RECURSIVE_TY fwd typedefs, NF_NOESCAPE env elision) | 105,530 | 5583e1f |
 | semantic batch (definite assignment E3060, static-range for unroll, pure-result W4200) | 106,353 | cf16fa4 |
+| string-switch dispatch + fat-equality fix (str compares by content, length jump table, PGL W4040 fix) | 106,586 | 9c53199 |
 | **target** | **>150,000** | — |
 
 Rules of the campaign: every line is a running capability with a probe and a
