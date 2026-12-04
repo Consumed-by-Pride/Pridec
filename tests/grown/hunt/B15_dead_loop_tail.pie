@@ -1,0 +1,7 @@
+fn main : () -> i64
+  | () ->
+      let mut j : i64 = 100
+      while false
+        j = j + 10
+      let q : i64 = 5
+      q

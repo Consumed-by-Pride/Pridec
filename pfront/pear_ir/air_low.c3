@@ -3887,7 +3887,30 @@ fn Vx Low.while_(Low* lw, Node* n)
 {
     if (n.child_count < 2) { return lw.unit(); }
     bool post = (n.flags & pfront_core::NF_POSTTEST) != 0;
-    if (post) { lw.unsup(n, "do-while"); return lw.unit(); }
+    if (post)
+    {
+        // `do body while cond`: the body runs once before the first test.
+        // Shape: entry -> body -> head(cond ? body : exit). `continue`
+        // targets head (the TEST), not the body -- re-running the body
+        // unconditionally would skip the condition forever.
+        usz body = lw.blk("dw.body"); usz head = lw.blk("dw.head"); usz exit = lw.blk("dw.exit");
+        lw.t_jump0(body);
+        lw.cur = body;
+        lw.loops[lw.nloops].brk = exit; lw.loops[lw.nloops].cont = head; lw.nloops++;
+        lw.expr(n.children[1], null);
+        lw.nloops--;
+        if (lw.live()) { lw.t_jump0(head); }
+        if (lw.blks[head].npred == 0) { lw.cur = NOBLK; return lw.unit(); }
+        lw.cur = head;
+        Vx c = lw.expr(n.children[0], lw.m.t_bool);
+        if (lw.live())
+        {
+            if (c.t == null || c.t.tag != ATYP_BOOL) { lw.err(n, "while condition is not a bool", null); return lw.unit(); }
+            lw.t_cond(c, body, exit);
+        }
+        lw.cur = lw.blks[exit].npred > 0 ? exit : NOBLK;
+        return lw.unit();
+    }
     usz head = lw.blk("wh.head"); usz body = lw.blk("wh.body"); usz exit = lw.blk("wh.exit");
     lw.t_jump0(head);
     lw.cur = head;
@@ -4122,6 +4145,17 @@ fn Vx Low.for_each(Low* lw, Node* n, Node* pat, Node* it, Node* body)
         el = lw.fat_elem(bt);
         Vx sv = have_pre ? pre : lw.expr(it, null); if (!lw.live()) { return lw.unit(); }
         base = lw.field_of(sv, "ptr", 0, lw.ptr(el)).p; len = lw.coerce(lw.field_of(sv, "len", 1, lw.m.t_usz), lw.m.t_i64);
+    }
+    else if (it != null && it.kind == Nk.N_EXPR_STRING)
+    {
+        // `for c in "..."`: a string literal has no hint-based type (hint()
+        // answers ptr u8, which is not a fat), but ASKED FOR the str record it
+        // lowers to { ptr, len } like any slice -- elements are the bytes.
+        el = lw.m.t_u8;
+        Vx sv = lw.expr(it, lw.fat_ty(null, true));
+        if (!lw.live()) { return lw.unit(); }
+        base = lw.field_of(sv, "ptr", 0, lw.ptr(el)).p;
+        len = lw.coerce(lw.field_of(sv, "len", 1, lw.m.t_usz), lw.m.t_i64);
     }
     else { lw.unsup(n, "for over something that is not a range, an array or a slice"); return lw.unit(); }
     if (!lw.live()) { return lw.unit(); }
