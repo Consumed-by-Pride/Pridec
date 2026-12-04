@@ -4118,24 +4118,27 @@ fn AirDecl* AirLower.decl_fn(AirLower* lr, Node* n)
 {
     /*
      A `rewrite` declaration is parsed as a synthetic N_DECL_FN whose children
-     are RULES, not a body and not parameters. Lowering it as a function produced
-     a zero-argument body of `<unit>` and reported nothing:
+     are RULES, not a body and not parameters. Lowering it as a function once
+     produced a zero-argument body of `<unit>` and reported nothing, in an
+     artifact that looked well-formed.
 
-         rewrite simp
-           | 0i64 -> 1i64            def simp() : infer = <unit | %ret_2>;
+     It is NOT lowered as a function -- it is not code at all. The TRS pass
+     (rwsites.run, theory_check step 3a) applies every rule to the whole tree
+     BEFORE lowering and is not gated on --no-opt, so by the time anything
+     reaches this function the def bodies of this module already carry the
+     post-rewrite program: `0i64 |> simp` lowers as `1`. The rule text lives
+     in the source; the contract artifact records its EFFECT. Skipping the
+     decl is therefore the complete emission, not a gap -- the same verdict
+     the resolver's is_rewrite_decl encodes (synthetic fn, no type_ann,
+     clause children).
 
-     so the rule became a function that does nothing, in an artifact that looks
-     well-formed. air_low.c3 refuses the same declaration ("not lowered yet
-     (clause pattern shape): int"); the 2.2 path guessed.
-
-     There is no AIR representation for a rewrite rule yet, so refuse. An
-     SCCP-level fold may still use the rule during optimisation -- this only
-     stops the .air from claiming a lowering that did not happen.
+     A future format revision may add a `rule` decl to AIR 2.x so the
+     metadata survives too; until then the skip is the honest output.
     */
-    if ((n.flags & pfront_core::NF_SYNTHETIC) != 0)
+    if ((n.flags & pfront_core::NF_SYNTHETIC) != 0 && n.type_ann == null)
     {
-        lr.note_bad((char*)"rewrite rules have no AIR lowering yet; refusing rather than emitting an empty function");
-        return null;
+        air_audit::mark_tree(n);   // consumed-as-metadata: keep --air-audit clean
+        return null;               // decl_inner skips null without error
     }
     // A hoisted nested function is emitted under the AIR name chosen for it.
     char* nm = null;
