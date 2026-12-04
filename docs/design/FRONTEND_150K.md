@@ -19,7 +19,8 @@ out of scope here.
 | semantic batch (definite assignment E3060, static-range for unroll, pure-result W4200) | 106,353 | cf16fa4 |
 | string-switch dispatch + fat-equality fix (str compares by content, length jump table, PGL W4040 fix) | 106,586 | 9c53199 |
 | §11.10 callconv plumbing (attrs ride source -> AIR -> GCC attrs, prototype ABI fix) | 106,622 | eb39b02 |
-| **target** | **>150,000** | — |
+| AIR 3.1 lambda-text refresh (mu/mu~ to Greek, infer to ?, result dot to `to`, explicit `low`; +generic reader fix, nop covar name) | 106,647 | 6e293cc |
+| **target** | **200,000** | — |
 
 Rules of the campaign: every line is a running capability with a probe and a
 gate run (tests/pfront 181/0, grown regress 40/40, hunt battery, selftests).
