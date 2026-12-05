@@ -1,5 +1,10 @@
 # Pridec — the Pride compiler
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="logo/final/banner-horizontal-dark.png">
+  <img src="logo/final/banner-horizontal-light.png" alt="Pride — Computation is a cut.">
+</picture>
+
 > *"The over-engineered systems language. Computation is a cut."*
 
 Pride is a gradually-sorted systems language built on the **classical sequent calculus λ̄μμ̃** (Curien–Herbelin 2000): every term is a producer, every evaluation context a consumer, and computation is a *cut* between them. Multi-stage programming, algebraic effects & handlers, semantic subtyping, IRDL dialects (a là MLIR), and PGL decision-tree pattern matching are all built in rather than bolted on.
