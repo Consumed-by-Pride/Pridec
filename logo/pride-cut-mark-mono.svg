@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240" role="img" aria-label="Pride — the Cut (mono)">
+  <title>Pride — Computation is a cut (single-colour)</title>
+  <!--
+    Single-colour version: the cut is literal absence.
+    The blade exists only above and below the disc; within the disc
+    the producer and consumer halves are pulled apart by the gap.
+    Safe for 1-colour print, stamps, engraving, favicons.
+  -->
+  <path d="M111 36 A84 84 0 0 0 111 204 Z" fill="#111111"/>
+  <path d="M129 40.5 A79.5 79.5 0 0 1 129 199.5" fill="none" stroke="#111111" stroke-width="9"/>
+  <!-- blade stubs: entering and leaving the disc -->
+  <rect x="110" y="10" width="20" height="28" fill="#111111"/>
+  <rect x="110" y="202" width="20" height="28" fill="#111111"/>
+</svg>

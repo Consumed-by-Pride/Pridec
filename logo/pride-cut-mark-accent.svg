@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240" role="img" aria-label="Pride — the Cut (accent)">
+  <title>Pride — Computation is a cut (single accent)</title>
+  <!-- Accent variant: same construction, blade is one signal colour
+       instead of the spectrum gradient. -->
+  <path d="M111 36 A84 84 0 0 0 111 204 Z" fill="#10131A"/>
+  <path d="M129 40.5 A79.5 79.5 0 0 1 129 199.5" fill="none" stroke="#10131A" stroke-width="9"/>
+  <rect x="110" y="14" width="20" height="212" fill="#FF5A1F"/>
+</svg>

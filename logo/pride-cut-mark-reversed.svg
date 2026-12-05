@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240" role="img" aria-label="Pride — the Cut (reversed)">
+  <title>Pride — Computation is a cut</title>
+  <defs>
+    <linearGradient id="cut" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0"   stop-color="#E40303"/>
+      <stop offset=".2"  stop-color="#FF8C00"/>
+      <stop offset=".4"  stop-color="#FFED00"/>
+      <stop offset=".6"  stop-color="#008026"/>
+      <stop offset=".8"  stop-color="#24408E"/>
+      <stop offset="1"   stop-color="#732982"/>
+    </linearGradient>
+  </defs>
+  <!-- producer (solid, reversed) -->
+  <path d="M111 36 A84 84 0 0 0 111 204 Z" fill="#F2F5F9"/>
+  <!-- consumer (outline, reversed) -->
+  <path d="M129 40.5 A79.5 79.5 0 0 1 129 199.5" fill="none" stroke="#F2F5F9" stroke-width="9"/>
+  <!-- the cut -->
+  <rect x="110" y="14" width="20" height="212" fill="url(#cut)"/>
+</svg>
