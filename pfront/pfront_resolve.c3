@@ -1628,7 +1628,15 @@ fn bool Resolver.seg_is_local_value(Resolver* r, uint seg)
     if (v == null) { return false; }
     // A module alias bound by `use` also lands in scope; it is exactly what
     // the module path SHOULD match, so it must not count as shadowing.
-    return v.kind != pfront_core::SymKind.SYM_MODULE;
+    if (v.kind == pfront_core::SymKind.SYM_MODULE) { return false; }
+    // A module-level FUNCTION imported by `use` lands in NS_VALUE too:
+    // `use os.linux` brings fn mmap into scope, and jit.pie's
+    // `mmap.mmap_anon(sz, flags)` means the os.mmap MODULE (alias mmap),
+    // never a method call on the 6-arg mmap fn. A receiver that names a
+    // module-level fn is not a local value; only genuine locals (params,
+    // let/const/static -- SYM_VALUE) shadow the module reading.
+    if (v.kind == pfront_core::SymKind.SYM_FN) { return false; }
+    return true;
 }
 
 // Try to read a field chain as <module-path>.<member>. Returns true when the
@@ -1808,6 +1816,24 @@ fn bool Resolver.try_resolve_qualified_call(Resolver* r, Node* call, Node* recv)
                         {
                             s.decl.flags = s.decl.flags | pfront_core::NF_USED;
                         }
+                        // The alias path needs the same receiver marker the
+                        // literal-name path above sets: air_low's qualified-
+                        // call test reads `recv.resolved.kind == N_MODULE`
+                        // and the UFCS fallback PREPENDS the receiver as
+                        // argument 0. `use pride.effects` + `effects.fiber_spawn(a, b)`
+                        // resolved the member fine but left the receiver
+                        // null, so the module path was passed as a value --
+                        // "wrong number of arguments: __pride_fiber_spawn"
+                        // for every 2-arg extern, and "wrong number of
+                        // arguments: assume" when the shifted call fell
+                        // into the dyn path. The alias Sym's decl is the
+                        // module's AST root (an aggregate N_PROGRAM root
+                        // for the stdlib umbrella modules, N_MODULE for
+                        // leaf modules) -- both are module namespaces.
+                        if (cand.decl != null && (cand.decl.kind == Nk.N_MODULE || cand.decl.kind == Nk.N_PROGRAM))
+                        {
+                            recv.resolved = cand.decl;
+                        }
                         mark_chain_resolved(recv);
                         return true;
                     }
@@ -1826,6 +1852,13 @@ fn bool Resolver.try_resolve_qualified_call(Resolver* r, Node* call, Node* recv)
                     call.flags = call.flags | pfront_core::NF_RESOLVED;
                     r.resolved_count = r.resolved_count + 1;
                     member.flags = member.flags | pfront_core::NF_USED;
+                    // Same receiver marker as the owner branch above: an
+                    // inline `mod` alias must also keep the module path out
+                    // of the argument list (air_low's qualified-call test).
+                    if (cand.decl != null && (cand.decl.kind == Nk.N_MODULE || cand.decl.kind == Nk.N_PROGRAM))
+                    {
+                        recv.resolved = cand.decl;
+                    }
                     mark_chain_resolved(recv);
                     return true;
                 }

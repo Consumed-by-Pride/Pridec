@@ -2853,22 +2853,73 @@ fn AirCmd* AirLower.if_(AirLower* lr, Node* n, AirCns* k)
         binds = lr.expr_to_cns(n.children[0],
             air_ir::air_mk_comu_cns(lr.arena, xv, lr.nop()));
     }
+    /*
+     Join-point form, not duplicated continuations — the same fix the
+     short-circuit operators got (shortcircuit_join above, which measured
+     20.6 GB artifacts for tokei's main.pie before it). The old lowering
+     passed the SAME consumer `k` into both arms:
+
+         if c then <thn | k>  else <els | k>
+
+     `k` is a shared node and the AIR text format has no way to share:
+     the writer inlines a node into every position that references it,
+     so the whole tail under `k` printed once per path. A block of n
+     `if` statements then nests n levels deep and the artifact grows as
+     2^(n ifs) -- the 939-line showcase main has 31 report `if`s and its
+     .air passed 900 MB in 90 statements (2.7 MB at 12, 47 MB at 17).
+
+     Both arms now evaluate into a fresh covar and jump to one join
+     label carrying the value; the tail under `k` is emitted exactly
+     once, after the join. An else-less arm materialises the unit value
+     it would have cut to `k` and jumps with it, so BOTH paths go
+     through the join (an arm cutting straight to `k` would still copy
+     the tail once per path).
+    */
     lr.scope.enter();
-    AirCmd* thn = lr.expr_to_cns(n.children[1], k);
+    char* join = lr.fresh_lbl("ifjoin");
+    char* pv   = lr.fresh_x();
+    AirBinder*[1] jargv;
+    jargv[0] = air_ir::air_mk_binder(lr.arena, pv, null, AMULT_UNR);
+    lr.labels++;
+    AirCmd* join_lbl = air_ir::air_mk_label(lr.arena, join, &jargv[0], 1,
+        lr.cut(air_ir::air_mk_var(lr.arena, lr.dup(pv)), k));
+
+    char* tx = lr.fresh_x();
+    char*[1] targs;
+    targs[0] = tx;
+    lr.jumps++;
+    AirCmd* tjmp = air_ir::air_mk_jump(lr.arena, join, &targs[0], 1);
+    AirCmd* thn = lr.expr_to_cns(n.children[1],
+        air_ir::air_mk_comu_cns(lr.arena, tx, tjmp));
     lr.scope.leave();
     lr.scope.enter();
     AirCmd* els;
     if (n.child_count > 2)
     {
-        els = lr.expr_to_cns(n.children[2], k);
+        char* ex = lr.fresh_x();
+        char*[1] eargs;
+        eargs[0] = ex;
+        lr.jumps++;
+        AirCmd* ejmp = air_ir::air_mk_jump(lr.arena, join, &eargs[0], 1);
+        els = lr.expr_to_cns(n.children[2],
+            air_ir::air_mk_comu_cns(lr.arena, ex, ejmp));
     }
     else
     {
-        els = lr.cut(lr.mod.p_unit, k);
+        // unit: materialise it (jump arguments are variable names), then jump
+        char* ux = lr.fresh_x();
+        char*[1] uargs;
+        uargs[0] = ux;
+        lr.jumps++;
+        els = air_ir::air_mk_let(lr.arena, ux, lr.mod.p_unit,
+            air_ir::air_mk_jump(lr.arena, join, &uargs[0], 1));
     }
     lr.scope.leave();
     AirCmd* iff = air_ir::air_mk_if(lr.arena, cp, thn, els);
     AirCmd* out = binds == null ? iff : air_ir::air_mk_seq(lr.arena, binds, iff);
+    // Labels are declared BEFORE the code that jumps to them (see
+    // shortcircuit_join): seq { label ifjoin(v). <v | k>; if c ... }
+    out = air_ir::air_mk_seq(lr.arena, join_lbl, out);
     lr.scope.leave();
     return out;
 }
