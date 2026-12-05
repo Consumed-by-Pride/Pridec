@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 240" role="img" aria-label="Pride — Computation is a cut">
+  <title>Pride — Computation is a cut</title>
+  <defs>
+    <linearGradient id="cut" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0"   stop-color="#E40303"/>
+      <stop offset=".2"  stop-color="#FF8C00"/>
+      <stop offset=".4"  stop-color="#FFED00"/>
+      <stop offset=".6"  stop-color="#008026"/>
+      <stop offset=".8"  stop-color="#24408E"/>
+      <stop offset="1"   stop-color="#732982"/>
+    </linearGradient>
+  </defs>
+  <!-- mark -->
+  <path d="M111 36 A84 84 0 0 0 111 204 Z" fill="#F2F5F9"/>
+  <path d="M129 40.5 A79.5 79.5 0 0 1 129 199.5" fill="none" stroke="#F2F5F9" stroke-width="9"/>
+  <rect x="110" y="14" width="20" height="212" fill="url(#cut)"/>
+  <!-- wordmark: the I is the cut -->
+  <g font-family="'DejaVu Sans Mono','Courier New',monospace" font-weight="700" font-size="76" fill="#F2F5F9" text-anchor="middle">
+    <text x="284" y="102" dominant-baseline="central">P</text>
+    <text x="346" y="102" dominant-baseline="central">R</text>
+    <text x="470" y="102" dominant-baseline="central">D</text>
+    <text x="532" y="102" dominant-baseline="central">E</text>
+  </g>
+  <rect x="401" y="65" width="14" height="78" fill="url(#cut)"/>
+  <!-- tagline -->
+  <text x="408" y="184" text-anchor="middle"
+        font-family="'DejaVu Sans Mono','Courier New',monospace" font-size="16" letter-spacing="5"
+        fill="#93A5BD">COMPUTATION IS A CUT.</text>
+</svg>
