@@ -41,7 +41,10 @@ run_one() {
         front=$((front+1)); failed="$failed $n"
         return
     fi
-    if ! gcc "$GROWN/regress/$n.c" -o "$W/$n" >"$W/$n.cc.log" 2>&1; then
+    # compiler_rt*.c: the __pride_fiber_* runtime lives in runtime/, so any
+    # case that lowers a handler in fiber mode needs it linked (the modules
+    # suite compiles the same way). Plain cases just link dead runtime code.
+    if ! gcc -O0 -w -msse4.1 "$GROWN/regress/$n.c" runtime/compiler_rt*.c -o "$W/$n" >"$W/$n.cc.log" 2>&1; then
         printf '  CC     %-24s (gcc refused the generated C)\n' "$n"
         cc=$((cc+1)); failed="$failed $n"
         return

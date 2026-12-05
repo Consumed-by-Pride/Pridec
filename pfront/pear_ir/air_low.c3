@@ -6344,7 +6344,12 @@ fn void Low.lower_yielder(Low* lw, FnInfo* f)
     lw.store(spv.p, s1v);
     Vx rpv = lw.load(lw.hfield(frame, h, h.f_rp, i64t).p, i64t);
     usz ychk = lw.blk("rchk"); usz yld0 = lw.blk("ask");
-    lw.t_cond(rpv, ychk, yld0);
+    // t_cond's condition is bool in the low profile; the raw replay-pending
+    // flag is i64 (0/1). Passing it raw made air_c refuse the module ("if
+    // condition is not a bool") while still writing correct C -- rc=2 with a
+    // working artifact, so every fiber-mode program failed exec runners.
+    Vx replay = lw.binop(ABIN_NEQ, rpv, lw.lit_int(0, i64t));
+    lw.t_cond(replay, ychk, yld0);
     lw.cur = ychk;
     Vx rsv = lw.load(lw.hfield(frame, h, h.f_rsite, i64t).p, i64t);
     Vx smatch = lw.binop(ABIN_EQ, s1v, rsv);
