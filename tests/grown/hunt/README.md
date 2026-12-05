@@ -65,3 +65,5 @@ calls, i64 wraparound (max+1 → min), mixed-width equality, `not`/`!`,
 unicode escapes in strings, CRLF line endings, long identifiers, deep
 expressions, 1..5-deep call nesting, `alloc [T; expr]` with local `expr`,
 tuple `let` (immutable) + `.0/.1` projection, empty/degenerate programs.
+| B17_fiber_replay_cond | OK — fixed (C emitter false refusal): lower_yielder passed the raw i64 replay flag to t_cond (low-profile conditions are bool), so air_c refused EVERY fiber-mode module ("if condition is not a bool in main.yld2") with rc=2 while still writing correct C; now compares against 0 like lower_drive does. Repro = tests/grown/regress/42_multishot_handler.pie (was FRONT, now OK); 42/43/44 also pin multi-shot, handler stacks and open-row polymorphism on the C line | fixed |
+
