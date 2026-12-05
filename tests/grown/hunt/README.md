@@ -27,9 +27,9 @@ exact exit codes can wobble between runs; see the caveat below).
 | B10_letmut_destructure | FRONT — "assignment target that is not a mutable place: ident" | deterministic |
 | B11_const_divzero | SIGNAL 136 (SIGFPE at runtime; no compile-time diagnostic) | deterministic |
 | B12_nondet_resolve | usually OK; ~1/6 runs FRONT "name does not resolve ... i64" | nondeterministic — the point |
-| B13_enum_payload_eq | WRONG — exit 1 (`A(1) == A(2)` is TRUE) | deterministic |
+| B13_enum_payload_eq | OK — fixed (payload-blind tag equality corrected); row kept for history | fixed |
 | B14_dead_store_slot | FRONT — "assignment target that is not a mutable place: ident" (never-read `let mut` loses its slot before air-low) | deterministic |
-| B15_dead_loop_tail | FRONT — after a static-cond loop the optimizer deletes a LIVE trailing `let` and duplicates the block's final expr ("name does not resolve: q"); --no-opt lowers fine; tracer: peval's try_unroll -> empty block is correct, the theory_opt DCE/copy rounds do the damage | deterministic |
+| B15_dead_loop_tail | OK — fixed: the back-to-front splice in theory_opt.flatten_blocks read slots it had already written (let q clobbered, tail duplicated, 8-byte OOB write); now forward compaction (write<=read always) | fixed |
 | B06b_tuple_eq | CC — same `/*undef*/` emission as B06 | deterministic |
 | B06c_array_eq | CC — same `/*undef*/` emission as B06 | deterministic |
 | z01_fnretfn | OK | fn value returned from fn, called through let |

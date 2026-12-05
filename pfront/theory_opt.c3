@@ -1532,33 +1532,45 @@ fn bool Optimizer.flatten_blocks(Optimizer* o, Node* b, int depth)
     }
     if (!has_splice || needed > b.child_cap) { return changed; }
 
-    // Splice in place, back to front, so earlier indices stay valid.
-    usz write = needed;
-    usz read = b.child_count;
-    while (read > 0)
+    /*
+     Splice forward. The previous loop went BACK TO FRONT, and that shape is
+     wrong for compaction where the shrink is reserved for a splice that has
+     not been processed yet: with children [empty-block, let q, ident q]
+     (needed 2 of 3), the ident was written into slot 1 at read=2, then read
+     AGAIN at read=1 -- clobbering the `let q` that lived there -- and again
+     at read=0, after which `write` underflowed to (usz)-1 and wrote out of
+     bounds. The observed damage: `let q` gone, the tail duplicated, and 8
+     bytes of arena heap corrupted ahead of the array. B15.
+
+     Forward is the safe direction for in-place compaction: write <= read at
+     every step (write counts output for inputs already consumed, read counts
+     inputs consumed), so children[write] is always a slot this loop has
+     either already read or is reading now -- no future read ever hits a
+     written slot. Earlier indices "staying valid" is exactly what FORWARD
+     guarantees; the backward comment had it inverted.
+    */
+    usz write = 0;
+    for (usz read = 0; read < b.child_count; read++)
     {
-        read = read - 1;
         Node* c = b.children[read];
         if (c != null && c.kind == Nk.N_BLOCK && block_declares_nothing(c))
         {
-            usz k = c.child_count;
-            while (k > 0)
+            for (usz k = 0; k < c.child_count; k++)
             {
-                k = k - 1;
-                write = write - 1;
                 b.children[write] = c.children[k];
                 if (c.children[k] != null) { c.children[k].parent = b; }
+                write = write + 1;
             }
             o.blocks_flattened = o.blocks_flattened + 1;
             changed = true;
         }
         else
         {
-            write = write - 1;
             b.children[write] = c;
+            write = write + 1;
         }
     }
-    b.child_count = needed;
+    b.child_count = write;   // == needed
     return changed;
 }
 
