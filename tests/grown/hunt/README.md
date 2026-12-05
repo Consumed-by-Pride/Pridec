@@ -25,7 +25,7 @@ exact exit codes can wobble between runs; see the caveat below).
 | B08_string_eq | WRONG — exit 1 (`"abc" == "abc"` is false: pointer compare) | deterministic |
 | B09_alloc_dyn_size | FRONT — "not lowered yet (this access path): field-access" | deterministic |
 | B10_letmut_destructure | FRONT — "assignment target that is not a mutable place: ident" | deterministic |
-| B11_const_divzero | SIGNAL 136 (SIGFPE at runtime; no compile-time diagnostic) | deterministic |
+| B11_const_divzero | CAUGHT — fixed earlier: compile-time E3034 "division by zero in constant expression" refuses emission (the battery prints FRONT, which for THIS repro is the correct catch; tests/pfront/11_const_divzero expects the diagnostic and passes) | fixed |
 | B12_nondet_resolve | usually OK; ~1/6 runs FRONT "name does not resolve ... i64" | nondeterministic — the point |
 | B13_enum_payload_eq | OK — fixed (payload-blind tag equality corrected); row kept for history | fixed |
 | B14_dead_store_slot | OK — fixed: the optimizer's liveness dead-store rule ignored WRITES and deleted the binding behind a live assignment (dangling `p = 5`); writes_of now guards the liveness branch too | fixed |
