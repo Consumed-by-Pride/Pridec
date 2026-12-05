@@ -1,0 +1,25 @@
+-- EXIT: 0
+-- OPT: -O2
+-- NF_TAIL finally consumed: theory_cps proves a call whose continuation is
+-- the return (never under a prompt, never effectful) with NF_TAIL; air_low
+-- used to ignore the fact and funnelled the result through the branch join
+-- (`_r = f(x); goto join; ... return`), so a 1,000,000-deep self-recursion
+-- segfaulted. The call in tail position now lowers to a direct
+-- `return f(x);` in the branch block, which gcc's tailc pass turns into a
+-- sibling call: O(1) stack.
+--
+-- Pinned at -O2 (see OPT above): at -O0 every call takes a real frame by
+-- design, so 1e6 recursion segfaults there and 1e6 only proves the tail
+-- call above it. The else-branch call carries NF_TAIL; the then-branch
+-- literal still joins normally, so this also pins the mixed
+-- direct-return/join shape.
+
+fn down : i64 -> i64
+  | n ->
+      if n <= 0i64
+        0i64
+      else
+        down(n - 1i64)
+
+fn main : () -> i64
+  | () -> down(1000000i64)

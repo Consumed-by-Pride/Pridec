@@ -2011,6 +2011,19 @@ fn void CpsXform.walk(CpsXform* cx, Node* n, int depth)
     if (n == null || depth > CPS_MAX_DEPTH) { return; }
     if (n.kind == Nk.N_DECL_FN)
     {
+        /*
+         A `rewrite` declaration parses as a synthetic fn whose clauses are
+         RULES, not code (the same shape decl_fn refuses). Translating it
+         put CPS frames over the rule text and after_app stamped NF_TAIL on
+         calls inside the template's right-hand side -- `rewrite grow
+         | g(x) ↦ g(g(x))` flagged the outer `g(g(x))` -- and the TRS then
+         splices that very node (flags riding along) into a pipeline site,
+         where air_low's NF_TAIL consumer turned a `let`-bound call into an
+         early return and silently truncated the rest of the function. Rule
+         text is not program code: the TRS has already applied every rule
+         before lowering, so there is nothing here to translate.
+        */
+        if ((n.flags & pfront_core::NF_SYNTHETIC) != 0 && n.type_ann == null) { return; }
         cx.translate_fn(n);
         return;
     }

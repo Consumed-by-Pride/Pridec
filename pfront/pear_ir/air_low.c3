@@ -2977,7 +2977,28 @@ fn Vx Low.expr(Low* lw, Node* n, AirTyp* want)
         case Nk.N_BLOCK: lw.blk_discard = dsc || (want != null && !lw.carries(want)); return lw.block(n, want);
         case Nk.N_EXPR_BINARY: return lw.binary(n, want);
         case Nk.N_EXPR_UNARY: return lw.unary(n, want);
-        case Nk.N_EXPR_CALL: return lw.call(n, want);
+        case Nk.N_EXPR_CALL:
+        {
+            Vx cv2 = lw.call(n, want);
+            /*
+             NF_TAIL: theory_cps proved (after_app) that this call's
+             continuation is the function's return -- never under a prompt,
+             never effectful -- and clears the flag when a written `tail`
+             annotation lies (W4200). Return the result directly instead of
+             funneling it through the branch join: the emitted C becomes
+             `tmp = f(x); return tmp;` inside the branch block, the shape
+             gcc's tailc pass turns into a sibling call, so self-recursion
+             runs in O(1) stack instead of one frame per level. Every branch
+             that does not end here still joins as before; the dead block
+             after t_ret is skipped by the live() guards the trap path
+             already exercises.
+            */
+            if ((n.flags & pfront_core::NF_TAIL) != 0 && lw.live() && cv2.t != null)
+            {
+                if (lw.carries(cv2.t)) { lw.t_ret(cv2); } else { lw.t_ret(lw.unit()); }
+            }
+            return cv2;
+        }
         case Nk.N_EXPR_CAST:
         {
             AirTyp* to = lw.ty(n.type_ann);

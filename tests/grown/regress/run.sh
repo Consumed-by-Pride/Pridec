@@ -34,6 +34,12 @@ run_one() {
     n=$(basename "$f" .pie)
     local want
     want=$(head -1 "$f" | sed 's/^-- EXIT: //')
+    # Optional second header line `-- OPT: <flags>`: a case may pin an
+    # optimization level when the pinned behaviour only exists there (tail
+    # calls are a -O2 sibling-call phenomenon; at -O0 every call takes a
+    # real frame by design).
+    local opt
+    opt=$(sed -n '2{s/^-- OPT: //p}' "$f")
     "$BIN_ABS" "$f" --emit-c --plain >"$W/$n.front.log" 2>&1
     local rc=$?
     if [ $rc -gt 1 ] || ! [ -f "$GROWN/regress/$n.c" ]; then
@@ -44,7 +50,7 @@ run_one() {
     # compiler_rt*.c: the __pride_fiber_* runtime lives in runtime/, so any
     # case that lowers a handler in fiber mode needs it linked (the modules
     # suite compiles the same way). Plain cases just link dead runtime code.
-    if ! gcc -O0 -w -msse4.1 "$GROWN/regress/$n.c" runtime/compiler_rt*.c -o "$W/$n" >"$W/$n.cc.log" 2>&1; then
+    if ! gcc -O0 -w -msse4.1 $opt "$GROWN/regress/$n.c" runtime/compiler_rt*.c -o "$W/$n" >"$W/$n.cc.log" 2>&1; then
         printf '  CC     %-24s (gcc refused the generated C)\n' "$n"
         cc=$((cc+1)); failed="$failed $n"
         return
