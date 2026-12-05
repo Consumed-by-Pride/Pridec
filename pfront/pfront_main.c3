@@ -28,6 +28,7 @@ import pfront_sema;
 import pfront_flow;
 import theory_subtype_engine;
 import theory_check;
+import pfront_fmt;
 import theory_irdl;
 import theory_egraph;
 import pfront_source;
@@ -378,7 +379,8 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
                          bool report_dead, bool strict_vis, bool run_theory,
                          bool lint, bool optimize, int opt_level,
                          bool emit_ast, bool emit_sexp, bool time_passes,
-                         bool dump_cfg, bool emit_air, bool emit_cps, bool emit_dtree)
+                         bool dump_cfg, bool emit_air, bool emit_cps, bool emit_dtree,
+                         bool fmt_out)
 {
     RunResult rr;
     rr.errors = 0; rr.warnings = 0; rr.modules = 0;
@@ -437,6 +439,34 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
     }
 
     pfront_core::Module* entry = ld.load_entry(path);
+
+    // --fmt: canonical source printing. Runs BEFORE resolution so the printed
+    // form keeps source sugar (generic instantiation, pgen rules, rewrite
+    // blocks) that resolution rewrites away. Only a clean parse formats --
+    // a file with errors falls through to the normal reporting path, which
+    // exits 2 with the usual diagnostics and NO formatted output.
+    if (fmt_out)
+    {
+        if (diags.error_count == 0 && entry != null && entry.ast != null)
+        {
+            pfront_fmt::Fmt fm;
+            fm.init(it);
+            fm.top(entry.ast);
+            printf("%.*s", (int)fm.len, fm.out);
+            int u = fm.unhandled;
+            fm.deinit();
+            if (u > 0)
+            {
+                printf("fmt: %d unhandled node kind(s) printed as marker comments\n", u);
+                rr.ok = false;
+                rr.errors = 1;
+                return rr;
+            }
+            rr.ok = true;
+            return rr;
+        }
+        // errors>0: fall through -- the pipeline below reports them, rc=2.
+    }
 
     pfront_resolve::Resolver* rs =
         (pfront_resolve::Resolver*)malloc(pfront_resolve::Resolver::size);
@@ -1023,6 +1053,7 @@ fn int main(String[] args)
     bool emit_ast = false;
     bool emit_sexp = false;
     bool emit_air = false;
+    bool fmt_out = false;
     bool time_passes = false;
     bool subtype_selftest = false;
     bool theory_metadata_selftest = false;
@@ -1069,6 +1100,7 @@ fn int main(String[] args)
         else if (streq(a, "--emit-ast"))     { emit_ast = true; }
         else if (streq(a, "--emit-sexp"))    { emit_ast = true; emit_sexp = true; }
         else if (streq(a, "--emit-air"))     { emit_air = true; }
+        else if (streq(a, "--fmt"))          { fmt_out = true; quiet = true; }
         else if (streq(a, "--emit-air-low")) { g_air_low = true; }
         else if (streq(a, "--emit-c")) { g_air_low = true; g_emit_c = true; }
         else if (streq(a, "--air-roundtrip")) { g_air_roundtrip = true; }
@@ -1166,19 +1198,22 @@ fn int main(String[] args)
     RunResult rr = compile_one(input, roots[..], root_count, exe_dir,
                                dump_ast, dump_mods, verify, quiet,
                                rich, context_lines, strict_types, report_dead, strict_vis, run_theory,
-                               lint, optimize, opt_level, emit_ast, emit_sexp, time_passes, dump_cfg, emit_air, emit_cps, emit_dtree);
+                               lint, optimize, opt_level, emit_ast, emit_sexp, time_passes, dump_cfg, emit_air, emit_cps, emit_dtree, fmt_out);
 
-    if (!quiet)
+    if (!fmt_out)
     {
-        printf("=== summary ===\n");
-        printf("  modules   : %d\n", (int)rr.modules);
-        printf("  errors    : %d\n", (int)rr.errors);
-        printf("  warnings  : %d\n", (int)rr.warnings);
-    }
-    else
-    {
-        printf("%s: errors=%d warnings=%d modules=%d\n",
-               input, (int)rr.errors, (int)rr.warnings, (int)rr.modules);
+        if (!quiet)
+        {
+            printf("=== summary ===\n");
+            printf("  modules   : %d\n", (int)rr.modules);
+            printf("  errors    : %d\n", (int)rr.errors);
+            printf("  warnings  : %d\n", (int)rr.warnings);
+        }
+        else
+        {
+            printf("%s: errors=%d warnings=%d modules=%d\n",
+                   input, (int)rr.errors, (int)rr.warnings, (int)rr.modules);
+        }
     }
 
     if (rr.errors > 0) { return 2; }
