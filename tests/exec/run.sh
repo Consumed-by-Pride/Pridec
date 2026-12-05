@@ -30,7 +30,7 @@ cd "$(dirname "$0")/../.." || exit 2
 
 BIN=scripts/pie-exe.sh      # the chain: pfrontc -> FILE.air -> legacy pear1c (same CLI as the old pfrontc --emit-exe)
 FRONT=./pfrontc
-BACK=${BACKEND:-legacy/pear1/pear1c}   # any backend with the CLI contract in docs/pear2/CONTRACT.md
+BACK=${BACKEND:-legacy/pear1/pear1c}   # any backend with the CLI contract in docs/legacy/pear2/CONTRACT.md
 PEAR2_MODE=0
 [ "$(basename "$BACK")" = "pear2c" ] && PEAR2_MODE=1
 PEAR_OPT=${PEAR_OPT:--O2}

@@ -5,7 +5,7 @@
 #   every tests/exec/pear/p*.pie
 #     x { -O0, -O1, -O2, -O3 }
 #     x { legacy/pear1/pear1c  (reference, full language)
-#         pear2/pear2c         (backend under test, documented subset) }
+#         legacy/pear2/pear2c         (backend under test, documented subset) }
 #
 #   .pie --pfrontc--> .air --backend--> executable --> run --> (exit status, stdout)
 #
@@ -26,7 +26,7 @@
 # Env:
 #   PFRONTC=./pfrontc
 #   PEAR1C=legacy/pear1/pear1c
-#   PEAR2C=pear2/pear2c
+#   PEAR2C=legacy/pear2/pear2c
 #   DIFF_OPT="-O0 -O1 -O2 -O3"
 #   DIFF_TIMEOUT=10          seconds per executed program
 #   DIFF_JOBS=2              parallel cells (ledger order is sorted, so this
@@ -48,7 +48,7 @@ export LC_ALL=C
 
 PFRONTC=${PFRONTC:-./pfrontc}
 PEAR1C=${PEAR1C:-legacy/pear1/pear1c}
-PEAR2C=${PEAR2C:-pear2/pear2c}
+PEAR2C=${PEAR2C:-legacy/pear2/pear2c}
 FIXTURE_GLOB=${FIXTURE_GLOB:-'tests/exec/pear/p*.pie'}
 SUBSET_FILE=${SUBSET_FILE:-tests/exec/pear2_cases.txt}
 BASELINE=${BASELINE:-tests/exec/DIFF_BASELINE.csv}

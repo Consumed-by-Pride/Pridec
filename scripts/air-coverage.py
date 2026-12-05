@@ -10,7 +10,7 @@ every production of the grammar in docs/specs/AIR.md in two scopes:
 
 A backend (PEAR 2) uses it to see what it must handle first, and which forms the front end
 never produces at all (so they cannot be tested against real output yet).
-Usage: python3 scripts/air-coverage.py [-o docs/pear2/COVERAGE.md] [files...]
+Usage: python3 scripts/air-coverage.py [-o docs/legacy/pear2/COVERAGE.md] [files...]
 """
 import re, sys, glob, collections
 

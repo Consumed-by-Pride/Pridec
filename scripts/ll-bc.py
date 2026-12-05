@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """ll-bc.py FILE.ll [-o OUT.bc] -- verify textual LLVM IR and write bitcode.
 
-The `.bc` half of the LAIR slice gate (docs/pear2/LAIR.md): `lairc` links no
+The `.bc` half of the LAIR slice gate (docs/legacy/pear2/LAIR.md): `lairc` links no
 LLVM, so bitcode production lives here, exactly as executable production lives
 in scripts/ll-exe.py. Loads libLLVM-23 through ctypes: parse, VerifyModule,
 WriteBitcodeToFile, then read the .bc back through the parser as a

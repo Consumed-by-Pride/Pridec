@@ -36,7 +36,7 @@ C3_RUNTIME_ENV = PATH="$(LLVM23_BIN):$(LLVM23_DIR)/../llvm-runtime-lld-linux-x64
 # the compiler links fine but every -O1/-O2 build dies inside
 # InstCombinePass::run -> CallBase::getArgOperandWithAttribute ("out of bounds
 # memory access") — i.e. optimisation is broken in a way that looks like a code
-# bug. Verified both ways: see A2A/from_agent3.md report #3.
+# bug. Verified both ways: see legacy/A2A/from_agent3.md report #3.
 #
 # If only LLVM 19 is installed, overriding works, but expect -O1/-O2 to crash:
 #     make LLVM_LIB=LLVM-19
@@ -182,7 +182,7 @@ test-exec: $(BINARY) $(PEAR1)
 # Cross-cutting probes for theory contracts, diagnostics, and module loading.
 test-experiments: $(BINARY)
 	@echo "==> theory experiments"
-	bash experiments/run.sh
+	bash legacy/experiments/run.sh
 
 test-subtype: $(BINARY)
 	@echo "==> semantic subtype specification"
@@ -236,8 +236,8 @@ $(AIRTOOL): $(CONSUMER_SRC) | c3c
 
 # PEAR 2 bootstrap backend. It is a separate executable and links the shared
 # AIR reader/verifier plus LLVM 23; it does not link PEAR 1 or pfrontc.
-PEAR2_BIN := pear2/pear2c
-PEAR2_SRC := pfront/pfront_core.c3 $(AIR_CORE) $(AIR_USE) pfront/pear_ir/air_facts.c3 pear2/pear2_types.c3 pear2/pear2_memory.c3 pear2/pear2_match.c3 pear2/pear2_control.c3 pear2/pear2_calls.c3 pear2/pear2_letrec.c3 pear2/pear2_opt.c3 pear2/pear2_cfg.c3 pear2/pear2_x64.c3 pear2/pear2_elf.c3 pear2/pear2_native.c3 pear2/pear2c_main.c3
+PEAR2_BIN := legacy/pear2/pear2c
+PEAR2_SRC := pfront/pfront_core.c3 $(AIR_CORE) $(AIR_USE) pfront/pear_ir/air_facts.c3 legacy/pear2/pear2_types.c3 legacy/pear2/pear2_memory.c3 legacy/pear2/pear2_match.c3 legacy/pear2/pear2_control.c3 legacy/pear2/pear2_calls.c3 legacy/pear2/pear2_letrec.c3 legacy/pear2/pear2_opt.c3 legacy/pear2/pear2_cfg.c3 legacy/pear2/pear2_x64.c3 legacy/pear2/pear2_elf.c3 legacy/pear2/pear2_native.c3 legacy/pear2/pear2c_main.c3
 PEAR2_LDFLAGS ?= -L $(LLVM23_LIBDIR) -l LLVM-23
 # The npm runtime layout and the apt layout differ: one puts the binaries in
 # `bin/` beside `lib/`, the other has `bin/` at the top. Resolving the directory
@@ -252,19 +252,19 @@ $(PEAR2_BIN): $(PEAR2_SRC) | c3c
 	$(C3_RUNTIME_ENV) $(C3C) compile --stdlib $(C3C_LIB) $(PEAR2_SRC) --max-stack-object-size 262144 $(PEAR2_LDFLAGS) -o $(PEAR2_BIN)
 
 PEAR2_OPT_TEST := tmp/pear2-opt-test
-PEAR2_OPT_TEST_SRC := pfront/pfront_core.c3 pfront/pear_ir/air_ir.c3 pear2/pear2_opt.c3 tests/pear2/opt_test.c3
+PEAR2_OPT_TEST_SRC := pfront/pfront_core.c3 pfront/pear_ir/air_ir.c3 legacy/pear2/pear2_opt.c3 tests/legacy/pear2/opt_test.c3
 $(PEAR2_OPT_TEST): $(PEAR2_OPT_TEST_SRC) | c3c
 	mkdir -p tmp
 	$(C3_RUNTIME_ENV) $(C3C) compile --stdlib $(C3C_LIB) $(PEAR2_OPT_TEST_SRC) --max-stack-object-size 262144 -o $(PEAR2_OPT_TEST)
 
-# ── LAIR driver (docs/pear2/LAIR.md) ────────────────────────────────────────
+# ── LAIR driver (docs/legacy/pear2/LAIR.md) ────────────────────────────────────────
 # `lairc` is the standalone AIR -> LAIR -> .ll/.bc driver behind a flag. It
 # links the AIR reader half plus the LAIR files and NOTHING else: no LLVM, no
 # pear2 -- so `make check-lair` survives a machine with only c3c. The .bc step
 # is scripts/ll-bc.py (ctypes over libLLVM), mirroring scripts/ll-exe.py.
-LAIR_SRC := pfront/pear_ir/air_util.c3 lair/lair_ir.c3 lair/lair_lower.c3 \
-            lair/lair_verify.c3 lair/lair_write.c3 lair/lair_ll.c3 lair/lairc_main.c3
-LAIRC := lair/lairc
+LAIR_SRC := pfront/pear_ir/air_util.c3 legacy/lair/lair_ir.c3 legacy/lair/lair_lower.c3 \
+            legacy/lair/lair_verify.c3 legacy/lair/lair_write.c3 legacy/lair/lair_ll.c3 legacy/lair/lairc_main.c3
+LAIRC := legacy/lair/lairc
 lairc: $(LAIRC)
 	ln -sf $(LAIRC) lairc
 $(LAIRC): $(LAIR_SRC) $(AIR_READ_CORE) | c3c
@@ -272,17 +272,17 @@ $(LAIRC): $(LAIR_SRC) $(AIR_READ_CORE) | c3c
 
 # Parse -> lower -> verify: the slice gate, no LLVM involved.
 check-lair: $(LAIRC)
-	bash tests/lair/gate.sh --check
+	bash tests/legacy/lair/gate.sh --check
 
 # The same gate plus .ll execution: exit status through ll-exe.py.
 test-lair: $(LAIRC)
-	bash tests/lair/gate.sh
+	bash tests/legacy/lair/gate.sh
 
 test-pear2: $(PEAR2_BIN) $(PEAR2_OPT_TEST)
 	$(C3_RUNTIME_ENV) ./$(PEAR2_OPT_TEST)
-	$(C3_RUNTIME_ENV) C3C="$(C3C)" LLVM23_BIN="$(LLVM23_BIN)" LLVM23_LIBDIR="$(LLVM23_LIBDIR)" PEAR2_CLANG="$(PEAR2_CLANG)" bash tests/pear2/run.sh ./$(PEAR2_BIN)
+	$(C3_RUNTIME_ENV) C3C="$(C3C)" LLVM23_BIN="$(LLVM23_BIN)" LLVM23_LIBDIR="$(LLVM23_LIBDIR)" PEAR2_CLANG="$(PEAR2_CLANG)" bash tests/legacy/pear2/run.sh ./$(PEAR2_BIN)
 	# The native backend needs no LLVM at all: object, ld, exit status.
-	bash tests/pear2/native.sh ./$(PEAR2_BIN)
+	bash tests/legacy/pear2/native.sh ./$(PEAR2_BIN)
 
 test-pear2-exec: $(BINARY) $(PEAR2_BIN) $(PEAR2_OPT_TEST) pear2c
 	$(C3_RUNTIME_ENV) ./$(PEAR2_OPT_TEST)
@@ -296,12 +296,12 @@ test-pear2-exec: $(BINARY) $(PEAR2_BIN) $(PEAR2_OPT_TEST) pear2c
 #
 # The gate fails when a *positive* fixture stops lowering. A `reject_*` fixture
 # that lowers is reported but does not fail the gate: those fixtures are pinned
-# in tests/pear2/run.sh, which also covers the rejects that only fire after
+# in tests/legacy/pear2/run.sh, which also covers the rejects that only fire after
 # lowering (ABI and verifier checks), and duplicating that authority here would
 # turn this measurement into a second, weaker copy of run.sh.
 probe-pear2: $(PEAR2_BIN)
 	@log=$$(mktemp); ok=0; refused=0; leak=0; bad=0; \
-	for f in tests/pear2/*.air; do \
+	for f in tests/legacy/pear2/*.air; do \
 	    case "$$f" in \
 	        */reject_*|*/unsupported_main.air) expect_refusal=1 ;; \
 	        *) expect_refusal=0 ;; \
@@ -324,11 +324,11 @@ probe-pear2: $(PEAR2_BIN)
 # LLVM, then run LLVM-independent arithmetic model tests. This does not replace
 # executing the optimizer or backend fixtures.
 check-pear2: | c3c
-	$(C3C) compile -C --no-entry --stdlib $(C3C_LIB) pfront/pfront_core.c3 $(AIR_CORE) $(AIR_USE) pfront/pear_ir/air_facts.c3 pear2/pear2_types.c3 pear2/pear2_memory.c3 pear2/pear2_match.c3 pear2/pear2_control.c3 pear2/pear2_calls.c3 pear2/pear2_letrec.c3 pear2/pear2_opt.c3 pear2/pear2_cfg.c3 pear2/pear2_x64.c3 pear2/pear2_elf.c3 pear2/pear2_native.c3 pear2/pear2c_main.c3 --max-stack-object-size 262144
-	$(C3C) compile -C --stdlib $(C3C_LIB) pfront/pfront_core.c3 pfront/pear_ir/air_ir.c3 pear2/pear2_opt.c3 tests/pear2/opt_test.c3 --max-stack-object-size 262144
-	bash -n tests/pear2/run.sh
-	bash -n tests/pear2/native.sh
-	python3 tests/pear2/signed_division_model_test.py
+	$(C3C) compile -C --no-entry --stdlib $(C3C_LIB) pfront/pfront_core.c3 $(AIR_CORE) $(AIR_USE) pfront/pear_ir/air_facts.c3 legacy/pear2/pear2_types.c3 legacy/pear2/pear2_memory.c3 legacy/pear2/pear2_match.c3 legacy/pear2/pear2_control.c3 legacy/pear2/pear2_calls.c3 legacy/pear2/pear2_letrec.c3 legacy/pear2/pear2_opt.c3 legacy/pear2/pear2_cfg.c3 legacy/pear2/pear2_x64.c3 legacy/pear2/pear2_elf.c3 legacy/pear2/pear2_native.c3 legacy/pear2/pear2c_main.c3 --max-stack-object-size 262144
+	$(C3C) compile -C --stdlib $(C3C_LIB) pfront/pfront_core.c3 pfront/pear_ir/air_ir.c3 legacy/pear2/pear2_opt.c3 tests/legacy/pear2/opt_test.c3 --max-stack-object-size 262144
+	bash -n tests/legacy/pear2/run.sh
+	bash -n tests/legacy/pear2/native.sh
+	python3 tests/legacy/pear2/signed_division_model_test.py
 
 # The transpilation targets. Both air_c3 (-> C3) and air_c (-> C) are consumers
 # of AIR, so they type-check in the same link as every other consumer
@@ -408,20 +408,20 @@ test-lowering: $(BINARY) $(AIRTOOL) $(PEAR1)
 # not here is a pear2c gap, and the run prints the list.
 test-pear2-corpus: $(PEAR2_BIN) $(BINARY) $(AIRTOOL)
 	@echo "==> PEAR 2 corpus (pfrontc -> pear2c -> LLVM -> run)"
-	bash tests/pear2/corpus.sh $(CORPUS_ARGS)
+	bash tests/legacy/pear2/corpus.sh $(CORPUS_ARGS)
 
 # The same measurement without LLVM in the loop: does pear2c lower what the front
 # end produced? Needs only the binaries.
 probe-pear2-corpus: $(PEAR2_BIN) $(BINARY) $(AIRTOOL)
 	@echo "==> PEAR 2 corpus (lowering only)"
-	bash tests/pear2/corpus.sh --probe $(CORPUS_ARGS)
+	bash tests/legacy/pear2/corpus.sh --probe $(CORPUS_ARGS)
 
 # The scale half: all 260 stdlib modules as libraries (33,192 lines). The
 # reference consumer already does every one of them; this says how many pear2c
 # can, which is the number that decides whether a large program is possible.
 test-pear2-stdlib: $(PEAR2_BIN) $(BINARY) $(AIRTOOL)
 	@echo "==> PEAR 2 stdlib sweep (260 modules)"
-	bash tests/pear2/corpus.sh --lib
+	bash tests/legacy/pear2/corpus.sh --lib
 
 # Quick smoke: build + emit AIR for everything.pie kitchen sink
 air-everything: $(BINARY)

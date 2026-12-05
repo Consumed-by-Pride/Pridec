@@ -4,7 +4,7 @@
 # allocation with indexed stores and loads, block scoping, and a free on a
 # loop-exit join.
 #
-# Every line here is a claim that pear2/pear2c builds AND runs the fixture with
+# Every line here is a claim that legacy/pear2/pear2c builds AND runs the fixture with
 # the fixture's own declared `-- EXIT:` value. scripts/pie-diff.sh reads this
 # file: a fixture listed here that pear2c rejects is ledgered as a defect, not
 # as `expected-reject`. Add a line only when the differential ledger shows

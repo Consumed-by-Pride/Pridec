@@ -13,7 +13,7 @@
 # must never reach the backend through an old file.
 #
 # Env: PFRONTC=./pfrontc            front end (default: repo root)
-#      BACKEND=legacy/pear1/pear1c  any program with the backend CLI contract (docs/pear2/CONTRACT.md):
+#      BACKEND=legacy/pear1/pear1c  any program with the backend CLI contract (docs/legacy/pear2/CONTRACT.md):
 #                                       BACKEND FILE.air --emit-exe|--emit-bc [-O0..-O3] --quiet
 #                                   so PEAR 2 runs the whole exec suite with `BACKEND=path/to/pear2c make test-exec`.
 set -u

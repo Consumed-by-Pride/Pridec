@@ -243,6 +243,36 @@ most often:
   `return;`.
 * Stack allocs >64KB are rejected; `T[0]` is disallowed.
 
+## Repository map (active vs legacy)
+
+Active — everything the current pipeline needs:
+
+* `pfront/` the frontend (this document's subject), `runtime/` its C
+  runtime, `stdlib/` the Pride standard library.
+* `tests/exec` + `tests/pfront` + `tests/air` + `tests/grown` + `tests/harness`
+  + `tests/modsys` + `tests/air3` + `tests/lowering` — the gates.
+* `tools/air` the AIR checker/printer, `docs/specs` + `docs/design` the
+  contracts, `scripts/` the build/verify helpers.
+* `examples/` and `conformance/` — corpus inputs.
+
+Legacy — retired or superseded, kept under `legacy/` for reference; no
+active pipeline step reads them:
+
+* `legacy/pride1/` the previous monolithic compiler (see below).
+* `legacy/pear2/` the second backend attempt (direct AIR → x64/ELF, plus
+  its opt driver); its tests moved to `tests/legacy/pear2/`.
+* `legacy/lair/` the AIR → LAIR → .ll/.bc vertical slice; its gate moved
+  to `tests/legacy/lair/`.
+* `legacy/A2A/` historical agent-coordination notes (audit reports the
+  XFAIL.tsv comments cite).
+* `legacy/experiments/` the theory demo corpus (`make test-experiments`).
+* `legacy/bench/` old benchmarking inputs.
+* `tests/legacy/c89c/` a C89 subset written in Pride, kept as parser/
+  layout regression inputs.
+
+The planned successor to the retired backends is the AIR → PIR →
+LLVM-fork pipeline; see `docs/design/PIR_ROADMAP.md`.
+
 ## Legacy code
 
 * `legacy/pride1/` is the previous monolithic compiler (module `pride`,
@@ -250,5 +280,3 @@ most often:
   root-level `.c3` files). It is kept for reference only; it is not built
   by `make all`. Use `make legacy` to try building it (expects c3c 0.8.1
   at /tmp/c3/c3c and an LLVM 22 toolchain).
-* `tests/legacy/c89c/` is a C89 subset written in Pride, kept as parser/
-  layout regression inputs.
