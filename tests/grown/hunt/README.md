@@ -26,10 +26,11 @@ exact exit codes can wobble between runs; see the caveat below).
 | B09_alloc_dyn_size | FRONT — "not lowered yet (this access path): field-access" | deterministic |
 | B10_letmut_destructure | FRONT — "assignment target that is not a mutable place: ident" | deterministic |
 | B11_const_divzero | CAUGHT — fixed earlier: compile-time E3034 "division by zero in constant expression" refuses emission (the battery prints FRONT, which for THIS repro is the correct catch; tests/pfront/11_const_divzero expects the diagnostic and passes) | fixed |
-| B12_nondet_resolve | usually OK; ~1/6 runs FRONT "name does not resolve ... i64" | nondeterministic — the point |
+| B12_nondet_resolve | NOT REPRODUCED — 124 consecutive OK runs on the current build (was ~1/6 FRONT); suspected resolver-rehash UB likely fixed incidentally by the resolver-side changes (module-qualified-call fix touched try_resolve_qualified_call). Kept in the battery; if any intermittent unbound-name error reappears, rerun this repro in a loop first | observed-fixed |
 | B13_enum_payload_eq | OK — fixed (payload-blind tag equality corrected); row kept for history | fixed |
 | B14_dead_store_slot | OK — fixed: the optimizer's liveness dead-store rule ignored WRITES and deleted the binding behind a live assignment (dangling `p = 5`); writes_of now guards the liveness branch too | fixed |
 | B15_dead_loop_tail | OK — fixed: the back-to-front splice in theory_opt.flatten_blocks read slots it had already written (let q clobbered, tail duplicated, 8-byte OOB write); now forward compaction (write<=read always) | fixed |
+| B16_c_keyword_names | OK — fixed (C emitter): user identifiers spelled as C keywords escaped in declarations (`double_p`) but loaded raw (`float + union`) -- two spellings of one variable; Ctx.name and Ctx.bind now share one escape rule (mangle bytes, then a `_p` suffix when the result is still not a C identifier), the keyword list lost the phantom `_FakeMono`; pinned by tests/grown/regress/41_c_keyword_names.pie | fixed |
 | B06b_tuple_eq | CC — same `/*undef*/` emission as B06 | deterministic |
 | B06c_array_eq | CC — same `/*undef*/` emission as B06 | deterministic |
 | z01_fnretfn | OK | fn value returned from fn, called through let |

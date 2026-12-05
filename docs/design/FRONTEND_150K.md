@@ -34,6 +34,7 @@ out of scope here.
 | Fix B15: flatten_blocks forward compaction (splice clobbered unread slots: live let deleted, tail duplicated, OOB write); 45_opt_branch V3 fixed | 107,662 | see git log |
 | Meta primitives bind: quote/splice/reify/eval emit explicit declares; VERIFY_KNOWN.tsv empty -- corpus verifies 0 0 0 0 | 107,683 | see git log |
 | Repo separation (pear2/lair/A2A/experiments/bench -> legacy/), tests/modules runtime suite (4 cases), fix B14 (liveness dead-store ignored writes; dangling assignments) | 107,697 | see git log |
+| Fix B16 (C-keyword identifiers escaped at every emit site; phantom `_FakeMono` dropped from the keyword list), repair pre-existing gate failures (air_low 256-arm crash: end buffers 128 vs guard 256 + silent clause drop past 256; air_kind_coverage ledger: 3 resolver-consumed kinds recorded, 2 stale pattern entries removed; stale synthetic-rewrite assertion), regress case 41, item-8 probes fully green | 107,738 | see git log |
 | **target** | **200,000** | — |
 
 Rules of the campaign: every line is a running capability with a probe and a
