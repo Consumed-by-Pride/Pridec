@@ -4448,7 +4448,7 @@ fn Vx Low.arms(Low* lw, Node** arms, usz narms, Vx* scr, usz nscr, AirTyp* want,
     char* pn = null; AirTyp* jt = null; bool carry_known = false; bool carry = false;
     usz jb = lw.blk("m.join");
     // results are collected while arms are lowered; the join parameter is added once the type is known
-    usz[128] end_blk; Vx[128] end_val; usz nend = 0;
+    usz[256] end_blk; Vx[256] end_val; usz nend = 0;
     bool exhaustive = false;
     for (usz ai = 0; ai < narms; ai++)
     {
@@ -6650,11 +6650,24 @@ fn void Low.lower_fn1(Low* lw, FnInfo* f)
         pv[i] = lw.vref(pnm, f.pty[i]);
     }
     Node*[256] arms; usz narms = 0;
+    bool clause_cap_hit = false;
     Node* single_body = null;
     for (usz i = 0; i < d.child_count; i++)
     {
         Node* c = d.children[i]; if (c == null) { continue; }
-        if (c.kind == Nk.N_CLAUSE && narms < 256) { arms[narms] = c; narms++; }
+        if (c.kind != Nk.N_CLAUSE) { continue; }
+        // The arms() join buffers hold 256 slots and the match lowering
+        // refuses past that cap (it used to say so only AFTER writing
+        // end_blk[128], which was a bounds trap, not a diagnostic). Clauses
+        // beyond the cap used to be dropped SILENTLY here (`narms < 256` with
+        // no else), so fn pick |1..300 lowered 256 arms with no error and the
+        // artifact looked well-formed. Fail closed: one refusal, not 44.
+        if (narms >= 256)
+        {
+            if (!clause_cap_hit) { lw.unsup(c, "more than 256 clauses on one function"); clause_cap_hit = true; }
+            continue;
+        }
+        arms[narms] = c; narms++;
     }
     Vx rv = lw.unit();
     if (narms == 0 && lw.is_brace_fn(d))

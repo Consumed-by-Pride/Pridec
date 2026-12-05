@@ -30,16 +30,10 @@ CONSUMED_BY_PARENT = {
     "N_PATH_SEG": "ditto: a segment of a resolved path",
     "N_EXPR_FIELD_INIT": "fields of a record literal, read by Low.struct_lit",
     "N_PAT_FIELD": "fields of a struct pattern, read by the struct-pattern case",
-    "N_PAT_REST": "`..` in a struct pattern: means 'ignore the rest', which the "
-                  "struct-pattern loop already does by only reading N_PAT_FIELD",
 }
 
 # Kinds that are genuinely unimplemented, with the reason.
-KNOWN_GAPS = {
-    "N_PAT_REF": "`&pat` in pattern position. The parser produces it, neither "
-                 "lowerer handles it, and it appears nowhere in the spec or the "
-                 "stdlib. Left refused rather than given invented semantics.",
-}
+KNOWN_GAPS = {}
 
 # Pattern kinds air_lower.c3 does not model. It used to turn all of these into a
 # WILDCARD -- which always matches, so the arm body ran for inputs it was
@@ -84,6 +78,23 @@ CONSUMED_BY_PARENT.update({
     "N_MATCH_ARM": "a match arm: the match case iterates arms directly",
     "N_HANDLER_ARM": "a handler arm: the handler case iterates arms directly",
     "N_GUARD": "`if g` on an arm: the match case reads it off the arm",
+})
+
+# Kinds the RESOLVER consumes: rewritten into an ordinary node (or refused with
+# a real diagnostic) before any lowerer runs, so no `case` in air_low.c3 or
+# air_lower.c3 can ever see them.
+CONSUMED_BY_PARENT.update({
+    "N_EXPR_GENERIC_CALL": "explicit instantiation `f<T>(args)`: the resolver "
+                           "checks the type-argument count, then rewrites the node "
+                           "into a plain N_EXPR_CALL (B03) so inference and lowering "
+                           "keep one call path",
+    "N_TY_STRUCT": "anonymous `{ x : i64, ... }` record type: the resolver resolves "
+                   "each field, synthesizes ONE private nominal struct declaration "
+                   "(cached by structural signature) and rewrites the node into a "
+                   "plain N_TY_NAME bound to it",
+    "N_TY_ANYTYPE": "`anytype` outside a signature is refused by the resolver with "
+                    "a real diagnostic; inside a signature the parser absorbed it "
+                    "into a fresh type parameter, so no lowerer ever sees the marker",
 })
 # Types are erased or resolved before lowering; they are read through Low.ty,
 # which is not a `case` dispatch.

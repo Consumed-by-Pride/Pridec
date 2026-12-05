@@ -318,8 +318,11 @@ class SyntheticDeclTests(unittest.TestCase):
         self.assertIn("NF_SYNTHETIC", body,
                       "decl_fn does not distinguish a synthetic rewrite rule from "
                       "a real function, so the rule is lowered as an empty body")
-        self.assertRegex(body, r"NF_SYNTHETIC[\s\S]{0,300}?note_bad",
-                         "decl_fn notices the synthetic decl but does not refuse")
+        self.assertRegex(body, r"NF_SYNTHETIC[\s\S]{0,300}?return null",
+                         "decl_fn notices the synthetic decl but lowers it anyway; "
+                         "the TRS pass has already applied every rule before "
+                         "lowering, so the honest emission is a skip (return null) "
+                         "-- never a stub def body")
 
 if __name__ == "__main__":
     unittest.main()
