@@ -1,0 +1,7 @@
+mod helper
+
+fn add2 : (i64, i64) -> i64
+  | (a, b) -> a + b
+
+fn one : () -> i64
+  | () -> 1i64

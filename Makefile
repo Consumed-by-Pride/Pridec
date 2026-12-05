@@ -108,7 +108,7 @@ AIR_READ_CORE := pfront/pfront_core.c3 pfront/pear_ir/air_ir.c3 pfront/pear_ir/a
              pfront/pear_ir/air_read.c3 pfront/pear_ir/air_facts.c3
 
 # ── Top-level targets ───────────────────────────────────────────────────
-.PHONY: all c3c air-boundary air-pass lint-pride probe-pear2 test-pear2-corpus probe-pear2-corpus test-pear2-stdlib test test-pfront test-conform test-exec test-pear test-pear2 test-pear2-exec check-pear2 test-harness test-experiments test-subtype test-type-store test-llvm-attrs test-air-contracts test-air test-air3 test-lowering airtool pear2c lairc check-lair test-lair legacy-pear test-legacy clean legacy \
+.PHONY: test-modules all c3c air-boundary air-pass lint-pride probe-pear2 test-pear2-corpus probe-pear2-corpus test-pear2-stdlib test test-pfront test-conform test-exec test-pear test-pear2 test-pear2-exec check-pear2 test-harness test-experiments test-subtype test-type-store test-llvm-attrs test-air-contracts test-air test-air3 test-lowering airtool pear2c lairc check-lair test-lair legacy-pear test-legacy clean legacy \
         runtime air-everything
 
 all: $(BINARY)
@@ -144,7 +144,7 @@ c3c:
 	@$(C3C) --version >/dev/null && echo "c3c available: $(C3C)"
 
 # ── Tests ───────────────────────────────────────────────────────────────
-test: test-pfront test-conform test-pear test-pear2 test-exec test-harness test-experiments test-subtype test-type-store test-llvm-attrs test-air-contracts test-air test-air3 test-lowering
+test: test-pfront test-conform test-pear test-pear2 test-exec test-modules test-harness test-experiments test-subtype test-type-store test-llvm-attrs test-air-contracts test-air test-air3 test-lowering
 
 # Test the test infrastructure too: missing/crashing compilers must never
 # produce a false EXPECT-CLEAN pass.
@@ -175,6 +175,10 @@ test-pear: $(BINARY) $(PEAR1)
 # result. Covers the emit configuration matrix (-O0/-O1/-O2/-O3) plus per-case
 # stdout/exit-code assertions; known-broken cases are tracked in
 # tests/exec/XFAIL.tsv. Override the tier with PEAR_OPT=-O0.
+test-modules: $(BINARY)
+	@echo "==> module pipeline (multi-file, runtime)"
+	bash tests/modules/run.sh
+
 test-exec: $(BINARY) $(PEAR1)
 	@echo "==> exec suite (pfrontc -> .air -> pear1c -> native -> run)"
 	bash tests/exec/run.sh
