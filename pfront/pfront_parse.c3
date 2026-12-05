@@ -136,6 +136,19 @@ struct Parser
     // have introduced the following block. See settle_continuation.
     bool  implicit_block;
 
+    /*
+     Set by parse_rewrite_decl when an UN-BRACED rewrite block ends because
+     the next token sits left of the rule column -- i.e. the following
+     statement has begun. A block-shaped construct in expression position
+     cannot otherwise stop the enclosing expression parser: after the
+     construct returns, parse_postfix would fold a leading `(` of the next
+     line into the construct as a call, and parse_expr_prec would absorb a
+     following `|>` as an infix continuation. Every loop between here and
+     the enclosing statement honors the flag and stops; the next parse_stmt
+     / parse_arm_body clears it, so the following statement parses fresh.
+    */
+    bool  expr_stop;
+
     // One-slot pushback buffer, for splitting `>>` at a generic close.
     // See Parser.push_back: without it the ring silently drops a real
     // token when a synthesised one is inserted.
@@ -171,6 +184,7 @@ fn void Parser.init(Parser* p, pfront_lex::Lexer* lx, Arena* a,
     p.stmt_indent = 0;
     p.init_block_level = 0;
     p.implicit_block = false;
+    p.expr_stop = false;
     p.prev_line = 0;
     p.pending_count = 0;
     p.fill();
@@ -1910,6 +1924,9 @@ fn Node* Parser.parse_expr_prec(Parser* p, int min_prec)
     while (true)
     {
         Tk t = p.ct();
+        // An un-braced rewrite block ended and the next statement has begun;
+        // see Parser.expr_stop. Do not continue the finished expression.
+        if (p.expr_stop) { break; }
         // EXPLICIT GENERIC INSTANTIATION (B03): `f<T>(args)` — the '<' would
         // otherwise be read as less-than. See the comment on
         // generic_inst_follows for the disambiguation rule.
@@ -2464,6 +2481,9 @@ fn Node* Parser.parse_postfix(Parser* p)
     while (true)
     {
         Tk t = p.ct();
+        // An un-braced rewrite block ended and the next statement has begun;
+        // see Parser.expr_stop. Do not postfix the finished expression.
+        if (p.expr_stop) { break; }
         /*
          Juxtaposition: `k v`. Only inside a handler arm (see
          Parser.juxta_apply), only when the argument is a bare identifier
@@ -4339,6 +4359,7 @@ fn Node* Parser.parse_virtual_block(Parser* p)
 // in_fn_sig makes parse_expr_prec treat `|` as a terminator.
 fn Node* Parser.parse_arm_body(Parser* p)
 {
+    p.expr_stop = false;
     p.skip_newlines();
     if (p.check(Tk.TOKEN_INDENT)) { return p.parse_indented_block(); }
     // A brace block is explicitly delimited, so `|` inside it is unambiguous
@@ -4573,6 +4594,7 @@ fn Node* Parser.parse_stmt_expr_only(Parser* p)
 
 fn Node* Parser.parse_stmt(Parser* p)
 {
+    p.expr_stop = false;
     p.skip_newlines();
     Tok t = p.cur();
     switch (t.type)
@@ -6174,6 +6196,7 @@ fn Node* Parser.parse_program(Parser* p)
     int guard = 0;
     while (!p.at_end())
     {
+        p.expr_stop = false;
         usz before_line = (usz)p.cur().line;
         char* before_ptr = p.cur().start;
         Node* d = p.parse_decl();

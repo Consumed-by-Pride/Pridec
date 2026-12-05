@@ -3448,7 +3448,7 @@ fn Vx Low.unary(Low* lw, Node* n, AirTyp* want)
         AirPrd* p = air_ir::air_mk_unop(lw.a, AUN_NEG, v.p);
         return lw.let_(p, v.t, "_n");
     }
-    if (op == Tk.TOKEN_BANG || op == Tk.TOKEN_KW_NOT)
+    if (op == Tk.TOKEN_BANG || op == Tk.TOKEN_KW_NOT || op == Tk.TOKEN_NEGATION)
     {
         Vx v = lw.expr(n.children[0], null);
         AirUnop u = (v.t != null && v.t.tag == ATYP_BOOL) ? AUN_NOT : AUN_BITNOT;
@@ -3484,6 +3484,13 @@ fn bool Low.binop_for(Low* lw, Tk op, AirBinop* out)
         case Tk.TOKEN_GT: *out = ABIN_GT; return true;
         case Tk.TOKEN_LTEQ: *out = ABIN_LE; return true;
         case Tk.TOKEN_GTEQ: *out = ABIN_GE; return true;
+        // unicode spellings of the same comparisons (lexer: §24 -- the spec
+        // lists them as equal; the parser wires their precedence, but this
+        // dispatch was built from the ASCII set alone, so `a ≠ b` parsed and
+        // type-checked and then died in the lowerer as "not lowered yet")
+        case Tk.TOKEN_NEQ_UNI: *out = ABIN_NEQ; return true;
+        case Tk.TOKEN_GEQ_UNI: *out = ABIN_GE; return true;
+        case Tk.TOKEN_LEQ_UNI: *out = ABIN_LE; return true;
         default: return false;
     }
 }
@@ -5716,6 +5723,15 @@ fn bool Low.hnd_fn_performs(Low* lw, Node* cd, Node** effs, usz nops)
         {
             Node* el = row.children[j];
             if (el == null) { continue; }
+            /*
+             An OPEN ROW TAIL (`! [..r]`, parser aux=1) forwards whatever
+             the CALLER's row carries: effect polymorphism (r53). It matches
+             no concrete effect here, but assuming it performs nothing made
+             both inert-handle censuses elide the handler of a `twice`
+             forwarded perform -- and the perform trapped at runtime. An
+             open tail may perform ANYTHING; answer may-perform.
+            */
+            if (el.p.aux == 1) { return true; }
             for (usz k = 0; k < nops; k++)
             {
                 if (effs[k] == null) { continue; }

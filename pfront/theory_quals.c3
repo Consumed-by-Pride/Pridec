@@ -508,6 +508,34 @@ fn void QualAnalysis.on_call(QualAnalysis* q, Node* call)
         callee_decl = call.resolved;
         first_arg = 0;   // receiver is argument 0
     }
+    /*
+     An EFFECT OPERATION call is the perform itself: it can unwind to a
+     handler and never return normally on every path. Two shapes reach here:
+
+       * `Effect.op(x)` — a METHOD whose RECEIVER resolves to the effect
+         declaration. This is the spelling resolution keeps even when UFCS
+         shadows the op name with a same-named plain function (showcase:
+         `C.pick(n)` matched the generic `fn pick` and quals proved the
+         CALLING function pure -- `fn cond_work : i64 -> i64 ! [C]` got
+         NF_PURE_FN, air-low's inert-handle census then believed `handle
+         cond_work(n)` could not perform C.pick and ELIDED the handler, and
+         the perform trapped at runtime).
+
+       * a call whose callee resolves straight to the N_DECL_EFFECT_OP.
+
+     Either way it is R_EFFECT, like perform/resume: never pure, incomplete,
+     arguments may escape into the resumed continuation.
+    */
+    if ((call.kind == Nk.N_EXPR_METHOD && call.child_count > 0 && call.children[0] != null
+         && call.children[0].resolved != null && call.children[0].resolved.kind == Nk.N_DECL_EFFECT)
+        || (callee_decl != null && callee_decl.kind == Nk.N_DECL_EFFECT_OP))
+    {
+        q.n_calls_total++;
+        q.cur.complete = false;
+        q.add_reason(R_EFFECT, call);
+        q.cur.escapes = 0xffffffffu;
+        return;
+    }
     FnQ* callee = q.lookup(callee_decl);
     if (callee == null || callee.is_extern)
     {

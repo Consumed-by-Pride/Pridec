@@ -291,14 +291,37 @@ fn Node* Parser.parse_rewrite_decl(Parser* p)
     bool braced = p.accept(Tk.TOKEN_LBRACE);
     bool indented = false;
     if (!braced) { indented = p.accept(Tk.TOKEN_INDENT); }
+    int rule_col = -1;
+    /*
+     Anchor on the first rule token's COLUMN. The loop below breaks on
+     TOKEN_DEDENT, but its own bottom `skip_layout()` has already eaten
+     every DEDENT between rules -- so after the LAST rule that check
+     could never fire, and the function body that follows
+     (`(n + 0) |> opt` at the let's own indentation) was swallowed as a
+     barless rule with no arrow (`p.add(n, lhs)`), truncating the
+     function to its rule block. A next line that starts a DECLARATION
+     was saved by starts_declaration; a bare expression was not. The
+     column of the first rule (the `|` after the INDENT) is the honest
+     boundary: anything written left of the rule column is outside the
+     block.
+    */
     p.skip_layout();
+    if (indented && !p.at_end()) { rule_col = (int)p.cur().col; }
     while (!p.at_end())
     {
         if (braced && p.check(Tk.TOKEN_RBRACE)) { break; }
-        if (indented && p.check(Tk.TOKEN_DEDENT)) { break; }
+        if (indented && (p.check(Tk.TOKEN_DEDENT) || (rule_col > 0 && (int)p.cur().col < rule_col)))
+        {
+            // The next statement has begun (see Parser.expr_stop): without
+            // this, parse_postfix folded a leading `(` of the next line into
+            // the rewrite fn as a call, and `|>` was absorbed as infix.
+            p.expr_stop = true;
+            break;
+        }
         if (!braced && !indented) { break; }
         // Rules may be written `| lhs -> rhs` (matching clause syntax) or bare
         // `lhs ↦ rhs`. Accept both; the leading bar is purely visual.
+       
         p.accept(Tk.TOKEN_PIPE);
         if (p.check(Tk.TOKEN_RBRACE) || p.check(Tk.TOKEN_DEDENT) || p.at_end()) { break; }
         // A declaration keyword ends the block: an un-braced `rewrite` is

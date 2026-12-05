@@ -1,0 +1,29 @@
+-- EXIT: 196
+-- The C target's atomic coverage must equal the LLVM consumer's (the low
+-- profile is one language, two backends). air_c implemented the rmw family
+-- only up to xor: cmpxchg (13), nand (8) and max/min/umax/umin (9..12) were
+-- refused with "not part of the low profile" even though air_ll lowers them.
+-- cmpxchg emits __atomic_compare_exchange_n through a caller-owned expected
+-- slot (the slot IS the old value either way); max/min/umax/umin synthesise
+-- one CAS-loop helper per element type (C has no fetch-max family). This
+-- program is tests/air3/prog/at01_atomics.pie verbatim, pinned through the
+-- C target, whose EXIT header is the LLVM path's recorded 196.
+fn main : () -> i64
+  | () ->
+      let cell : *i64 = alloc [i64; 1]
+      atomic_store(cell, 10)
+      let a = atomic_add(cell, 5)
+      let b = atomic_sub(cell, 3, "acq_rel")
+      let c = atomic_xchg(cell, 40)
+      let d = atomic_cmpxchg(cell, 40, 41)
+      let e = atomic_cmpxchg(cell, 99, 7, "acquire")
+      fence("release")
+      fence()
+      let f = atomic_load(cell, "acquire")
+      let g = atomic_or(cell, 2)
+      let h = atomic_max(cell, 50)
+      let vp : *i64 = alloc [i64; 1]
+      volatile *vp = 3
+      let v = volatile *vp
+      let w = atomic_and(cell, 255)
+      a + b + c + d + e + f + g + h + v + w - 100 + (atomic_load(cell) - 50)

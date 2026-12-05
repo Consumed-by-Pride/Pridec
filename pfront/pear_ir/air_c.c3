@@ -338,6 +338,11 @@ fn void Ctx.mangle(Ctx* c, Sb* o, char* nm)
 
 fn void Ctx.name(Ctx* c, Sb* o, char* nm, bool global)
 {
+    // An EMPTY name asks for the ABSTRACT spelling (a cast type: `int64_t
+    // (*)[2][3]`), so write nothing. The mangle path used to answer "" with
+    // the `_p` keyword-mangling suffix, turning the array-builder's cast
+    // into a named declarator `(int64_t (*_p)[2][3])` -- not a C cast.
+    if (nm != null && nm[0] == 0) { return; }
     if (nm == null || (nm[0] == '_' && nm[1] == 0)) { o.put((char*)"__anon"); return; }
     if (global) { o.put((char*)"pear_out_"); }
     if (c_ident_ok(nm)) { o.put(nm); return; }
@@ -1487,6 +1492,21 @@ fn char* order_c(int ord)
     }
 }
 
+/*
+ A cmpxchg FAILURE ordering may not be release/acq_rel -- C and LLVM agree
+ here (the LLVM consumer maps it through llvm_order(ord, 1)). AIR carries one
+ ordering per atomic op, so the C emitter derives the failure order.
+*/
+fn char* fail_order_c(int ord)
+{
+    switch (ord)
+    {
+        case 2: return (char*)"memory_order_acquire";
+        case 3: return (char*)"memory_order_acquire";
+        default: return order_c(ord);
+    }
+}
+
 fn char* rmw_c(int op)
 {
     switch (op)
@@ -1499,6 +1519,43 @@ fn char* rmw_c(int op)
         case 7: return (char*)"atomic_fetch_xor_explicit";
         default: return null;
     }
+}
+
+/*
+ C has no fetch-max/min family, but LLVM's atomicrmw does (max, min, umax,
+ umin) and the low profile must agree with the LLVM consumer. Synthesise one
+ CAS-loop helper per element type on first use -- the builtin refreshes the
+ expected slot on failure, so the loop always converges on the current
+ extremum and returns the PRE-op value, which is AIR's rmw result.
+*/
+fn char* Ctx.rmw_ext_helper(Ctx* c, int op, AirTyp* et)
+{
+    Sb nm; nm.init(); nm.put((char*)"__pride_rmw_");
+    if (op == 9) { nm.put((char*)"max"); }
+    else if (op == 10) { nm.put((char*)"min"); }
+    else if (op == 11) { nm.put((char*)"umax"); }
+    else { nm.put((char*)"umin"); }
+    nm.putc('_'); c.ty(&nm, et);
+    for (usz i = 0; i < nm.n; i++)
+    {
+        char ch = nm.d[i];
+        if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9'))) { nm.d[i] = '_'; }
+    }
+    char* tn = nm.take();
+    bool seen = false;
+    for (usz i = 0; i < c.nmk; i++) { if (air_text::streq(c.mk[i], tn)) { seen = true; } }
+    if (!seen && c.nmk < 1024) { c.mk[c.nmk] = tn; c.nmk++; }
+    if (!seen)
+    {
+        Sb sig; sig.init();
+        sig.put((char*)"static int64_t "); sig.put(tn); sig.put((char*)"(_Atomic ");
+        c.ty(&sig, et); sig.put((char*)" *p, "); c.ty(&sig, et); sig.put((char*)" v, int mo) { ");
+        c.ty(&sig, et); sig.put((char*)" old = atomic_load_explicit(p, mo); for (;;) { if (");
+        if (op == 9 || op == 11) { sig.put((char*)"old >= v"); } else { sig.put((char*)"old <= v"); }
+        sig.put((char*)") { return (int64_t)old; } if (__atomic_compare_exchange_n(p, &old, v, 1, mo, mo)) { return (int64_t)old; } } }\n\n");
+        c.types_out.put(sig.take()); c.types_out.put((char*)"\n");
+    }
+    return tn;
 }
 
 fn void Ctx.jump(Ctx* c, AirCmd* x, Sb* o)
@@ -1893,12 +1950,45 @@ fn void Ctx.cmd(Ctx* c, AirCmd* cmd, Sb* o)
                     if (x.prd_count < 1) { c.err((char*)"atomic store needs an operand", null); return; }
                     s.put((char*)"atomic_store_explicit((_Atomic "); c.ty(&s, et); s.put((char*)" *)("); s.put(p.op); s.put((char*)"), ("); c.ty(&s, et); s.put((char*)")("); s.put(c.prd(x.prds[0]).op); s.put((char*)"), "); s.put(order_c(ord)); s.putc(')');
                 }
+                else if (op == 13)
+                {
+                    // cmpxchg: C spells it as __atomic_compare_exchange_n into
+                    // a caller-owned expected slot. The slot starts at the
+                    // expected operand; on success it still IS the old value
+                    // and on failure the builtin loads the current value into
+                    // it -- so the slot is the old value either way, which is
+                    // exactly AIR's cmpxchg result.
+                    if (x.prd_count < 2) { c.err((char*)"atomic cmpxchg needs expected and desired operands", null); return; }
+                    Val ex = c.prd(x.prds[0]);
+                    Val de = c.prd(x.prds[1]);
+                    char* es = c.fresh((char*)"cxe");
+                    c.decls.put((char*)"    ");
+                    c.ty_decl(&c.decls, et, es);
+                    c.decls.put((char*)" ;\n");
+                    s.put(es); s.put((char*)" = ("); c.ty(&s, et); s.put((char*)")("); s.put(ex.op); s.put((char*)"); (void)__atomic_compare_exchange_n((_Atomic "); c.ty(&s, et); s.put((char*)" *)("); s.put(p.op); s.put((char*)"), &"); s.put(es); s.put((char*)", ("); c.ty(&s, et); s.put((char*)")("); s.put(de.op); s.put((char*)"), 0, "); s.put(order_c(ord)); s.putc(','); s.put(fail_order_c(ord)); s.put((char*)"); int64_t "); s.put(r); s.put((char*)" = (int64_t)"); s.put(es);
+                }
+                else if (op == 8)
+                {
+                    // nand: GCC's builtin family covers it (the result is the
+                    // pre-op value, like every rmw here).
+                    if (x.prd_count < 1) { c.err((char*)"atomic read-modify-write needs an operand", null); return; }
+                    s.put((char*)"int64_t "); s.put(r); s.put((char*)" = (int64_t)__atomic_fetch_nand((_Atomic "); c.ty(&s, et); s.put((char*)" *)( "); s.put(p.op); s.put((char*)"), ("); c.ty(&s, et); s.put((char*)")("); s.put(c.prd(x.prds[0]).op); s.put((char*)"), "); s.put(order_c(ord)); s.putc(')');
+                }
+                else if (op == 9 || op == 10 || op == 11 || op == 12)
+                {
+                    // max/min/umax/umin: C has no fetch-max builtin, so the
+                    // emitter synthesises a CAS-loop helper once per element
+                    // type (same shape as the __mka array builders) and calls it.
+                    if (x.prd_count < 1) { c.err((char*)"atomic read-modify-write needs an operand", null); return; }
+                    char* hn = c.rmw_ext_helper(op, et);
+                    s.put((char*)"int64_t "); s.put(r); s.put((char*)" = (int64_t)"); s.put(hn); s.put((char*)"((_Atomic "); c.ty(&s, et); s.put((char*)" *)( "); s.put(p.op); s.put((char*)"), ("); c.ty(&s, et); s.put((char*)")("); s.put(c.prd(x.prds[0]).op); s.put((char*)"), "); s.put(order_c(ord)); s.putc(')');
+                }
                 else
                 {
                     if (x.prd_count < 1) { c.err((char*)"atomic read-modify-write needs an operand", null); return; }
                     char* rmwf = rmw_c(op);
                     if (rmwf == null) { c.err((char*)"atomic operation is not part of the low profile", null); return; }
-                    s.put((char*)"int64_t "); s.put(r); s.put((char*)" = (int64_t)"); s.put(rmwf); s.put((char*)"((_Atomic "); c.ty(&s, et); s.put((char*)" *)("); s.put(p.op); s.put((char*)"), ("); c.ty(&s, et); s.put((char*)")("); s.put(c.prd(x.prds[0]).op); s.put((char*)"), "); s.put(order_c(ord)); s.putc(')');
+                    s.put((char*)"int64_t "); s.put(r); s.put((char*)" = (int64_t)"); s.put(rmwf); s.put((char*)"((_Atomic "); c.ty(&s, et); s.put((char*)" *)( "); s.put(p.op); s.put((char*)"), ("); c.ty(&s, et); s.put((char*)")("); s.put(c.prd(x.prds[0]).op); s.put((char*)"), "); s.put(order_c(ord)); s.putc(')');
                 }
                 s.put((char*)";\n");
                 o.put(s.take());
@@ -2435,8 +2525,17 @@ fn void Ctx.data_type(Ctx* c, AirDecl* d, Sb* o)
 {
     if (d.ctor_count != 1) { c.err((char*)"data with several constructors (enum layout) is not part of this profile yet", d.name); return; }
     if (d.typaram_count > 0) { c.err((char*)"generic data is not part of the low profile", d.name); return; }
-    if (decl_has_attr(d, "packed")) { o.put((char*)"PRIDE_PACKED "); }
-    o.put((char*)"typedef struct "); c.name(o, d.name, false); o.put((char*)" {\n");
+    /*
+     packed must attach to the STRUCT, not the typedef: GCC ignores
+     `__attribute__((packed)) typedef struct H {...}` (it reads as an
+     attribute on the typedef declaration) and sizeof came out as the
+     unpacked 24. After the tag is the one placement that both GCC and
+     Clang honour for a packed typedef.
+    */
+    bool packed_ty = decl_has_attr(d, "packed");
+    o.put((char*)"typedef struct ");
+    if (packed_ty) { o.put((char*)"__attribute__((packed)) "); }
+    c.name(o, d.name, false); o.put((char*)" {\n");
     AirCtorDecl* ct = d.ctors[0];
     for (usz j = 0; j < ct.field_count; j++)
     {
@@ -2526,6 +2625,28 @@ fn void Ctx.global_init(Ctx* c, Sb* o, AirPrd* p, AirTyp* t)
         if (p.sub_count > 0) { o.putc(' '); }
         o.putc('}');
         return;
+    }
+    /*
+     A VAR in a static initializer is a reference to another declared symbol:
+     a function name decays to its address (a valid C static initializer), a
+     global's address is `&name`. Without this the initializer fell through to
+     scalar() and refused with "not a scalar constant: var", so a vtable in a
+     static (`static VQ : VT = VT { area: sq_area as ptr }`) or a table of
+     handler entry points could not be emitted at all.
+    */
+    if (p.tag == APRD_VAR)
+    {
+        AirDecl* d2 = c.find(p.name);
+        if (d2 != null && d2.tag == ADECL_GLOBAL)
+        {
+            o.putc('&'); c.name(o, p.name, true);
+            return;
+        }
+        if (d2 != null)
+        {
+            c.name(o, p.name, false);
+            return;
+        }
     }
     c.scalar(o, p, t);
 }
@@ -2635,12 +2756,21 @@ fn int to_c(AirModule* m, char** result, bool want_text)
     // before the definitions makes the incomplete type nameable anywhere, so
     // `List *next` inside List's own body compiles even though the typedef
     // normally only enters scope after the definition.
+    /*
+     Forward-typedef EVERY struct, not only the ones the stratified-types
+     analysis proved recursive. A POINTER field still needs its pointee at
+     least DECLARED (`VT * vt;` inside Dyn failed with "unknown type name"
+     when Dyn was emitted before VT and nothing named VT existed yet), while
+     the dependency sort below only guarantees VALUE-mention order. A
+     redundant forward typedef is legal C, so this is always sound; the
+     recursion counter still counts just the recursive ones.
+    */
     for (usz i = 0; i < m.decl_count && i < 4096; i++)
     {
         AirDecl* d = m.decls[i];
-        if (d == null || d.tag != ADECL_DATA || !d.s_recursive) { continue; }
+        if (d == null || d.tag != ADECL_DATA) { continue; }
         c.types_out.put((char*)"typedef struct "); c.name(&c.types_out, d.name, false); c.types_out.put((char*)" "); c.name(&c.types_out, d.name, false); c.types_out.put((char*)";\n");
-        pfront_core::g_rec_fwd = pfront_core::g_rec_fwd + 1;
+        if (d.s_recursive) { pfront_core::g_rec_fwd = pfront_core::g_rec_fwd + 1; }
     }
     // Dependency order (see typ_mentions). `done` records what has been written;
     // a cycle would leave a gap, and a gap is reported rather than emitted as a

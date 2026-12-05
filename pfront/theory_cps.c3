@@ -1905,6 +1905,16 @@ fn bool cps_row_may_perform(Node* fndecl, Node** effs, usz neffs)
         {
             Node* el = row.children[j];
             if (el == null) { continue; }
+            /*
+             An OPEN ROW TAIL (`! [..r]`, parser aux=1) forwards whatever the
+             CALLER's row carries: effect polymorphism (r53). Assuming it
+             performed nothing made the theory census call a forwarded
+             perform impossible -- the same wrong verdict the lowerer's
+             census produced, so the cross-model check never caught it and
+             the handler was elided; the perform trapped at runtime. An open
+             tail may perform ANYTHING; answer may-perform.
+            */
+            if (el.p.aux == 1) { return true; }
             bool matched = false;
             for (usz k = 0; k < neffs; k++)
             {
