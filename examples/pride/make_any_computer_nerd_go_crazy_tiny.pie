@@ -184,7 +184,7 @@ fn main : () -> () ! [IO, Alloc]
   | () ->
       let mut bad : i64 = 0
       bad = bad + report(demo_deep(), 26, "01 deep handler: ", 17)
-      bad = bad + report(demo_irdl(5), 58, "02 irdl dialect: ", 17)
+      bad = bad + report(demo_irdl(5), 68, "02 irdl dialect: ", 17)
       bad = bad + report(demo_msp(), 8, "03 msp staging: ", 16)
       bad = bad + report(demo_rewrite(), 360, "04 rewrite pipeline: ", 21)
       bad = bad + report(demo_tensor(), 96, "05 ranked matmul: ", 18)

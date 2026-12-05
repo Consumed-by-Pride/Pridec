@@ -26,7 +26,7 @@
 --   02 state effect    : 55
 --   03 cond resume     : 11
 --   04 abort in closure: 9
---   05 irdl dialect    : 58
+--   05 irdl dialect    : 68
 --   06 msp staging     : 8
 --   07 rewrite pipeline: 400
 --   08 ranked matmul   : 107
@@ -330,9 +330,17 @@ fn demo_six : () -> i64
 -- interface carrying three operations so section 12 can reuse it.
 -- (tests/air3/prog/if01_impl_methods.pie)
 
+-- `Shape` carries a Self-returning method (`scale`), so it stays
+-- GENERIC-only: an object (dyn) vtable cannot hold a fn whose result
+-- depends on the erased Self, and the compiler refuses `dyn Shape`
+-- outright (object safety, enforced). The dyn-dispatch demo in section
+-- 12 targets `ShapeDyn`, the object-safe subset.
 interface Shape
   fn area : Self -> i64
   fn scale : (Self, i64) -> Self
+
+interface ShapeDyn
+  fn area : Self -> i64
   fn grow : (Self, i64) -> i64
 
 struct Sq { s: i64; }
@@ -341,11 +349,17 @@ struct Rect { w: i64; h: i64; }
 impl Shape for Sq
   fn area : Self -> i64 | q -> q.s * q.s
   fn scale : (Self, i64) -> Self | (q, k) -> Sq { s: q.s * k }
-  fn grow : (Self, i64) -> i64 | (q, k) -> (q.s + k) * (q.s + k)
 
 impl Shape for Rect
   fn area : Rect -> i64 | r -> r.w * r.h
   fn scale : (Self, i64) -> Self | (r, k) -> Rect { w: r.w * k, h: r.h }
+
+impl ShapeDyn for Sq
+  fn area : Self -> i64 | q -> q.s * q.s
+  fn grow : (Self, i64) -> i64 | (q, k) -> (q.s + k) * (q.s + k)
+
+impl ShapeDyn for Rect
+  fn area : Rect -> i64 | r -> r.w * r.h
   fn grow : (Self, i64) -> i64 | (r, k) -> (r.w + k) * r.h
 
 fn twice<T: Shape> : (T, T) -> i64
@@ -359,17 +373,19 @@ fn demo_if : () -> i64
       twice(q, q) + twice(r, r) + big.area() + r.scale(3).area() + q.area()
 
 -- ── 12 · trait objects ──────────────────────────────────────────────────────
--- dyn Shape values in a heterogeneous array, dispatched through a vtable,
--- plus the bare method-call spelling area(b). (tests/air3/prog/dy02_*.pie)
+-- dyn ShapeDyn values in a heterogeneous array, dispatched through a
+-- vtable, plus the bare method-call spelling area(b). Object safety is
+-- enforced: an interface with a Self-returning method (`Shape.scale`)
+-- is refused as dyn. (tests/air3/prog/dy02_*.pie)
 
-fn dyn_total : (dyn Shape, dyn Shape) -> i64
+fn dyn_total : (dyn ShapeDyn, dyn ShapeDyn) -> i64
   | (a, b) -> a.area() + area(b)
 
 fn demo_dyn : () -> i64
   | () ->
       let q = Sq { s: 3 }
       let r = Rect { w: 2, h: 5 }
-      let shapes : [dyn Shape; 2] = [&q as dyn Shape, &r as dyn Shape]
+      let shapes : [dyn ShapeDyn; 2] = [&q as dyn ShapeDyn, &r as dyn ShapeDyn]
       let mut sum = 0
       let mut i = 0
       while i < 2
@@ -800,7 +816,7 @@ fn main : () -> () ! [IO, Alloc]
       let v05 = demo_irdl()
       write_bytes("05 irdl dialect    : ", 21)
       print_i64_nl(v05)
-      if v05 != 58
+      if v05 != 68
         bad = bad + 1
       let v06 = demo_msp()
       write_bytes("06 msp staging     : ", 21)
