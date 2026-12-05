@@ -413,6 +413,22 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
     for (usz i = 0; i < root_count; i++) { ld.add_root(roots[i]); }
     char*[16] extra; usz extra_n = 0;
     add_root_unique(ld, &extra[0], &extra_n, dir_of(path));
+    // The entry's PARENT directory, last of the source roots: a multi-file
+    // app laid out as `tokei/{main,model,scanner,...}.pie` names its parts
+    // `tokei.model` ... so `use tokei.model` from inside tokei/ needs the
+    // app ROOT (the parent) on the search path, not the file's own
+    // directory. examples/tokei was exactly this shape: running any part
+    // from its own directory reported "cannot find module for this import"
+    // for all five sibling imports while the app compiled fine from the
+    // parent. Low priority -- every earlier root wins a name collision.
+    {
+        char* ed = dir_of(path);
+        if (ed != null && ed[0] != 0)
+        {
+            char* pd = dir_of(ed);
+            if (pd != null && pd[0] != 0) { add_root_unique(ld, &extra[0], &extra_n, pd); }
+        }
+    }
     if (exe_dir != null && exe_dir[0] != 0)
     {
         add_root_unique(ld, &extra[0], &extra_n, join2(exe_dir, "stdlib"));

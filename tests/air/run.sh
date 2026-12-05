@@ -56,10 +56,15 @@ if echo "$f" | grep -q 'nocapture out'; then ok; else bad "forged/claims: a soun
 
 # 3. corpus
 gen() {  # <src> -> $W/<id>.air ; prints nothing; silent when the program does not compile
-    local src=$1 d b id
-    d=$(dirname "$src"); b=$(basename "$src" .pie); id=$(echo "$src" | tr '/' '_' | sed 's/\.pie$//')
-    ( cd "$d" && timeout 120 "$OLDPWD/$PF" "$b.pie" --emit-air --quiet >/dev/null 2>&1 )
-    [ -f "$d/$b.air" ] && mv "$d/$b.air" "$W/$id.air"
+    local src=$1 id
+    id=$(echo "$src" | tr '/' '_' | sed 's/\.pie$//')
+    # The FULL path is passed, not cd+basename: the loader's module roots are
+    # derived from dir_of(path), and a bare basename has no directory -- a
+    # multi-file app (examples/tokei: `use tokei.model` needs the app ROOT on
+    # the search path) resolved only when invoked with its real path. The
+    # artifact lands next to the source either way (derive_air_path).
+    timeout 120 "$PF" "$src" --emit-air --quiet >/dev/null 2>&1
+    [ -f "${src%.pie}.air" ] && mv "${src%.pie}.air" "$W/$id.air"
 }
 export -f gen; export PF W LD_LIBRARY_PATH
 find tests/exec tests/pfront examples -maxdepth 2 -name '*.pie' | sort > "$W/sources.txt"

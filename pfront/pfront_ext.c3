@@ -454,17 +454,42 @@ fn Node* Parser.parse_pgen_decl(Parser* p)
     bool indented = false;
     if (!braced) { indented = p.accept(Tk.TOKEN_INDENT); }
     p.skip_layout();
+    /*
+     A rule body need not be indented or braced: the one-line spelling
+
+         pgen e<T> -> where [x + 0] ↦ x
+
+     has no INDENT after the arrow. `first` lets exactly one rule parse in
+     that shape; the bottom skip_layout + the same checks end the loop
+     before the next statement is eaten.
+    */
+    bool first = true;
     while (!p.at_end())
     {
         if (braced && p.check(Tk.TOKEN_RBRACE)) { break; }
         if (indented && p.check(Tk.TOKEN_DEDENT)) { break; }
-        if (!braced && !indented) { break; }
+        if (!braced && !indented && !first) { break; }
+        first = false;
         // A declaration keyword ends the block, exactly as in a rewrite:
         // without this the next `pgen`/`fn` is eaten as a rule.
         if (starts_declaration(p.ct())) { break; }
-        p.accept(Tk.TOKEN_KW_WHERE);
+        /*
+         Two rule shapes share this loop. The bindings-first shape starts
+         at `[x : T]`; the conditions-only one-liner starts at `where`:
+
+             pgen e<T> -> where [x + 0] ↦ x
+
+         A leading `where` followed by `[` is the one-liner's condition
+         list, NOT a pattern -- parse_pattern on it dies at the first
+         operator ("expected ']' to close array pattern", measured on the
+         one-line spelling). The bracket is parsed as expressions by the
+         conditions section below; only a non-`where` head is a pattern.
+        */
+        p.skip_layout();
+        bool top_where = p.accept(Tk.TOKEN_KW_WHERE);
         p.accept(Tk.TOKEN_PIPE);
-        Node* pat = p.parse_pattern();
+        Node* pat = null;
+        if (!(top_where && p.check(Tk.TOKEN_LBRACK))) { pat = p.parse_pattern(); }
 
         Node* rule = p.mk(Nk.N_CLAUSE, pat == null ? t.line : pat.line,
                                         pat == null ? t.col : pat.col);
@@ -474,7 +499,21 @@ fn Node* Parser.parse_pgen_decl(Parser* p)
          part of the rule, between the binding pattern and the arrow.
          Skipping it left `where` sitting where the arrow was expected.
         */
-        if (p.accept(Tk.TOKEN_KW_WHERE))
+        /*
+         The conditions `where` sits on the NEXT line when the bindings
+         are: parse_pattern stopped at the `]` of `[x : T]` and left the
+         cursor on the NEWLINE before `where` — accept() matches the
+         CURRENT token only, so the mid-loop where-accept failed every
+         time, the rule closed without its conditions, and the next
+         iteration's top accept(WHERE) ate the real one, feeding
+         `[x + 0]` to parse_pattern as an array PATTERN: "expected ']'
+         to close array pattern" on the first operator. skip_layout
+         first so the accept sees the keyword.
+        */
+        p.skip_layout();
+        bool conds_now = p.accept(Tk.TOKEN_KW_WHERE);
+        if (!conds_now && top_where && p.check(Tk.TOKEN_LBRACK)) { conds_now = true; }   // one-liner: the top `where` was already taken
+        if (conds_now)
         {
             /*
              `[bindings] where [conditions] ↦ action`.
@@ -508,6 +547,14 @@ fn Node* Parser.parse_pgen_decl(Parser* p)
             }
         }
 
+        /*
+         The action arrow sits on the next line as often as not
+         (`[x * 2]\n  ↦ x << 1`); accept() matches the current token
+         only, so without skip_layout the body was skipped, the rule
+         closed body-less, and `↦ x` was parsed as the NEXT statement
+         ("expected a pattern" on the arrow).
+        */
+        p.skip_layout();
         if (p.accept(Tk.TOKEN_MAPSTO) || p.accept(Tk.TOKEN_ARROW)
          || p.accept(Tk.TOKEN_ARROW_ASCII) || p.accept(Tk.TOKEN_FATARROW))
         {

@@ -11,7 +11,6 @@ mod math
   fn sin : f64 -> f64 #extern("sin") #cc(c)
   fn sqrt : f64 -> f64 #extern("sqrt") #cc(c)
 
-use std::mem
 use math as m
 
 -- a plain immutable binding with a folded constant
@@ -53,12 +52,12 @@ fn classify : i32 -> Str
 
 -- effect in signature, ub! usage
 fn divide : (i32, i32) -> i32 ! [UB]
-  | (_, 0) -> ub! "division by zero"
+  | (_, 0) -> unsafe { ub! "division by zero" }
   | (a, b) -> a / b
 
 -- multi-line body with control flow + memory
 fn find_max : (*i32, u64) -> i32 ! [UB]
-  | (_, 0)     -> ub! "empty array"
+  | (_, 0)     -> unsafe { ub! "empty array" }
   | (arr, len) ->
       let mut top = arr[0]
       for i in 1..len

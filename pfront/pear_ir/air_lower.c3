@@ -339,21 +339,22 @@ fn void AirLower.note_bad(AirLower* lr, char* why)
 
 // air_arm_cap — how many alternatives a single `case` can carry.
 //
-// The arm loops below write into `AirBranch*[64]`, so 64 is the real limit.
-// They used to stop at it (`&& bc < 64`) and drop the rest WITHOUT A WORD: a
-// 300-arm function emitted 64 arms and ended the match, so every input from 64
-// up matched nothing at all. The source limit is 400 (MAX_DEPTH), and
-// tests/pfront/syntax/x09_torture_scale.pie has a 300-arm function, so this was
-// reachable from a checked-in test.
-//
-// Refuse instead. A truncation that reports nothing is the "tool says yes while
-// doing something else" shape this branch has been removing; a refusal costs a
-// diagnostic, a truncation costs correctness.
-const int AIR_ARM_CAP = 64;
+// The arm loops write into `AirBranch*[AIR_ARM_CAP]` stacks, and the cap is
+// now 512 -- above anything the parser accepts (x09_torture_scale's 500-arm
+// match is the widest checked-in source). The original limit was 64, reached
+// in two wrong ways across this file's history: first a silent `&& bc < 64`
+// that dropped arms 65+ and ENDED the match (a 300-arm function matched
+// nothing at all from 64 up), then a loud refusal that still refused legal
+// programs -- x09 and x13 are checked-in sources the emitter rejected. The
+// truncation shape is the "tool says yes while doing something else" bug this
+// branch removes wherever it finds it; the refusal shape just moved the
+// parser's ceiling into the emitter. Both are gone: the emitter accepts what
+// the parser accepts and refuses past 512 rather than truncating.
+const int AIR_ARM_CAP = 512;
 
 fn void AirLower.too_many_arms(AirLower* lr)
 {
-    lr.note_bad((char*)"more than 64 match arms or clause alternatives; this lowerer holds them in a fixed 64-slot array and refuses rather than truncating");
+    lr.note_bad((char*)"more than 512 match arms or clause alternatives; this lowerer holds them in a fixed 512-slot array and refuses rather than truncating");
 }
 
 // ── Small helpers ──────────────────────────────────────────────────────────
@@ -2940,7 +2941,7 @@ fn AirCmd* AirLower.match_(AirLower* lr, Node* n, AirCns* k)
         binds = lr.expr_to_cns(n.children[0],
             air_ir::air_mk_comu_cns(lr.arena, xv, lr.nop()));
     }
-    AirBranch*[64] bs; usz bc = 0;
+    AirBranch*[AIR_ARM_CAP] bs; usz bc = 0;
     for (usz i = 1; i < n.child_count; i++)   // AIR_ARM_CAP checked in the body
     {
         if (bc >= AIR_ARM_CAP) { lr.too_many_arms(); break; }
@@ -3528,7 +3529,7 @@ fn AirCmd* AirLower.handle(AirLower* lr, Node* n, AirCns* k)
     {
         comp = lr.cmd_to_cns(n.children[0], k);
     }
-    AirBranch*[64] bs; usz bc = 0;
+    AirBranch*[AIR_ARM_CAP] bs; usz bc = 0;
     for (usz i = 1; i < n.child_count; i++)   // AIR_ARM_CAP checked in the body
     {
         if (bc >= AIR_ARM_CAP) { lr.too_many_arms(); break; }
@@ -4475,7 +4476,7 @@ fn AirDecl* AirLower.decl_fn(AirLower* lr, Node* n)
             }
             if (body == null)
             {
-                AirBranch*[64] bs; usz bc = 0;
+                AirBranch*[AIR_ARM_CAP] bs; usz bc = 0;
                 AirPrd* scr;
                 if (d.param_count >= 1)
                 {
