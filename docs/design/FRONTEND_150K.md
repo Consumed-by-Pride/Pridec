@@ -31,6 +31,7 @@ out of scope here.
 | Type-capacity lifts II: 16 type params, 128 slice types, 64 unions, 256 enums, 256 handler cells (was refusals) | 107,509 | see git log |
 | Perfect .air emission I: variant/struct/range/ref/rest patterns port to the canonical lowerer (corpus 237->254 emit; ctor fields 64->256); PIR_ROADMAP.md | 107,647 | see git log |
 | Perfect .air emission II: rewrite-rule decls emit (skip-as-metadata; corpus 254->260; every compiling source now emits a .air) | 107,650 | see git log |
+| Fix B15: flatten_blocks forward compaction (splice clobbered unread slots: live let deleted, tail duplicated, OOB write); 45_opt_branch V3 fixed | 107,662 | see git log |
 | **target** | **200,000** | — |
 
 Rules of the campaign: every line is a running capability with a probe and a
