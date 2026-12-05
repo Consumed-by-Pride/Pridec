@@ -1364,13 +1364,27 @@ fn bool Optimizer.dce_block(Optimizer* o, Node* b)
                 }
                 if (syntactically_dead || liveness_dead)
                 {
-                    o.dead_stores = o.dead_stores + 1;
-                    if (liveness_dead && !syntactically_dead)
+                    // A MUTABLE binding that is assigned anywhere must keep
+                    // its let even under the liveness verdict: the
+                    // assignments are separate statements this pass does not
+                    // delete, and dropping the binding leaves them dangling
+                    // -- air_low then fails with "assignment target that is
+                    // not a mutable place" (B14: `let mut p = 0; p = 5`
+                    // where p is never read; --no-opt lowers, -O2 refused).
+                    // Liveness `uses == 0` counts READS only, so the write
+                    // check must be repeated here, not trusted from the
+                    // syntactic branch above.
+                    bool has_writes = o.uses.writes_of(binder) > 0;
+                    if (!has_writes)
                     {
-                        o.live_dead_stores = o.live_dead_stores + 1;
+                        o.dead_stores = o.dead_stores + 1;
+                        if (liveness_dead && !syntactically_dead)
+                        {
+                            o.live_dead_stores = o.live_dead_stores + 1;
+                        }
+                        changed = true;
+                        continue;
                     }
-                    changed = true;
-                    continue;
                 }
             }
         }
