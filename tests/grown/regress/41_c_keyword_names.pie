@@ -1,0 +1,29 @@
+-- EXIT: 0
+-- B16: a user identifier spelled as a C keyword must escape at EVERY
+-- emission site. air_c used to route declarations through Ctx.name (which
+-- mangled `double` to `double_p`) but load locals by their bound operator
+-- symbol, so the same function emitted `int64_t float_p = 3;` and then
+-- `(float + union)` -- two different identifiers, gcc: "expected ')' before
+-- '+'". Covers: fn name + call-site cast, parameter, locals, struct fields,
+-- ctor labels, field access.
+
+type KW = struct
+  double : i64
+  register : i64
+
+fn switch : KW -> i64
+  | k -> k.double + k.register
+
+fn twice : i64 -> i64
+  | int -> int + int
+
+fn main : () -> i64
+  | () ->
+      let float : i64 = 3i64
+      let union : i64 = 4i64
+      let k : KW = KW { double: 10i64, register: 20i64 }
+      let short : i64 = switch(k)
+      if float + union + short + twice(1i64) == 39i64
+        0i64
+      else
+        1i64

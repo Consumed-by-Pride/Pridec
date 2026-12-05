@@ -231,7 +231,15 @@ fn void Ctx.bind(Ctx* c, char* nm, char* op, AirTyp* ty)
     if (nm == null) { return; }
     if (op != null && air_text::streq(op, nm) && !c_ident_ok(nm))
     {
-        Sb m; m.init(); c.mangle(&m, nm); op = m.take();
+        // Escape exactly like Ctx.name: mangle BYTES, then the `_p` suffix
+        // for the KEYWORD-only failure (mangle reproduces `float` verbatim,
+        // which declared `int64_t float_p` but loaded bare `float` -- two
+        // different identifiers in one function, gcc: "expected ')' before
+        // '+'"). Keeping the two escape sites identical is what makes the
+        // declaration and every load spell the variable the same way.
+        Sb m; m.init(); c.mangle(&m, nm);
+        if (!c_ident_ok(m.d)) { m.putc('_'); m.putc('p'); }
+        op = m.take();
     }
     for (usz i = 0; i < c.nv; i++) { if (air_text::streq(c.vn[i], nm)) { c.vv[i].op = op; c.vv[i].ty = ty; return; } }
     if (c.nv >= MAXV) { c.err((char*)"too many names", nm); return; }
@@ -286,16 +294,21 @@ fn bool c_ident_ok(char* s)
         if (!(ch == '_' || (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9'))) { return false; }
         i++;
     }
-    static char*[45] kw = {
+    // The C11 keyword set (44 words). A name on this list is a legal Pride
+    // identifier but cannot be emitted verbatim: Ctx.name/mangle-append the
+    // `_p` suffix instead. `_FakeMono` used to sit here too -- a phantom with
+    // no producer anywhere in the tree or tests -- and made every user fn or
+    // var spelled `_FakeMono` mangle for no reason.
+    static char*[44] kw = {
         "auto", "break", "case", "char", "const", "continue", "default", "do",
         "double", "else", "enum", "extern", "float", "for", "goto", "if",
         "inline", "int", "long", "register", "restrict", "return", "short",
         "signed", "sizeof", "static", "struct", "switch", "typedef", "union",
         "unsigned", "void", "volatile", "while", "_Alignas", "_Alignof",
         "_Atomic", "_Bool", "_Complex", "_Generic", "_Imaginary", "_Noreturn",
-        "_Static_assert", "_Thread_local", "_FakeMono"
+        "_Static_assert", "_Thread_local"
     };
-    for (usz ki = 0; ki < 45; ki++) { if (air_text::streq(kw[ki], s)) { return false; } }
+    for (usz ki = 0; ki < 44; ki++) { if (air_text::streq(kw[ki], s)) { return false; } }
     return true;
 }
 
@@ -328,7 +341,22 @@ fn void Ctx.name(Ctx* c, Sb* o, char* nm, bool global)
     if (nm == null || (nm[0] == '_' && nm[1] == 0)) { o.put((char*)"__anon"); return; }
     if (global) { o.put((char*)"pear_out_"); }
     if (c_ident_ok(nm)) { o.put(nm); return; }
+    /*
+     Mangle. The mangler escapes BYTES (illegal chars, leading digits, `_`),
+     but a name can fail c_ident_ok for the keyword list alone -- Pride allows
+     `double`, `register`, `union` as user identifiers -- and every byte of
+     such a name is legal, so the mangler reproduced it VERBATIM and the
+     emitted C declared `int64_t double(...)` (gcc: "two or more data types in
+     declaration specifiers"). Append `_p` when the mangled form is still not
+     a C identifier. Injective: the mangler doubles every `_` (`_` -> `__`),
+     so a mangled name never contains a single-underscore sequence -- a
+     suffix `_p` can only come from THIS append, never from mangling a source
+     name (source `double_p` mangles to `double__p`, which is a different
+     spelling and a different C identifier).
+    */
+    usz before = o.n;
     c.mangle(o, nm);
+    if (!c_ident_ok(o.d + before)) { o.putc('_'); o.putc('p'); }
 }
 
 // ── types ──────────────────────────────────────────────────────────────────
