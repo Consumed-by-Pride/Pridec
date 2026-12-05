@@ -1,0 +1,25 @@
+-- EXIT: 42
+-- §11.9 zero-cost structural polymorphism: an OPEN record type
+-- `{ x : i64, y : i64, .. }` is a duck-typed parameter -- any struct whose
+-- LEADING fields match flows in (resolver's struct_match), and the callee
+-- sees a prefix-view struct: field access is a direct offset read on the
+-- reinterpreted value, no boxing, no type dictionaries, no indirection.
+--
+-- Pt3 (3 fields) and Pair (2 fields) both satisfy { x, y, .. }: the same
+-- function body reads concrete offsets off two different shapes.
+-- 10+30+999 is IGNORED (z is not in the row) -> 40 + 1+1 = 42.
+
+struct Pt3
+  x : i64
+  y : i64
+  z : i64
+
+struct Pair
+  x : i64
+  y : i64
+
+fn sumxy : ({ x : i64, y : i64, .. }) -> i64
+  | p -> p.x + p.y
+
+fn main : () -> i64
+  | () -> sumxy(Pt3 { x: 10i64, y: 30i64, z: 999i64 }) + sumxy(Pair { x: 1i64, y: 1i64 })
