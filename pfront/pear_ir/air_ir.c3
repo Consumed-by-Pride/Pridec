@@ -166,7 +166,11 @@ struct AirTyp {
 }
 struct AirPat {
     uint id; AirPatTag tag; char* name; long ival; double fval;
-    AirPat*[64] sub; usz sub_count;
+    // Grown on demand, like AirPrd.subs: a tuple/variant/record pattern with
+    // more than 64 sub-patterns is a wide dispatch, not a different language,
+    // and the constructors used to copy a 64-prefix silently (air_lower refused
+    // past 64, so only the reader and the constructors disagreed).
+    AirPat** sub; usz sub_count, sub_cap;
     AirFieldInit*[64] fields; usz field_count;
     AirPat* as_pat; AirPat* or_alt; AirTyp* ty;
 }
@@ -179,13 +183,37 @@ struct AirPrd {
     AirFieldInit** rec_inits; usz rec_init_count, rec_init_cap;   // grown on demand (a record of any width)
     AirBinop bop; AirUnop uop; AirTyp* ty;
 }
+// ── Arms: a growable list, not a fixed array ─────────────────────────────
+//
+// `AirCns.branches` / `AirCns.cobranches` / `AirCmd.branches` are `AirBranch**`
+// (NULL when there are none) plus a count, filled by `air_set_arms` at
+// construction and by `air_arm_push`/`air_cobranch_push` in the text reader.
+//
+// They were fixed `[64]` arrays, and three separate caps disagreed about the
+// same dispatch: the AIR 2.x lowerer accepted 512 arms, `air_mk_case` copied the
+// first 64, and the text reader refused at 64 -- so a program with 65..512 arms
+// lowered successfully and wrote a `case` that had silently lost every arm from
+// 65 up (a consumer then matches nothing from there up), while `tests/air` found
+// nothing wrong because the file still parsed. The "arm cap" test only inspected
+// the lowerer, so the copies downstream of it were invisible.
+//
+// The fix is in two halves, and both are needed:
+//   * no silent copy: `air_set_arms` copies ALL of them or fails, and a failed
+//     construction is a null node, which every caller already turns into a
+//     refusal (`note_oom`/`fatal_errors`), never into a shorter dispatch;
+//   * no fixed ceiling in the IR: the array is sized to the dispatch, so the
+//     only remaining limit is the producer's, and the reader accepts whatever a
+//     producer can write (a reader that is stricter than the writer is a
+//     round-trip bug of its own).
+// tests/air/test_arm_cap.py holds every user of these fields to that shape.
+
 struct AirCns {
     int source_line; int source_col;
     uint id; AirCnsTag tag; char* name; long idx; AirPrd* prd;
     AirCns* tail;
     AirCns* cont_k;
-    AirBranch*[64] branches; usz branch_count;
-    AirCoBranch*[64] cobranches; usz cobranch_count;
+    AirBranch** branches; usz branch_count;      // air_set_arms / air_arm_push
+    AirCoBranch** cobranches; usz cobranch_count;
     bool dense_switch; // analysis-certified dense scalar dispatch hint
     AirCmd* body; char* bind; AirTyp* ty;
     char* label_name; AirBinder*[16] label_args; usz label_arg_count; AirCmd* label_body;
@@ -199,7 +227,7 @@ struct AirCmd {
     AirCmd* next;
     AirCmd* then_c;
     AirCmd* else_c;
-    AirBranch*[64] branches; usz branch_count;
+    AirBranch** branches; usz branch_count;   // air_set_arms / air_arm_push, like AirCns
     bool dense_switch; // propagated from NF_DENSE_SWITCH after match analysis
     AirCmd* handled; char* eff_op; char* target_label;
     char*[16] jump_args; usz jump_arg_count;
@@ -405,8 +433,52 @@ fn void AirPrd.push_rec(AirPrd* p, AirFieldInit* f)
     p.rec_inits[p.rec_init_count] = f; p.rec_init_count++;
 }
 fn void AirPrd.add_sub(AirPrd* p, AirPrd* s){ if(p==null||s==null)return; p.push_sub(s); }
-fn void AirCmd.add_prd(AirCmd* c, AirPrd* p){ if(c==null||p==null)return; if(c.prd_count>=64)return; c.prds[c.prd_count]=p; c.prd_count++; }
-fn void AirCmd.add_branch(AirCmd* c, AirBranch* b){ if(c==null||b==null)return; if(c.branch_count>=64)return; c.branches[c.branch_count]=b; c.branch_count++; }
+// add_prd — append a command operand. The array is [64] and the front end has
+// its own limits, but a 65th operand must not vanish: return false and let the
+// caller refuse (air_lower/air_low report it as a lowering limit).
+fn bool AirCmd.add_prd(AirCmd* c, AirPrd* p){ if(c==null||p==null)return false; if(c.prd_count>=64)return false; c.prds[c.prd_count]=p; c.prd_count++; return true; }
+// air_set_arms — store ALL `n` arms on a node, sized to the dispatch.
+//
+// Returns false only when the arena cannot supply the array; it never stores a
+// prefix. Every caller treats false as "this node was not built" and the module
+// is refused, which is the honest outcome: a shorter `case` is a different
+// program.
+fn bool air_set_arms(AirArena* a, AirBranch*** slot, usz* count, AirBranch** in, usz n)
+{
+    *slot = null; *count = 0;
+    if (n == 0) { return true; }
+    if (a == null || in == null) { return false; }
+    AirBranch** v = (AirBranch**)a.alloc(n * AirBranch*::size, 8);
+    if (v == null || a.oom) { return false; }
+    for (usz i = 0; i < n; i++) { v[i] = in[i]; }
+    *slot = v; *count = n;
+    return true;
+}
+// air_arm_push — grow the list by one (the TEXT READER's path: it does not know
+// the count up front). Same shape as AirPrd.push_sub, and the block is handed to
+// the arena on the first push, so it does not outlive the module.
+fn bool air_arm_push(AirArena* a, AirBranch*** slot, usz* count, AirBranch* b)
+{
+    if (a == null) { return false; }
+    usz n = *count;
+    AirBranch** nv = (AirBranch**)a.alloc((n + 1) * AirBranch*::size, 8);
+    if (nv == null || a.oom) { return false; }
+    for (usz i = 0; i < n; i++) { nv[i] = (*slot)[i]; }
+    nv[n] = b;
+    *slot = nv; *count = n + 1;
+    return true;
+}
+fn bool air_cobranch_push(AirArena* a, AirCoBranch*** slot, usz* count, AirCoBranch* b)
+{
+    if (a == null) { return false; }
+    usz n = *count;
+    AirCoBranch** nv = (AirCoBranch**)a.alloc((n + 1) * AirCoBranch*::size, 8);
+    if (nv == null || a.oom) { return false; }
+    for (usz i = 0; i < n; i++) { nv[i] = (*slot)[i]; }
+    nv[n] = b;
+    *slot = nv; *count = n + 1;
+    return true;
+}
 
 // ── Smart constructors ───────────────────────────────────────────────────
 fn AirBinder* air_mk_binder(AirArena* a, char* nm, AirTyp* ty, AirMult m) {
@@ -451,7 +523,8 @@ fn AirCmd* air_mk_seq(AirArena* a, AirCmd* first, AirCmd* rest) {
 fn AirCmd* air_mk_jump(AirArena* a, char* target, char** argv, usz argc) {
     AirCmd* c=air_new_AirCmd(a); if(c==null)return null;
     c.tag=ACMD_JUMP; c.target_label=target; c.jump_arg_count=0;
-    for(usz i=0;i<argc&&i<16;i++){c.jump_args[i]=argv[i]; c.jump_arg_count++;}
+    if (argc > 16) { return null; }   // jump_args[16]: refuse, never take a prefix
+    for(usz i=0;i<argc;i++){c.jump_args[i]=argv[i]; c.jump_arg_count++;}
     return c;
 }
 fn AirCmd* air_mk_jump0(AirArena* a, char* target) { return air_mk_jump(a,target,(char**)null,0); }
@@ -463,7 +536,8 @@ fn AirCmd* air_mk_if(AirArena* a, AirPrd* cond, AirCmd* thn, AirCmd* els)
 fn AirCmd* air_mk_label(AirArena* a, char* name, AirBinder** argv, usz argc, AirCmd* body) {
     AirCmd* c=air_new_AirCmd(a); if(c==null)return null;
     c.tag=ACMD_LABEL; c.binder=name; c.mbinder_count=0;
-    for(usz i=0;i<argc&&i<16;i++){c.mbinders[i]=argv[i]; c.mbinder_count++;}
+    if (argc > 16) { return null; }   // mbinders[16]: refuse, never take a prefix
+    for(usz i=0;i<argc;i++){c.mbinders[i]=argv[i]; c.mbinder_count++;}
     c.body=body; return c;
 }
 fn AirCmd* air_mk_block(AirArena* a, AirCmd* body)
@@ -485,12 +559,14 @@ fn AirCmd* air_mk_perform(AirArena* a, char* op, AirPrd* payload)
 fn AirCmd* air_mk_handle(AirArena* a, AirCmd* comp, AirBranch** bs, usz bc) {
     AirCmd* c=air_new_AirCmd(a); if(c==null)return null;
     c.tag=ACMD_HANDLE; c.handled=comp; c.branch_count=0;
-    for(usz i=0;i<bc&&i<64;i++){c.add_branch(bs[i]);} return c;
+    if (!air_set_arms(a, &c.branches, &c.branch_count, bs, bc)) { return null; }
+    return c;
 }
 fn AirCmd* air_mk_match(AirArena* a, AirPrd* scrutee, AirBranch** bs, usz bc) {
     AirCmd* c=air_new_AirCmd(a); if(c==null)return null;
     c.tag=ACMD_MATCH; c.prd=scrutee; c.branch_count=0; c.dense_switch=false;
-    for(usz i=0;i<bc&&i<64;i++){c.add_branch(bs[i]);} return c;
+    if (!air_set_arms(a, &c.branches, &c.branch_count, bs, bc)) { return null; }
+    return c;
 }
 fn AirCmd* air_mk_break(AirArena* a, char* lbl)
     { AirCmd* c=air_new_AirCmd(a); if(c==null)return null; c.tag=ACMD_BREAK; c.target_label=lbl; return c; }
@@ -528,7 +604,10 @@ fn AirPrd* air_mk_inr(AirArena* a, AirTyp* t, AirPrd* v)
     { AirPrd* p=air_new_AirPrd(a); if(p==null)return null; p.tag=APRD_INR; p.ty_arg=t; p.add_sub(v); return p; }
 fn AirPrd* air_mk_lambda(AirArena* a, AirBinder** bv, usz bc, AirCmd* body) {
     AirPrd* p=air_new_AirPrd(a); if(p==null)return null; p.tag=APRD_LAMBDA; p.binder_count=0;
-    for(usz i=0;i<bc&&i<16;i++){p.binders[i]=bv[i]; p.binder_count++;}
+    // binders[] is [16] on AirPrd (spec: 16 binders per list). Refuse rather
+    // than build a lambda that silently takes fewer parameters than its source.
+    if (bc > 16) { return null; }
+    for(usz i=0;i<bc;i++){p.binders[i]=bv[i]; p.binder_count++;}
     p.body=body; return p;
 }
 fn AirPrd* air_mk_mu_prd(AirArena* a, char* covar, AirCmd* body)
@@ -582,12 +661,19 @@ fn AirCns* air_mk_call(AirArena* a, AirPrd** args, usz ac, AirCns* k) {
 }
 fn AirCns* air_mk_case(AirArena* a, AirBranch** bs, usz bc) {
     AirCns* e=air_new_AirCns(a); if(e==null)return null; e.tag=ACNS_CASE; e.branch_count=0; e.dense_switch=false;
-    for(usz i=0;i<bc&&i<64;i++){e.branches[e.branch_count]=bs[i]; e.branch_count++;}
+    if (!air_set_arms(a, &e.branches, &e.branch_count, bs, bc)) { return null; }
     e.tail=null; return e;
 }
 fn AirCns* air_mk_cocase(AirArena* a, AirCoBranch** cbs, usz cc) {
     AirCns* e=air_new_AirCns(a); if(e==null)return null; e.tag=ACNS_COCASE; e.cobranch_count=0;
-    for(usz i=0;i<cc&&i<64;i++){e.cobranches[e.cobranch_count]=cbs[i]; e.cobranch_count++;}
+    if (cc > 0)
+    {
+        if (a == null || cbs == null) { return null; }
+        AirCoBranch** v = (AirCoBranch**)a.alloc(cc * AirCoBranch*::size, 8);
+        if (v == null || a.oom) { return null; }
+        for(usz i=0;i<cc;i++){ v[i]=cbs[i]; }
+        e.cobranches = v; e.cobranch_count = cc;
+    }
     e.tail=null; return e;
 }
 fn AirCns* air_mk_comu_cns(AirArena* a, char* x, AirCmd* body)
@@ -599,7 +685,37 @@ fn AirCns* air_mk_default(AirArena* a, AirCns* k)
 
 // Patterns
 fn AirPat* air_mk_pat(AirArena* a, AirPatTag tag)
-    { AirPat* p=air_new_AirPat(a); if(p==null)return null; p.tag=tag; p.sub_count=0; p.field_count=0; p.name=null; p.ival=0; p.fval=0.0; p.as_pat=null; p.or_alt=null; p.ty=null; return p; }
+    { AirPat* p=air_new_AirPat(a); if(p==null)return null; p.tag=tag; p.sub_count=0; p.sub_cap=0; p.field_count=0; p.name=null; p.ival=0; p.fval=0.0; p.as_pat=null; p.or_alt=null; p.ty=null; return p; }
+// air_pat_push — append one sub-pattern, growing the list. Returns false only
+// when the arena cannot grow it; never drops.
+fn bool air_pat_push(AirArena* a, AirPat* p, AirPat* sub)
+{
+    if (p == null || a == null) { return false; }
+    if (p.sub_count >= p.sub_cap)
+    {
+        usz nc = p.sub_cap == 0 ? 4 : p.sub_cap * 2;
+        // A null sub-pattern still occupies its slot (the reader's `nil`
+        // spelling relies on it); only a failing ALLOCATION is an error.
+        AirPat** ns = (AirPat**)a.alloc(nc * AirPat*::size, 8);
+        if (ns == null || a.oom) { return false; }
+        for (usz i = 0; i < p.sub_count; i++) { ns[i] = p.sub[i]; }
+        p.sub = ns; p.sub_cap = nc;
+    }
+    p.sub[p.sub_count] = sub; p.sub_count++;
+    return true;
+}
+// air_pat_set_subs — store ALL `n` sub-patterns (constructor path).
+fn bool air_pat_set_subs(AirArena* a, AirPat* p, AirPat** subs, usz n)
+{
+    if (p == null || a == null) { return false; }
+    if (n == 0) { return true; }
+    if (subs == null) { return false; }
+    AirPat** ns = (AirPat**)a.alloc(n * AirPat*::size, 8);
+    if (ns == null || a.oom) { return false; }
+    for (usz i = 0; i < n; i++) { ns[i] = subs[i]; }
+    p.sub = ns; p.sub_count = n; p.sub_cap = n;
+    return true;
+}
 fn AirPat* air_mk_pat_bind(AirArena* a, char* nm)
     { AirPat* p=air_mk_pat(a,APAT_BIND); if(p==null)return null; p.name=nm; return p; }
 fn AirPat* air_mk_pat_int(AirArena* a, long v)
@@ -608,11 +724,11 @@ fn AirPat* air_mk_pat_bool(AirArena* a, bool v)
     { AirPat* p=air_mk_pat(a,APAT_BOOL); if(p==null)return null; p.ival=v?1:0; return p; }
 fn AirPat* air_mk_pat_variant(AirArena* a, char* nm, AirPat** subs, usz n) {
     AirPat* p=air_mk_pat(a,APAT_VARIANT); if(p==null)return null; p.name=nm;
-    for(usz i=0;i<n&&i<64;i++){p.sub[i]=subs[i]; p.sub_count++;} return p;
+    if(!air_pat_set_subs(a,p,subs,n)){return null;} return p;
 }
 fn AirPat* air_mk_pat_tuple(AirArena* a, AirPat** subs, usz n) {
     AirPat* p=air_mk_pat(a,APAT_TUPLE); if(p==null)return null;
-    for(usz i=0;i<n&&i<64;i++){p.sub[i]=subs[i]; p.sub_count++;} return p;
+    if(!air_pat_set_subs(a,p,subs,n)){return null;} return p;
 }
 
 // Types
@@ -626,7 +742,12 @@ fn AirTyp* air_mk_typ_arrow(AirArena* a, AirTyp* dom, AirTyp* cod)
     { AirTyp* t=air_mk_typ(a,ATYP_ARROW); if(t==null)return null; t.add_arg(dom); t.add_arg(cod); return t; }
 fn AirTyp* air_mk_typ_tuple(AirArena* a, AirTyp** args, usz n) {
     AirTyp* t=air_mk_typ(a,ATYP_TUPLE); if(t==null)return null;
-    for(usz i=0;i<n&&i<64;i++)t.add_arg(args[i]); return t;
+    // args[] is [64] on AirTyp. Refuse a wider tuple type LOUDLY instead of
+    // storing the first 64: a `tuple` type that silently loses its tail is a
+    // different type. (The spec already limits type arguments to 8; this is the
+    // backstop for a producer that got past its own limit.)
+    if (n > 64) { return null; }
+    for(usz i=0;i<n;i++)t.add_arg(args[i]); return t;
 }
 fn AirTyp* air_mk_typ_array(AirArena* a, AirTyp* elem, long len)
     { AirTyp* t=air_mk_typ(a,ATYP_ARRAY); if(t==null)return null; t.add_arg(elem); t.ival=len; return t; }
@@ -638,7 +759,8 @@ fn AirTyp* air_mk_typ_ref(AirArena* a, AirTyp* pointee, bool is_mut)
     { AirTyp* t=air_mk_typ(a,is_mut?ATYP_REF_MUT:ATYP_REF); if(t==null)return null; t.add_arg(pointee); return t; }
 fn AirTyp* air_mk_typ_sum(AirArena* a, AirTyp** args, usz n) {
     AirTyp* t=air_mk_typ(a,ATYP_SUM); if(t==null)return null;
-    for(usz i=0;i<n&&i<8;i++)t.add_arg(args[i]); return t;
+    if (n > 8) { return null; }   // spec: <= 8 members; refuse, never take a prefix
+    for(usz i=0;i<n;i++)t.add_arg(args[i]); return t;
 }
 fn AirTyp* air_mk_typ_union(AirArena* a, AirTyp* l, AirTyp* r)
     { AirTyp* t=air_mk_typ(a,ATYP_UNION); if(t==null)return null; t.add_arg(l); t.add_arg(r); return t; }
@@ -657,7 +779,8 @@ fn AirTyp* air_mk_typ_query(AirArena* a, AirTyp* inner)
 fn AirTyp* air_mk_typ_effrow_open(AirArena* a, char** effs, usz n, AirTyp* tail) {
     AirTyp* t=air_mk_typ(a,ATYP_EFFROW); if(t==null)return null;
     t.ival=(tail!=null)?1:0; t.eff_tail=tail;
-    for(usz i=0;i<n&&i<8;i++){AirTyp* en=air_mk_typ_named(a,effs[i]); t.add_arg(en);}
+    if (n > 8) { return null; }   // spec: <= 8 effect names; refuse, never take a prefix
+    for(usz i=0;i<n;i++){AirTyp* en=air_mk_typ_named(a,effs[i]); t.add_arg(en);}
     return t;
 }
 

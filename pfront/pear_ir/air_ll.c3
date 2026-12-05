@@ -942,7 +942,14 @@ fn void Ll.emit_switch(Ll* l, AirCmd* c)
 {
     Val s = l.prd(c.prd);
     if (!(air_util::ty_is_int(s.ty) || air_util::ty_is_bool(s.ty))) { l.err("match scrutinee is not an integer or bool", null); l.terminate(); return; }
-    usz[64] bi; long[64] cv; usz nc = 0; usz def = MAXB;
+    // The case table is sized to the match, not to 64: `switch` is the shape a
+    // wide integer match lowers to, and the old fixed table turned arm 65 into
+    // "switch with more than 64 cases" -- a legal program made unbuildable, or,
+    // before that check existed, a silently truncated switch.
+    usz* bi = malloc( (usz)(c.branch_count * usz::size) );
+    long* cv = malloc( (usz)(c.branch_count * long::size) );
+    if (bi == null || cv == null) { l.err("out of memory sizing the switch table", null); l.terminate(); return; }
+    usz nc = 0; usz def = MAXB;
     for (usz i = 0; i < c.branch_count; i++)
     {
         AirBranch* b = c.branches[i];
@@ -955,7 +962,6 @@ fn void Ll.emit_switch(Ll* l, AirCmd* c)
         }
         if (b.pat.tag == APAT_INT || b.pat.tag == APAT_BOOL || b.pat.tag == APAT_CHAR)
         {
-            if (nc >= 64) { l.err("switch with more than 64 cases", null); continue; }
             bi[nc] = l.new_block(l.anon_name("case"), false); cv[nc] = b.pat.ival; l.blks[bi[nc]].body = b.body; nc++;
             continue;
         }
@@ -971,6 +977,7 @@ fn void Ll.emit_switch(Ll* l, AirCmd* c)
     l.cur = def;
     if (l.blks[def].body == null) { l.out().put("  unreachable\n"); l.terminate(); }
     else { l.cmd(l.blks[def].body); if (!l.blks[l.cur].done) { l.err("switch default falls off its block", null); } }
+    free((void*)bi); free((void*)cv);
 }
 
 // ── functions and module ───────────────────────────────────────────────────
@@ -1109,10 +1116,10 @@ fn void Ll.declare(Ll* l, AirDecl* d, Sb* out)
 // Compiles the module to LLVM text. Returns the number of errors; text in *result (malloc'd).
 fn int to_ll(AirModule* m, char** result, bool want_text)
 {
-    Ll* l = (Ll*)malloc(Ll::size);
+    Ll* l = (Ll*)malloc( (usz)(Ll::size) );
     l.m = m; l.errs = 0; l.first_err = null; l.fn_name = null; l.emit = want_text;
-    l.vn = (char**)malloc(8 * MAXV); l.vv = (Val*)malloc(Val::size * MAXV);
-    l.blks = (Blk*)malloc(Blk::size * MAXB); l.incs = (Inc*)malloc(Inc::size * MAXI);
+    l.vn = (char**)malloc(8 * MAXV); l.vv = (Val*)malloc( (usz)(Val::size * MAXV) );
+    l.blks = (Blk*)malloc( (usz)(Blk::size * MAXB) ); l.incs = (Inc*)malloc( (usz)(Inc::size * MAXI) );
     l.nv = 0; l.nb = 0; l.ni = 0; l.cur = 0; l.nstr = 0; l.tmp = 0; l.anon = 0;
     l.allocas.init(); l.pre.init(); l.types_out.init();
     Sb body; body.init();

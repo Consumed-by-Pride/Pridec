@@ -218,7 +218,7 @@ fn void Lint.decl(Lint* l, AirDecl* d)
 // Returns the total.
 fn int lint_module(AirModule* m, int* counts, bool entry_only)
 {
-    Lint* l = (Lint*)malloc(Lint::size);
+    Lint* l = (Lint*)malloc( (usz)(Lint::size) );
     if (l == null) { return -1; }
     for (usz i = 0; i < LINT_RULES; i++) { l.counts[i] = 0; }
     l.seen = (char**)malloc(8 * LINT_MAXNAMES);

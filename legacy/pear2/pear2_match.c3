@@ -110,7 +110,7 @@ fn bool M1Gen.bind_record_pattern(M1Gen* g, AirPat* pat, char* value, AirTyp* re
 }
 fn bool M1Gen.match_nullary_enum(M1Gen* g, AirCmd* c, char* ret_name, AirTyp* enum_type, AirDecl* enum_decl)
 {
-    if (c == null || enum_type == null || enum_decl == null || c.branch_count < 2 || c.branch_count > 64 || c.prd == null)
+    if (c == null || enum_type == null || enum_decl == null || c.branch_count < 2 || c.prd == null)
     {
  return false; }
     char* aggregate_type = g.llvm_type_text(enum_type);
@@ -201,6 +201,7 @@ fn bool M1Gen.match_nullary_enum(M1Gen* g, AirCmd* c, char* ret_name, AirTyp* en
     bool ok = g.command(c.branches[(usz)default_index].body, ret_name);
     g.branch_leave();
     g.env_count = saved;
+    free((void*)labels); free((void*)literals);
     return ok && g.terminated;
 }
 // Emits payload loads and bindings for a matched constructor arm whose payload
@@ -259,7 +260,7 @@ fn bool M1Gen.sum_arm_bind_payload(M1Gen* g, AirPat* pat, AirPat* base, AirDecl*
 }
 fn bool M1Gen.match_tagged_sum(M1Gen* g, AirCmd* c, char* ret_name, AirTyp* sum_type, AirDecl* sum_decl)
 {
-    if (c == null || sum_type == null || sum_decl == null || !m1_tagged_sum_decl(sum_decl) || c.branch_count < 2 || c.branch_count > 64 || c.prd == null)
+    if (c == null || sum_type == null || sum_decl == null || !m1_tagged_sum_decl(sum_decl) || c.branch_count < 2 || c.prd == null)
     {
  return false; }
     int sum_align; int slot_bits; long payload_offset; long payload_size; long slots; long total_size;
@@ -377,6 +378,7 @@ fn bool M1Gen.match_tagged_sum(M1Gen* g, AirCmd* c, char* ret_name, AirTyp* sum_
     bool ok = g.command(c.branches[(usz)default_index].body, ret_name);
     g.branch_leave();
     g.env_count = saved;
+    free((void*)labels); free((void*)literals);
     return ok && g.terminated;
 }
 // Recursively validates that a nested tuple/array payload sub-pattern contains
@@ -401,7 +403,7 @@ fn bool m1_sum_nested_pattern_ok(AirPat* sub, int depth)
 // required so every discriminant/literal failure chain is total.
 fn bool M1Gen.match_tagged_sum_ordered(M1Gen* g, AirCmd* c, char* ret_name, AirTyp* sum_type, AirDecl* sum_decl)
 {
-    if (c == null || sum_type == null || sum_decl == null || !m1_tagged_sum_decl(sum_decl) || c.branch_count < 2 || c.branch_count > 64 || c.prd == null)
+    if (c == null || sum_type == null || sum_decl == null || !m1_tagged_sum_decl(sum_decl) || c.branch_count < 2 || c.prd == null)
     {
  return false; }
     int sum_align; int slot_bits; long payload_offset; long payload_size; long slots; long total_size;
@@ -567,6 +569,7 @@ fn bool M1Gen.match_tagged_sum_ordered(M1Gen* g, AirCmd* c, char* ret_name, AirT
     bool ok = g.command(c.branches[(usz)default_index].body, ret_name);
     g.branch_leave();
     g.env_count = saved;
+    free((void*)labels); free((void*)literals);
     return ok && g.terminated;
 }
 fn bool m1_valid_match_literal(AirTyp* scrutinee_type, AirPat* pat, bool bool_match, bool float_match, bool char_match, int bits, bool default_unsigned)
@@ -840,7 +843,7 @@ fn bool M1Gen.match_aggregate_guarded_cmd(M1Gen* g, AirCmd* c, char* ret_name)
 }
 fn bool M1Gen.match_cmd(M1Gen* g, AirCmd* c, char* ret_name)
 {
-    if (c == null || c.branch_count == 0 || c.branch_count > 64 || c.prd == null) {
+    if (c == null || c.branch_count == 0 || c.prd == null) {
  return false; }
     AirTyp* match_type = g.expr_type(c.prd);
     if (match_type != null && match_type.tag == ATYP_NOMINAL)
@@ -1008,8 +1011,14 @@ fn bool M1Gen.match_cmd(M1Gen* g, AirCmd* c, char* ret_name)
     char* scrutinee = bool_match ? g.condition(c.prd) : g.prd(c.prd);
     if (g.failed || scrutinee == null) {
  return false; }
-    char*[64] labels;
-    long[64] literals;
+    // One label per arm, sized to the match. The [64] pair held the first 64
+    // case labels and the loop below indexed `labels[i]` for EVERY arm, so a
+    // match past 64 arms wrote out of bounds (and the switch printed labels
+    // that were never assigned).
+    char** labels = (char**)calloc(c.branch_count + 1, (sz)char*::size);
+    long* literals = (long*)calloc(c.branch_count + 1, (sz)long::size);
+    if (labels == null || literals == null) {
+ return false; }
     int default_index = -1;
     usz literal_count = 0;
     for (usz i = 0; i < c.branch_count; i++)
@@ -1081,5 +1090,6 @@ fn bool M1Gen.match_cmd(M1Gen* g, AirCmd* c, char* ret_name)
     bool ok = g.command(c.branches[(usz)default_index].body, ret_name);
     g.branch_leave();
     g.env_count = saved;
+    free((void*)labels); free((void*)literals);
     return ok && g.terminated;
 }

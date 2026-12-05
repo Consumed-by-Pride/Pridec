@@ -837,10 +837,14 @@ fn Val Ctx.gep(Ctx* c, AirPrd* p)
     if (!ty_low(cur, 0)) { c.err((char*)"gep over a non-low type", null); return v; }
     if (!air_util::ty_eq(b.ty.args[0], cur)) { c.err((char*)"gep source element type differs from the base pointee", null); return v; }
 
+    // One array sized to the gep: the [16] staging buffer held the first 15
+    // indices and the loop stopped there, so index 16+ was dropped from the
+    // emitted access instead of being refused (the "more than 15" diagnostic
+    // came AFTER the loop, which had already lost them).
+    if (p.sub_count > 16) { c.err((char*)"gep with more than 15 indices", null); return v; }
     Val[16] idx;
-    for (usz i = 1; i < p.sub_count && i < 16; i++) { idx[i] = c.prd(p.subs[i]); }
-    for (usz i = 1; i < p.sub_count && i < 16; i++) { if (!air_util::ty_is_int(idx[i].ty)) { c.err((char*)"gep index is not an integer", null); } }
-    if (p.sub_count > 16) { c.err((char*)"gep with more than 15 indices", null); }
+    for (usz i = 1; i < p.sub_count; i++) { idx[i] = c.prd(p.subs[i]); }
+    for (usz i = 1; i < p.sub_count; i++) { if (!air_util::ty_is_int(idx[i].ty)) { c.err((char*)"gep index is not an integer", null); } }
 
     // The access expression, following the same walk air_ll's Ll.gep does so the
     // two consumers cannot disagree about layout.
@@ -878,7 +882,7 @@ fn Val Ctx.gep(Ctx* c, AirPrd* p)
         }
         else { acc.put(b.op); }
         acc.put((char*)" + "); acc.put(idx[1].op); acc.putc(')');
-        for (usz i = 2; i < p.sub_count && i < 16; i++)
+        for (usz i = 2; i < p.sub_count; i++)
         {
             if (step == null) { c.err((char*)"gep indexes past a scalar", null); break; }
             if (step.tag == ATYP_ARRAY)
@@ -2740,13 +2744,13 @@ fn void Ctx.prelude(Ctx* c, Sb* o)
 
 fn int to_c(AirModule* m, char** result, bool want_text)
 {
-    Ctx* c = (Ctx*)malloc(Ctx::size);
+    Ctx* c = (Ctx*)malloc( (usz)(Ctx::size) );
     c.m = m; c.errs = 0; c.fn_name = null; c.emit = want_text; c.quiet = false;
-    c.vn = (char**)malloc(8 * MAXV); c.vv = (Val*)malloc(Val::size * MAXV);
+    c.vn = (char**)malloc(8 * MAXV); c.vv = (Val*)malloc( (usz)(Val::size * MAXV) );
     c.dn = (char**)malloc(8 * MAXV); c.ndn = 0;
     c.tup = (char**)malloc(8 * 512); c.ntup = 0;
     c.mk = (char**)malloc(8 * 1024); c.nmk = 0;
-    c.lbls = (Lbl*)malloc(Lbl::size * MAXL);
+    c.lbls = (Lbl*)malloc( (usz)(Lbl::size * MAXL) );
     c.nv = 0; c.nl = 0; c.tmp = 0; c.nstr = 0;
     c.decls.init(); c.types_out.init(); c.pre.init();
 

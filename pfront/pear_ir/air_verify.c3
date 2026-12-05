@@ -1,5 +1,5 @@
 // ============================================================================
-// air_verify.c3 — well-formedness checks for AIR 2.0 (what a producer must
+// air_verify.c3 — well-formedness checks for AIR 3.1 (what a producer must
 // guarantee and a consumer may rely on). The rules are the ones listed in
 // docs/specs/AIR.md section "Validity"; every rule here is checked against the
 // whole test corpus, and a rule that the real producer violates is NOT claimed:
@@ -368,7 +368,7 @@ fn void Verify.low_decl(Verify* v, AirDecl* d)
 // Returns the total number of violations (0 = valid). counts[0..3] = V1..V4.
 fn int verify_module(AirModule* m, int* counts_out, bool quiet, int limit)
 {
-    Verify* v = (Verify*)malloc(Verify::size);
+    Verify* v = (Verify*)malloc( (usz)(Verify::size) );
     if (v == null) { return -1; }
     v.m = m; v.quiet = quiet; v.limit = limit; v.shown = 0;
     for (usz i = 0; i < 8; i++) { v.counts[i] = 0; }

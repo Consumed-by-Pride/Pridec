@@ -568,10 +568,14 @@ fn Val C3Target.gep(C3Target* c, AirPrd* p)
     if (!ty_low(cur, 0)) { c.err((char*)"gep over a non-low type", null); return v; }
     if (!air_util::ty_eq(b.ty.args[0], cur)) { c.err((char*)"gep source element type differs from the base pointee", null); return v; }
 
+    // One array sized to the gep: the [16] staging buffer held the first 15
+    // indices and the loop stopped there, so index 16+ was dropped from the
+    // emitted access instead of being refused (the "more than 15" diagnostic
+    // came AFTER the loop, which had already lost them).
+    if (p.sub_count > 16) { c.err((char*)"gep with more than 15 indices", null); return v; }
     Val[16] idx;
-    for (usz i = 1; i < p.sub_count && i < 16; i++) { idx[i] = c.prd(p.subs[i]); }
-    for (usz i = 1; i < p.sub_count && i < 16; i++) { if (!air_util::ty_is_int(idx[i].ty)) { c.err((char*)"gep index is not an integer", null); } }
-    if (p.sub_count > 16) { c.err((char*)"gep with more than 15 indices", null); }
+    for (usz i = 1; i < p.sub_count; i++) { idx[i] = c.prd(p.subs[i]); }
+    for (usz i = 1; i < p.sub_count; i++) { if (!air_util::ty_is_int(idx[i].ty)) { c.err((char*)"gep index is not an integer", null); } }
 
     Sb acc; acc.init();
     AirTyp* step = cur;
@@ -579,7 +583,7 @@ fn Val C3Target.gep(C3Target* c, AirPrd* p)
     else
     {
         acc.putc('('); acc.put(b.op); acc.put((char*)" + "); acc.put(idx[1].op); acc.putc(')');
-        for (usz i = 2; i < p.sub_count && i < 16; i++)
+        for (usz i = 2; i < p.sub_count; i++)
         {
             if (step == null) { c.err((char*)"gep indexes past a scalar", null); break; }
             if (step.tag == ATYP_ARRAY)
@@ -623,7 +627,7 @@ fn Val C3Target.gep(C3Target* c, AirPrd* p)
 // form it has not seen.
 fn AirTyp* C3Target.mk_ptr_to(C3Target* c, AirTyp* t)
 {
-    AirTyp* p = (AirTyp*)malloc(AirTyp::size);
+    AirTyp* p = (AirTyp*)malloc( (usz)(AirTyp::size) );
     p.id = 0; p.tag = ATYP_PTR;
     p.args[0] = t; p.arg_count = 1;
     for (usz i = 1; i < 64; i++) { p.args[i] = null; }
@@ -1346,10 +1350,10 @@ fn void C3Target.data_type(C3Target* c, AirDecl* d, Sb* o)
 
 fn int to_c3(AirModule* m, char** result, bool want_text)
 {
-    C3Target* c = (C3Target*)malloc(C3Target::size);
+    C3Target* c = (C3Target*)malloc( (usz)(C3Target::size) );
     c.m = m; c.errs = 0; c.fn_name = null; c.emit = want_text; c.dispatch_fns = 0;
-    c.vn = (char**)malloc(8 * MAXV); c.vv = (Val*)malloc(Val::size * MAXV);
-    c.lbls = (Lbl*)malloc(Lbl::size * MAXL);
+    c.vn = (char**)malloc(8 * MAXV); c.vv = (Val*)malloc( (usz)(Val::size * MAXV) );
+    c.lbls = (Lbl*)malloc( (usz)(Lbl::size * MAXL) );
     c.nv = 0; c.nl = 0; c.cur = 0; c.tmp = 0; c.ind = 4; c.driven = false;
     c.nstr = 0;
     c.locals.init(); c.types_out.init(); c.pre.init();

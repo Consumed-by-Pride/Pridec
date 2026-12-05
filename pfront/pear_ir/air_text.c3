@@ -1,5 +1,5 @@
 // ============================================================================
-// air_text.c3 — shared vocabulary of the AIR 2.0 text format.
+// air_text.c3 — shared vocabulary of the AIR 3.1 text format.
 // ----------------------------------------------------------------------------
 // The writer (air_write) and the reader (air_read) must agree on every keyword,
 // every operator spelling and every quoting rule. Keeping those in ONE place is
@@ -10,8 +10,14 @@
 module air_text;
 import air_ir;
 
-const int AIR_TEXT_MAJOR = 2;
-const int AIR_TEXT_MINOR = 0;
+// The version this producer writes. The writer prints it in the header and the
+// reader accepts the 2.0..3.1 range; the two numbers used to disagree with the
+// header string (these said 2.0 while air_write hard-coded "air 3.1"), which is
+// exactly the kind of drift the single-vocabulary rule is supposed to prevent.
+// One constant now feeds the header, so a future bump is one edit.
+const int AIR_TEXT_MAJOR = 3;
+const int AIR_TEXT_MINOR = 1;
+
 
 fn bool streq(char* a, char* b)
 {

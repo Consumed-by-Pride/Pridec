@@ -10,7 +10,7 @@
 Pride is a gradually-sorted systems language built on the **classical sequent calculus λ̄μμ̃** (Curien–Herbelin 2000): every term is a producer, every evaluation context a consumer, and computation is a *cut* between them. Multi-stage programming, algebraic effects & handlers, semantic subtyping, IRDL dialects (a là MLIR), and PGL decision-tree pattern matching are all built in rather than bolted on.
 
 This repository ships **pfrontc**, the Pride front end, which emits canonical
-**AIR 2.2** (Abstractive Intermediate Representation) text. PEAR backends consume
+**AIR 3.1** (Abstractive Intermediate Representation) text. PEAR backends consume
 that file and can produce LLVM bitcode or native executables for supported
 programs. Backend coverage is partial; emitting a binary is not proof that
 every language feature works at runtime.
@@ -39,7 +39,7 @@ export LD_LIBRARY_PATH="$HOME/.cache/llvm23:/usr/lib/x86_64-linux-gnu"
 ### Run
 
 ```bash
-./pfrontc path/to/file.pie --emit-air     # writes file.air (AIR 2.2, whole program) next to the source; pfrontc ends here
+./pfrontc path/to/file.pie --emit-air     # writes file.air (AIR 3.1, whole program) next to the source; pfrontc ends here
 scripts/pie-exe.sh path/to/file.pie -O2   # the chain: pfrontc -> file.air -> legacy pear1c -> native executable (needs `make legacy-pear`)
 ./pfrontc path/to/file.pie --dump-ast     # print the resolved, post-theory AST
 ./pfrontc path/to/file.pie --strict-types # turn sort/type advice into errors
@@ -118,7 +118,7 @@ Pridec/
 ├── examples/                    # example .pie programs
 ├── bench/                       # benchmarks (.pie kernels + C harnesses)
 ├── docs/
-│   ├── specs/AIR.md             # AIR 2.2 specification (normative)
+│   ├── specs/AIR.md             # AIR 3.1 specification (normative)
 │   └── dev/                     # developer notes (HANDOFF, TODOs)
 ├── scripts/                     # build/regression/CI helpers
 ├── experiments/                 # research scratchpads (not built by default)
@@ -163,7 +163,7 @@ theory pipeline  (~40 passes — see pfront/theory_check.c3, theory_*.c3)
 air_lower  →  AirModule (λ̄μμ̃ IR in slab arena)
    │
    ▼
-air_write  →  AIR 2.2 text  (.air file; pfrontc ends here, no LLVM)
+air_write  →  AIR 3.1 text  (.air file; pfrontc ends here, no LLVM)
    │
    ├─ legacy/pear1 (pear1c)  →  LLVM 23 bitcode / native ELF   (frozen reference + gate)
    └─ PEAR 2                 →  built against docs/pear2/

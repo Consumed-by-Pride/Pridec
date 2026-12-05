@@ -184,7 +184,7 @@ def main():
         ("AirPrdTag", "APRD", "producer"),
     ):
         members = rev_enum(ir, enum)
-        c3_fn = "fn void C3.cmd(" if prefix == "ACMD" else "fn Val C3.prd("
+        c3_fn = "fn void C3Target.cmd(" if prefix == "ACMD" else "fn Val C3Target.prd("
         ll_fn = "fn void Ll.cmd(" if prefix == "ACMD" else "fn Val Ll.prd("
         a = handled(body_of(c3_code, re.escape(c3_fn)), prefix) & members
         b = handled(body_of(ll_code, re.escape(ll_fn)), prefix) & members

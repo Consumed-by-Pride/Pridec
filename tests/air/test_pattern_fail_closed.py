@@ -83,7 +83,13 @@ class PatternFailClosedTests(unittest.TestCase):
         self.assertIsNotNone(m)
         body = m.group(1)
         self.assertIn("or_alt", body, "the fold must set or_alt")
-        self.assertIn("sub[0]", body, "the fold must set sub[0]")
+        # sub[0] is written by air_pat_push now that AirPat.sub grows; either
+        # spelling is the binary left operand, but a fold that stopped feeding
+        # sub[] at all would print `or(<missing>, b)`.
+        self.assertTrue(
+            "sub[0]" in body or "air_pat_push" in body,
+            "the fold must store the left alternative (sub[0])",
+        )
 
 
 class NoSilentDefaultTests(unittest.TestCase):
@@ -264,37 +270,120 @@ class LowererParityTests(unittest.TestCase):
 
 
 class ArmCapTests(unittest.TestCase):
-    """Fixed-size arm arrays must refuse, not truncate.
+    """No stage may carry a PREFIX of a dispatch.
 
-    x09_torture_scale.pie has a 300-arm function. The lowerer held arms in
-    `AirBranch*[64]` and stopped at it (`&& bc < 64`), so the artifact carried 64
-    arms and the match simply ended: every input from 64 up matched nothing, with
-    no diagnostic anywhere. 437 of the 439 arms in that file were reported
-    UNLOWERED by --air-audit, which is how this was finally visible.
+    Three different numbers used to describe the same `case`: the lowerer
+    accepted 512 arms, `air_mk_case` copied the first 64, and the text reader
+    refused at 64. A 300-arm function therefore lowered successfully, wrote a
+    `case` with 64 arms, and matched nothing from arm 65 up, with no diagnostic
+    anywhere. The fix is structural -- the IR grows its arm list to the dispatch
+    -- so what has to be held fixed is not one constant but the ABSENCE of any
+    copy loop with a smaller bound than its source.
+
+    This class used to say "fixed-size arm arrays must refuse", which was true
+    of the shape it was written against and wrong as an invariant: a legal
+    program is not improved by being refused. It now checks the whole pipeline
+    (IR constructors, reader, both lowerers, the legacy backend) for bounded
+    copies, because that is where the silence lived and no runtime test could
+    see it: the .air still parsed.
     """
 
-    def test_arm_loops_do_not_stop_at_the_cap_silently(self):
-        text = LOWER.read_text()
-        # Only the ARM accumulators are in scope here. The other `i < 64` loops
-        # fill pattern-sub / field-init arrays, and the front end refuses a tuple
-        # or struct literal past 64 elements before the lowerer sees it
-        # (E1052 "expected '}' to close struct literal"), so they are unreachable.
-        # The arm arrays are not: x09 has a 300-arm function and it compiled.
-        bad = re.findall(r"for\s*\([^)]*&&\s*bc\s*<\s*64\s*;", text)
+    #: Every file that can build or consume an arm list.
+    ARM_CARRIERS = [
+        ROOT / "pfront/pear_ir/air_ir.c3",
+        ROOT / "pfront/pear_ir/air_read.c3",
+        ROOT / "pfront/pear_ir/air_lower.c3",
+        ROOT / "pfront/pear_ir/air_low.c3",
+        ROOT / "pfront/pear_ir/air_ll.c3",
+        ROOT / "pfront/pear_ir/air_c.c3",
+        ROOT / "pfront/pear_ir/air_c3.c3",
+        ROOT / "pfront/pear_ir/air_facts.c3",
+        ROOT / "legacy/pear1/pear.c3",
+        ROOT / "legacy/pear2/pear2_match.c3",
+    ]
+
+    def test_the_ir_arm_list_is_not_fixed_width(self):
+        text = (ROOT / "pfront/pear_ir/air_ir.c3").read_text()
+        # The three carriers. A `[64]` or `[512]` here is the bug itself: the
+        # node itself must be able to hold what the producer built.
+        bad = re.findall(r"Air(?:Cmd|Cns|Branch)\*\[\d+\]\s+(?:branches|cobranches)", text)
         self.assertEqual(
             [], bad,
-            "an arm loop truncates at 64 in its guard instead of refusing; the "
-            "dropped arms vanish from the match with no diagnostic:\n"
-            + "\n".join("  " + " ".join(b.split()) for b in bad),
+            "an IR node stores its arms in a fixed array again; anything wider "
+            "than that array is a silent prefix somewhere downstream:\n"
+            + "\n".join("  " + b for b in bad),
+        )
+        self.assertIn("air_set_arms", text,
+                      "the arm copy helper is gone; a loop written by hand here "
+                      "is how `i < bc && i < 64` came back before")
+
+    #: Iterate a dispatch, or fill a staging array that is later refused on
+    #: overflow. These may keep a numeric bound ONLY together with a refusal;
+    #: the scan below permits a literal bound when the same line (or the line
+    #: before it) says so.
+    _REFUSES = re.compile(r"unsup\(|note_bad\(|too_many|more than|refuse|lw\.err\(")
+
+    #: Build or copy a list whose tail is a dispatch. A literal bound here is
+    #: the silent-drop shape itself, no matter what the surrounding code says.
+    ARM_WORDS = re.compile(r"\b(?:bc|branches|cobranches|bc\s*\+\s*1|argc|nargs?)\b")
+
+    def test_no_bounded_arm_copy_anywhere(self):
+        # `for (... i < bc && i < 64 ...)` over an arm accumulator: the exact
+        # shape that dropped 436 of a 500-arm match. A list built from `bc`,
+        # `argc` or `branches` must never also carry a literal bound -- either
+        # the loop takes everything, or the code refuses before it.
+        hits = []
+        for path in self.ARM_CARRIERS:
+            if not path.exists():
+                continue
+            lines = path.read_text().splitlines()
+            for n, line in enumerate(lines):
+                m = re.search(r"for\s*\(([^)]*)&&\s*i\s*<\s*(\d+)\s*;", line)
+                if not m or not self.ARM_WORDS.search(m.group(1)):
+                    continue
+                context = line + " " + (lines[n - 1] if n else "")
+                if self._REFUSES.search(context):
+                    continue
+                hits.append(f"{path.relative_to(ROOT)}:{n + 1}: {line.strip()}")
+        self.assertEqual(
+            [], hits,
+            "an arm list is still copied with a literal bound in its guard; "
+            "the tail of that list vanishes with no diagnostic:\n"
+            + "\n".join("  " + h for h in hits),
         )
 
-    def test_the_cap_is_refused_explicitly(self):
-        text = LOWER.read_text()
-        self.assertIn("AIR_ARM_CAP", text,
-                      "no named arm cap; a bare 64 in three places is how the "
-                      "limit stayed invisible")
-        self.assertIn("too_many_arms", text,
-                      "the cap is reached without a diagnostic")
+    def test_the_reader_does_not_refuse_a_wider_dispatch_than_the_writer(self):
+        text = (ROOT / "pfront/pear_ir/air_read.c3").read_text()
+        # The reader used to fail at 64 arms while the producer could write
+        # more, so `fmt` of the producer's own output rejected the file. The
+        # arm parse must not carry a limit of its own.
+        body = text[text.find("fn bool Rd.branches"):]
+        body = body[:body.find("\n}\n")]
+        self.assertNotIn(">= 64", body.replace(" ", " "),
+                         "the branch parser refuses at 64 again; the reader must "
+                         "accept whatever a producer can write")
+        self.assertIn("air_arm_push", body,
+                      "the branch parser no longer grows its list")
+
+    def test_every_switch_table_is_sized_to_the_match(self):
+        # The consumers that build a case/switch table. `[64]`/`[32]`/`[33]`
+        # staging buffers in these functions are how arms 65+ and cases 33+
+        # disappeared (or wrote out of bounds) after the IR was already correct.
+        for rel, fn in (("pfront/pear_ir/air_ll.c3", "void Ll.emit_switch"),
+                        ("pfront/pear_ir/air_low.c3", "void Low.t_switch"),
+                        ("legacy/pear1/pear.c3", "int PearCg.emit_scalar_dispatch")):
+            path = ROOT / rel
+            if not path.exists():
+                continue
+            text = path.read_text()
+            start = text.find("fn " + fn)
+            self.assertNotEqual(-1, start, f"{fn} is gone from {rel}")
+            body = text[start:start + 2500]
+            self.assertNotRegex(
+                body, r"\[\d+\]\s*(?:bi|cv|labels|literals|bs|swvals|swto)\b",
+                f"{fn} stages a dispatch in a fixed array again; every slot "
+                "past that array is a dropped case",
+            )
 
 class SyntheticDeclTests(unittest.TestCase):
     """A `rewrite` rule parses as a synthetic fn; it must not become a stub.

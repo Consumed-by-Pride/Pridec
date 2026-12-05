@@ -789,8 +789,7 @@ fn Lvalue PearCg.prd_i1(PearCg* cg, AirPrd* p)
 // other patterns keep the existing conservative path.
 fn int PearCg.emit_scalar_dispatch(PearCg* cg, Lvalue scrutinee, AirCns* k)
 {
-    if (k == null || scrutinee == null
-        || k.branch_count == 0 || k.branch_count > 64) { return -1; }
+    if (k == null || scrutinee == null || k.branch_count == 0) { return -1; }
 
     int wildcard = -1;
     uint literal_count = 0;
@@ -1580,18 +1579,20 @@ fn bool PearCg.cmd(PearCg* cg, AirCmd* c)
         {
             // match scrutee { pats... } — evaluate scrutee, dispatch via CASE.
             Lvalue sv = cg.prd_i64(c.prd);
+            // A stack AirCns whose arm LIST points at the match's own arms: it is
+            // handed straight to cns() and never outlives the call, so there is
+            // nothing to copy and no 64-arm clamp. (Copying into a fixed [64]
+            // array is how a wide match used to lose its arms 65+ here.)
             AirCns kase;
             kase.id = 0; kase.tag = ACNS_CASE; kase.name = null; kase.idx = 0;
             kase.prd = null; kase.tail = null; kase.cont_k = null; kase.body = null;
             kase.bind = null; kase.ty = null; kase.label_name = null;
-            kase.label_body = null; kase.label_arg_count = 0; kase.branch_count = 0;
-            kase.cobranch_count = 0; kase.subst_count = 0;
+            kase.label_body = null; kase.label_arg_count = 0;
+            kase.branches = c.branches; kase.branch_count = c.branch_count;
+            kase.cobranches = null; kase.cobranch_count = 0; kase.subst_count = 0;
             for (usz zi = 0; zi < 16; zi++) { kase.subst_vars[zi] = null; kase.subst_prds[zi] = null; }
-            for (usz zi = 0; zi < 64; zi++) { kase.branches[zi] = null; kase.cobranches[zi] = null; }
             for (usz zi = 0; zi < 16; zi++) { kase.label_args[zi] = null; }
-            kase.branch_count = c.branch_count;
             kase.dense_switch = c.dense_switch;
-            for (usz i = 0; i < c.branch_count && i < 64; i++) { kase.branches[i] = c.branches[i]; }
             return cg.cns(sv, &kase);
         }
         case ACMD_IF:
