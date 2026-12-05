@@ -33,6 +33,7 @@ out of scope here.
 | Perfect .air emission II: rewrite-rule decls emit (skip-as-metadata; corpus 254->260; every compiling source now emits a .air) | 107,650 | see git log |
 | Fix B15: flatten_blocks forward compaction (splice clobbered unread slots: live let deleted, tail duplicated, OOB write); 45_opt_branch V3 fixed | 107,662 | see git log |
 | Meta primitives bind: quote/splice/reify/eval emit explicit declares; VERIFY_KNOWN.tsv empty -- corpus verifies 0 0 0 0 | 107,683 | see git log |
+| Repo separation (pear2/lair/A2A/experiments/bench -> legacy/), tests/modules runtime suite (4 cases), fix B14 (liveness dead-store ignored writes; dangling assignments) | 107,697 | see git log |
 | **target** | **200,000** | — |
 
 Rules of the campaign: every line is a running capability with a probe and a
