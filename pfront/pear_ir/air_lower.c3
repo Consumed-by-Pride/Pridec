@@ -274,6 +274,7 @@ struct AirLower
     usz          labels;     // # of ACMD_LABEL emitted
     usz          lets;       // # of ACMD_LET (administrative and source)
     usz          total_prd;  // # of AirPrd allocated (debug)
+    bool[4]      msp_used;    // meta primitives emitted this module (quote/splice/reify/eval): one `declare` each keeps the var uses bound
     usz          total_cns;  // # of AirCns allocated (debug)
     usz          total_cmd;  // # of AirCmd allocated (debug)
     usz          total_decl; // # of AirDecl allocated (debug)
@@ -3195,13 +3196,15 @@ fn AirCmd* AirLower.msp_expr(AirLower* lr, Node* n, AirCns* k)
     // Multi-stage programming: quote/splice/reify/eval. These are preserved
     // as primitive var cuts after the theory layer has already staged them.
     char* nm;
+    int mk = 0;
     switch (n.kind)
     {
-        case Nk.N_EXPR_QUOTE:  nm = (char*)"quote"; break;
-        case Nk.N_EXPR_SPLICE: nm = (char*)"splice"; break;
-        case Nk.N_EXPR_REIFY:  nm = (char*)"reify"; break;
-        default:              nm = (char*)"eval"; break;
+        case Nk.N_EXPR_QUOTE:  nm = (char*)"quote";  mk = 0; break;
+        case Nk.N_EXPR_SPLICE: nm = (char*)"splice"; mk = 1; break;
+        case Nk.N_EXPR_REIFY:  nm = (char*)"reify";  mk = 2; break;
+        default:              nm = (char*)"eval";   mk = 3; break;
     }
+    lr.msp_used[mk] = true;
     lr.total_prd++;
     AirPrd* prim = air_ir::air_mk_var(lr.arena, lr.dup(nm));
     if (n.child_count > 0)
@@ -4907,6 +4910,7 @@ fn void AirLower.module_body(AirLower* lr, Node* root)
     // belongs to the module being lowered NOW, so it must start empty each time
     // (otherwise module N's nested functions are emitted again for module N+1).
     lr.hoist_count = 0;
+    for (usz mi = 0; mi < 4; mi++) { lr.msp_used[mi] = false; }
     lr.scope.enter();
     // Bind %ret as the top-level return covariable (for top-level exprs
     // and any accidental free `return` at module scope).
@@ -4917,6 +4921,23 @@ fn void AirLower.module_body(AirLower* lr, Node* root)
     {
         Node* fn_node = lr.hoist_nodes[i];
         if (fn_node != null) { lr.decl_inner(fn_node); }
+    }
+    // The multi-stage primitives are emitted as `var quote`-shaped cuts
+    // (msp_expr); without a top-level name the verifier counts every such
+    // use as V3 -- a variable never bound. They ARE externals of the meta
+    // layer (the same status `syscall` has), so a module that used one gets
+    // an explicit `declare` here: honest, and the uses become bound.
+    char* msp_nm = null;
+    for (usz mi = 0; mi < 4; mi++)
+    {
+        if (!lr.msp_used[mi]) { continue; }
+        msp_nm = mi == 0 ? (char*)"quote" : mi == 1 ? (char*)"splice" : mi == 2 ? (char*)"reify" : (char*)"eval";
+        AirDecl* md2 = air_ir::air_mk_decl(lr.arena, ADECL_DECLARE, msp_nm);
+        md2.is_extern = true;
+        md2.ret_ty = lr.mod.t_infer;
+        md2.add_param(air_ir::air_mk_binder(lr.arena, (char*)"_", lr.mod.t_infer, AMULT_UNR));
+        lr.mod.add_decl(md2);
+        lr.total_decl = lr.total_decl + 1;
     }
     lr.scope.leave();
 }
