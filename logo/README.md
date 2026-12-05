@@ -4,6 +4,6 @@
 IM Fell English banners (horizontal/stacked, dark/light, transparent),
 outlined-text banner SVGs, app icon and favicon. See `final/README.md`.
 
-The `pride-cut-*` SVGs at this level are the archived Concept A
-("The Cut") exploration, kept untouched. All other explorations
-(rabbit, SVG crowns, typography auditions) were deleted by owner request.
+Earlier explorations — the rainbow-gradient Concept A "Cut" marks and
+favicon, the rabbit, hand-drawn SVG crowns, the typography audition
+sheets — were deleted by owner request and exist only in git history.
