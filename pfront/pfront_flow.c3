@@ -451,8 +451,11 @@ fn Flow FlowAnalysis.flow_of(FlowAnalysis* fa, Node* n, int depth)
                 if (s == null) { continue; }
                 if (acc != Flow.FLOW_FALLTHROUGH)
                 {
-                    // Everything after a diverging statement is dead.
-                    fa.unreachable_stmts = fa.unreachable_stmts + 1;
+                    // Everything after a diverging statement is dead. Count
+                    // ALL of them: the loop used to break after one, so a
+                    // block with two dead statements reported one (the
+                    // warning stays once per block -- the same finding).
+                    fa.unreachable_stmts = fa.unreachable_stmts + (n.child_count - i);
                     fa.diags.warn(pfront_core::Phase.PH_RESOLVE, 4021, s.line, s.col,
                                   "unreachable statement", fa.file);
                     break;
