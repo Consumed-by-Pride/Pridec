@@ -26,6 +26,7 @@ import pfront_resolve;
 import pfront_ext;
 import pfront_sema;
 import pfront_flow;
+import pfront_ovf;
 import theory_subtype_engine;
 import theory_check;
 import pfront_fmt;
@@ -580,6 +581,13 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
             eff_rounds = cg.propagate_effects();
             if (report_dead) { cg.report_dead(diags, it, path); }
         }
+
+        // ---- overflow narrowing notes (after inference: reads cached types;
+        // SEV_NOTE only — never moves the exit code) ----
+        pfront_ovf::Ovf ov;
+        ov.init(tt, diags, path);
+        ov.run(entry.ast);
+        ov.report();
 
         // ---- intra-procedural control flow ----
         pfront_flow::FlowAnalysis fa;
