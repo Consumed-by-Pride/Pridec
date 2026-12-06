@@ -117,10 +117,19 @@ def test_the_scope_is_unwound_on_the_refusal_path():
     assert "lr.scope.leave();" in tail[:220], (
         "scope.leave() must run before returning from the refusal path"
     )
-    # And exactly one leave on the normal path must remain.
-    assert body.count("lr.scope.leave();") == 2, (
-        "expected two leaves: the refusal path and the normal path"
-    )
+    # Every exit unwinds. lambda_prd now refuses on more shapes than the
+    # 16-parameter cap (multi-clause / guarded closures, wide clause
+    # patterns); the invariant is not "two leaves" but "NO return without a
+    # scope.leave() shortly before it".
+    lines = [l.strip() for l in body.splitlines()]
+    assert body.count("lr.scope.leave();") >= 2, "the normal path must still leave"
+    for idx, l in enumerate(lines):
+        if l.startswith("return"):
+            window = lines[max(0, idx - 6):idx]
+            assert any("lr.scope.leave();" in w for w in window), (
+                f"a return at body line {idx} has no scope.leave() before it: "
+                "the refusal path leaks its bindings into the next lambda"
+            )
 
 
 if __name__ == "__main__":

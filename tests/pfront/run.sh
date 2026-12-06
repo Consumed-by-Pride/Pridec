@@ -765,6 +765,57 @@ fi
 # complement (AUO_BNOT) because only TOKEN_BANG was mapped, so `not true`
 # became ~1 = -2 rather than false. Assert the opcode, since the parse was
 # always fine and only the lowering was wrong.
+  # WIDE CONSTRUCTS: no fixed-size buffer may silently drop operands.
+  # pfrontc port of the pearc check (the backend is gone; the contract is
+  # read back from the 2.0 .air artifact the frontend itself emits).
+  # All-value calls/tuples/arrays/records are UNBOUNDED since the operand
+  # growth fix; a call mixing compound arguments caps at 16, and wider is
+  # an HONEST refusal (tests/lowering/wide_refut.pie pins the diagnostic).
+  wc_status=skip
+  ./pfrontc -I stdlib tests/pfront/syntax/x13_wide_constructs.pie --emit-air --quiet >/dev/null 2>&1
+  wc_rc=$?
+  if [ "$wc_rc" -le 1 ] && [ -f tests/pfront/syntax/x13_wide_constructs.air ]; then
+    wc_status=$(python3 - tests/pfront/syntax/x13_wide_constructs.air <<'PYCHK'
+import sys, re
+s = open(sys.argv[1]).read()
+def seg(name):
+    i = s.find("def " + name)
+    if i < 0: return ""
+    ends = [k for k in (s.find("\ndef ", i + 5), s.find("\nfacts ", i + 5)) if k > i]
+    return s[i:ends[0] if ends else len(s)]
+ok = True
+def need(cond, what):
+    global ok
+    if not cond:
+        ok = False
+        print("    missing: " + what)
+c = seg("call20")
+m = re.search(r"\| call ([^>]*)>", c)
+dots = m.group(1).count("·") if m else -1
+need(dots - 1 == 20, "call20 must carry 20 stack arguments, got %d" % (dots - 1))
+n = seg("nested")
+need(n.count("take16") >= 4, "nested must contain 4 take16 sites (re-entrancy)")
+mc = re.findall(r"\| call ([^>]*)>", n)
+need(bool(mc) and mc[-1].count("·") - 1 >= 16, "the outer nested call must carry 16 arguments")
+t = seg("tup20")
+need(bool(re.search(r"tuple\(0 : \?(, \d+ : \?){19}\)", t)), "tup20 must carry 20 elements")
+a = seg("arr20")
+need(bool(re.search(r"array\(0 : \?(, \d+ : \?){19}\)", a)), "arr20 must carry 20 elements")
+r = seg("make20")
+need(len(re.findall(r"`?f\d+`? = \d+ : \?", r)) >= 20, "make20 must carry 20 record fields")
+mm = seg("m80")
+need(mm.count("->") >= 80, "m80 must carry 80 case arms, got %d" % mm.count("->"))
+print("ok" if ok else "bad")
+PYCHK
+)
+    rm -f tests/pfront/syntax/x13_wide_constructs.air
+  fi
+  if [ "$wc_status" = "ok" ]; then
+    pass=$((pass+1)); printf '  PASS  %-26s %s\n' "wide_constructs" "(2.0 artifact: call=20, nested re-entrant, tup/arr/record=20, arms=80 -- nothing dropped)"
+  else
+    fail=$((fail+1)); printf '  FAIL  %-26s %s\n' "wide_constructs" "status=$wc_status (widths must read back from the .air)"
+  fi
+
 if [ -x ./pearc ]; then
   nt=$(printf 'mod t\nfn f : bool -> bool\n  | p -> not p\nfn g : bool -> bool\n  | p -> ¬ p\n' > /tmp/pf_not.pie; ./pearc /tmp/pf_not.pie 2>&1)
   n_not=$(echo "$nt" | grep -c 'op=not')
@@ -1405,28 +1456,6 @@ if [ -x ./pearc ]; then
     pass=$((pass+1)); printf '  PASS  %-26s %s\n' "deep_chain_no_crash" "(900..20000 terms: no signal, always a diagnostic)"
   else
     fail=$((fail+1)); printf '  FAIL  %-26s %s\n' "deep_chain_no_crash" "crashed on:$dc_bad"
-  fi
-
-  # WIDE CONSTRUCTS: no fixed-size buffer may silently drop operands.
-  #
-  # Asserting the WIDTHS, not just that the file compiles. Every one of
-  # these numbers is past a cap that used to be in a1, and each cap
-  # dropped its excess with no error: calls/structs/tuples/arrays at 16,
-  # clauses and match arms and phi operands at 64. A phi short of its
-  # block's predecessor count reads undefined values on the edges it
-  # omits, which is why the phi width is checked against the predecessor
-  # count rather than against a constant.
-  wc_air=$(./pearc -I stdlib tests/pfront/syntax/x13_wide_constructs.pie 2>/dev/null)
-  wc_call=$(echo "$wc_air" | awk '/= call /{n=gsub(/%[0-9]+/,"&"); if(n>m)m=n} END{print m+0}')
-  wc_struct=$(echo "$wc_air" | awk '/= struct /{n=gsub(/%[0-9]+/,"&"); if(n>m)m=n} END{print m+0}')
-  wc_phi=$(echo "$wc_air" | awk '/= phi /{n=gsub(/%[0-9]+@/,"&"); if(n>m)m=n} END{print m+0}')
-  wc_unsup=$(./pearc -I stdlib --stats tests/pfront/syntax/x13_wide_constructs.pie 2>/dev/null | grep -oE 'unsupported      : [0-9]+' | grep -oE '[0-9]+$')
-  wc_err=$(./pearc -I stdlib --verify tests/pfront/syntax/x13_wide_constructs.pie 2>/dev/null | grep 'errors / warnings' | grep -oE '[0-9]+ / [0-9]+' | cut -d' ' -f1)
-  if [ "${wc_call:-0}" -ge 21 ] && [ "${wc_struct:-0}" -ge 21 ] \
-     && [ "${wc_phi:-0}" -ge 81 ] && [ "${wc_unsup:-1}" = "0" ] && [ "${wc_err:-1}" = "0" ]; then
-    pass=$((pass+1)); printf '  PASS  %-26s %s\n' "wide_constructs" "(call=$wc_call struct=$wc_struct phi=$wc_phi, 0 dropped)"
-  else
-    fail=$((fail+1)); printf '  FAIL  %-26s %s\n' "wide_constructs" "call=$wc_call struct=$wc_struct phi=$wc_phi unsup=$wc_unsup err=$wc_err"
   fi
 
   # A phi must have exactly one operand per predecessor, everywhere in the

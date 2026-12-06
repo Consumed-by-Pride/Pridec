@@ -949,25 +949,25 @@ fn AirPrd* AirLower.prd(AirLower* lr, Node* n)
         }
         case Nk.N_EXPR_TUPLE:
         {
-            AirPrd*[64] s; usz n2 = 0;
-            for (usz i = 0; i < n.child_count && i < 64; i++)
-            {
-                s[n2] = lr.prd(n.children[i]);
-                n2 = n2 + 1;
-            }
+            // No element cap: add_sub grows, and the old `&& i < 64` loop
+            // SILENTLY DROPPED elements 65+ -- a wide tuple published rc 0
+            // with truncated data (the "plausible artifact that is wrong"
+            // failure class).
+            AirPrd* tp = air_ir::air_new_AirPrd(lr.arena);
+            if (tp == null) { lr.note_oom(); return null; }
+            tp.tag = APRD_TUPLE;
+            for (usz i = 0; i < n.child_count; i++) { tp.add_sub(lr.prd(n.children[i])); }
             lr.total_prd++;
-            return air_ir::air_mk_tuple(lr.arena, &s[0], n2);
+            return tp;
         }
         case Nk.N_EXPR_ARRAY:
         {
-            AirPrd*[64] s; usz n2 = 0;
-            for (usz i = 0; i < n.child_count && i < 64; i++)
-            {
-                s[n2] = lr.prd(n.children[i]);
-                n2 = n2 + 1;
-            }
+            AirPrd* ap = air_ir::air_new_AirPrd(lr.arena);
+            if (ap == null) { lr.note_oom(); return null; }
+            ap.tag = APRD_ARRAY;
+            for (usz i = 0; i < n.child_count; i++) { ap.add_sub(lr.prd(n.children[i])); }
             lr.total_prd++;
-            return air_ir::air_mk_array(lr.arena, &s[0], n2);
+            return ap;
         }
         case Nk.N_EXPR_LAMBDA: return lr.lambda_prd(n);
         case Nk.N_EXPR_STRUCT_LIT: return lr.struct_lit_prd(n);
@@ -1041,6 +1041,58 @@ fn AirPrd* AirLower.lambda_prd(AirLower* lr, Node* n)
     }
     char* ret = lr.scope.push_ret("%ret");
     AirCmd* body = null;
+    // Clause form (`fn | (x) -> e` as a let initializer reaches THIS prd
+    // path, not lambda()): the clause child carries the parameter pattern
+    // and the body. Treating N_CLAUSE as an unknown node published a
+    // binderless `lam()` whose body was unit -- the closure ignored its
+    // entire body with rc 0.
+    usz clause_count = 0; Node* clause0 = null; bool clause_guarded = false;
+    for (usz ci = 0; ci < n.child_count; ci++)
+    {
+        Node* c = n.children[ci];
+        if (c == null) continue;
+        if (c.kind == Nk.N_CLAUSE)
+        {
+            clause_count++;
+            if (clause0 == null) clause0 = c;
+            for (usz j = 0; j < c.child_count; j++)
+            {
+                if (c.children[j] != null && c.children[j].kind == Nk.N_GUARD) { clause_guarded = true; }
+            }
+        }
+    }
+    if (clause_count > 1 || clause_guarded)
+    {
+        lr.note_bad(lr.dup("closure with multiple or guarded clauses: this emitter cannot lower it; use --emit-air-low"));
+        lr.scope.pop_ret();
+        lr.scope.leave();
+        return null;
+    }
+    if (clause0 != null)
+    {
+        for (usz j = 0; j < clause0.child_count; j++)
+        {
+            Node* cp = clause0.children[j];
+            if (cp == null || cp.kind == Nk.N_GUARD) continue;
+            if (pfront_core::is_pattern(cp.kind))
+            {
+                bc = lr.lam_bind_pat(cp, &bv[0], bc);
+                continue;
+            }
+            if (body == null)
+            {
+                body = pfront_core::is_expr(cp.kind)
+                    ? lr.expr_to_cns(cp, lr.cns_k(ret))
+                    : lr.cmd(cp, ret);
+            }
+        }
+        if (body == null) body = lr.cut(lr.mod.p_unit, lr.cns_k(ret));
+        lr.total_prd++;
+        AirPrd* lam = air_ir::air_mk_lambda(lr.arena, &bv[0], bc, body);
+        lr.scope.pop_ret();
+        lr.scope.leave();
+        return lam;
+    }
     for (i = 0; i < n.child_count; i++)
     {
         Node* c = n.children[i];
@@ -2105,9 +2157,43 @@ fn AirCmd* AirLower.expr_to_cns(AirLower* lr, Node* n, AirCns* k)
 
 fn AirCmd* AirLower.tuple_lit(AirLower* lr, Node* n, AirCns* k)
 {
-    AirPrd*[16] vars; char*[16] xnames; bool[16] is_comp; usz vc = 0;
     lr.scope.enter();
-    for (usz i = 0; i < n.child_count && i < 16; i++)
+    // All-value elements (the common case): build the producer directly with
+    // no element cap. The old loop stopped at 16 AND SILENTLY DROPPED the
+    // rest -- a wide tuple published rc 0 with truncated data.
+    bool all_value = true;
+    for (usz i = 0; i < n.child_count; i++)
+    {
+        Node* c = n.children[i];
+        if (c != null && !is_value_node(c)) { all_value = false; break; }
+    }
+    if (all_value)
+    {
+        AirPrd* tup = air_ir::air_new_AirPrd(lr.arena);
+        if (tup == null) { lr.note_oom(); lr.scope.leave(); return null; }
+        tup.tag = APRD_TUPLE;
+        for (usz i = 0; i < n.child_count; i++)
+        {
+            Node* c = n.children[i];
+            if (c == null) continue;
+            tup.add_sub(lr.prd(c));
+        }
+        lr.total_prd++;
+        AirCmd* out = lr.cut(tup, k);
+        lr.scope.leave();
+        return out;
+    }
+    // Compound (effectful) elements still go through the covar-binding path
+    // below, whose temp slots cap at 16: wider than that refuses honestly
+    // instead of truncating.
+    if (n.child_count > 16)
+    {
+        lr.note_bad(lr.dup("tuple literal wider than 16 elements with compound (effectful) elements: this emitter cannot lower it; use --emit-air-low"));
+        lr.scope.leave();
+        return null;
+    }
+    AirPrd*[16] vars; char*[16] xnames; bool[16] is_comp; usz vc = 0;
+    for (usz i = 0; i < n.child_count; i++)
     {
         Node* c = n.children[i];
         if (c == null) continue;
@@ -2141,9 +2227,41 @@ fn AirCmd* AirLower.tuple_lit(AirLower* lr, Node* n, AirCns* k)
 
 fn AirCmd* AirLower.array_lit(AirLower* lr, Node* n, AirCns* k)
 {
-    AirPrd*[16] vars; char*[16] xnames; bool[16] is_comp; usz vc = 0;
     lr.scope.enter();
-    for (usz i = 0; i < n.child_count && i < 16; i++)
+    // All-value elements (the common case): no element cap. The old loop
+    // stopped at 16 (and the prd() path at 64) AND SILENTLY DROPPED the rest
+    // -- ar03's 150-element array published rc 0 with only 64 of its
+    // elements in the artifact. add_sub grows, so width is unbounded.
+    bool all_value = true;
+    for (usz i = 0; i < n.child_count; i++)
+    {
+        Node* c = n.children[i];
+        if (c != null && !is_value_node(c)) { all_value = false; break; }
+    }
+    if (all_value)
+    {
+        AirPrd* arr = air_ir::air_new_AirPrd(lr.arena);
+        if (arr == null) { lr.note_oom(); lr.scope.leave(); return null; }
+        arr.tag = APRD_ARRAY;
+        for (usz i = 0; i < n.child_count; i++)
+        {
+            Node* c = n.children[i];
+            if (c == null) continue;
+            arr.add_sub(lr.prd(c));
+        }
+        lr.total_prd++;
+        AirCmd* out = lr.cut(arr, k);
+        lr.scope.leave();
+        return out;
+    }
+    if (n.child_count > 16)
+    {
+        lr.note_bad(lr.dup("array literal wider than 16 elements with compound (effectful) elements: this emitter cannot lower it; use --emit-air-low"));
+        lr.scope.leave();
+        return null;
+    }
+    AirPrd*[16] vars; char*[16] xnames; bool[16] is_comp; usz vc = 0;
+    for (usz i = 0; i < n.child_count; i++)
     {
         Node* c = n.children[i];
         if (c == null) continue;
@@ -2306,13 +2424,45 @@ fn AirCmd* AirLower.call(AirLower* lr, Node* callee, Node** args, usz ac, AirCns
     // inlined as prds, compounds as fresh var placeholders with their name
     // remembered), then wrap.
 
+    // All-value arguments (the common case): build the argument stack chain
+    // directly, mirroring air_mk_call's construction. The old 16-slot loop
+    // SILENTLY DROPPED arguments 17+ -- a 40-argument call published rc 0
+    // with 16 arguments. The chain is unbounded by construction.
+    bool all_value = true;
+    for (usz i = 0; i < ac; i++)
+    {
+        if (args[i] != null && !is_value_node(args[i])) { all_value = false; break; }
+    }
+    if (!all_value && ac > 16)
+    {
+        lr.note_bad(lr.dup("call with more than 16 arguments including compound (effectful) arguments: this emitter cannot lower it; use --emit-air-low"));
+        lr.scope.leave();
+        return null;
+    }
     AirPrd*[16] avars; usz vc = 0;
     char*[16]  anames;
-
+    AirCns* call_k;
+    if (all_value)
+    {
+        AirCns* cur = k;
+        long bi = (long)ac - 1;
+        while (bi >= 0)
+        {
+            AirPrd* ap = args[(usz)bi] == null ? lr.mod.p_unit : lr.prd(args[(usz)bi]);
+            cur = air_ir::air_mk_stack(lr.arena, ap, cur);
+            bi = bi - 1;
+        }
+        AirCns* call_c = air_ir::air_new_AirCns(lr.arena);
+        if (call_c == null) { lr.note_oom(); lr.scope.leave(); return null; }
+        call_c.tag = ACNS_CALL; call_c.prd = null; call_c.tail = cur;
+        call_k = call_c;
+    }
+    else
+    {
     // Pass 1: collect prd slots. For compound args, mint a fresh name NOW
     // (before any wrapping) so names are stable — otherwise fresh_x() calls
     // during wrapping of inner compounds would desync.
-    for (usz i = 0; i < ac && i < 16; i++)
+    for (usz i = 0; i < ac; i++)
     {
         Node* a = args[i];
         if (a == null)
@@ -2333,6 +2483,8 @@ fn AirCmd* AirLower.call(AirLower* lr, Node* callee, Node** args, usz ac, AirCns
         }
         vc = vc + 1;
     }
+    call_k = air_ir::air_mk_call(lr.arena, &avars[0], vc, k);
+    }
 
     // Callee placeholder (must be fresh'd BEFORE arg wrapping so arg
     // compounds can take fresh_x names without colliding).
@@ -2349,7 +2501,6 @@ fn AirCmd* AirLower.call(AirLower* lr, Node* callee, Node** args, usz ac, AirCns
     }
 
     lr.total_cns++;
-    AirCns* call_k = air_ir::air_mk_call(lr.arena, &avars[0], vc, k);
     AirCmd* out = lr.cut(cv_v, call_k);
 
     // Pass 2: wrap compound args right-to-left.
@@ -2378,8 +2529,39 @@ fn AirCmd* AirLower.call(AirLower* lr, Node* callee, Node** args, usz ac, AirCns
 fn AirCmd* AirLower.method_generic(AirLower* lr, Node* recv, char* mname, Node** args, usz ac, AirCns* k)
 {
     lr.scope.enter();
+    // All-value arguments: unbounded chain (same construction as call();
+    // the 16-slot loop silently dropped arguments 17+).
+    bool all_value = true;
+    for (usz i = 0; i < ac; i++)
+    {
+        if (args[i] != null && !is_value_node(args[i])) { all_value = false; break; }
+    }
+    if (!all_value && ac > 16)
+    {
+        lr.note_bad(lr.dup("method call with more than 16 arguments including compound (effectful) arguments: this emitter cannot lower it; use --emit-air-low"));
+        lr.scope.leave();
+        return null;
+    }
     AirPrd*[16] avars; char*[16] anames; usz vc = 0;
-    for (usz i = 0; i < ac && i < 16; i++)
+    AirCns* args_k;
+    if (all_value)
+    {
+        AirCns* cur = k;
+        long bi = (long)ac - 1;
+        while (bi >= 0)
+        {
+            AirPrd* ap = args[(usz)bi] == null ? lr.mod.p_unit : lr.prd(args[(usz)bi]);
+            cur = air_ir::air_mk_stack(lr.arena, ap, cur);
+            bi = bi - 1;
+        }
+        AirCns* call_c = air_ir::air_new_AirCns(lr.arena);
+        if (call_c == null) { lr.note_oom(); lr.scope.leave(); return null; }
+        call_c.tag = ACNS_CALL; call_c.prd = null; call_c.tail = cur;
+        args_k = call_c;
+    }
+    else
+    {
+    for (usz i = 0; i < ac; i++)
     {
         Node* a = args[i];
         if (a == null) { avars[vc] = lr.mod.p_unit; anames[vc] = null; }
@@ -2387,11 +2569,12 @@ fn AirCmd* AirLower.method_generic(AirLower* lr, Node* recv, char* mname, Node**
         else { char*xv=lr.fresh_x(); avars[vc]=air_ir::air_mk_var(lr.arena,xv); anames[vc]=xv; }
         vc = vc + 1;
     }
+    args_k = air_ir::air_mk_call(lr.arena, &avars[0], vc, k);
+    }
     char* recv_x = null;
     AirPrd* rv_v;
     if (is_value_node(recv)) { rv_v = lr.prd(recv); }
     else { recv_x = lr.fresh_x(); rv_v = air_ir::air_mk_var(lr.arena, recv_x); }
-    AirCns* args_k = air_ir::air_mk_call(lr.arena, &avars[0], vc, k);
     AirCns* proj = air_ir::air_mk_field_cns(lr.arena, lr.dup(mname), args_k);
     AirCmd* out = lr.cut(rv_v, proj);
     long i = (long)vc - 1;
@@ -3171,6 +3354,40 @@ fn AirCmd* AirLower.loop_(AirLower* lr, Node* n, AirCns* k)
     return out;
 }
 
+// lam_bind_pat — register every binder name a closure-clause pattern
+// introduces into the lambda's binder table; returns the new count. The
+// table is the AIR `lam(...)` header's width (16): a pattern that would
+// push past it latches an honest refusal instead of dropping binders
+// (the old clause-blind path dropped ALL of them silently).
+fn usz AirLower.lam_bind_pat(AirLower* lr, Node* p, AirBinder** bv, usz bc)
+{
+    if (p == null) { return bc; }
+    if (p.kind == Nk.N_PAT_WILDCARD) { return bc; }
+    if (p.kind == Nk.N_PAT_IDENT || p.kind == Nk.N_EXPR_IDENT)
+    {
+        if (bc >= 16)
+        {
+            lr.note_bad(lr.dup("closure with more than 16 parameters: this emitter cannot lower it; use --emit-air-low"));
+            return bc;
+        }
+        char* pnm = node_text(p, lr.it);
+        if (pnm == null) pnm = (char*)"_";
+        char* an = lr.scope.bind_var(pnm, p);
+        bv[bc] = air_ir::air_mk_binder(lr.arena, an, lr.mod.t_infer, AMULT_UNR);
+        return bc + 1;
+    }
+    if (p.kind == Nk.N_PAT_TUPLE)
+    {
+        for (usz i = 0; i < p.child_count; i++)
+        {
+            bc = lr.lam_bind_pat(p.children[i], bv, bc);
+        }
+        return bc;
+    }
+    lr.note_bad(lr.dup("closure parameter pattern other than binders/wildcards: this emitter cannot lower it; use --emit-air-low"));
+    return bc;
+}
+
 fn AirCmd* AirLower.lambda(AirLower* lr, Node* n, AirCns* k)
 {
     lr.scope.enter();
@@ -3205,14 +3422,64 @@ fn AirCmd* AirLower.lambda(AirLower* lr, Node* n, AirCns* k)
     }
     char* ret = lr.scope.push_ret("%ret");
     AirCmd* body = null;
+    // Clause form (`fn | (x) -> x * 2`): the clause child carries the
+    // parameter pattern and the body. The loop below used to treat N_CLAUSE
+    // as an unknown node -- no binders were registered from its pattern and
+    // cmd(N_CLAUSE) produced a unit body, so the closure published rc 0
+    // IGNORING ITS ENTIRE BODY (audit: `binary under clause` UNLOWERED).
+    usz clause_count = 0; Node* clause0 = null; bool clause_guarded = false;
     for (usz i = 0; i < n.child_count; i++)
     {
         Node* c = n.children[i];
         if (c == null) continue;
-        if (c.kind == Nk.N_DECL_PARAM || c.kind == Nk.N_PAT_IDENT
-         || c.kind == Nk.N_EXPR_IDENT || c.kind == Nk.N_PAT_WILDCARD) continue;
-        body = lr.cmd(c, ret);
-        break;
+        if (c.kind == Nk.N_CLAUSE)
+        {
+            clause_count++;
+            if (clause0 == null) clause0 = c;
+            for (usz j = 0; j < c.child_count; j++)
+            {
+                if (c.children[j] != null && c.children[j].kind == Nk.N_GUARD) { clause_guarded = true; }
+            }
+        }
+    }
+    if (clause_count > 1 || clause_guarded)
+    {
+        // Multi-clause and guarded closures need dispatch, not binders.
+        lr.note_bad(lr.dup("closure with multiple or guarded clauses: this emitter cannot lower it; use --emit-air-low"));
+        lr.scope.pop_ret();
+        lr.scope.leave();
+        return null;
+    }
+    if (clause0 != null)
+    {
+        for (usz j = 0; j < clause0.child_count; j++)
+        {
+            Node* cp = clause0.children[j];
+            if (cp == null || cp.kind == Nk.N_GUARD) continue;
+            if (pfront_core::is_pattern(cp.kind))
+            {
+                bc = lr.lam_bind_pat(cp, &bv[0], bc);
+                continue;
+            }
+            if (body == null)
+            {
+                body = pfront_core::is_expr(cp.kind)
+                    ? lr.expr_to_cns(cp, lr.cns_k(ret))
+                    : lr.cmd(cp, ret);
+            }
+        }
+    }
+    else
+    {
+        for (usz i = 0; i < n.child_count; i++)
+        {
+            Node* c = n.children[i];
+            if (c == null) continue;
+            if (c.kind == Nk.N_DECL_PARAM || c.kind == Nk.N_PAT_IDENT
+             || c.kind == Nk.N_EXPR_IDENT || c.kind == Nk.N_PAT_WILDCARD) continue;
+            body = lr.cmd(c, ret);
+            break;
+        }
     }
     if (body == null) body = lr.cut(lr.mod.p_unit, lr.cns_k(ret));
     lr.total_prd++;
@@ -3716,6 +3983,19 @@ fn AirCmd* AirLower.assign_expr(AirLower* lr, Node* n, AirCns* k)
     Node* lhs = n.children[0];
     Node* rhs = n.children[1];
 
+    // `volatile *p = v`: the volatile keyword wraps the place. Unwrap it, or
+    // the place's kind test below misses (the node is N_EXPR_VOLATILE, not
+    // DEREF/INDEX/FIELD) and the assignment degraded to a plain rebinding of
+    // `_` -- the STORE WAS SILENTLY DROPPED (rc 0, the memory never written;
+    // the audit flagged the unlowered deref child). The 2.0 store consumer
+    // has no volatile spelling; the 3.0 low profile carries the qualifier
+    // (Low.assign -> store_v), so no information is lost on the C/LLVM line.
+    if (lhs != null && lhs.kind == Nk.N_EXPR_VOLATILE)
+    {
+        air_audit::mark_tree(lhs);
+        lhs = lhs.child_count > 0 ? lhs.children[0] : null;
+    }
+
     // Field places, and every compound store into a memory place, go through assign_place.
     if (lhs != null && (lhs.kind == Nk.N_EXPR_FIELD
         || (cop != 0 && (lhs.kind == Nk.N_EXPR_INDEX || lhs.kind == Nk.N_EXPR_DEREF))))
@@ -4050,7 +4330,16 @@ fn AirDecl* AirLower.decl(AirLower* lr, Node* n)
         case Nk.N_DECL_UNION:
         case Nk.N_DECL_NEWTYPE:
         case Nk.N_DECL_INTERFACE:  return lr.decl_struct(n);
-        case Nk.N_DECL_IMPL:       return null;
+        case Nk.N_DECL_IMPL:
+        {
+            // An impl block never becomes AIR: its methods are consumed by
+            // the resolver's interface dictionary (interface dispatch is
+            // compile-time), so the lowering emits nothing for it. Consume
+            // the whole subtree here, or --air-audit reported every method
+            // under `impl` as UNLOWERED even though the program is complete.
+            air_audit::mark_tree(n);
+            return null;
+        }
         case Nk.N_DECL_ENUM:       return lr.decl_enum(n);
         case Nk.N_DECL_TYPE:       return lr.decl_type(n);
         case Nk.N_DECL_LET:
@@ -4468,7 +4757,11 @@ fn AirDecl* AirLower.decl_fn(AirLower* lr, Node* n)
                     }
                     else
                     {
-                        body = lr.poison_cmd(lr.dup("multi-parameter clause requires tuple pattern matching; only an unguarded tuple of binders/wildcards is supported by this backend"));
+                        // A guarded or refutable single clause leaves body
+                        // null here on purpose: the tuple-scrutinee dispatch
+                        // below lowers it. This used to emit a poisoned UB
+                        // body, so `| (a, b) if a > b -> a` compiled cleanly
+                        // (rc 0) and trapped at runtime.
                     }
                     break;
                 }
