@@ -146,7 +146,7 @@ c3c:
 	@$(C3C) --version >/dev/null && echo "c3c available: $(C3C)"
 
 # ── Tests ───────────────────────────────────────────────────────────────
-test: test-pfront test-conform test-fmt test-modules test-harness test-experiments test-subtype test-type-store test-air-contracts test-air test-air3 test-lowering test-bounty test-grown test-tokei
+test: test-pfront test-conform test-fmt test-modules test-harness test-experiments test-subtype test-type-store test-air-contracts test-air test-air3 test-lowering test-bounty test-grown test-tokei check-targets
 
 # Test the test infrastructure too: missing/crashing compilers must never
 # produce a false EXPECT-CLEAN pass.

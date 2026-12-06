@@ -29,7 +29,6 @@
 // ============================================================================
 module air_c;
 import air_ir;
-import pfront_core;
 import air_text;
 import air_util;
 
@@ -1841,7 +1840,7 @@ fn void Ctx.cmd(Ctx* c, AirCmd* cmd, Sb* o)
                                 o.put((char*)"return ("); o.put(f9.op); o.putc('(');
                                 for (usz i = 0; i < na9; i++) { if (i > 0) { o.put((char*)", "); } o.put(args[i].op); }
                                 o.putc(')'); o.put((char*)");\n");
-                                pfront_core::g_tail_fused = pfront_core::g_tail_fused + 1;
+                                air_util::g_tail_fused = air_util::g_tail_fused + 1;
                                 return;   // the ret was the block's end
                             }
                         }
@@ -2093,10 +2092,10 @@ fn void Ctx.fn_attrs(Ctx* c, AirDecl* d, Sb* o)
     char* cc = decl_attr_str(d, "callconv");
     if (cc != null)
     {
-        if (air_text::streq(cc, "win64")) { o.put((char*)"__attribute__((ms_abi)) "); pfront_core::g_cc_plumb = pfront_core::g_cc_plumb + 1; }
-        else if (air_text::streq(cc, "sysv64")) { o.put((char*)"__attribute__((sysv_abi)) "); pfront_core::g_cc_plumb = pfront_core::g_cc_plumb + 1; }
-        else if (air_text::streq(cc, "x86_intr")) { o.put((char*)"__attribute__((interrupt)) "); pfront_core::g_cc_plumb = pfront_core::g_cc_plumb + 1; }
-        else if (air_text::streq(cc, "preserve_most")) { o.put((char*)"__attribute__((preserve_most)) "); pfront_core::g_cc_plumb = pfront_core::g_cc_plumb + 1; }
+        if (air_text::streq(cc, "win64")) { o.put((char*)"__attribute__((ms_abi)) "); air_util::g_cc_plumb = air_util::g_cc_plumb + 1; }
+        else if (air_text::streq(cc, "sysv64")) { o.put((char*)"__attribute__((sysv_abi)) "); air_util::g_cc_plumb = air_util::g_cc_plumb + 1; }
+        else if (air_text::streq(cc, "x86_intr")) { o.put((char*)"__attribute__((interrupt)) "); air_util::g_cc_plumb = air_util::g_cc_plumb + 1; }
+        else if (air_text::streq(cc, "preserve_most")) { o.put((char*)"__attribute__((preserve_most)) "); air_util::g_cc_plumb = air_util::g_cc_plumb + 1; }
         // fast / aapcs / aapcs_vfp / preserve_all: no GCC attribute; skipped
     }
     if (decl_has_attr(d, "naked")) { o.put((char*)"__attribute__((naked)) "); }
@@ -2770,7 +2769,7 @@ fn int to_c(AirModule* m, char** result, bool want_text)
         AirDecl* d = m.decls[i];
         if (d == null || d.tag != ADECL_DATA) { continue; }
         c.types_out.put((char*)"typedef struct "); c.name(&c.types_out, d.name, false); c.types_out.put((char*)" "); c.name(&c.types_out, d.name, false); c.types_out.put((char*)";\n");
-        if (d.s_recursive) { pfront_core::g_rec_fwd = pfront_core::g_rec_fwd + 1; }
+        if (d.s_recursive) { air_util::g_rec_fwd = air_util::g_rec_fwd + 1; }
     }
     // Dependency order (see typ_mentions). `done` records what has been written;
     // a cycle would leave a gap, and a gap is reported rather than emitted as a

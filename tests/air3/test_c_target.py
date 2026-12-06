@@ -227,7 +227,7 @@ def main():
     # ── 1. consumer agreement with air_ll ──────────────────────────────────
     for enum, prefix, where in (("AirCmdTag", "ACMD", "command"), ("AirPrdTag", "APRD", "producer")):
         members = rev_enum(ir, enum)
-        fn_c = "fn void C.cmd(" if prefix == "ACMD" else "fn Val C.prd("
+        fn_c = "fn void Ctx.cmd(" if prefix == "ACMD" else "fn Val Ctx.prd("
         fn_ll = "fn void Ll.cmd(" if prefix == "ACMD" else "fn Val Ll.prd("
         a = handled(body_of(src_code, fn_c), prefix) & members
         b = handled(body_of(ll_code, fn_ll), prefix) & members
@@ -252,9 +252,9 @@ def main():
             printed.add(m.group(0))
     # drop prefixes that the emitter completes with an arity at print time
     printed -= {"__pride_syscall"}
-    prelude = body_of(src_c, "fn void C.prelude(")
+    prelude = body_of(src_c, "fn void Ctx.prelude(")
     if not prelude:
-        fail("cannot find C.prelude -- the generated file would not be self-contained")
+        fail("cannot find Ctx.prelude -- the generated file would not be self-contained")
         declared = set()
     else:
         declared = set()
@@ -270,6 +270,13 @@ def main():
         if gap:
             fail("the emitter prints a syscall call but the prelude lacks %s"
                  % ", ".join(sorted(gap)))
+    # The rmw-extremum helpers are self-emitted: the emitter prints their full
+    # `static int64_t __pride_rmw_<op>_<ty>` definition (rmw_ext_helper) the
+    # first time an atomic max/min/umax/umin is used, so they need no prelude
+    # declaration. The definition must exist for the exemption to apply.
+    rmw_def = body_of(src_c, "fn char* Ctx.rmw_ext_helper(")
+    if rmw_def and "static int64_t " in rmw_def:
+        printed = {n for n in printed if not n.startswith("__pride_rmw_")}
     missing = printed - declared
     if missing:
         fail("emitted code calls %s, which the emitted prelude does not declare "
@@ -299,7 +306,7 @@ def main():
     # ── 4. the C target may not emit what it cannot express ───────────────
     # `asm` is the one form C3 refuses and C accepts; assert it IS emitted,
     # so a future edit cannot quietly start refusing it.
-    acmd_asm = body_of(src_code, "fn void C.cmd(")
+    acmd_asm = body_of(src_code, "fn void Ctx.cmd(")
     if "__asm__ volatile" not in src_c:
         fail("air_c must translate ACMD_ASM: AIR's constraints are GCC syntax, "
              "which is exactly what C accepts")
@@ -310,11 +317,11 @@ def main():
     # §3.2: a jump with more than one argument must go through temporaries.
     # Emitting the assignments directly is the lost-copy bug, which the shape
     # test proves turns fib(10) into 512. Assert the guard is there.
-    jump_fn = body_of(src_c, "fn void C.jump(")
+    jump_fn = body_of(src_c, "fn void Ctx.jump(")
     if not jump_fn:
-        fail("cannot find C.jump -- the parallel copy is the one subtle part")
+        fail("cannot find Ctx.jump -- the parallel copy is the one subtle part")
     elif "n > 1" not in jump_fn:
-        fail("C.jump does not special-case a multi-argument jump: the parallel "
+        fail("Ctx.jump does not special-case a multi-argument jump: the parallel "
              "copy would be emitted sequentially (lost-copy bug)")
 
     # ── 6. wiring ─────────────────────────────────────────────────────────

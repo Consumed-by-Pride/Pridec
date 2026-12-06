@@ -32,19 +32,19 @@ if ! python3 - "$W/prelude.c" <<'PY'
 import re, sys
 out = sys.argv[1]
 src = open("pfront/pear_ir/air_c.c3", encoding="utf-8").read()
-# A function DEFINITION, not a prefix of a longer name: `C.preludeX` must not
+# A function DEFINITION, not a prefix of a longer name: `Ctx.preludeX` must not
 # satisfy this (mutation-testing this file caught exactly that).
-m = re.search(r"^fn void C\.prelude\(C\* c, Sb\* o\)$", src, re.M)
+m = re.search(r"^fn void Ctx\.prelude\(Ctx\* c, Sb\* o\)$", src, re.M)
 if not m:
-    sys.exit("C.prelude is gone: the generated file would not be self-contained")
+    sys.exit("Ctx.prelude is gone: the generated file would not be self-contained")
 i = m.start()
 # the function body runs to the first line that is exactly "}" at column 0
 if "\n}\n" not in src[i:]:
-    sys.exit("C.prelude has no end -- the extractor is broken")
+    sys.exit("Ctx.prelude has no end -- the extractor is broken")
 j = i + src[i:].index("\n}\n")
 lits = re.findall(r'\.put\(\(char\*\)"((?:[^"\\]|\\.)*)"\)', src[i:j])
 if not lits:
-    sys.exit("no literals found in C.prelude -- the extraction is broken")
+    sys.exit("no literals found in Ctx.prelude -- the extraction is broken")
 text = "".join(lits)
 # The prelude must actually define what it is supposed to define, or the check
 # below compiles a stub and proves nothing.
