@@ -1,5 +1,5 @@
 #!/bin/bash
-# AIR 2.0 contract tests (docs/specs/AIR.md).  Needs ./pfrontc and tmp/airtool.
+# AIR 3.1 text contract tests (docs/specs/AIR.md).  Needs ./pfrontc and tmp/airtool.
 #
 #  1. good/*.air   : parse, canonical-print is byte-identical, validity rules hold
 #  2. bad/*.air    : each first line `// EXPECT: <stage> [Vn]` must fail at that stage
@@ -30,6 +30,35 @@ for f in tests/air/good/*.air; do
     "$AT" check "$f" >/dev/null 2>&1 || { bad "good/$n: check"; continue; }
     "$AT" fmt "$f" 2>/dev/null | cmp -s - "$f" || { bad "good/$n: not canonical (airtool fmt differs)"; continue; }
     "$AT" verify "$f" >/dev/null 2>&1 || { bad "good/$n: verify"; continue; }
+    ok
+done
+
+# 1b. wide dispatches: parse, print, and every arm must still be there.
+#
+# This is the regression test for the 64-arm prefix bug, and it is deliberately
+# NOT a byte-identical fmt check: `good/` covers canonical spacing, while what
+# went wrong here was that arms 65+ disappeared from a well-formed file. A
+# consumer that drops a case is not caught by `check` (the file parses) nor by
+# `fmt` equality alone (a truncated print could still be canonical), so count
+# the arms on both sides.
+for f in tests/air/wide/*.air; do
+    n=$(basename "$f")
+    "$AT" check "$f" >/dev/null 2>&1 || { bad "wide/$n: check"; continue; }
+    if ! "$AT" fmt "$f" > "$W/wide.out" 2>"$W/wide.err"; then
+        bad "wide/$n: fmt FAILED (exit $?)"; sed 's/^/    /' "$W/wide.err" | head -3; continue
+    fi
+    n_in=$(grep -cE '^ *(-?[0-9]+|bind |_)' "$f")
+    n_out=$(grep -cE '^ *(-?[0-9]+|bind |_)' "$W/wide.out")
+    if [ "$n_in" != "$n_out" ]; then
+        bad "wide/$n: fmt dropped arms ($n_in in, $n_out out) and exited 0"
+        continue
+    fi
+    # every arm value present exactly once, so a shuffled or duplicated print
+    # is caught too
+    miss=$(grep -oE '^ *-?[0-9]+ ->' "$f" | sort | uniq -c | sort > "$W/wide.want"
+           grep -oE '^ *-?[0-9]+ ->' "$W/wide.out" | sort | uniq -c | sort > "$W/wide.got"
+           diff "$W/wide.want" "$W/wide.got" | grep -c '^[<>]' || true)
+    [ "$miss" = 0 ] || { bad "wide/$n: $miss arm lines differ after fmt"; continue; }
     ok
 done
 

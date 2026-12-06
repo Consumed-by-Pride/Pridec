@@ -69,7 +69,11 @@ Rules:
 * Entry point: the def named `main`. Its result is the process exit status (low 8 bits). Backend 1 links a fixed
   `_start` that calls `main` and exits with the result.
 * Limits (enforced by the reader; exceeding one is an error with file:line:col): 4096 declarations, 16 binders per
-  list, 16 operands per tuple/call/syscall/asm, 64 branches/constructors/destructors/fields, 8 type arguments.
+  list, 16 operands per tuple/call/syscall/asm, 64 constructors/destructors/fields, 8 type arguments. **Branches have
+  no separate limit**: a `case { … }` carries as many `pat -> cmd;` arms as the producer writes (the arm list is
+  grown, not a fixed array), because a dispatch has no meaningful width beyond "what the source said" and every
+  fixed ceiling here has at some point silently truncated a legal program. Consumers that cannot take a wide
+  dispatch must reject the file, never lower a prefix of it.
 
 ## 3 Lexical structure
 

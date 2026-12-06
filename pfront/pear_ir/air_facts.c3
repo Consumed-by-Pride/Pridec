@@ -120,7 +120,10 @@ fn ulong FactScan.prd(FactScan* s, air_ir::AirPrd* p, int depth)
 
 fn void FactScan.branches(FactScan* s, air_ir::AirBranch** bs, usz count, ulong scrutinee, int depth)
 {
-    if (count > 64) { s.complete = false; return; }
+    // No width limit: an arm past the old 64 is analysed like any other. It used
+    // to mark the WHOLE scan incomplete, which silently dropped every claim of a
+    // function with a wide match.
+
     s.control |= scrutinee;
     for (usz i = 0; i < count; i++)
     {
@@ -174,7 +177,7 @@ fn void FactScan.cns(FactScan* s, air_ir::AirCns* k, ulong incoming, char* calle
             s.cns(k.tail, 0, null, depth + 1);
             return;
         case ACNS_CASE:
-            s.branches(&k.branches[0], k.branch_count, incoming, depth + 1);
+            s.branches(k.branches, k.branch_count, incoming, depth + 1);
             return;
         case ACNS_ASCRIBE: case ACNS_DEFAULT:
             s.cns(k.tail, incoming, callee_name, depth + 1); return;
@@ -230,7 +233,7 @@ fn void FactScan.cmd(FactScan* s, air_ir::AirCmd* c, int depth)
             s.control |= s.prd(c.prd, depth + 1);
             s.cmd(c.body, depth + 1); s.cmd(c.next, depth + 1); return;
         case ACMD_MATCH:
-            s.branches(&c.branches[0], c.branch_count, s.prd(c.prd, depth + 1), depth + 1); return;
+            s.branches(c.branches, c.branch_count, s.prd(c.prd, depth + 1), depth + 1); return;
         case ACMD_RET:
             s.escaped |= s.prd(c.prd, depth + 1) | s.control; return;
         case ACMD_NOP: case ACMD_TRAP: case ACMD_UB: case ACMD_BREAK: case ACMD_CONTINUE:
@@ -267,7 +270,7 @@ fn bool screen(air_ir::AirModule* mod, air_ir::AirDecl* d)
         }
         return changed;
     }
-    FactScan* s = (FactScan*)calloc(1, FactScan::size);
+    FactScan* s = (FactScan*)calloc(1, (usz)(FactScan::size) );
     if (s == null) { d.fact_state = air_ir::AirFactState.AFACT_UNKNOWN; return screen(mod, d); }
     s.mod = mod; s.decl = d; s.complete = true;
     for (usz i = 0; i < d.param_count; i++)

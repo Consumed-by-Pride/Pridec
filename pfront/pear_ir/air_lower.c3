@@ -339,22 +339,21 @@ fn void AirLower.note_bad(AirLower* lr, char* why)
 
 // air_arm_cap — how many alternatives a single `case` can carry.
 //
-// The arm loops write into `AirBranch*[AIR_ARM_CAP]` stacks, and the cap is
-// now 512 -- above anything the parser accepts (x09_torture_scale's 500-arm
-// match is the widest checked-in source). The original limit was 64, reached
-// in two wrong ways across this file's history: first a silent `&& bc < 64`
-// that dropped arms 65+ and ENDED the match (a 300-arm function matched
-// nothing at all from 64 up), then a loud refusal that still refused legal
-// programs -- x09 and x13 are checked-in sources the emitter rejected. The
-// truncation shape is the "tool says yes while doing something else" bug this
-// branch removes wherever it finds it; the refusal shape just moved the
-// parser's ceiling into the emitter. Both are gone: the emitter accepts what
-// the parser accepts and refuses past 512 rather than truncating.
+// The arm loops write into `AirBranch*[AIR_ARM_CAP]` stacks. 512 is above
+// anything the parser accepts (x09_torture_scale's 500-arm match is the widest
+// checked-in source), and it is a scratch bound only -- the AIR node itself now
+// sizes its arm list to the dispatch (air_ir.c3, `air_set_arms`), so nothing
+// downstream copies a prefix of what this loop built. The original limit was 64,
+// reached in two wrong ways across this file's history: a silent `&& bc < 64`
+// that dropped arms 65+ and ENDED the match (a 300-arm function matched nothing
+// at all from 64 up), then a loud refusal that still refused legal programs.
+// Both are gone: accept what the parser accepts, refuse past 512 loudly, never
+// truncate.
 const int AIR_ARM_CAP = 512;
 
 fn void AirLower.too_many_arms(AirLower* lr)
 {
-    lr.note_bad((char*)"more than 512 match arms or clause alternatives; this lowerer holds them in a fixed 512-slot array and refuses rather than truncating");
+    lr.note_bad((char*)"more than 512 match arms or clause alternatives; this lowerer holds them in a fixed 512-slot scratch array and refuses rather than truncating");
 }
 
 // ── Small helpers ──────────────────────────────────────────────────────────
@@ -700,9 +699,13 @@ fn AirPat* AirLower.pat_node(AirLower* lr, Node* p)
         }
         case Nk.N_PAT_TUPLE:
         {
-            AirPat*[64] subs; usz n = 0;
-            for (usz i = 0; i < p.child_count && i < 64; i++)
+            // No 64 cap: the sub-pattern list grows with the shape. (The old
+            // `i < 64` guard dropped sub-patterns 65+ while `n` kept the last
+            // index, so a wide tuple pattern silently lost its tail.)
+            AirPat*[AIR_ARM_CAP] subs; usz n = 0;
+            for (usz i = 0; i < p.child_count; i++)
             {
+                if (n >= AIR_ARM_CAP) { lr.too_many_arms(); break; }
                 subs[n] = lr.pat_node(p.children[i]);
                 n = n + 1;
             }
@@ -712,8 +715,8 @@ fn AirPat* AirLower.pat_node(AirLower* lr, Node* p)
         {
             char* vnm = node_text(p, lr.it);
             if (vnm == null) vnm = (char*)"_V";
-            AirPat*[64] subs; usz n = 0;
-            for (usz i = 0; i < p.child_count && i < 64; i++)
+            AirPat*[AIR_ARM_CAP] subs; usz n = 0;
+            for (usz i = 0; i < p.child_count; i++)
             {
                 // children[0] of BOTH spellings (parser `E.A(x)` and the
                 // resolver's rewrite of a bare `A(x)`) is the PATH naming the
@@ -725,6 +728,7 @@ fn AirPat* AirLower.pat_node(AirLower* lr, Node* p)
                 // subpatterns").
                 Node* c = p.children[i];
                 if (c == null || !pfront_core::is_pattern(c.kind)) { continue; }
+                if (n >= AIR_ARM_CAP) { lr.too_many_arms(); break; }
                 subs[n] = lr.pat_node(c);
                 n = n + 1;
             }
@@ -744,12 +748,13 @@ fn AirPat* AirLower.pat_node(AirLower* lr, Node* p)
              checks exactly the fields it mentions and leaves the rest
              alone, so the marker carries no extra meaning and is dropped.
             */
-            AirPat*[64] subs; usz n = 0;
-            AirFieldInit*[64] flds; usz nf = 0;
-            for (usz i = 0; i < p.child_count && i < 64; i++)
+            AirPat*[AIR_ARM_CAP] subs; usz n = 0;
+            AirFieldInit*[AIR_ARM_CAP] flds; usz nf = 0;
+            for (usz i = 0; i < p.child_count; i++)
             {
                 Node* c = p.children[i];
                 if (c == null || c.kind != Nk.N_PAT_FIELD) { continue; }
+                if (nf >= AIR_ARM_CAP) { lr.too_many_arms(); break; }
                 AirFieldInit* f = air_ir::air_new_AirFieldInit(lr.arena);
                 f.name = lr.dup(node_text(c, lr.it));
                 flds[nf] = f; nf = nf + 1;
@@ -758,8 +763,11 @@ fn AirPat* AirLower.pat_node(AirLower* lr, Node* p)
                 n = n + 1;
             }
             AirPat* pp = air_ir::air_mk_pat(lr.arena, APAT_RECORD);
-            for (usz i = 0; i < nf && i < 64; i++) { pp.fields[i] = flds[i]; pp.field_count = pp.field_count + 1; }
-            for (usz i = 0; i < n && i < 64; i++) { pp.sub[i] = subs[i]; pp.sub_count = pp.sub_count + 1; }
+            if (pp == null) { lr.note_oom(); return lr.mod.pat_wild; }
+            // fields[] is [64] on AirPat: refuse past it rather than storing a prefix.
+            if (nf > 64) { lr.note_bad((char*)"a record pattern with more than 64 fields does not fit this lowerer's pattern record"); return lr.mod.pat_wild; }
+            for (usz i = 0; i < nf; i++) { pp.fields[i] = flds[i]; pp.field_count = pp.field_count + 1; }
+            if (!air_ir::air_pat_set_subs(lr.arena, pp, &subs[0], n)) { lr.note_oom(); return lr.mod.pat_wild; }
             return pp;
         }
         case Nk.N_PAT_RANGE:
@@ -777,8 +785,7 @@ fn AirPat* AirLower.pat_node(AirLower* lr, Node* p)
             {
                 Node* c = p.children[i];
                 if (c == null) { continue; }
-                pp.sub[pp.sub_count] = lr.pat_node(c);
-                pp.sub_count = pp.sub_count + 1;
+                if (!air_ir::air_pat_push(lr.arena, pp, lr.pat_node(c))) { lr.note_oom(); }
             }
             return pp;
         }
@@ -788,7 +795,7 @@ fn AirPat* AirLower.pat_node(AirLower* lr, Node* p)
             // spelling shares the node; the mutability flag is surface
             // detail the pattern itself does not need.
             AirPat* pp = air_ir::air_mk_pat(lr.arena, APAT_REF);
-            if (p.child_count > 0 && p.children[0] != null) { pp.sub[0] = lr.pat_node(p.children[0]); pp.sub_count = 1; }
+            if (p.child_count > 0 && p.children[0] != null) { air_ir::air_pat_push(lr.arena, pp, lr.pat_node(p.children[0])); }
             return pp;
         }
         case Nk.N_PAT_REST:
@@ -818,7 +825,8 @@ fn AirPat* AirLower.pat_node(AirLower* lr, Node* p)
             {
                 AirPat* alt = lr.pat_node(p.children[i]);
                 AirPat* orp = air_ir::air_mk_pat(lr.arena, APAT_OR);
-                orp.sub[0] = acc; orp.sub_count = 1;
+                if (orp == null) { lr.note_oom(); return lr.mod.pat_wild; }
+                air_ir::air_pat_push(lr.arena, orp, acc);
                 orp.or_alt = alt;
                 acc = orp;
             }
@@ -826,14 +834,16 @@ fn AirPat* AirLower.pat_node(AirLower* lr, Node* p)
         }
         case Nk.N_PAT_ARRAY:
         {
-            AirPat*[64] subs; usz n = 0;
-            for (usz i = 0; i < p.child_count && i < 64; i++)
+            AirPat*[AIR_ARM_CAP] subs; usz n = 0;
+            for (usz i = 0; i < p.child_count; i++)
             {
+                if (n >= AIR_ARM_CAP) { lr.too_many_arms(); break; }
                 subs[n] = lr.pat_node(p.children[i]);
                 n = n + 1;
             }
             AirPat* pp = air_ir::air_mk_pat(lr.arena, APAT_ARRAY);
-            for (usz i = 0; i < n && i < 64; i++) { pp.sub[i] = subs[i]; pp.sub_count++; }
+            if (pp == null) { lr.note_oom(); return lr.mod.pat_wild; }
+            if (!air_ir::air_pat_set_subs(lr.arena, pp, &subs[0], n)) { lr.note_oom(); }
             return pp;
         }
         default:
@@ -1112,14 +1122,19 @@ fn AirPrd* AirLower.lambda_prd(AirLower* lr, Node* n)
 
 fn AirPrd* AirLower.struct_lit_prd(AirLower* lr, Node* n)
 {
-    AirFieldInit*[64] inits; usz ic = 0;
-    for (usz i = 0; i < n.child_count && i < 64; i++)
+    // rec_inits grows on demand (AirPrd.push_rec), so the staging array is
+    // sized to the literal: a record literal with more than 64 fields used to
+    // keep only its first 64 here and build a NARROWER record than the source.
+    AirFieldInit** inits = (AirFieldInit**)malloc( (sz)((n.child_count + 1) * AirFieldInit*::size) );
+    if (inits == null) { lr.note_oom(); return null; }
+    usz ic = 0;
+    for (usz i = 0; i < n.child_count; i++)
     {
         Node* c = n.children[i];
         if (c == null) continue;
         air_audit::mark(c);
         AirFieldInit* fi = air_ir::air_new_AirFieldInit(lr.arena);
-        if (fi == null) { lr.note_oom(); return null; }
+        if (fi == null) { lr.note_oom(); free((void*)inits); return null; }
         if (c.kind == Nk.N_EXPR_FIELD_INIT)
         {
             char* fnm = node_text(c, lr.it);
@@ -1137,37 +1152,54 @@ fn AirPrd* AirLower.struct_lit_prd(AirLower* lr, Node* n)
         ic = ic + 1;
     }
     AirPrd* rec = air_ir::air_new_AirPrd(lr.arena);
-    if (rec == null) { lr.note_oom(); return null; }
+    if (rec == null) { lr.note_oom(); free((void*)inits); return null; }
     rec.tag = APRD_RECORD;
     rec.rec_init_count = 0;
     // Emit field inits in DECLARATION order (source order is free — `P { y = 2,
     // x = 40 }` is legal), so the backend can lay them out sequentially. The
     // `_fN` markers (the type name and bare positional values) stay in front.
     Node* sdecl = lr.struct_decl_of(n);
-    AirFieldInit*[65] ordered;
-    for (usz i = 0; i < 65; i++) { ordered[i] = null; }
+    // `ordered` is indexed by DECLARATION position, so it is sized to the
+    // struct's field count. It used to be [65] with `oi > 62` guards: the
+    // 63rd+ declared field fell out of the ordering, and a literal for a
+    // wider struct silently lost fields. Push order also no longer depends on
+    // a magic 65.
+    usz nslots = 1;
+    if (sdecl != null)
+    {
+        long sf = lr.struct_field_count(sdecl);
+        if (sf > 0) { nslots = (usz)sf + 1; }
+    }
+    if ((usz)ic + 1 > nslots) { nslots = (usz)ic + 1; }
+    AirFieldInit** ordered = (AirFieldInit**)malloc( (sz)(nslots * AirFieldInit*::size) );
+    if (ordered == null) { lr.note_oom(); free((void*)inits); return null; }
+    for (usz i = 0; i < nslots; i++) { ordered[i] = null; }
     usz ordered_n = 0;
-    for (usz i = 0; i < ic && i < 64; i++)
+    for (usz i = 0; i < ic; i++)
     {
         AirFieldInit* fi = inits[i];
         if (fi == null) continue;
+        // `ordered_n` can never reach nslots (one slot per literal at most) but
+        // a bounds test here costs nothing and this is precisely the class of
+        // bug being removed: a write past a fixed buffer.
         if (fi.name == null || fi.name[0] == '_' || sdecl == null)
         {
-            if (ordered_n < 65) { ordered[ordered_n] = fi; ordered_n++; }
+            if (ordered_n < nslots) { ordered[ordered_n] = fi; ordered_n++; }
             lr.total_decl = lr.total_decl;   // (no-op keeps the branch shape)
             continue;
         }
         long oi = lr.struct_field_index(sdecl, fi.name);
-        if (oi < 0 || oi > 62 || (usz)oi + 1 >= 65) { if (ordered_n < 65) { ordered[ordered_n] = fi; ordered_n++; } continue; }
-        if (ordered[(usz)oi + 1] != null) { if (ordered_n < 65) { ordered[ordered_n] = fi; ordered_n++; } continue; }
+        if (oi < 0 || (usz)oi + 1 >= nslots) { if (ordered_n < nslots) { ordered[ordered_n] = fi; ordered_n++; } continue; }
+        if (ordered[(usz)oi + 1] != null) { if (ordered_n < nslots) { ordered[ordered_n] = fi; ordered_n++; } continue; }
         ordered[(usz)oi + 1] = fi;
     }
-    for (usz i = 0; i < 65; i++)
+    for (usz i = 0; i < nslots; i++)
     {
         AirFieldInit* fi = ordered[i];
         if (fi == null) continue;
         rec.push_rec(fi);
     }
+    free((void*)ordered); free((void*)inits);
     lr.total_prd++;
     return rec;
 }
@@ -2318,6 +2350,22 @@ fn long AirLower.struct_field_index(AirLower* lr, Node* struct_decl, char* nm)
     return -1;
 }
 
+// struct_field_count — the number of N_DECL_FIELD children, i.e. the width of
+// the record `struct_field_index` numbers.
+fn long AirLower.struct_field_count(AirLower* lr, Node* struct_decl)
+{
+    if (struct_decl == null) return 0;
+    long n = 0;
+    for (usz i = 0; i < struct_decl.child_count; i++)
+    {
+        Node* c = struct_decl.children[i];
+        if (c == null) continue;
+        if (c.kind != Nk.N_DECL_FIELD) continue;
+        n++;
+    }
+    return n;
+}
+
 // struct_decl_of — the struct declaration a struct literal / field access refers
 // to: the resolver links the node (or its type child) to the struct.
 fn Node* AirLower.struct_decl_of(AirLower* lr, Node* n)
@@ -2335,16 +2383,20 @@ fn Node* AirLower.struct_decl_of(AirLower* lr, Node* n)
 
 fn AirCmd* AirLower.struct_lit(AirLower* lr, Node* n, AirCns* k)
 {
-    AirFieldInit*[64] inits; usz ic = 0;
+    // rec_inits grows on demand; the staging array is sized to the literal so a
+    // record literal past 64 fields is not silently narrowed.
+    AirFieldInit** inits = (AirFieldInit**)malloc( (sz)((n.child_count + 1) * AirFieldInit*::size) );
+    if (inits == null) { lr.note_oom(); return null; }
+    usz ic = 0;
     AirCmd* binds = null;
     lr.scope.enter();
-    for (usz i = 0; i < n.child_count && i < 64; i++)
+    for (usz i = 0; i < n.child_count; i++)
     {
         Node* c = n.children[i];
         if (c == null) continue;
         air_audit::mark(c);
         AirFieldInit* fi = air_ir::air_new_AirFieldInit(lr.arena);
-        if (fi == null) { lr.note_oom(); lr.scope.leave(); return null; }
+        if (fi == null) { lr.note_oom(); free((void*)inits); lr.scope.leave(); return null; }
         if (c.kind == Nk.N_EXPR_FIELD_INIT)
         {
             char* fnm = node_text(c, lr.it);
@@ -2391,13 +2443,14 @@ fn AirCmd* AirLower.struct_lit(AirLower* lr, Node* n, AirCns* k)
         inits[ic] = fi; ic = ic + 1;
     }
     AirPrd* rec = air_ir::air_new_AirPrd(lr.arena);
-    if (rec == null) { lr.note_oom(); lr.scope.leave(); return null; }
+    if (rec == null) { lr.note_oom(); free((void*)inits); lr.scope.leave(); return null; }
     rec.tag = APRD_RECORD;
     rec.rec_init_count = 0;
-    for (usz i = 0; i < ic && i < 64; i++)
+    for (usz i = 0; i < ic; i++)
     {
         rec.push_rec(inits[i]);
     }
+    free((void*)inits);
     lr.total_prd++;
     AirCmd* fin = lr.cut(rec, k);
     AirCmd* out = binds == null ? fin : air_ir::air_mk_seq(lr.arena, binds, fin);

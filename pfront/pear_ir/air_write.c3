@@ -1,5 +1,5 @@
 // ============================================================================
-// air_write.c3 — canonical AIR 2.0 text writer (AirModule -> .air).
+// air_write.c3 — canonical AIR 3.1 text writer (AirModule -> .air).
 // ----------------------------------------------------------------------------
 // This is the only producer of the `.air` file that backends consume. Unlike
 // the human-oriented printer in air_emit.c3 it is a SERIALISATION: it prints
@@ -111,7 +111,7 @@ fn void AirW.typ(AirW* w, AirTyp* t)
     switch (t.tag)
     {
         case ATYP_INVALID: case ATYP_RECORD: case ATYP_MULT:
-            w.err("type tag not representable in AIR 2.0 (record/mult/invalid)");
+            w.err("type tag not representable in the AIR text format (record/mult/invalid)");
             w.s("invalid"); return;
         default: break;
     }
@@ -122,7 +122,7 @@ fn void AirW.typ(AirW* w, AirTyp* t)
     else if (t.ival != 0) { w.err("type carries an integer its tag cannot print"); }
     if (t.rec_field_count != 0 || t.refine_extra != null || t.eff_name != null || t.mult_exact != 0)
     {
-        w.err("type carries a payload AIR 2.0 does not define (rec_fields/refine_extra/eff_name/mult)");
+        w.err("type carries a payload the AIR text format does not define (rec_fields/refine_extra/eff_name/mult)");
     }
     if (t.arg_count > 0)
     {
@@ -261,7 +261,7 @@ fn void AirW.pat(AirW* w, AirPat* p)
             return;
         }
         default:
-            w.err("pattern tag not representable in AIR 2.0 (invalid)");
+            w.err("pattern tag not representable in the AIR text format (invalid)");
             w.c('_');
             return;
     }
@@ -426,7 +426,7 @@ fn void AirW.prd_core(AirW* w, AirPrd* p, int d)
             w.c(')'); return;
         }
         default:
-            w.err("producer tag not representable in AIR 2.0");
+            w.err("producer tag not representable in the AIR text format");
             w.s("nil");
             return;
     }
@@ -500,7 +500,7 @@ fn void AirW.cns(AirW* w, AirCns* k, int d)
         case ACNS_CASE:
         {
             w.s(k.dense_switch ? "case dense {" : "case {");
-            w.branches(&k.branches[0], k.branch_count, d);
+            w.branches(k.branches, k.branch_count, d);
             w.nl(d); w.c('}');
             return;
         }
@@ -526,7 +526,12 @@ fn void AirW.cns(AirW* w, AirCns* k, int d)
             return;
         }
         default:
-            w.err("consumer tag not representable in AIR 2.0 (subst/label/invalid)");
+            // ACNS_SUBST / ACNS_LABEL are declared in the enum but were never
+            // given a text form: the reader has no production for them and the
+            // producer never builds them (the low profile's labels are
+            // ACMD_LABEL commands). Say that plainly rather than naming a
+            // version the format has moved past.
+            w.err("consumer tag has no AIR text form (subst/label are not representable)");
             w.s("nil");
             return;
     }
@@ -607,14 +612,14 @@ fn void AirW.cmd(AirW* w, AirCmd* c, int d)
         case ACMD_MATCH:
         {
             w.s(c.dense_switch ? "match dense " : "match "); w.prd(c.prd, d); w.s(" {");
-            w.branches(&c.branches[0], c.branch_count, d);
+            w.branches(c.branches, c.branch_count, d);
             w.nl(d); w.c('}');
             return;
         }
         case ACMD_HANDLE:
         {
             w.s("handle {"); w.nl(d + 1); w.cmd(c.handled, d + 1); w.nl(d); w.s("} {");
-            w.branches(&c.branches[0], c.branch_count, d);
+            w.branches(c.branches, c.branch_count, d);
             w.nl(d); w.c('}');
             return;
         }
@@ -681,7 +686,7 @@ fn void AirW.cmd(AirW* w, AirCmd* c, int d)
             return;
         }
         default:
-            w.err("command tag not representable in AIR 2.0");
+            w.err("command tag not representable in the AIR text format");
             w.s("nil");
             return;
     }
@@ -841,7 +846,7 @@ fn void AirW.decl_body(AirW* w, AirDecl* d)
             return;
         }
         default:
-            w.err("declaration tag not representable in AIR 2.0");
+            w.err("declaration tag not representable in the AIR text format");
             return;
     }
 }
@@ -888,7 +893,12 @@ fn int write_module(AirModule* m, char* path)
     w.dg_total = 0;
     w.dg_verbose = (getenv("AIR_DIGEST_V") != null);
     w.dg = 0;
-    w.s(m.low ? "air 3.1 low " : "air 3.1 "); w.name(m.name); w.c(' '); w.opt_str(m.source_path); w.s(";\n\n");
+    // The version comes from air_text's constants, not from a literal here:
+    // the constant and this string had drifted apart (2.0 vs 3.1), so a bump
+    // silently left one of them behind.
+    { char[32] hv; (void)snprintf(&hv[0], 32, "air %d.%d", air_text::AIR_TEXT_MAJOR, air_text::AIR_TEXT_MINOR);
+      w.s(&hv[0]); if (m.low) { w.s(" low"); } w.c(' '); }
+    w.name(m.name); w.c(' '); w.opt_str(m.source_path); w.s(";\n\n");
     for (usz i = 0; i < m.decl_count; i++) { w.decl(m.decls[i]); }
     /*
      The return value of fclose/fflush IS the write result.

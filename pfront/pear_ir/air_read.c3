@@ -1,5 +1,5 @@
 // ============================================================================
-// air_read.c3 — AIR 2.0 text reader (.air -> AirModule).
+// air_read.c3 — AIR 3.1 text reader (.air -> AirModule).
 // ----------------------------------------------------------------------------
 // The executable form of the grammar in docs/specs/AIR.md: a hand-written
 // recursive-descent parser with one token of lookahead and no backtracking.
@@ -422,8 +422,7 @@ fn AirPat* Rd.pat(Rd* r)
         {
             while (!r.failed)
             {
-                if (p.sub_count >= 64) { r.fail("more than 64 sub-patterns"); return null; }
-                p.sub[p.sub_count] = r.pat(); p.sub_count++;
+                if (!air_ir::air_pat_push(a, p, r.pat())) { r.fail("out of memory growing the sub-pattern list"); return null; }
                 if (r.eat_p(',')) { continue; }
                 break;
             }
@@ -449,8 +448,7 @@ fn AirPat* Rd.pat(Rd* r)
                     // Payload patterns append to sub[] in field order; the
                     // writer guarantees all-or-none coverage, so on output
                     // sub_count == field_count and the 1:1 alignment holds.
-                    if (p.sub_count >= 64) { r.fail("more than 64 record-pattern payloads"); return null; }
-                    p.sub[p.sub_count] = r.pat(); p.sub_count++;
+                    if (!air_ir::air_pat_push(a, p, r.pat())) { r.fail("out of memory growing the record-pattern payload list"); return null; }
                 }
                 if (r.eat_p(',')) { continue; }
                 break;
@@ -467,9 +465,9 @@ fn AirPat* Rd.pat(Rd* r)
         AirPat* p = air_ir::air_mk_pat(a, APAT_RANGE);
         p.ival = incl ? 1 : 0;
         r.expect_p('(');
-        p.sub[0] = r.pat(); p.sub_count = 1;
+        air_ir::air_pat_push(a, p, r.pat());
         r.expect_p(',');
-        p.sub[1] = r.pat(); p.sub_count = 2;
+        air_ir::air_pat_push(a, p, r.pat());
         r.expect_p(')');
         return p;
     }
@@ -484,8 +482,7 @@ fn AirPat* Rd.pat(Rd* r)
             {
                 while (!r.failed)
                 {
-                    if (p.sub_count >= 64) { r.fail("more than 64 sub-patterns"); return null; }
-                    p.sub[p.sub_count] = r.pat(); p.sub_count++;
+                    if (!air_ir::air_pat_push(a, p, r.pat())) { r.fail("out of memory growing the sub-pattern list"); return null; }
                     if (r.eat_p(',')) { continue; }
                     break;
                 }
@@ -498,7 +495,7 @@ fn AirPat* Rd.pat(Rd* r)
     {
         r.next(); r.expect_p('(');
         AirPat* p = air_ir::air_mk_pat(a, APAT_AS);
-        p.sub[0] = r.pat(); p.sub_count = 1;
+        air_ir::air_pat_push(a, p, r.pat());
         r.expect_p(',');
         p.name = r.name();
         r.expect_p(')');
@@ -508,7 +505,7 @@ fn AirPat* Rd.pat(Rd* r)
     {
         r.next(); r.expect_p('(');
         AirPat* p = air_ir::air_mk_pat(a, APAT_OR);
-        p.sub[0] = r.pat(); p.sub_count = 1;
+        air_ir::air_pat_push(a, p, r.pat());
         r.expect_p(',');
         p.or_alt = r.pat();
         r.expect_p(')');
@@ -518,7 +515,7 @@ fn AirPat* Rd.pat(Rd* r)
     {
         r.next(); r.expect_p('(');
         AirPat* p = air_ir::air_mk_pat(a, APAT_REF);
-        p.sub[0] = r.pat(); p.sub_count = 1;
+        air_ir::air_pat_push(a, p, r.pat());
         r.expect_p(')');
         return p;
     }
@@ -765,26 +762,34 @@ fn AirCns* Rd.new_cns(Rd* r, AirCnsTag tag)
     return k;
 }
 // pat [guard { cmd }] -> cmd ;   (repeated until the closing brace)
-fn void Rd.branches(Rd* r, AirBranch** out, usz* count, usz cap)
+//
+// No cap of its own: the list grows with the dispatch. The old signature took a
+// `cap` and refused at 64 arms, which made the READER stricter than the producer
+// (the lowerer accepts many more) -- a `fmt` of a producer's own output then
+// failed on a file it had just written. `max` exists for the low-profile's
+// consumers to keep their own documented limit explicit; pass 0 for no limit.
+fn bool Rd.branches(Rd* r, AirBranch*** out, usz* count, usz max)
 {
+    *out = null; *count = 0;
     r.expect_p('{');
     while (!r.failed && !r.is_p('}'))
     {
-        if (*count >= cap) { r.fail("more than 64 branches"); return; }
+        if (max > 0 && *count >= max) { r.fail("more branches than this form accepts"); return false; }
         AirBranch* b = air_ir::air_new_AirBranch(r.a);
         b.pat = r.pat();
         if (r.is_kw("guard"))
         {
             r.next(); r.expect_p('{'); b.guard = r.cmd(); r.expect_p('}');
         }
-        if (r.failed) { return; }
-        if (r.kind != T_ARROW) { r.fail("expected '->' in a branch"); return; }
+        if (r.failed) { return false; }
+        if (r.kind != T_ARROW) { r.fail("expected '->' in a branch"); return false; }
         r.next();
         b.body = r.cmd();
         r.expect_p(';');
-        out[*count] = b; *count = *count + 1;
+        if (!air_ir::air_arm_push(r.a, out, count, b)) { r.fail("out of memory growing the branch list"); return false; }
     }
     r.expect_p('}');
+    return !r.failed;
 }
 fn AirCns* Rd.tailed(Rd* r, AirCnsTag tag)
 {
@@ -863,7 +868,7 @@ fn AirCns* Rd.cns(Rd* r)
             r.next();
             AirCns* k = r.new_cns(ACNS_CASE); if (k == null) { return null; }
             if (r.eat_kw("dense")) { k.dense_switch = true; }
-            r.branches(&k.branches[0], &k.branch_count, 64);
+            r.branches(&k.branches, &k.branch_count, 0);
             return k;
         }
         if (r.is_kw("cocase"))
@@ -873,7 +878,6 @@ fn AirCns* Rd.cns(Rd* r)
             r.expect_p('{');
             while (!r.failed && !r.is_p('}'))
             {
-                if (k.cobranch_count >= 64) { r.fail("more than 64 cobranches"); return null; }
                 AirCoBranch* cb = air_ir::air_new_AirCoBranch(a);
                 r.expect_p('.');
                 cb.dtor_name = r.name();
@@ -882,7 +886,7 @@ fn AirCns* Rd.cns(Rd* r)
                 r.next();
                 cb.body = r.cmd();
                 r.expect_p(';');
-                k.cobranches[k.cobranch_count] = cb; k.cobranch_count++;
+                if (!air_ir::air_cobranch_push(r.a, &k.cobranches, &k.cobranch_count, cb)) { r.fail("out of memory growing the cobranch list"); return null; }
             }
             r.expect_p('}');
             return k;
@@ -1036,7 +1040,7 @@ fn AirCmd* Rd.cmd(Rd* r)
         AirCmd* c = r.new_cmd(ACMD_MATCH); if (c == null) { return null; }
         if (r.eat_kw("dense")) { c.dense_switch = true; }
         c.prd = r.prd();
-        r.branches(&c.branches[0], &c.branch_count, 64);
+        r.branches(&c.branches, &c.branch_count, 0);
         return c;
     }
     if (r.is_kw("handle"))
@@ -1044,7 +1048,7 @@ fn AirCmd* Rd.cmd(Rd* r)
         r.next();
         AirCmd* c = r.new_cmd(ACMD_HANDLE); if (c == null) { return null; }
         r.expect_p('{'); c.handled = r.cmd(); r.expect_p('}');
-        r.branches(&c.branches[0], &c.branch_count, 64);
+        r.branches(&c.branches, &c.branch_count, 0);
         return c;
     }
     if (r.is_kw("perform"))

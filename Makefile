@@ -196,7 +196,7 @@ test-air-contracts: c3c
 	$(C3C) compile --stdlib $(C3C_LIB) $(filter-out pfront/pfront_main.c3,$(SOURCES)) tests/harness/air_contracts.c3 --max-stack-object-size 262144 -o tmp/n3/air-contracts
 	./tmp/n3/air-contracts
 
-# AIR 2.0 text tools: `airtool check|fmt|verify FILE.air`. No LLVM, no theory layer:
+# AIR 3.1 text tools: `airtool check|fmt|verify FILE.air`. No LLVM, no theory layer:
 # only the IR, the text reader/writer and the validity rules.
 # The consumer side plus the tools that drive it. `airtool` reads and writes AIR
 # text and runs the pass pipeline; it needs both the printer (it can write) and
@@ -250,7 +250,7 @@ air-boundary:
 air-pass: $(AIRTOOL)
 	bash tests/air/pass.sh
 
-# AIR 2.0 contract: hand-written good/bad .air, the corpus emitted by pfrontc
+# AIR 3.1 text contract: hand-written good/bad .air, the corpus emitted by pfrontc
 # (canonical re-print, validity ledger) and the write->read round trip.
 test-air: $(BINARY) $(AIRTOOL)
 	@echo "==> AST->AIR dispatch coverage (source only; runs before anything is built)"
@@ -266,7 +266,7 @@ test-air: $(BINARY) $(AIRTOOL)
 	python3 tests/air/test_type_ann_plumbing.py
 	@echo "==> AIR boundary (emit side may not import consume side)"
 	bash tests/air/boundary.sh
-	@echo "==> AIR 2.0 text contract"
+	@echo "==> AIR 3.1 text contract"
 	bash tests/air/run.sh ./$(BINARY) $(AIRTOOL)
 
 # AIR lowering table: one feature per program in tests/lowering, audit + verify + native exit code,

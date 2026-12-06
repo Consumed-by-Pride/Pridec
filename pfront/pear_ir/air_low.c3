@@ -63,7 +63,7 @@ struct Blk
     // arms in declaration order; swdef is the default block (a trap block
     // when the front end proved exhaustiveness). swdense mirrors the
     // match-analysis hint (NF_DENSE_SWITCH).
-    long[32] swvals; usz[32] swto; usz swdef; usz nsw; bool swdense;
+    long* swvals; usz* swto; usz swdef; usz nsw; bool swdense;   // grown by t_switch (no 32-case ceiling)
 }
 struct Vx { AirPrd* p; AirTyp* t; }
 struct Pl { AirPrd* ptr; AirTyp* t; }
@@ -975,9 +975,19 @@ fn void Low.t_switch(Low* lw, AirPrd* scrut, long* vals, usz* tos, usz n, usz de
     if (lw.cur == NOBLK) { return; }
     Blk* b = &lw.blks[lw.cur];
     b.tk = T_SWITCH; b.tp = scrut; b.nsw = 0; b.swdense = dense;
-    for (usz i = 0; i < n && i < 32; i++) { b.swvals[i] = vals[i]; b.swto[i] = tos[i]; b.nsw++; }
+    // Sized to the dispatch. The fixed [32] pair dropped case 33+ with no
+    // diagnostic, while blk_cmd then re-checked `nb < 33` -- so a switch that
+    // certifies 40 cases emitted 32 of them and fell to the default for the
+    // rest. Refuse instead of dropping if the allocation itself fails.
+    if (n > 0)
+    {
+        b.swvals = (long*)malloc( (sz)(n * long::size) );
+        b.swto = (usz*)malloc( (sz)(n * usz::size) );
+        if (b.swvals == null || b.swto == null) { lw.err(null, "out of memory sizing a switch", null); return; }
+    }
+    for (usz i = 0; i < n; i++) { b.swvals[i] = vals[i]; b.swto[i] = tos[i]; b.nsw++; }
     b.swdef = defb;
-    for (usz i = 0; i < n && i < 32; i++) { lw.mark_pred(tos[i]); }
+    for (usz i = 0; i < n; i++) { lw.mark_pred(tos[i]); }
     lw.mark_pred(defb);
     lw.cur = NOBLK;
 }
@@ -4475,8 +4485,16 @@ fn Vx Low.arms(Low* lw, Node** arms, usz narms, Vx* scr, usz nscr, AirTyp* want,
 {
     char* pn = null; AirTyp* jt = null; bool carry_known = false; bool carry = false;
     usz jb = lw.blk("m.join");
-    // results are collected while arms are lowered; the join parameter is added once the type is known
-    usz[256] end_blk; Vx[256] end_val; usz nend = 0;
+    // results are collected while arms are lowered; the join parameter is added
+    // once the type is known. Grown on demand: the fixed [256] cap refused the
+    // 257th arm with a lowering error, but a `case` of any width is legal and
+    // the arm chain is the FALLBACK every other dispatch path relies on, so it
+    // must not be the narrowest one left.
+    usz end_cap = narms + 1;
+    usz* end_blk = (usz*)malloc( (sz)(end_cap * usz::size) );
+    Vx* end_val = (Vx*)malloc( (sz)(end_cap * Vx::size) );
+    if (end_blk == null || end_val == null) { lw.err(null, "out of memory collecting match arms", null); return lw.unit(); }
+    usz nend = 0;
     bool exhaustive = false;
     for (usz ai = 0; ai < narms; ai++)
     {
@@ -4526,7 +4544,6 @@ fn Vx Low.arms(Low* lw, Node** arms, usz narms, Vx* scr, usz nscr, AirTyp* want,
         if (lw.fn_errors > 0) { return lw.unit(); }
         if (lw.live())
         {
-            if (nend >= 256) { lw.unsup(arm, "more than 256 arms"); return lw.unit(); }
             end_blk[nend] = lw.cur; end_val[nend] = bv; nend++;
             if (!carry_known) { carry_known = true; jt = bv.t; carry = lw.carries(bv.t); }
             lw.cur = NOBLK;
@@ -4552,12 +4569,13 @@ fn Vx Low.arms(Low* lw, Node** arms, usz narms, Vx* scr, usz nscr, AirTyp* want,
             if (ev.t != null && !air_util::ty_eq(ev.t, jt))
             {
                 if (ev.p != null && ev.p.tag == APRD_INT && air_util::ty_is_int(jt)) { ev = lw.lit_int(ev.p.ival, jt); }
-                else { lw.err(null, "match arms have different types", null); return lw.unit(); }
+                else { lw.err(null, "match arms have different types", null); free((void*)end_blk); free((void*)end_val); return lw.unit(); }
             }
             Vx[1] a; a[0] = ev; lw.t_jump(jb, &a[0], 1);
         }
         else { lw.t_jump0(jb); }
     }
+    free((void*)end_blk); free((void*)end_val);
     if (lw.blks[jb].npred == 0) { lw.cur = NOBLK; return lw.unit(); }
     lw.cur = jb;
     if (carry) { return lw.vref(pn, jt); }
@@ -4570,11 +4588,25 @@ fn Vx Low.arms(Low* lw, Node** arms, usz narms, Vx* scr, usz nscr, AirTyp* want,
 // that as a real C `switch`, and the match-analysis hint (NF_DENSE_SWITCH)
 // rides along on the command. Returns false when the shape does not qualify;
 // the caller then uses the general arm chain.
+// Release the staging arrays of try_str_switch. The list it is called from is
+// the same set at every exit, so one helper beats nine frees copy-pasted at each
+// of the dozen "not this shape" returns (this codebase has no `goto`). The
+// pointers a caller frees EARLY are nulled first, so the second release here is
+// a no-op on them.
+fn void ss_free(Node** arms, char* b0, usz* armix, char* cases,
+                    usz* bodyb, usz* endb, Vx* endv, long* vals, usz* tos)
+{
+    free((void*)arms); free((void*)b0); free((void*)armix); free((void*)cases);
+    free((void*)bodyb); free((void*)endb); free((void*)endv);
+    free((void*)vals); free((void*)tos);
+}
+
 /*
  String-switch dispatch (two-level). A `match` on a `str` with string-literal
  arms lowered through the general arm chain runs one full comparison PER ARM.
  This lowerer dispatches on the scrutinee's LENGTH through a real jump table
- (t_switch -- 32 slots, the same machinery the scalar switch uses) and runs
+ (t_switch, the same machinery the scalar switch uses -- as many slots as the
+ literal has distinct lengths) and runs
  the byte comparison only inside the matching length's group: for k arms that
  is one field read plus a table jump plus at most one memcmp, instead of k
  comparisons. Arms whose literals share a length chain within their group;
@@ -4587,57 +4619,76 @@ fn Vx Low.arms(Low* lw, Node** arms, usz narms, Vx* scr, usz nscr, AirTyp* want,
 fn Vx Low.try_str_switch(Low* lw, Node** armsx, usz narmsx, Vx* s, AirTyp* want)
 {
     Vx nope; nope.p = null; nope.t = null;
-    if (narmsx < 3 || narmsx > 64) { return nope; }
+    if (narmsx < 3) { return nope; }
     if (s.t == null || !lw.is_str_t(s.t)) { return nope; }   // str is the fat NOMINAL type, not the ATYP_STR tag
     usz na = narmsx;
 
-    // qualify: string-literal arms (+ trailing wildcard/binder), no guards
-    Node*[64] arms; char[64] b0; usz[64] armix; usz nb = 0;
+    // qualify: string-literal arms (+ trailing wildcard/binder), no guards.
+    // The lists are sized to the match: the [64] staging arrays used to drop
+    // arm 65+ (and `nc >= 32` dropped the 33rd distinct LENGTH entirely).
+    // Declared up front so the single cleanup label below can release all of
+    // them: this function has a dozen "not this shape" exits and each one used
+    // to have to remember six frees.
+    char* cases = null;
+    usz* bodyb = null; usz* endb = null; Vx* endv = null;
+    long* vals = null; usz* tos = null;
+    Node** arms = (Node**)malloc( (sz)((na + 1) * Node*::size) );
+    char* b0 = (char*)malloc( (sz)((na + 1) * char::size) );
+    usz* armix = (usz*)malloc( (sz)((na + 1) * usz::size) );
+    if (arms == null || b0 == null || armix == null) { ss_free(arms, b0, armix, cases, bodyb, endb, endv, vals, tos); return nope; }
+    usz nb = 0;
     Node* defpat = null; Node* defarm = null;
     for (usz ai = 0; ai < na; ai++)
     {
         Node* arm = armsx[ai];
-        if (arm == null || arm.child_count == 0) { return nope; }
+        if (arm == null || arm.child_count == 0) { ss_free(arms, b0, armix, cases, bodyb, endb, endv, vals, tos); return nope; }
         bool guarded = false;
         for (usz j = 1; j < arm.child_count; j++) { if (arm.children[j] != null && arm.children[j].kind == Nk.N_GUARD) { guarded = true; } }
-        if (guarded) { return nope; }
+        if (guarded) { ss_free(arms, b0, armix, cases, bodyb, endb, endv, vals, tos); return nope; }
         Node* pat = arm.children[0];
-        if (pat == null) { return nope; }
+        if (pat == null) { ss_free(arms, b0, armix, cases, bodyb, endb, endv, vals, tos); return nope; }
         if (pat.kind == Nk.N_PAT_WILDCARD || pat.kind == Nk.N_PAT_IDENT)
         {
-            if (ai + 1 != na) { return nope; }   // binder/wildcard only as the last arm
+            if (ai + 1 != na) { ss_free(arms, b0, armix, cases, bodyb, endb, endv, vals, tos); return nope; }   // binder/wildcard only as the last arm
             defpat = pat; defarm = arm;
             continue;
         }
-        if (pat.kind != Nk.N_PAT_LITERAL || pat.child_count == 0) { return nope; }
+        if (pat.kind != Nk.N_PAT_LITERAL || pat.child_count == 0) { ss_free(arms, b0, armix, cases, bodyb, endb, endv, vals, tos); return nope; }
         Node* lit = pat.children[0];
-        if (lit == null || lit.kind != Nk.N_EXPR_STRING || lit.p.sptr == null) { return nope; }
+        if (lit == null || lit.kind != Nk.N_EXPR_STRING || lit.p.sptr == null) { ss_free(arms, b0, armix, cases, bodyb, endb, endv, vals, tos); return nope; }
         // the DECODED LENGTH of the literal: the dispatch groups by it. Two
         // arms of the same length land in one group and chain there. A
         // literal longer than the measurement window stays on the general
         // chain -- a capped length would name a group that cannot match it.
-        if ((usz)lit.p.slen > 64) { return nope; }
+        if ((usz)lit.p.slen > 64) { ss_free(arms, b0, armix, cases, bodyb, endb, endv, vals, tos); return nope; }
         usz dl0 = (usz)lit.p.slen;
         char* raw = lw.a.dup(lit.p.sptr, dl0); usz dlen = air_lower::lit_decode(lit.p.sptr, dl0, raw);
-        if (nb >= 64) { return nope; }
         arms[nb] = arm; b0[nb] = (char)(long)dlen; armix[nb] = ai; nb++;
     }
-    if (nb < 2) { return nope; }
+    if (nb < 2) { ss_free(arms, b0, armix, cases, bodyb, endb, endv, vals, tos); return nope; }
     // distinct lengths -> case labels (duplicate labels are not C); too many
     // distinct lengths would spill the table
-    char[64] cases; usz nc = 0;
+    cases = (char*)malloc( (sz)((nb + 1) * char::size) );
+    if (cases == null) { ss_free(arms, b0, armix, cases, bodyb, endb, endv, vals, tos); return nope; }
+    usz nc = 0;
     for (usz i = 0; i < nb; i++)
     {
         bool seen = false;
         for (usz j = 0; j < nc; j++) { if (cases[j] == b0[i]) { seen = true; } }
-        if (!seen) { if (nc >= 32) { return nope; } cases[nc] = b0[i]; nc++; }
+        if (!seen) { cases[nc] = b0[i]; nc++; }
     }
 
     // commit: lower every arm body into its own block, then the group chains.
     // `entry` is captured BEFORE the bodies: it is the block that holds the
     // scrutinee, and it gets the dispatch terminator at the end.
     usz entry = lw.cur;
-    usz[MAXA] bodyb; usz[MAXA] endb; Vx[MAXA] endv; usz nend = 0;
+    // Sized to the match, not to MAXA: a string switch with more than 64 arms
+    // wrote past this buffer.
+    bodyb = (usz*)malloc( (sz)((nb + 1) * usz::size) );
+    endb = (usz*)malloc( (sz)((nb + 1) * usz::size) );
+    endv = (Vx*)malloc( (sz)((nb + 1) * Vx::size) );
+    if (bodyb == null || endb == null || endv == null) { ss_free(arms, b0, armix, cases, bodyb, endb, endv, vals, tos); return nope; }
+    usz nend = 0;
     for (usz i = 0; i < nb; i++)
     {
         Node* arm = arms[i];
@@ -4649,7 +4700,7 @@ fn Vx Low.try_str_switch(Low* lw, Node** armsx, usz narmsx, Vx* s, AirTyp* want)
         bodyb[i] = lw.blk("ss.arm"); lw.cur = bodyb[i];
         usz nv0 = lw.nvars;
         Vx bv = body != null ? lw.expr(body, want) : lw.unit();
-        if (lw.fn_errors > 0) { return lw.unit(); }
+        if (lw.fn_errors > 0) { ss_free(arms, b0, armix, cases, bodyb, endb, endv, vals, tos); return lw.unit(); }
         if (lw.live()) { endb[nend] = lw.cur; endv[nend] = bv; nend++; lw.cur = NOBLK; }
         lw.nvars = nv0;
     }
@@ -4666,7 +4717,7 @@ fn Vx Low.try_str_switch(Low* lw, Node** armsx, usz narmsx, Vx* s, AirTyp* want)
         }
         usz nv0 = lw.nvars;
         Vx bv = body != null ? lw.expr(body, want) : lw.unit();
-        if (lw.fn_errors > 0) { return lw.unit(); }
+        if (lw.fn_errors > 0) { ss_free(arms, b0, armix, cases, bodyb, endb, endv, vals, tos); return lw.unit(); }
         if (lw.live())
         {
             endb[nend] = lw.cur; endv[nend] = bv; nend++;
@@ -4687,9 +4738,12 @@ fn Vx Low.try_str_switch(Low* lw, Node** armsx, usz narmsx, Vx* s, AirTyp* want)
     // before the arm bodies were lowered -- after them cur is NOBLK.
     lw.cur = entry;
     Vx slen = lw.field_of(s[0], "len", 1, lw.m.t_usz);
-    if (!lw.live()) { return lw.unit(); }
+    if (!lw.live()) { ss_free(arms, b0, armix, cases, bodyb, endb, endv, vals, tos); return lw.unit(); }
 
-    long[32] vals; usz[32] tos; usz nv = 0;
+    vals = (long*)malloc( (sz)((nc + 1) * long::size) );
+    tos = (usz*)malloc( (sz)((nc + 1) * usz::size) );
+    if (vals == null || tos == null) { ss_free(arms, b0, armix, cases, bodyb, endb, endv, vals, tos); return nope; }
+    usz nv = 0;
     for (usz ci = 0; ci < nc; ci++)
     {
         // the group: chain every arm whose literal has this length; inside,
@@ -4703,7 +4757,7 @@ fn Vx Low.try_str_switch(Low* lw, Node** armsx, usz narmsx, Vx* s, AirTyp* want)
             Node* pat = arm.children[0];
             Node* lit = pat.children[0];
             Vx lv = lw.expr(lit, s.t);
-            if (!lw.live()) { return lw.unit(); }
+            if (!lw.live()) { ss_free(arms, b0, armix, cases, bodyb, endb, endv, vals, tos); return lw.unit(); }
             Vx eq = lw.binop(ABIN_EQ, s[0], lv);
             usz ok = bodyb[i];
             usz nx = lw.blk("ss.nx");
@@ -4715,7 +4769,12 @@ fn Vx Low.try_str_switch(Low* lw, Node** armsx, usz narmsx, Vx* s, AirTyp* want)
         vals[nv] = cv; tos[nv] = grp; nv++;
     }
     lw.cur = entry;
-    lw.t_switch(slen.p, &vals[0], &tos[0], nv, defb, true);
+    lw.t_switch(slen.p, vals, tos, nv, defb, true);
+    // Everything except the per-arm end blocks is dead once the table is
+    // installed; release it before the join plumbing, which has its own exits.
+    free((void*)vals); free((void*)tos); free((void*)arms); free((void*)b0);
+    free((void*)armix); free((void*)cases); free((void*)bodyb);
+    vals = null; tos = null; arms = null; b0 = null; armix = null; cases = null; bodyb = null;
 
     // join plumbing, identical to the scalar switch
     usz jb = lw.blk("ss.join");
@@ -4730,7 +4789,7 @@ fn Vx Low.try_str_switch(Low* lw, Node** armsx, usz narmsx, Vx* s, AirTyp* want)
             if (jt == null || !air_util::ty_eq(ev.t, jt))
             {
                 if (ev.p != null && ev.p.tag == APRD_INT && jt != null && air_util::ty_is_int(jt)) { ev = lw.lit_int(ev.p.ival, jt); }
-                else { lw.err(null, "match arms have different types", null); return lw.unit(); }
+                else { lw.err(null, "match arms have different types", null); ss_free(arms, b0, armix, cases, bodyb, endb, endv, vals, tos); return lw.unit(); }
             }
             Vx[1] a; a[0] = ev;
             if (lw.blks[jb].np == 0) { pn = lw.fresh("_m"); lw.blks[jb].pnames[0] = pn; lw.blks[jb].ptys[0] = jt; lw.blks[jb].np = 1; }
@@ -4738,19 +4797,27 @@ fn Vx Low.try_str_switch(Low* lw, Node** armsx, usz narmsx, Vx* s, AirTyp* want)
         }
         else { lw.t_jump0(jb); }
     }
+    free((void*)endb); free((void*)endv); endb = null; endv = null;
     if (lw.blks[jb].npred == 0) { lw.cur = NOBLK; return lw.unit(); }
     lw.cur = jb;
     if (carry && pn != null) { return lw.vref(pn, jt); }
     return lw.unit();
+
 }
 
 fn Vx Low.try_switch_match(Low* lw, Node* n, Vx* s, AirTyp* want)
 {
     Vx nope; nope.p = null; nope.t = null;
-    if (n.child_count < 3 || n.child_count - 1 > 32) { return nope; }
+    // Any number of arms: the table is sized to the match. It used to bail to
+    // the arm chain past 32 arms, which is correct but needed the chain to be
+    // correct too (it is, after arms() below). `nvals < 3` still keeps tiny
+    // matches on the chain, where they are cheaper.
+    if (n.child_count < 3) { return nope; }
     if (s.t == null || !(air_util::ty_is_int(s.t) || s.t.tag == ATYP_BOOL || s.t.tag == ATYP_CHAR)) { return nope; }
     usz na = n.child_count - 1;
-    long[MAXA] vals; usz nvals = 0; bool has_def = false;
+    long* vals = (long*)malloc( (sz)((na + 1) * long::size) );
+    if (vals == null) { return nope; }
+    usz nvals = 0; bool has_def = false;
     for (usz ai = 0; ai < na; ai++)
     {
         Node* arm = n.children[ai + 1];
@@ -4774,8 +4841,7 @@ fn Vx Low.try_switch_match(Low* lw, Node* n, Vx* s, AirTyp* want)
         else if (lit.kind == Nk.N_EXPR_BOOL) { v = (long)lit.p.ival; }
         else { return nope; }   // float/string/expr patterns stay on the chain
         if (v < -2147483648L || v > 2147483647L) { return nope; }   // a C case label is an int
-        for (usz k = 0; k < nvals; k++) { if (vals[k] == v) { return nope; } }   // duplicate case label is not C
-        if (nvals >= MAXA) { return nope; }
+        for (usz k = 0; k < nvals; k++) { if (vals[k] == v) { free((void*)vals); return nope; } }   // duplicate case label is not C
         vals[nvals] = v; nvals++;
     }
     if (nvals < 3) { return nope; }
@@ -4787,7 +4853,11 @@ fn Vx Low.try_switch_match(Low* lw, Node* n, Vx* s, AirTyp* want)
     if ((n.flags & pfront_core::NF_DENSE_SWITCH) != 0) { dense = true; }
 
     // ── commit: lower the arm bodies into their own blocks ──
-    usz[MAXA] bodyb; usz[MAXA] endb; Vx[MAXA] endv; usz nend = 0;
+    usz* bodyb = (usz*)malloc( (sz)((na + 1) * usz::size) );
+    usz* endb = (usz*)malloc( (sz)((na + 1) * usz::size) );
+    Vx* endv = (Vx*)malloc( (sz)((na + 1) * Vx::size) );
+    if (bodyb == null || endb == null || endv == null) { free((void*)vals); return nope; }
+    usz nend = 0;
     char* pn = null; AirTyp* jt = null; bool carry_known = false; bool carry = false;
     usz entry = lw.cur;   // the block holding the scrutinee gets the dispatch
     usz defb = lw.blk("sw.trap");
@@ -4807,7 +4877,7 @@ fn Vx Low.try_switch_match(Low* lw, Node* n, Vx* s, AirTyp* want)
         else { lw.cur = defb; }
         usz nv0 = lw.nvars;
         Vx bv = body != null ? lw.expr(body, (carry_known && carry) ? jt : want) : lw.unit();
-        if (lw.fn_errors > 0) { return lw.unit(); }   // failing anyway; do not re-run the chain
+        if (lw.fn_errors > 0) { free((void*)bodyb); free((void*)endb); free((void*)endv); free((void*)vals); return lw.unit(); }   // failing anyway; do not re-run the chain
         if (lw.live())
         {
             endb[nend] = lw.cur; endv[nend] = bv; nend++;
@@ -4818,9 +4888,12 @@ fn Vx Low.try_switch_match(Low* lw, Node* n, Vx* s, AirTyp* want)
     }
     // no wildcard: the front end proved exhaustiveness (the chain traps here too)
     if (!has_def) { lw.cur = defb; lw.t_end(T_TRAP); }
-    // install the dispatch on the block holding the scrutinee
+    // install the dispatch on the block holding the scrutinee. `bodyb` is
+    // indexed by literal ORDINAL (litidx), which is why it is sized to the arm
+    // count rather than to the old MAXA.
     lw.cur = entry;
-    lw.t_switch(s.p, &vals[0], &bodyb[0], nvals, defb, dense);
+    lw.t_switch(s.p, vals, bodyb, nvals, defb, dense);
+    free((void*)vals);
     // join plumbing, identical to the arm chain
     usz jb = lw.blk("m.join");
     if (carry_known && carry) { pn = lw.fresh("_m"); lw.blks[jb].pnames[0] = pn; lw.blks[jb].ptys[0] = jt; lw.blks[jb].np = 1; }
@@ -4833,12 +4906,13 @@ fn Vx Low.try_switch_match(Low* lw, Node* n, Vx* s, AirTyp* want)
             if (ev.t != null && !air_util::ty_eq(ev.t, jt))
             {
                 if (ev.p != null && ev.p.tag == APRD_INT && air_util::ty_is_int(jt)) { ev = lw.lit_int(ev.p.ival, jt); }
-                else { lw.err(null, "match arms have different types", null); return lw.unit(); }
+                else { lw.err(null, "match arms have different types", null); free((void*)bodyb); free((void*)endb); free((void*)endv); return lw.unit(); }
             }
             Vx[1] a; a[0] = ev; lw.t_jump(jb, &a[0], 1);
         }
         else { lw.t_jump0(jb); }
     }
+    free((void*)bodyb); free((void*)endb); free((void*)endv);
     if (lw.blks[jb].npred == 0) { lw.cur = NOBLK; return lw.unit(); }
     lw.cur = jb;
     if (carry) { return lw.vref(pn, jt); }
@@ -6691,24 +6765,26 @@ fn void Low.lower_fn1(Low* lw, FnInfo* f)
         pb[i] = air_ir::air_mk_binder(lw.a, pnm, f.pty[i], AMULT_UNR);
         pv[i] = lw.vref(pnm, f.pty[i]);
     }
-    Node*[256] arms; usz narms = 0;
-    bool clause_cap_hit = false;
-    Node* single_body = null;
+    // Clauses are collected first, then lowered: sized to the function. This
+    // used to be `Node*[256]` with a silent `narms < 256` drop, so `fn pick
+    // |1..300` lowered 256 clauses, reported no error, and produced an
+    // artifact that looked well-formed. It then became a loud refusal at 256,
+    // but a function with more clauses than that is legal -- and the reader
+    // accepts whatever any producer writes -- so the list grows and the only
+    // limit left is memory.
+    usz nclauses = 0;
+    for (usz i = 0; i < d.child_count; i++)
+    {
+        Node* c = d.children[i];
+        if (c != null && c.kind == Nk.N_CLAUSE) { nclauses++; }
+    }
+    Node** arms = (Node**)malloc( (sz)((nclauses + 1) * Node*::size) );
+    if (arms == null) { lw.err(null, "out of memory collecting function clauses", null); return; }
+    usz narms = 0;
     for (usz i = 0; i < d.child_count; i++)
     {
         Node* c = d.children[i]; if (c == null) { continue; }
         if (c.kind != Nk.N_CLAUSE) { continue; }
-        // The arms() join buffers hold 256 slots and the match lowering
-        // refuses past that cap (it used to say so only AFTER writing
-        // end_blk[128], which was a bounds trap, not a diagnostic). Clauses
-        // beyond the cap used to be dropped SILENTLY here (`narms < 256` with
-        // no else), so fn pick |1..300 lowered 256 arms with no error and the
-        // artifact looked well-formed. Fail closed: one refusal, not 44.
-        if (narms >= 256)
-        {
-            if (!clause_cap_hit) { lw.unsup(c, "more than 256 clauses on one function"); clause_cap_hit = true; }
-            continue;
-        }
         arms[narms] = c; narms++;
     }
     Vx rv = lw.unit();
@@ -6740,12 +6816,13 @@ fn void Low.lower_fn1(Low* lw, FnInfo* f)
         bool strsw_done = false;
         if (narms >= 3 && f.np == 1 && pv[0].t != null && lw.is_str_t(pv[0].t))
         {
-            rv = lw.try_str_switch(&arms[0], narms, &pv[0], f.ret);
+            rv = lw.try_str_switch(arms, narms, &pv[0], f.ret);
             strsw_done = rv.t != null || lw.fn_errors > 0;   // the dispatch claims the shape, or the lower already failed
         }
-        if (!strsw_done) { rv = lw.arms(&arms[0], narms, &pv[0], f.np, f.ret, true); }
+        if (!strsw_done) { rv = lw.arms(arms, narms, &pv[0], f.np, f.ret, true); }
         lw.finish_ret(rv, d);
     }
+    free((void*)arms);
     if (lw.live() && lw.fn_errors == 0) { lw.t_end(T_TRAP); }
     if (lw.fn_errors > 0) { lw.fail_fn++; return; }
     AirDecl* ad = air_ir::air_mk_decl(lw.a, ADECL_DEF, f.name);
@@ -6770,22 +6847,24 @@ fn AirCmd* Low.blk_cmd(Low* lw, Blk* b)
         case T_TRAP: c = air_ir::air_mk_trap(lw.a); break;
         case T_SWITCH:
         {
-            AirBranch*[33] bs; usz nb = 0;
-            for (usz i = 0; i < b.nsw && i < 32; i++)
+            // nsw + 1 (the wildcard default), sized to the dispatch: the old
+            // [33] buffer and `nb < 33` guard silently stopped at 32 cases.
+            AirBranch** bs = (AirBranch**)malloc( (sz)((b.nsw + 2) * AirBranch*::size) );
+            if (bs == null) { lw.err(null, "out of memory emitting a switch", null); break; }
+            usz nb = 0;
+            for (usz i = 0; i < b.nsw; i++)
             {
                 AirPat* p = air_ir::air_mk_pat_int(lw.a, b.swvals[i]);
                 if (b.swvals[i] < -2147483648L || b.swvals[i] > 2147483647L) { p = null; }   // out of int range: refuse this dispatch
-                if (p != null && nb < 33) { bs[nb] = air_ir::air_mk_branch(lw.a, p, air_ir::air_mk_jump0(lw.a, lw.blks[b.swto[i]].name)); nb++; }
-                else { c = air_ir::air_mk_ub(lw.a, null); break; }
+                if (p == null) { c = air_ir::air_mk_ub(lw.a, null); break; }
+                bs[nb] = air_ir::air_mk_branch(lw.a, p, air_ir::air_mk_jump0(lw.a, lw.blks[b.swto[i]].name)); nb++;
             }
-            if (c != null) { break; }
-            if (b.nsw + 1 <= 33)
-            {
-                bs[nb] = air_ir::air_mk_branch(lw.a, air_ir::air_mk_pat_wild(lw.a), air_ir::air_mk_jump0(lw.a, lw.blks[b.swdef].name));
-                nb++;
-            }
-            c = air_ir::air_mk_match(lw.a, b.tp, &bs[0], nb);
+            if (c != null) { free((void*)bs); break; }
+            bs[nb] = air_ir::air_mk_branch(lw.a, air_ir::air_mk_pat_wild(lw.a), air_ir::air_mk_jump0(lw.a, lw.blks[b.swdef].name));
+            nb++;
+            c = air_ir::air_mk_match(lw.a, b.tp, bs, nb);
             c.dense_switch = b.swdense;
+            free((void*)bs);
             break;
         }
         default: c = air_ir::air_mk_ub(lw.a, null); break;
@@ -6907,15 +6986,15 @@ fn int emit_low_program(Node** roots, usz root_count, Node* entry_root, pfront_c
     lw.lib_root = null;
     lw.a = &arena; lw.m = &mod; lw.it = it; lw.roots = roots; lw.nroots = root_count;
     for (usz r = 0; r < root_count; r++) { for (usz i = 0; roots[r] != null && i < roots[r].child_count; i++) { Node* c = roots[r].children[i]; if (c != null && c.kind == Nk.N_DECL_EFFECT) { lw.eff_on = true; } } }
-    lw.fns = (FnInfo*)calloc(MAXFN, FnInfo::size); lw.nfn = 0; lw.done_fn = 0;
-    lw.sts = (StInfo*)calloc(MAXST, StInfo::size); lw.nst = 0;
-    lw.gls = (GlInfo*)calloc(MAXGL, GlInfo::size); lw.ngl = 0;
-    lw.blks = (Blk*)calloc(MAXBLK, Blk::size); lw.nb = 0;
-    lw.vars = (VarB*)calloc(MAXVAR, VarB::size); lw.nvars = 0;
+    lw.fns = (FnInfo*)calloc(MAXFN, (usz)(FnInfo::size) ); lw.nfn = 0; lw.done_fn = 0;
+    lw.sts = (StInfo*)calloc(MAXST, (usz)(StInfo::size) ); lw.nst = 0;
+    lw.gls = (GlInfo*)calloc(MAXGL, (usz)(GlInfo::size) ); lw.ngl = 0;
+    lw.blks = (Blk*)calloc(MAXBLK, (usz)(Blk::size) ); lw.nb = 0;
+    lw.vars = (VarB*)calloc(MAXVAR, (usz)(VarB::size) ); lw.nvars = 0;
     lw.names = (char**)calloc(MAXNM, 8); lw.nnames = 0;
     lw.nfat = 0; lw.unchecked = 0; lw.nuni = 0;
-    lw.ens = (Enm*)calloc(256, Enm::size); lw.nen = 0;
-    lw.clos = (CloI*)calloc(128, CloI::size); lw.nclo = 0; lw.nlam = 0;
+    lw.ens = (Enm*)calloc(256, (usz)(Enm::size) ); lw.nen = 0;
+    lw.clos = (CloI*)calloc(128, (usz)(CloI::size) ); lw.nclo = 0; lw.nlam = 0;
     lw.errors = 0; lw.fn_errors = 0; lw.fns_ok = 0; lw.fail_fn = 0; lw.cur = NOBLK;
     lw.audit = air_audit::enabled();
     Node* mn = null;
