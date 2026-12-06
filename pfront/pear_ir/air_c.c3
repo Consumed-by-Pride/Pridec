@@ -364,6 +364,29 @@ fn void Ctx.name(Ctx* c, Sb* o, char* nm, bool global)
     if (!c_ident_ok(o.d + before)) { o.putc('_'); o.putc('p'); }
 }
 
+// A signed C integer at the low profile: the only arithmetic whose overflow
+// C leaves undefined while LLVM (air_ll, no nsw flags) defines it as
+// two's-complement wraparound.
+fn bool c_signed_int(AirTyp* t)
+{
+    if (t == null) { return false; }
+    return t.tag == ATYP_I8 || t.tag == ATYP_I16 || t.tag == ATYP_I32
+        || t.tag == ATYP_I64 || t.tag == ATYP_ISZ;
+}
+
+// The unsigned twin of a signed C integer, same width.
+fn void c_utwin(Sb* o, AirTyp* t)
+{
+    switch (t.tag)
+    {
+        case ATYP_I8:  o.put((char*)"uint8_t");  return;
+        case ATYP_I16: o.put((char*)"uint16_t"); return;
+        case ATYP_I32: o.put((char*)"uint32_t"); return;
+        case ATYP_I64: o.put((char*)"uint64_t"); return;
+        default:       o.put((char*)"uintptr_t"); return; // ISZ
+    }
+}
+
 // ── types ──────────────────────────────────────────────────────────────────
 fn void Ctx.ty(Ctx* c, Sb* o, AirTyp* t)
 {
@@ -1279,6 +1302,28 @@ fn Val Ctx.binop(Ctx* c, AirPrd* p)
     // `p == q` for two interior pointers into one buffer silently changed
     // meaning against the reference consumer. Content equality for a real
     // string type is the ATYP_STR branch above, where the type says string.
+    // TWO'S-COMPLEMENT WRAPPING ARITHMETIC. air_ll emits add/sub/mul -- and
+    // `sub 0, x` for neg -- with NO nsw flag: LLVM defines the overflow
+    // result as wraparound, and the corpus relies on it (06_wrapping_ops
+    // EXPECTs INT32_MAX+1 == INT32_MIN; 10_fnv1a multiplies past i64 max;
+    // 54_bits adds past i64 max). C signed arithmetic is undefined at the
+    // overflow point -- UBSan flags every one of those sites in the emitted
+    // C -- so spell the wrap the LLVM consumer promises: compute in the
+    // unsigned type of the same width, then reinterpret. div/rem stay
+    // plain: INT_MIN/-1 traps in BOTH consumers (sdiv and C alike), and
+    // unsigned operands already wrap in plain C.
+    if ((arith || p.bop == ABIN_SHL) && c_signed_int(t))
+    {
+        Sb s; s.init();
+        s.putc('('); c.ty(&s, t); s.putc(')'); s.putc('(');
+        s.putc('('); c_utwin(&s, t); s.putc(')'); s.putc('('); s.put(a.op); s.putc(')');
+        s.putc(' '); s.put(opn); s.putc(' ');
+        s.putc('('); c_utwin(&s, t); s.putc(')'); s.putc('('); s.put(b.op); s.putc(')');
+        s.putc(')');
+        v.op = s.take(); v.ty = t;
+        if (p.ty != null && !air_util::ty_eq(p.ty, v.ty)) { c.err((char*)"operation annotation differs from the computed type", air_text::binop_name(p.bop)); }
+        return v;
+    }
     Sb s; s.init(); s.putc('('); s.put(a.op); s.putc(' '); s.put(opn); s.putc(' '); s.put(b.op); s.putc(')');
     v.op = s.take();
     v.ty = cmp ? c.m.t_bool : t;
@@ -1304,6 +1349,18 @@ fn Val Ctx.unop(Ctx* c, AirPrd* p)
             if (!air_util::ty_is_int(a.ty)) { c.err((char*)"bitnot of a non-integer", null); return v; }
             opn = (char*)"~"; break;
         default: c.err((char*)"unary operator is not part of the low profile", air_text::unop_name(p.uop)); return v;
+    }
+    if (p.uop == AUN_NEG && c_signed_int(a.ty))
+    {
+        // air_ll neg is `sub 0, x` with no nsw: it WRAPS at INT_MIN. C unary
+        // minus is undefined there; spell the same wrap the binop arm does.
+        Sb s; s.init();
+        s.putc('('); c.ty(&s, a.ty); s.putc(')'); s.putc('(');
+        s.putc('-'); s.putc('('); c_utwin(&s, a.ty); s.putc(')'); s.putc('('); s.put(a.op); s.putc(')');
+        s.putc(')');
+        v.op = s.take(); v.ty = a.ty;
+        if (p.ty != null && !air_util::ty_eq(p.ty, v.ty)) { c.err((char*)"operation annotation differs from the computed type", null); }
+        return v;
     }
     Sb s; s.init(); s.putc('('); s.put(opn); s.putc('('); s.put(a.op); s.put((char*)")"); s.putc(')');
     v.op = s.take(); v.ty = a.ty;
