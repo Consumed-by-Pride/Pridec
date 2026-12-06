@@ -1,6 +1,7 @@
 -- WIDE + COMPOUND: a call with more than 16 arguments where some are
--- compound (nested calls) is honestly REFUSED by the 2.0 emitter (rc 2,
--- "call with more than 16 arguments including compound") instead of
+-- compound (nested calls) is honestly REFUSED by the 2.0 emitter (rc 3 at
+-- --emit-air, "call with more than 16 arguments including compound";
+-- the bare front end stays at rc 1, warnings only) instead of
 -- silently truncating to the first 16 arguments the way the fixed 16-slot
 -- buffer used to. The all-value wide shapes emit unbounded; see
 -- tests/pfront/syntax/x13_wide_constructs.pie, whose widths are read back

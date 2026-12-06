@@ -82,7 +82,6 @@
 47_class_guidance.pie	missing parse at 2:1; 4 unexpected compile errors
 50_realistic_kernel.pie	1 unexpected compile errors
 56_concrete_field_still_warns.pie	missing type-warn at 6:22
-58_use_alias.pie	expected CLEAN, got 3 errors/warnings; 3 unexpected compile errors
 59_cross_module_collision.pie	expected CLEAN, got 2 errors/warnings
 61_aggregate_cmp_warns.pie	missing type-warn at 5:17
 62_bool_order_warns.pie	missing type-warn at 3:17
@@ -95,8 +94,6 @@
 74_handler_resume.pie	expected CLEAN, got 1 errors/warnings
 75_with_binding.pie	expected CLEAN, got 3 errors/warnings; 3 unexpected compile errors
 78_standalone_graph.pie	expected CLEAN, got 9 errors/warnings; 9 unexpected compile errors
-79_irdl_guarded.pie	expected CLEAN, got 1 errors/warnings; irdl guards are diagnosed as unsupported (E3422), not ignored
-80_irdl_variadic.pie	expected CLEAN, got 2 errors/warnings; variadic irdl operands are diagnosed as unsupported (E3422), and the use then has no lowering (E3412)
 81_clause_guard_typed.pie	missing type-warn at 3:10
 82_xmod_arg_check.pie	missing type-warn at 8:20; 2 unexpected compile errors
 83_xmod_field_check.pie	missing type-warn at 9:12

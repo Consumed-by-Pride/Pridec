@@ -17,4 +17,4 @@ e04_two_ops	139	0 0 0 0	handlers: perform/handle/handler binders are in the AIR 
 e05_nested_handlers	139	0 0 0 0	handlers: perform/handle/handler binders are in the AIR (2.2, verifies clean); PEAR 1 has no handler runtime and reports `unsupported AIR form` (ledger P04-P06)
 e06_pure_in_handler	139	0 0 0 0	handlers: perform/handle/handler binders are in the AIR (2.2, verifies clean); PEAR 1 has no handler runtime and reports `unsupported AIR form` (ledger P04-P06)
 m02_quote_splice	139	0 0 0 0	MSP quote/splice: `quote`/`splice` lower to `extern declare` forms whose uses are bound (V3=0); staging is resolved by the theory layer for comptime/const-fold only
-wide_refut	NOBIN	0 0 0 0	wide+compound call (>16 args incl. nested calls) is an honest rc-2 refusal with a diagnostic; the 2.0 emitter must never truncate the argument list silently (D6)
+wide_refut	NOBIN	0 0 0 0	wide+compound call (>16 args incl. nested calls) is an honest rc-3 refusal at --emit-air with a diagnostic; the 2.0 emitter must never truncate the argument list silently (D6)
