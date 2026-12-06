@@ -5,6 +5,12 @@
 # the same low profile and had only shape checks. A WRONG here is a real
 # disagreement between the two consumers at runtime, not a text diff.
 #
+# The build is ASan+UBSan with -fno-sanitize-recover=all: a sanitizer trap
+# counts as WRONG even when the exit code happens to agree. Leak detection
+# is off (ASAN_OPTIONS=detect_leaks=0): the runtime's pride_alloc arena
+# never frees by design, so LeakSanitizer fires on every allocating program
+# and says nothing the contract cares about.
+#
 # Usage: tests/air3/c/cdiff.sh [pfrontc]
 set -u
 cd "$(dirname "$0")/../../.." || exit 1
@@ -40,14 +46,20 @@ for f in tests/exec/*.pie; do
         fi
         [ -f "$W/rt_a.o" ] && RT="$W/rt_a.o $W/rt_b.o -pthread"
     fi
-    if ! gcc -O1 -fno-builtin -o "$W/$id.exe" "$W/$id.c" $RT -lm 2>"$W/$id.b"; then
+    if ! gcc -O1 -g -fno-builtin -msse4.1 -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -o "$W/$id.exe" "$W/$id.c" $RT -lm 2>"$W/$id.b"; then
         buildfail=$((buildfail+1))
         printf '  %-8s %-28s %s\n' "BUILD" "$id" "$(grep -m1 -i 'error' "$W/$id.b" | cut -c1-90)"
         continue
     fi
     want=$(expect_of "$f"); wx=$(exit_of "$f")
-    got=$(timeout 10 "$W/$id.exe" 2>/dev/null; echo "rc=$?")
+    got=$(ASAN_OPTIONS=detect_leaks=0 timeout 20 "$W/$id.exe" 2>"$W/$id.san"; echo "rc=$?")
     grc=${got##*rc=}; got=${got%rc=*}; got=${got%$'\n'}
+    if grep -qiE 'runtime error|AddressSanitizer|SEGV' "$W/$id.san"; then
+        wrong=$((wrong+1))
+        printf '  %-8s %-28s sanitizer: %s\n' "UB" "$id" "$(grep -m1 -iE 'runtime error|ERROR: AddressSanitizer' "$W/$id.san" | cut -c1-80)"
+        continue
+    fi
     wantd=$(printf '%b' "$want")
     if [ "$grc" = "$wx" ] && { [ -z "$want" ] || [ "$got" = "$wantd" ]; }; then
         pass=$((pass+1))
