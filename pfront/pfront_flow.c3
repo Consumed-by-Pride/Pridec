@@ -38,7 +38,7 @@ extern fn int   printf(char* fmt, ...);
 
 const usz MAX_FUNCS      = 4096;
 const usz MAX_CALL_EDGES = 16384;
-const usz MAX_LOCALS     = 512;
+const usz MAX_LOCALS     = 4096;
 
 // ════════════════════════════════════════════════════════════════════════════
 // 1-3. CALL GRAPH, RECURSION, REACHABILITY
@@ -406,6 +406,7 @@ struct FlowAnalysis
     int   cur_loop_depth;
     usz   back_edges;
     usz   uninit_reads;
+    usz   init_dropped;   // locals past the tracker's capacity
 }
 
 fn void FlowAnalysis.init(FlowAnalysis* fa, pfront_core::DiagBag* d,
@@ -422,6 +423,7 @@ fn void FlowAnalysis.init(FlowAnalysis* fa, pfront_core::DiagBag* d,
     fa.cur_loop_depth = 0;
     fa.back_edges = 0;
     fa.uninit_reads = 0;
+    fa.init_dropped = 0;
 }
 
 // Does this construct always transfer control away?
@@ -659,6 +661,7 @@ struct InitTracker
 {
     Node*[MAX_LOCALS] declared;
     usz               count;
+    usz               dropped;   // bindings past capacity: untracked, counted
 }
 
 fn void InitTracker.reset(InitTracker* t) { t.count = 0; }
@@ -671,7 +674,7 @@ fn bool InitTracker.is_declared(InitTracker* t, Node* d)
 
 fn void InitTracker.declare(InitTracker* t, Node* d)
 {
-    if (t.count >= MAX_LOCALS) { return; }
+    if (t.count >= MAX_LOCALS) { t.dropped = t.dropped + 1; return; }
     t.declared[t.count] = d;
     t.count = t.count + 1;
 }
@@ -754,6 +757,7 @@ fn void FlowAnalysis.run(FlowAnalysis* fa, Node* root)
                 }
                 else if (c.kind == Nk.N_BLOCK) { fa.check_init(c, &tr, 0); }
             }
+            fa.init_dropped = fa.init_dropped + tr.dropped;
         }
         else if (d.kind == Nk.N_MODULE) { fa.run(d); }
     }
@@ -767,4 +771,9 @@ fn void FlowAnalysis.report(FlowAnalysis* fa)
            fa.max_loop_depth, (int)fa.back_edges, (int)fa.infinite_loops);
     printf("  dead statements  : %d, self-referential inits: %d\n",
            (int)fa.unreachable_stmts, (int)fa.uninit_reads);
+    if (fa.init_dropped > 0)
+    {
+        printf("                     init-tracking partial: %d locals past capacity are unchecked\n",
+               (int)fa.init_dropped);
+    }
 }
