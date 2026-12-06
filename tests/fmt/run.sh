@@ -54,7 +54,7 @@ fmt_one() {  # <src> -> prints "OK <src>" / "SKIP <src>" / "FAIL <src> <reason>"
 }
 export -f fmt_one
 
-find tests/exec tests/pfront examples -maxdepth 2 -name '*.pie' | sort > "$W/sources.txt"
+find tests/exec tests/pfront examples stdlib -maxdepth 3 -name '*.pie' | sort > "$W/sources.txt"
 xargs -a "$W/sources.txt" -P "$JOBS" -I{} bash -c 'fmt_one {}' > "$W/results.txt"
 
 pass=$(grep -c '^OK '   "$W/results.txt")

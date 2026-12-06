@@ -571,14 +571,60 @@ fn void wt_tup(pfront_fmt::Fmt* f, pfront_core::PNode* n)
 {
     if (n != null && n.kind == Nk.N_TY_FN)
     {
-        if (n.child_count > 0) { wt_tup(f, n.children[0]); }
+        // Resolve the shape: the parser may park a TY_CONSTRAINT after the
+        // ret even for a row-less fn (`fn(i64,i64)->i64` reads as [param,
+        // ret, constraint] -- a constraint-wrapped ret, NOT a row). The
+        // naive children[0]/[1]/[2] read printed that constraint as a bare
+        // `! i64` row, which REPARSES INTO A REAL ROW -- the AST changed
+        // after one round. tyfn_resolve keeps the constraint as the ret.
+        usz p_lo, p_hi, ret_i;
+        bool unwrap, have_row;
+        if (!tyfn_resolve(n, &p_lo, &p_hi, &unwrap, &ret_i, &have_row))
+        {
+            fstr(f, "() -> ()");
+            return;
+        }
+        if (unwrap)
+        {
+            pfront_core::PNode* ps = n.children[0];
+            if (ps.child_count == 1) { wt_tup(f, ps.children[0]); }
+            else
+            {
+                fch(f, '(');
+                for (usz i = 0; i < ps.child_count; i++)
+                {
+                    if (i > 0) { fstr(f, ", "); }
+                    wt_param(f, ps.children[i]);
+                }
+                fch(f, ')');
+            }
+        }
+        else if (p_hi == p_lo + 1 && n.children[p_lo].kind == Nk.N_TY_FN)
+        {
+            fch(f, '(');
+            wt_tup(f, n.children[p_lo]);
+            fch(f, ')');
+        }
+        else if (p_hi == p_lo + 1)
+        {
+            wt_tup(f, n.children[p_lo]);
+        }
+        else
+        {
+            fch(f, '(');
+            for (usz i = p_lo; i < p_hi; i++)
+            {
+                if (i > p_lo) { fstr(f, ", "); }
+                wt_param(f, n.children[i]);
+            }
+            fch(f, ')');
+        }
         fstr(f, " -> ");
-        if (n.child_count > 1) { wt(f, n.children[1]); }
-        else { fstr(f, "()"); }
-        if (n.child_count > 2)
+        wt(f, n.children[ret_i]);
+        if (have_row)
         {
             fstr(f, " ! ");
-            wt(f, n.children[2]);
+            wt(f, n.children[n.child_count - 1]);
         }
         return;
     }
@@ -826,6 +872,58 @@ fn void wbraced_body(pfront_fmt::Fmt* f, pfront_core::PNode* blk)
     fstr(f, " }");
 }
 
+// A statement or expression whose FIRST printed token is `-`, `*` or `&` --
+// tokens that are ALSO infix operators. A layout line under a header that
+// ENDS IN AN EXPRESSION gets absorbed by that expression on reparse: the
+// parser infix-continues across the newline, so
+//     if x < 0
+//       -1
+// reads as `x < (0 - 1)` and the body disappears (probed: dang5). The
+// corpus pins the dodges: `if c then -1` / `if c then {` (mem.pie,
+// collections.pie), and parens for while/for bodies (`(*p) = v`).
+fn bool dangerous_first(pfront_core::PNode* n)
+{
+    while (n != null)
+    {
+        if ((n.kind == Nk.N_STMT_EXPR || n.kind == Nk.N_STMT_ASSIGN
+            || n.kind == Nk.N_STMT_COMPOUND_ASSIGN) && n.child_count > 0)
+        {
+            n = n.children[0];
+            continue;
+        }
+        // The first token of `A op B` is the first token of A: walk the
+        // binary left spine so `-(x) - atan(y)` (trig.pie) is detected.
+        if (n.kind == Nk.N_EXPR_BINARY && n.child_count > 0)
+        {
+            n = n.children[0];
+            continue;
+        }
+        break;
+    }
+    if (n == null) { return false; }
+    if (n.kind == Nk.N_EXPR_UNARY)
+    {
+        Tk op = (Tk)n.p.op;
+        if (op == Tk.TOKEN_MINUS || op == Tk.TOKEN_MINUS_QUESTION
+            || op == Tk.TOKEN_MINUS_PERCENT) { return true; }
+    }
+    if (n.kind == Nk.N_EXPR_DEREF) { return true; }
+    if (n.kind == Nk.N_EXPR_REF) { return true; }
+    return false;
+}
+
+// The body of an if/while/for in layout position: a BLOCK counts by its
+// first statement, anything else by itself.
+fn bool body_dangerous(pfront_core::PNode* b)
+{
+    if (b == null) { return false; }
+    if (b.kind == Nk.N_BLOCK)
+    {
+        return b.child_count > 0 && dangerous_first(b.children[0]);
+    }
+    return dangerous_first(b);
+}
+
 fn void wbranch(pfront_fmt::Fmt* f, pfront_core::PNode* b, int ind)
 {
     // A branch body: a BLOCK prints its statements transparently at ind,
@@ -834,7 +932,7 @@ fn void wbranch(pfront_fmt::Fmt* f, pfront_core::PNode* b, int ind)
     f.ind = ind;
     if (b.kind == Nk.N_BLOCK)
     {
-        for (usz i = 0; i < b.child_count; i++) { stmt(f, b.children[i]); }
+        wseq(f, b);
     }
     else
     {
@@ -1384,8 +1482,36 @@ fn void w(pfront_fmt::Fmt* f, pfront_core::PNode* n)
                 w(f, n.children[2]);
                 return;
             }
-            fnl(f);
-            if (n.child_count > 1) { wbranch(f, n.children[1], f.ind + 1); }
+            pfront_core::PNode* tb = n.child_count > 1 ? n.children[1] : null;
+            if (tb != null && tb.kind != Nk.N_BLOCK && tb.kind != Nk.N_EXPR_IF
+                && dangerous_first(tb))
+            {
+                // Dangerous EXPR then-body: `if c then -1` (the corpus
+                // spelling) -- `then` ends the condition, so the `-1`
+                // cannot join it.
+                fstr(f, " then ");
+                w(f, tb);
+                fnl(f);
+            }
+            else if (tb != null && tb.kind == Nk.N_BLOCK && body_dangerous(tb))
+            {
+                // Dangerous block body: keep the brace on the header line
+                // (`if c then {`) -- the corpus spelling in collections.pie.
+                fstr(f, " then {");
+                fnl(f);
+                int tbs = f.ind;
+                f.ind = f.ind + 1;
+                wseq(f, tb);
+                f.ind = tbs;
+                find(f);
+                fch(f, '}');
+                fnl(f);
+            }
+            else
+            {
+                fnl(f);
+                if (tb != null) { wbranch(f, tb, f.ind + 1); }
+            }
             if (n.child_count > 2)
             {
                 find(f);
@@ -1451,7 +1577,41 @@ fn void w(pfront_fmt::Fmt* f, pfront_core::PNode* n)
                 return;
             }
             fnl(f);
-            if (n.child_count > 1) { wbranch(f, n.children[1], f.ind + 1); }
+            int wbs = f.ind;
+            f.ind = f.ind + 1;
+            if (n.child_count > 1)
+            {
+                pfront_core::PNode* wb = n.children[1];
+                if (wb.kind == Nk.N_BLOCK)
+                {
+                    for (usz j = 0; j < wb.child_count; j++)
+                    {
+                        pfront_core::PNode* ws = wb.children[j];
+                        if (j == 0 && dangerous_first(ws))
+                        {
+                            // `while c
+                            //   (*p) = v` -- parens keep the deref off the
+                            // condition (an unparenthesized `*` joins it).
+                            find(f);
+                            fch(f, '(');
+                            bool wbr = f.braced;
+                            f.braced = true;
+                            stmt(f, ws);
+                            f.braced = wbr;
+                            fch(f, ')');
+                            if (!f.bol) { fnl(f); }
+                        }
+                        else
+                        {
+                            bool semi = j + 1 < wb.child_count
+                                && dangerous_first(wb.children[j + 1]);
+                            stmt_semi(f, ws, semi);
+                        }
+                    }
+                }
+                else { wbranch(f, wb, f.ind); }
+            }
+            f.ind = wbs;
         }
         case Nk.N_EXPR_FOR:
         {
@@ -1466,7 +1626,41 @@ fn void w(pfront_fmt::Fmt* f, pfront_core::PNode* n)
                 return;
             }
             fnl(f);
-            if (n.child_count > 2) { wbranch(f, n.children[2], f.ind + 1); }
+            int fbs = f.ind;
+            f.ind = f.ind + 1;
+            if (n.child_count > 2)
+            {
+                pfront_core::PNode* fb = n.children[2];
+                if (fb.kind == Nk.N_BLOCK)
+                {
+                    for (usz j = 0; j < fb.child_count; j++)
+                    {
+                        pfront_core::PNode* fs = fb.children[j];
+                        if (j == 0 && dangerous_first(fs))
+                        {
+                            // Parens, NOT `then`: after `for`, `then` parses
+                            // as an IDENTIFIER and the next `*` joins the
+                            // header as multiplication (probed: dang6).
+                            find(f);
+                            fch(f, '(');
+                            bool fbr = f.braced;
+                            f.braced = true;
+                            stmt(f, fs);
+                            f.braced = fbr;
+                            fch(f, ')');
+                            if (!f.bol) { fnl(f); }
+                        }
+                        else
+                        {
+                            bool semi = j + 1 < fb.child_count
+                                && dangerous_first(fb.children[j + 1]);
+                            stmt_semi(f, fs, semi);
+                        }
+                    }
+                }
+                else { wbranch(f, fb, f.ind); }
+            }
+            f.ind = fbs;
         }
         case Nk.N_EXPR_MATCH:
         {
@@ -1775,7 +1969,7 @@ fn void stmt_inline(pfront_fmt::Fmt* f, pfront_core::PNode* n)
     }
 }
 
-fn void stmt(pfront_fmt::Fmt* f, pfront_core::PNode* n)
+fn void stmt_semi(pfront_fmt::Fmt* f, pfront_core::PNode* n, bool semi)
 {
     if (n == null) { return; }
     if (f.braced)
@@ -1793,13 +1987,35 @@ fn void stmt(pfront_fmt::Fmt* f, pfront_core::PNode* n)
         fnl(f);
         int bsave = f.ind;
         f.ind = f.ind + 1;
-        for (usz j = 0; j < n.child_count; j++) { stmt(f, n.children[j]); }
+        wseq(f, n);
         f.ind = bsave;
         return;
     }
     find(f);
     stmt_inline(f, n);
+    if (semi && !f.bol) { fstr(f, ";"); }
     if (!f.bol) { fnl(f); }
+}
+
+fn void stmt(pfront_fmt::Fmt* f, pfront_core::PNode* n)
+{
+    stmt_semi(f, n, false);
+}
+
+// A statement SEQUENCE with the semicolon lookahead: any statement
+// FOLLOWED by a dangerous-first statement (`-`, `*`, `&`) prints a
+// terminating `;` -- the parser infix-continues `k2` into the next
+// line's `*hm_val_ptr(...)` otherwise (map.pie probed). The `;` after a
+// complete statement reparse-identical, so the pass-two AST is unchanged
+// and the printer emits the same `;` again.
+fn void wseq(pfront_fmt::Fmt* f, pfront_core::PNode* blk)
+{
+    for (usz j = 0; j < blk.child_count; j++)
+    {
+        bool semi = j + 1 < blk.child_count
+            && dangerous_first(blk.children[j + 1]);
+        stmt_semi(f, blk.children[j], semi);
+    }
 }
 
 // ── Declaration printer ─────────────────────────────────────────────────────
