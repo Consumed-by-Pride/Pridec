@@ -1,17 +1,22 @@
 # legacy/ — retired trees
 
-Nothing in the active pipeline reads these directories. They are kept for
-history, for the comments that cite them, and because each one still
-documents a decision the current code depends on.
+The backend layer (`pear1c`, `pear2c`, `lairc` and their test fixtures) was
+**deleted** at the owner's request — the backend is being reworked from
+scratch against the `.air` boundary that `pfrontc` ends at. Everything
+removed is recoverable from git history (see the deletion commit and the
+commits before it).
 
-| directory        | what it was | why retired |
-|------------------|-------------|-------------|
-| `pride1/`        | the previous monolithic compiler (lex→parse→typecheck→SSI→LLVM 22) | superseded by `pfront/` + AIR |
-| `pear2/`         | second backend: direct AIR → x64/ELF + opt driver (`pear2c`) | superseded; its tests are `tests/legacy/pear2/` |
-| `lair/`          | AIR → LAIR → .ll/.bc vertical slice (`lairc`) | superseded; its gate is `tests/legacy/lair/` |
-| `A2A/`           | agent-coordination notes, audits, reports | historical; XFAIL.tsv comments cite its findings |
-| `experiments/`   | theory demo corpus (`make test-experiments`) | demo material, not a gate |
-| `bench/`         | old benchmarking inputs | unused |
+What still lives here is history, not pipeline:
 
-The planned successor to the retired backends: AIR → PIR → our LLVM fork —
-see `docs/design/PIR_ROADMAP.md`.
+| directory   | what it is |
+|-------------|------------|
+| `pride1/`   | the previous monolithic compiler (lex→parse→typecheck→SSI→LLVM 22), superseded by `pfront/` + AIR |
+| `A2A/`      | agent-coordination notes, audits, reports |
+| `bench/`    | performance fixtures (C vs Pride kernels); the runner scripts expected a backend |
+| `examples/` | retired example programs kept for reference |
+| `experiments/` | theory contract probes (the `test-experiments` make target runs these) |
+
+The boundary the reworked backend must implement: pfrontc emits one `.air`
+file per entry (`FILE.pie → FILE.air`, exit 0/1/2/3), the text format is
+documented in `docs/specs/AIR.md`, and `airtool verify` / `airtool verify-low`
+are the validity authorities a producer is checked against.

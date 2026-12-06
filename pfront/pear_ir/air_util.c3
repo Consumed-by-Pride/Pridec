@@ -189,3 +189,11 @@ fn char* cc_keyword(char* nm)
     return null;
 }
 fn bool cc_known(char* nm) { return nm != null && (air_text::streq(nm, "c") || cc_keyword(nm) != null); }
+
+// ── Cross-layer report counters ─────────────────────────────────────────────
+// These are bumped by the C consumer (air_c) while it emits and read by the
+// producer's report (pfront_check). A consumer may only use this shared
+// floor, so the counters live here rather than in pfront_core.
+usz g_rec_fwd;    // §dormant: NF_RECURSIVE_TY structs that got a forward typedef
+usz g_tail_fused; // §dormant: calls fused into `return f(x);` by the C emitter
+usz g_cc_plumb;   // §11.10: callconv attributes carried to GCC attributes

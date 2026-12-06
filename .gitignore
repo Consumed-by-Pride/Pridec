@@ -7,10 +7,6 @@
 
 # ── Compiler binaries ───────────────────────────────────────────────────
 /pfrontc
-/legacy/pear2/pear2c
-/pear2c
-/legacy/lair/lairc
-/legacy/pear1/pear1c
 /pride
 /pride_new
 /pear_a1_test
@@ -26,9 +22,7 @@
 !/legacy/**/*.air
 !/tests/air/**/*.air
 !/tests/air3/**/*.air
-!/tests/pear2/*.air
 *.low.air
-*.lair
 # ── Editor / tool detritus ──────────────────────────────────────────────
 .understand-anything/
 .vscode/

@@ -254,7 +254,7 @@ struct AirDecl {
 }
 struct AirModule {
     uint id; char* name; char* source_path;
-    AirDecl*[4096] decls; usz decl_count;
+    AirDecl** decls; usz decl_count, decl_cap;   // grown on demand (a whole-program module holds every decl of its import graph)
     AirArena* arena;
     AirTyp* t_unit;
     AirTyp* t_i8;
@@ -323,7 +323,7 @@ fn bool AirModule.init(AirModule* m, AirArena* a, char* name, char* src_path) {
     m.arena=a;
     m.name=a.dup(name,(usz)air_cstrlen(name));
     m.source_path = src_path==null?null:a.dup(src_path,(usz)air_cstrlen(src_path));
-    m.decl_count=0;
+    m.decl_count=0; m.decl_cap=0; m.decls=null;
     m.decl_overflow=false;
     m.t_unit=air_mk_typ_simple(a,ATYP_UNIT); m.t_i8=air_mk_typ_simple(a,ATYP_I8);
     m.t_i16=air_mk_typ_simple(a,ATYP_I16); m.t_i32=air_mk_typ_simple(a,ATYP_I32);
@@ -398,7 +398,21 @@ fn bool AirModule.init(AirModule* m, AirArena* a, char* name, char* src_path) {
 fn bool AirModule.add_decl(AirModule* m, AirDecl* d)
 {
     if (d == null) return false;
-    if (m.decl_count >= 4096) { m.decl_overflow = true; return false; }
+    // The array used to be a fixed [4096]; once full, add_decl dropped the
+    // rest and the write side refused with "exceeded the 4096-decl cap".
+    // stdlib/os/linux.pie (whose whole-program module carries the import
+    // graph) blew straight through it. Grown on demand instead -- the same
+    // shape as AirPrd.subs -- so a module is as wide as its import graph.
+    if (m.decl_count >= m.decl_cap)
+    {
+        usz nc = m.decl_cap == 0 ? 256 : m.decl_cap * 2;
+        AirDecl** ns = (AirDecl**)malloc(nc * @sizeof(m.decls));
+        if (ns == null) { m.decl_overflow = true; return false; }
+        for (usz i = 0; i < nc; i++) ns[i] = null;
+        for (usz i = 0; i < m.decl_count; i++) ns[i] = m.decls[i];
+        if (m.decls != null) free((void*)m.decls);
+        m.decls = ns; m.decl_cap = nc;
+    }
     m.decls[m.decl_count] = d; m.decl_count++; return true;
 }
 fn void AirTyp.add_arg(AirTyp* t, AirTyp* a){ if(t==null||a==null)return; if(t.arg_count>=64)return; t.args[t.arg_count]=a; t.arg_count++; }

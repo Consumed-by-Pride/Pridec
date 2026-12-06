@@ -29,7 +29,6 @@
 // ============================================================================
 module air_c;
 import air_ir;
-import pfront_core;
 import air_text;
 import air_util;
 
@@ -44,6 +43,7 @@ extern fn void* fdopen(int fd, char* mode);
 extern fn int   fprintf(void* f, char* fmt, ...);
 extern fn int   fflush(void* f);
 extern fn int   snprintf(char* buf, usz size, char* fmt, ...);
+
 
 const usz MAXV = 16384;     // names per function
 const usz MAXL = 4096;      // labels per function
@@ -1270,24 +1270,15 @@ fn Val Ctx.binop(Ctx* c, AirPrd* p)
         c.err((char*)"comparison of a type with no order", null); return v;
     }
     if (cmp && (isb || isp) && !(p.bop == ABIN_EQ || p.bop == ABIN_NEQ)) { c.err((char*)"ordered comparison of bool/pointer", null); return v; }
-    if (cmp && isp && (p.bop == ABIN_EQ || p.bop == ABIN_NEQ)
-        && t.arg_count > 0 && t.args[0] != null
-        && (t.args[0].tag == ATYP_U8 || t.args[0].tag == ATYP_CHAR))
-    {
-        // BYTE-POINTER EQUALITY IS CONTENT EQUALITY (B08). Pride strings are
-        // `*u8` at this level; comparing the pointer made `"abc" == "abc"`
-        // false (two distinct literals). Content comparison is the semantics
-        // the language promises for strings; pointer-identity comparison of
-        // raw byte buffers is not a pattern Pride code can rely on.
-        Sb s; s.init(); s.putc('(');
-        s.put((char*)"strcmp((const char *)"); s.put(a.op);
-        s.put((char*)", (const char *)"); s.put(b.op);
-        s.put((char*)") ");
-        s.put(p.bop == ABIN_EQ ? (char*)"== 0" : (char*)"!= 0");
-        s.putc(')');
-        v.op = s.take(); v.ty = c.m.t_bool;
-        return v;
-    }
+    // NOTE: pointer equality is POINTER equality here -- the same icmp air_ll
+    // emits for the identical AIR. An earlier draft rewrote ptr(u8)/ptr(char)
+    // equality into strcmp ("byte-pointer equality is content equality"), but
+    // the low profile cannot tell a string from a byte buffer: the rewrite
+    // turned `cont != null` into `strcmp(cont, NULL)` -- a guaranteed
+    // segfault (44_hybrid_scoped_effects, 46_mlcee_contextual_effects), and
+    // `p == q` for two interior pointers into one buffer silently changed
+    // meaning against the reference consumer. Content equality for a real
+    // string type is the ATYP_STR branch above, where the type says string.
     Sb s; s.init(); s.putc('('); s.put(a.op); s.putc(' '); s.put(opn); s.putc(' '); s.put(b.op); s.putc(')');
     v.op = s.take();
     v.ty = cmp ? c.m.t_bool : t;
@@ -1845,7 +1836,7 @@ fn void Ctx.cmd(Ctx* c, AirCmd* cmd, Sb* o)
                                 o.put((char*)"return ("); o.put(f9.op); o.putc('(');
                                 for (usz i = 0; i < na9; i++) { if (i > 0) { o.put((char*)", "); } o.put(args[i].op); }
                                 o.putc(')'); o.put((char*)");\n");
-                                pfront_core::g_tail_fused = pfront_core::g_tail_fused + 1;
+                                air_util::g_tail_fused = air_util::g_tail_fused + 1;
                                 return;   // the ret was the block's end
                             }
                         }
@@ -1897,8 +1888,15 @@ fn void Ctx.cmd(Ctx* c, AirCmd* cmd, Sb* o)
                         // assign an array, so this is the same memcpy the `let`
                         // and `store` arms use for an aggregate.
                         o.put((char*)"memcpy((void *)(&"); c.name(o, k.tail.bind, false); o.put((char*)"), ");
-                        if (Ctx.decayed_param_op(c, rhs)) { o.put(rhs); } else { o.putc('&'); o.put(rhs); }
-                        o.put((char*)"), sizeof("); c.ty(o, ft); o.put((char*)"));\n");
+                        // The src operand must be the same spell agg_src prints
+                        // for the let/store arms: `(const void *)(&rhs)`. The
+                        // old hand-rolled `&rhs` printed `&(_r).vals)` whose
+                        // closing paren ENDED THE MEMCPY CALL, and the size
+                        // argument became a syntax error (38's
+                        // slice-from-struct-field did not even compile).
+                        if (Ctx.decayed_param_op(c, rhs)) { o.put((char*)"(const void *)("); o.put(rhs); o.putc(')'); }
+                        else { o.put((char*)"(const void *)(&"); o.put(rhs); o.putc(')'); }
+                        o.put((char*)", sizeof("); c.ty(o, ft); o.put((char*)"));\n");
                     }
                     else
                     {
@@ -2097,10 +2095,10 @@ fn void Ctx.fn_attrs(Ctx* c, AirDecl* d, Sb* o)
     char* cc = decl_attr_str(d, "callconv");
     if (cc != null)
     {
-        if (air_text::streq(cc, "win64")) { o.put((char*)"__attribute__((ms_abi)) "); pfront_core::g_cc_plumb = pfront_core::g_cc_plumb + 1; }
-        else if (air_text::streq(cc, "sysv64")) { o.put((char*)"__attribute__((sysv_abi)) "); pfront_core::g_cc_plumb = pfront_core::g_cc_plumb + 1; }
-        else if (air_text::streq(cc, "x86_intr")) { o.put((char*)"__attribute__((interrupt)) "); pfront_core::g_cc_plumb = pfront_core::g_cc_plumb + 1; }
-        else if (air_text::streq(cc, "preserve_most")) { o.put((char*)"__attribute__((preserve_most)) "); pfront_core::g_cc_plumb = pfront_core::g_cc_plumb + 1; }
+        if (air_text::streq(cc, "win64")) { o.put((char*)"__attribute__((ms_abi)) "); air_util::g_cc_plumb = air_util::g_cc_plumb + 1; }
+        else if (air_text::streq(cc, "sysv64")) { o.put((char*)"__attribute__((sysv_abi)) "); air_util::g_cc_plumb = air_util::g_cc_plumb + 1; }
+        else if (air_text::streq(cc, "x86_intr")) { o.put((char*)"__attribute__((interrupt)) "); air_util::g_cc_plumb = air_util::g_cc_plumb + 1; }
+        else if (air_text::streq(cc, "preserve_most")) { o.put((char*)"__attribute__((preserve_most)) "); air_util::g_cc_plumb = air_util::g_cc_plumb + 1; }
         // fast / aapcs / aapcs_vfp / preserve_all: no GCC attribute; skipped
     }
     if (decl_has_attr(d, "naked")) { o.put((char*)"__attribute__((naked)) "); }
@@ -2774,7 +2772,7 @@ fn int to_c(AirModule* m, char** result, bool want_text)
         AirDecl* d = m.decls[i];
         if (d == null || d.tag != ADECL_DATA) { continue; }
         c.types_out.put((char*)"typedef struct "); c.name(&c.types_out, d.name, false); c.types_out.put((char*)" "); c.name(&c.types_out, d.name, false); c.types_out.put((char*)";\n");
-        if (d.s_recursive) { pfront_core::g_rec_fwd = pfront_core::g_rec_fwd + 1; }
+        if (d.s_recursive) { air_util::g_rec_fwd = air_util::g_rec_fwd + 1; }
     }
     // Dependency order (see typ_mentions). `done` records what has been written;
     // a cycle would leave a gap, and a gap is reported rather than emitted as a

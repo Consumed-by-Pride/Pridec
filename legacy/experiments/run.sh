@@ -8,8 +8,8 @@
 # Two files END IN ERRORS ON PURPOSE and are marked below. Everything else must
 # compile clean.
 set -u
-cd "$(dirname "$0")/.." || exit 1
-BIN=./pfrontc
+cd "$(dirname "$0")" || exit 1
+BIN=../../pfrontc
 [ -x "$BIN" ] || { echo "build ./pfrontc first"; exit 2; }
 
 # Files whose whole point is to trigger a diagnostic.
@@ -29,9 +29,9 @@ declare -A EXPECT_ERRORS=(
 fail=0
 
 echo "══ experiments ══════════════════════════════════════════════════════"
-for f in experiments/*.pie; do
+for f in *.pie; do
   name=$(basename "$f" .pie)
-  got=$("$BIN" "$f" -I stdlib -I . --plain 2>&1 | grep -c "^  $f:.*error")
+  got=$("$BIN" "$f" -I ../../stdlib -I . --plain 2>&1 | grep -c "^  $f:.*error")
   want=${EXPECT_ERRORS[$name]:-0}
   if [ "$got" = "$want" ]; then
     if [ "$want" = "0" ]; then
@@ -47,10 +47,10 @@ done
 
 echo
 echo "══ stdlib demos ═════════════════════════════════════════════════════"
-for f in experiments/stdlib_demos/*.pie; do
+for f in stdlib_demos/*.pie; do
   name=$(basename "$f" .pie)
-  got=$("$BIN" "$f" -I stdlib -I . --plain 2>&1 | grep -c "^  $f:.*error")
-  mods=$("$BIN" "$f" -I stdlib -I . --quiet 2>&1 | grep -oE 'modules=[0-9]+' | grep -oE '[0-9]+')
+  got=$("$BIN" "$f" -I ../../stdlib -I . --plain 2>&1 | grep -c "^  $f:.*error")
+  mods=$("$BIN" "$f" -I ../../stdlib -I . --quiet 2>&1 | grep -oE 'modules=[0-9]+' | grep -oE '[0-9]+')
   if [ "$got" = "0" ]; then
     printf '  ok    %-28s clean (%s modules loaded)\n' "$name" "${mods:-?}"
   else
@@ -66,18 +66,18 @@ echo "══ stdlib coverage ═════════════════
 # Module-load depth is the honest proxy: a demo that loads 58 modules has
 # exercised a real dependency graph, not a leaf.
 total_mods=0
-for f in experiments/stdlib_demos/*.pie; do
-  m=$("$BIN" "$f" -I stdlib -I . --quiet 2>&1 | grep -oE 'modules=[0-9]+' | grep -oE '[0-9]+')
+for f in stdlib_demos/*.pie; do
+  m=$("$BIN" "$f" -I ../../stdlib -I . --quiet 2>&1 | grep -oE 'modules=[0-9]+' | grep -oE '[0-9]+')
   total_mods=$((total_mods + ${m:-0}))
 done
 printf '  %-28s %s module-loads across %s demos\n' "total" "$total_mods" \
-       "$(ls experiments/stdlib_demos/*.pie | wc -l)"
+       "$(ls stdlib_demos/*.pie | wc -l)"
 
 echo
 echo "══ what each experiment exercised ═══════════════════════════════════"
 probe() {  # probe <file> <grep-pattern> <label>
   local line
-  line=$("$BIN" "experiments/$1.pie" -I stdlib -I . --plain 2>&1 | grep -m1 "$2")
+  line=$("$BIN" "$1.pie" -I ../../stdlib -I . --plain 2>&1 | grep -m1 "$2")
   [ -n "$line" ] && printf '  %-22s %s\n' "$3" "$(echo "$line" | sed 's/^ *//')"
 }
 probe test_semantic_subtyping "type algebra"     "subtyping"
@@ -94,7 +94,7 @@ probe test_irdl_trs           "fuel  "           ""
 echo
 echo "---"
 if [ "$fail" -eq 0 ]; then
-  echo "experiments: all $(ls experiments/*.pie experiments/stdlib_demos/*.pie | wc -l) files behaved as expected"
+  echo "experiments: all $(ls *.pie stdlib_demos/*.pie | wc -l) files behaved as expected"
 else
   echo "experiments: $fail file(s) deviated"
   exit 1

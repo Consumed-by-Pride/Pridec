@@ -28,6 +28,13 @@
 //   unbound but is the receiver of a `field` chain is a MODULE-PATH ROOT
 //   (`os.linux.PROT_READ`): resolved by name against the loaded modules.
 //   V4  a `def` has a body, a `declare` has none, names are present.
+//   D1  a `dense` dispatch hint (`case dense` / a `dense` match) is HONEST:
+//       at least three cases, every table case a scalar int/char literal (a
+//       trailing wildcard/binder default is allowed and excluded), no
+//       duplicate case values, cases fill at least half of their span, span
+//       <= 4096. A backend that trusts the hint builds a jump table; a
+//       dishonest hint would build one over garbage. Counted separately
+//       (dense_lies) and added to the violation total.
 //   V5  (modules of the low profile only, AIR 3.0) the low-profile rules that need no LLVM: declaration attributes are known, carry
 //       the argument they need and sit on a declaration they mean something for; a `naked` def has no parameters and an `asm`;
 //       data is a single-constructor struct (no enum layout, no type parameters); atomic operation/order and fence order are in
@@ -62,6 +69,8 @@ struct Verify
     int         shown;
     int         limit;
     bool        quiet;
+    usz         dense_checked;  // dense hints audited
+    usz         dense_lies;     // hints whose cases do not back the claim
 }
 
 fn bool Verify.is_hole(Verify* v, char* nm)
@@ -194,6 +203,100 @@ fn void Verify.chk_prd(Verify* v, AirPrd* p)
     v.chk_cmd(p.body);
     v.ncov = mark;
 }
+// D1 — the `dense` dispatch hint must be HONEST: a hand-written AIR file can
+// stamp `case dense` / a `dense` match on cases that are not a dense scalar
+// dispatch at all, and a backend that trusts the hint builds a jump table
+// over garbage. The rule (mirrors what theory_matching certifies at the
+// source): >= 3 branches, every case a scalar int/char literal, no
+// duplicates, and the case values fill at least half of their span.
+fn void Verify.chk_dense(Verify* v, AirBranch** bs, usz n, char* where)
+{
+    if (n < 3)
+    {
+        v.dense_lies = v.dense_lies + 1;
+        void* se = fdopen(2, "w");
+        fprintf(se, "air-verify: D1 in `%s`: %s dense hint with fewer than three cases\n",
+                v.d.name == null ? "?" : v.d.name, where);
+        fflush(se);
+        return;
+    }
+    long[256] vals;
+    usz nv = 0;
+    bool scalar = true;
+    for (usz i = 0; i < n && i < 256; i++)
+    {
+        AirBranch* b = bs[i];
+        if (b == null || b.pat == null) { scalar = false; break; }
+        // A trailing wildcard/binder is the DEFAULT: legitimate in a dense
+        // dispatch (theory_matching certifies "scalar literals AND a final
+        // wildcard"); it is not a table case and is excluded from the span.
+        if ((b.pat.tag == AirPatTag.APAT_WILD || b.pat.tag == AirPatTag.APAT_BIND)
+            && i + 1 == n)
+        {
+            continue;
+        }
+        if (b.pat.tag != AirPatTag.APAT_INT && b.pat.tag != AirPatTag.APAT_CHAR)
+        {
+            scalar = false;
+            break;
+        }
+        vals[nv] = b.pat.ival;
+        nv = nv + 1;
+    }
+    if (!scalar || nv + 1 < n)
+    {
+        v.dense_lies = v.dense_lies + 1;
+        void* se = fdopen(2, "w");
+        fprintf(se, "air-verify: D1 in `%s`: %s dense hint over a non-scalar or excessive case\n",
+                v.d.name == null ? "?" : v.d.name, where);
+        fflush(se);
+        return;
+    }
+    long mn = vals[0];
+    long mx = vals[0];
+    for (usz i = 0; i < nv; i++)
+    {
+        if (vals[i] < mn) { mn = vals[i]; }
+        if (vals[i] > mx) { mx = vals[i]; }
+    }
+    if (mx - mn + 1 > 4096)
+    {
+        v.dense_lies = v.dense_lies + 1;
+        void* se = fdopen(2, "w");
+        fprintf(se, "air-verify: D1 in `%s`: %s dense hint spans more than 4096 values\n",
+                v.d.name == null ? "?" : v.d.name, where);
+        fflush(se);
+        return;
+    }
+    for (usz i = 0; i < nv; i++)
+    {
+        for (usz j = i + 1; j < nv; j++)
+        {
+            if (vals[i] == vals[j])
+            {
+                v.dense_lies = v.dense_lies + 1;
+                void* se = fdopen(2, "w");
+                fprintf(se, "air-verify: D1 in `%s`: %s dense hint has a duplicate case value\n",
+                        v.d.name == null ? "?" : v.d.name, where);
+                fflush(se);
+                return;
+            }
+        }
+    }
+    // Density: distinct cases / span. Overflow-proof span via the bounds.
+    long span = mx - mn + 1;
+    if (span <= 0 || (long)nv * 2 < span)
+    {
+        v.dense_lies = v.dense_lies + 1;
+        void* se = fdopen(2, "w");
+        fprintf(se, "air-verify: D1 in `%s`: %s dense hint cases fill less than half of their span\n",
+                v.d.name == null ? "?" : v.d.name, where);
+        fflush(se);
+        return;
+    }
+    v.dense_checked = v.dense_checked + 1;
+}
+
 fn void Verify.chk_cns(Verify* v, AirCns* k)
 {
     if (k == null) { return; }
@@ -207,6 +310,7 @@ fn void Verify.chk_cns(Verify* v, AirCns* k)
             v.viol(0, "covariable is not bound by an enclosing mu/mu~/comu/label:", nm);
         }
     }
+    if (k.tag == ACNS_CASE && k.dense_switch) { v.chk_dense(&k.branches[0], k.branch_count, "case dense"); }
     v.chk_prd(k.prd);
     usz mark = v.ncov;
     if (k.tag == ACNS_COMU && v.ncov < VMAX) { v.cov[v.ncov] = k.bind; v.ncov++; }
@@ -256,6 +360,7 @@ fn void Verify.chk_cmd(Verify* v, AirCmd* c)
         }
         for (usz i = 0; i < c.jump_arg_count; i++) { v.use_var(c.jump_args[i]); }
     }
+    if (c.tag == ACMD_MATCH && c.dense_switch) { v.chk_dense(&c.branches[0], c.branch_count, "match dense"); }
     v.field_recv = (c.cns != null && c.cns.tag == ACNS_FIELD);
     v.chk_prd(c.prd);
     v.field_recv = false;
@@ -389,7 +494,15 @@ fn int verify_module(AirModule* m, int* counts_out, bool quiet, int limit)
             v.chk_cmd(d.def_body);
         }
     }
-    int total = v.counts[0] + v.counts[1] + v.counts[2] + v.counts[3] + v.counts[7];
+    if (v.dense_lies > 0)
+    {
+        void* se = fdopen(2, "w");
+        fprintf(se, "air-verify: %d dishonest dense dispatch hint(s) in `%s`\n",
+                (int)v.dense_lies, v.m.name == null ? "?" : v.m.name);
+        fflush(se);
+    }
+    int total = v.counts[0] + v.counts[1] + v.counts[2] + v.counts[3] + v.counts[7]
+        + (int)v.dense_lies;
     if (counts_out != null) { for (usz i = 0; i < 8; i++) { counts_out[i] = v.counts[i]; } }
     free((void*)v);
     return total;

@@ -28,7 +28,7 @@ alias Loop     = pfront_cfg::Loop;
 
 extern fn int printf(char* fmt, ...);
 
-const usz SC_MAX_LOCALS = 512;
+const usz SC_MAX_LOCALS = 4096;
 
 struct PseudoWeight
 {

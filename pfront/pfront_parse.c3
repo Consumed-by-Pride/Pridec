@@ -4089,11 +4089,16 @@ fn Node* Parser.parse_handle(Parser* p)
     p.add(n, p.parse_block_or_expr());
     p.no_pipe_infix = saved_pipe;
     bool arms_deeper = false;   // the first arm's `|` sits deeper than the statement: the lexer opened a level for it without an INDENT token
+    usz arm_indent = 0;         // that level's indent (bar.col - 1), so the closing DEDENT can be recognised by its carried level
     p.skip_layout();
     while (p.check(Tk.TOKEN_PIPE))
     {
         Tok bar = p.advance();
-        if (n.child_count == 1 && bar.col - 1 > p.stmt_indent) { arms_deeper = true; }
+        if (n.child_count == 1 && bar.col - 1 > p.stmt_indent)
+        {
+            arms_deeper = true;
+            arm_indent = (usz)(bar.col - 1);
+        }
         Node* arm = p.mk_at(Nk.N_HANDLER_ARM, bar);
         // Effect.op args -> body
         Tok en = p.cur();
@@ -4151,8 +4156,18 @@ fn Node* Parser.parse_handle(Parser* p)
         if (p.peek(look).col < bar.col) { break; }
         p.skip_layout();
     }
-    // ...and the DEDENT that closes that level comes after the last arm: take it, or the statements after the handler leave the enclosing block
-    if (arms_deeper && p.check(Tk.TOKEN_DEDENT)) { p.advance(); }
+    // ...and the DEDENT that closes that level comes after the last arm: take
+    // it, or the statements after the handler leave the enclosing block.
+    //
+    // ONLY take a DEDENT that carries the arm level itself. When the handler
+    // body was an indented block (body on the line after `handle`), the
+    // arm-body parse has already eaten the arm-level DEDENT, and the next one
+    // closes the BODY block -- consuming it here steals the block closer, the
+    // enclosing block then never ends and swallows the enclosing handler's
+    // own arms (E1050 "expected an expression" at the next `|`). The lexer
+    // carries the indent level being closed in the DEDENT's `len` field
+    // precisely so a parser can close exactly its own levels.
+    if (arms_deeper && p.check(Tk.TOKEN_DEDENT) && p.cur().len == arm_indent) { p.advance(); }
     return n;
 }
 
