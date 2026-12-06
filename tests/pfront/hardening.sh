@@ -58,9 +58,19 @@ fi
 # line used to be derived only from the DiagBag, which never saw them, so a
 # refused file summarized as "errors: 0". A harness reading the summary called
 # that a pass.
+# The 300-arm dispatch this check used as its refuse-trigger LOWERS now, by
+# design: the wide-dispatch work made arms growable (past 64, past 512 -- the
+# one construct the low profile still refuses loudly is a function type with
+# more than 64 parameters), and a wide refusal must keep surfacing as
+# errors>=1 in the summary, never as a prefix of itself.
 arms="$W/arms.pie"
-{ echo 'fn pick : i64 -> i64'
-  for i in $(seq 1 300); do printf '  | %s -> %s\n' "$i" "$i"; done; } > "$arms"
+{ printf 'fn pick : ('
+  for i in $(seq 1 70); do printf 'i64'; [ "$i" -lt 70 ] && printf ', '; done
+  printf ') -> i64\n  | ('
+  for i in $(seq 0 69); do printf 'p%d' "$i"; [ "$i" -lt 69 ] && printf ', '; done
+  printf ') -> p0\n\nfn main : () -> i64\n  | () -> pick('
+  for i in $(seq 0 69); do printf '%di64' "$i"; [ "$i" -lt 69 ] && printf ', '; done
+  printf ')\n'; } > "$arms"
 out=$("$BIN" "$arms" --emit-air-low --quiet 2>&1); rc=$?
 if [ "$rc" -eq 0 ]; then
     bad "a file the lowerer refused exited 0"
