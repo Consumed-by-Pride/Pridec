@@ -278,3 +278,54 @@ The `wasm32` run is skipped without `ziglang`/`wasmtime`, and `boot` skips its
 run without `qemu-system-i386`, exactly as the gate prints. Those are toolchain
 absences, not source doubts, and the gate reports them rather than passing
 silently.
+
+## 7. Re-measured on the campaign tree (2026-12-06, bug-hunt round 9)
+
+### 7.1 §6.3's WRONG=1 is a ghost on this tree
+
+`tests/air3/prog_native/ef07_resume_twice_traps.pie` was re-measured after the
+merge of the campaign branch (which carries the §11.7 repair from bug-hunt
+round 1, commit 5e29d54, that this audit's sandbox predated): the file's own
+header pins `-- EXIT: 5` — the multi-shot replay with the new answer planted at
+the captured perform site — and the program exits 5. The name is the relic,
+not the expectation. `tests/air3/gate.sh` on the merged tree:
+
+```
+native:         PASS=12 WRONG=0   (11 before round 9 — see §7.2)
+exec:           PASS=104 WRONG=0
+prog internalized: PASS=46 WRONG=0
+exec internalized: PASS=104 WRONG=0
+air3 lowering gate: PASS
+```
+
+The §6.3 baseline comparison (`8379aeb` vs branch, both WRONG=1) was measuring
+the pre-repair header on both sides. Nothing to fix in the handle/fiber
+lowering; the open-defect status is withdrawn.
+
+### 7.2 §11.7's OTHER half was ungated — now pinned
+
+ef07 gates the multi-shot replay, but the one-shot discipline ("only a
+continuation captured BEHIND an answered request stays one-shot and traps")
+had no corpus fixture. Round 9 reconstructed it and measured: the second
+perform's continuation — captured during the replay after the first answer —
+resumed twice exits **132** (SIGILL via `__pride_trap`), exactly the
+contract. It is now a fixture:
+`tests/air3/prog_native/ef08_one_shot_behind_answer.pie` (`-- EXIT: 132`),
+picked up automatically by gate.sh's native and internalized runs (native
+11 → 12). Both halves of §11.7 are gated now; ef07 keeps the misleading name
+but its header governs.
+
+### 7.3 §2.5 `s_recursive` got its home: derived, not carried
+
+The audit's §5 candidate (1) — attribute vs derived — resolves to **derived**:
+`air_c` now computes the recursion report from the module the consumer
+actually received (a DFS over the data→data pointer edges; a decl counts iff
+it sits in a pointer-guarded cycle — self-loop or mutual). This is
+path-independent by construction: `s_recursive` has no text form (§2.5), so a
+module rebuilt by `air_read` always carried `false` and the count differed by
+path (in practice: always 0 through `--emit-c`). Measured on the merged tree:
+member_demo's self-recursive `Node` counts 1, a mutual `Expr`/`Stmt` probe
+counts 2, non-recursive data counts 0 — on the same binary, same path. The
+forward typedefs themselves stay unconditional (always sound); the flag stays
+as the stratified analysis' dormant hint. Emitted C is unchanged; only the
+report counter became real.

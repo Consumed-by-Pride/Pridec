@@ -2514,6 +2514,41 @@ fn bool dep_through_values(AirTyp* t, char* nm, int depth)
     return false;
 }
 
+// The pointer twin of dep_through_values: it FOLLOWS pointers (the definition
+// order must not -- a pointer dep only needs the forward typedef -- but the
+// recursion report below is about exactly the pointer-guarded cycles).
+fn bool dep_through_pointers(AirTyp* t, char* nm, int depth)
+{
+    if (t == null || depth > 12) { return false; }
+    if (t.tag == ATYP_NOMINAL && t.name != null && air_text::streq(t.name, nm)) { return true; }
+    if (t.tag == ATYP_PTR) { return dep_through_pointers(t.args[0], nm, depth + 1); }
+    for (usz i = 0; i < t.arg_count; i++) { if (dep_through_pointers(t.args[i], nm, depth + 1)) { return true; } }
+    return false;
+}
+
+fn bool data_ptr_mentions(AirDecl* d, char* nm)
+{
+    if (d == null || d.ctor_count < 1 || d.ctors[0] == null) { return false; }
+    AirCtorDecl* ct = d.ctors[0];
+    for (usz j = 0; j < ct.field_count; j++) { if (dep_through_pointers(ct.fields[j].ty, nm, 0)) { return true; } }
+    return false;
+}
+
+// Is `at` in a pointer-guarded recursion cycle (self-loop or mutual)? A DFS
+// over the data->data pointer edges: `at` is recursive iff it can reach itself.
+fn bool data_ptr_cycle(AirDecl*[] dlist, usz n, usz at, bool[] seen)
+{
+    for (usz j = 0; j < n; j++)
+    {
+        if (j == at || dlist[j] == null || seen[j]) { continue; }
+        if (!data_ptr_mentions(dlist[at], dlist[j].name)) { continue; }
+        seen[j] = true;
+        if (data_ptr_mentions(dlist[j], dlist[at].name)) { return true; }   // j reaches at: cycle
+        if (data_ptr_cycle(dlist, n, j, seen)) { return true; }
+    }
+    return false;
+}
+
 fn bool data_mentions(AirDecl* d, char* nm)
 {
     if (d == null || d.ctor_count < 1 || d.ctors[0] == null) { return false; }
@@ -2824,12 +2859,27 @@ fn int to_c(AirModule* m, char** result, bool want_text)
      redundant forward typedef is legal C, so this is always sound; the
      recursion counter still counts just the recursive ones.
     */
+    // The recursion COUNTER is derived here, not trusted from the flag: the
+    // audit (docs/audits/air-syntax-2026-12-05.md §2.5) recorded that
+    // `s_recursive` has no text form, so a module rebuilt by air_read always
+    // carried `false` and the count differed by path. A data decl counts iff
+    // it sits in a pointer-guarded recursion cycle of the module THIS consumer
+    // received -- self-loop or mutual -- which is the same question on every
+    // path. (The forward typedef above is unconditional and always sound; the
+    // flag itself stays as the stratified analysis' dormant hint.)
+    AirDecl*[4096] dlist; usz ndata = 0;
     for (usz i = 0; i < m.decl_count && i < 4096; i++)
     {
         AirDecl* d = m.decls[i];
         if (d == null || d.tag != ADECL_DATA) { continue; }
+        dlist[ndata] = d; ndata++;
         c.types_out.put((char*)"typedef struct "); c.name(&c.types_out, d.name, false); c.types_out.put((char*)" "); c.name(&c.types_out, d.name, false); c.types_out.put((char*)";\n");
-        if (d.s_recursive) { air_util::g_rec_fwd = air_util::g_rec_fwd + 1; }
+    }
+    for (usz i = 0; i < ndata; i++)
+    {
+        bool[4096] seen;
+        for (usz j = 0; j < 4096; j++) { seen[j] = false; }
+        if (data_ptr_mentions(dlist[i], dlist[i].name) || data_ptr_cycle(dlist[..], ndata, i, seen[..])) { air_util::g_rec_fwd = air_util::g_rec_fwd + 1; }
     }
     // Dependency order (see typ_mentions). `done` records what has been written;
     // a cycle would leave a gap, and a gap is reported rather than emitted as a
