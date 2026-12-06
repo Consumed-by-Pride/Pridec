@@ -3297,6 +3297,12 @@ fn AirCmd* AirLower.control_expr(AirLower* lr, Node* n, AirCns* k)
         }
         case Nk.N_EXPR_UB:
         {
+            // The ub! message is consumed as TEXT (p.sptr), not lowered as a
+            // string expression -- mark the child subtree audited so
+            // --air-audit does not report it UNLOWERED (every corpus file
+            // importing the prelude reported 3 phantom findings from
+            // prelude's `ub! "..."` traps).
+            if (n.child_count > 0 && n.children[0] != null) { air_audit::mark_tree(n.children[0]); }
             return air_ir::air_mk_ub(lr.arena, n.p.sptr);
         }
         case Nk.N_EXPR_TRAP: return air_ir::air_mk_trap(lr.arena);
@@ -4469,10 +4475,99 @@ fn AirDecl* AirLower.decl_fn(AirLower* lr, Node* n)
             }
             if (body == null && d.param_count > 1)
             {
-                // Fail closed: the legacy match below has one scrutinee and
-                // cannot implement positional multi-argument clause dispatch.
-                // Never let it prune unmatched parameters into a dummy return.
-                body = lr.poison_cmd(lr.dup("multi-parameter clause dispatch requires tuple-pattern lowering; unsupported clause form"));
+                // Multi-parameter clause DISPATCH: match on the argument
+                // tuple. The low profile (air_low.arms) has lowered exactly
+                // this shape all along -- guarded clauses, refutable
+                // patterns, per-branch binders -- while this emitter used to
+                // emit a poisoned UB body ("unsupported clause form"), so a
+                // guarded `| (a, b) if a > b -> a` compiled cleanly and
+                // trapped at runtime. Same construction as the single-
+                // scrutinee path below, one branch per clause, the scrutinee
+                // a tuple of the declared parameters.
+                AirPrd* tscr;
+                if (d.param_count >= 1)
+                {
+                    tscr = air_ir::air_new_AirPrd(lr.arena);
+                    tscr.tag = APRD_TUPLE;
+                    for (usz pi = 0; pi < d.param_count && pi < 64; pi++)
+                    {
+                        tscr.add_sub(air_ir::air_mk_var(lr.arena, d.params[pi].name));
+                    }
+                }
+                else { tscr = lr.mod.p_unit; }
+                AirBranch*[AIR_ARM_CAP] tbs; usz tbc = 0;
+                for (usz i = 0; i < n.child_count; i++)
+                {
+                    Node* cl = n.children[i];
+                    if (cl == null || cl.kind != Nk.N_CLAUSE) continue;
+                    // `rewrite` / IRDL rule clauses: applied by the theory
+                    // layer, not part of the program (same as below).
+                    if (cl.child_count > 0 && cl.children[0] != null
+                        && pfront_core::is_expr(cl.children[0].kind) && !pfront_core::is_pattern(cl.children[0].kind))
+                    {
+                        air_audit::skip(cl, 0);
+                        continue;
+                    }
+                    AirPat*[16] ps; usz pc = 0;
+                    Node* body_n = null;
+                    Node* guard_n = null;
+                    for (usz j = 0; j < cl.child_count; j++)
+                    {
+                        Node* cp = cl.children[j];
+                        if (cp == null) continue;
+                        if (cp.kind == Nk.N_GUARD) { guard_n = cp; continue; }
+                        if (pfront_core::is_pattern(cp.kind))
+                        {
+                            AirPat* pp = lr.pat(cp);
+                            if (pp != null && pc < 16) { ps[pc] = pp; pc++; }
+                        }
+                        else if (pfront_core::is_expr(cp.kind) || cp.kind == Nk.N_BLOCK
+                                 || cp.kind == Nk.N_STMT_EXPR || cp.kind == Nk.N_STMT_ASSIGN
+                                 || cp.kind == Nk.N_STMT_COMPOUND_ASSIGN || cp.kind == Nk.N_STMT_RETURN
+                                 || cp.kind == Nk.N_STMT_BREAK || cp.kind == Nk.N_STMT_CONTINUE
+                                 || cp.kind == Nk.N_STMT_DEFER)
+                        {
+                            body_n = cp;
+                        }
+                    }
+                    AirPat* pat;
+                    if (pc == 0) { pat = lr.mod.pat_wild; }
+                    else if (pc == 1) { pat = ps[0]; }   // `| t ->` binds the whole argument tuple
+                    else { pat = air_ir::air_mk_pat_tuple(lr.arena, &ps[0], pc); }
+                    lr.scope.enter();
+                    AirCmd* bcmd = lr.nop();
+                    if (body_n != null)
+                    {
+                        if (pfront_core::is_expr(body_n.kind))
+                        {
+                            bcmd = lr.expr_to_cns(body_n, lr.cns_k(ret));
+                        }
+                        else
+                        {
+                            bcmd = lr.cmd(body_n, ret);
+                        }
+                    }
+                    AirCmd* gcmd = null;
+                    if (guard_n != null && guard_n.child_count > 0 && guard_n.children[0] != null)
+                    {
+                        air_audit::mark(guard_n);
+                        gcmd = lr.expr_to_cns(guard_n.children[0], air_ir::air_mk_covar(lr.arena, "%guard"));
+                    }
+                    lr.scope.leave();
+                    AirBranch* br = air_ir::air_mk_branch(lr.arena, pat, bcmd);
+                    br.guard = gcmd;
+                    if (tbc >= AIR_ARM_CAP) { lr.too_many_arms(); }
+                    else { tbs[tbc] = br; tbc++; }
+                }
+                if (tbc == 0) { body = lr.cut(lr.mod.p_unit, lr.cns_k(ret)); }
+                else
+                {
+                    body = air_ir::air_mk_match(lr.arena, tscr, &tbs[0], tbc);
+                    if (body != null)
+                    {
+                        body.dense_switch = (n.flags & pfront_core::NF_DENSE_SWITCH) != 0;
+                    }
+                }
             }
             if (body == null)
             {
