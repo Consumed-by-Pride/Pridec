@@ -227,6 +227,7 @@ check-targets: | c3c
 	python3 tests/air3/test_c3_target.py
 	python3 tests/air3/test_c_target.py
 	python3 tests/air3/test_c_target.py --emit-prelude-check
+	bash tests/air3/c/cdiff.sh ./pfrontc
 
 # The C target's OUTPUT is executed, not just inspected: the C text for every
 # awkward AIR form, plus the prelude extracted from the emitter's own literals,

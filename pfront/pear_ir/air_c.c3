@@ -44,6 +44,7 @@ extern fn int   fprintf(void* f, char* fmt, ...);
 extern fn int   fflush(void* f);
 extern fn int   snprintf(char* buf, usz size, char* fmt, ...);
 
+
 const usz MAXV = 16384;     // names per function
 const usz MAXL = 4096;      // labels per function
 const usz MAXS = 8192;      // string literals per module
@@ -1265,24 +1266,15 @@ fn Val Ctx.binop(Ctx* c, AirPrd* p)
         c.err((char*)"comparison of a type with no order", null); return v;
     }
     if (cmp && (isb || isp) && !(p.bop == ABIN_EQ || p.bop == ABIN_NEQ)) { c.err((char*)"ordered comparison of bool/pointer", null); return v; }
-    if (cmp && isp && (p.bop == ABIN_EQ || p.bop == ABIN_NEQ)
-        && t.arg_count > 0 && t.args[0] != null
-        && (t.args[0].tag == ATYP_U8 || t.args[0].tag == ATYP_CHAR))
-    {
-        // BYTE-POINTER EQUALITY IS CONTENT EQUALITY (B08). Pride strings are
-        // `*u8` at this level; comparing the pointer made `"abc" == "abc"`
-        // false (two distinct literals). Content comparison is the semantics
-        // the language promises for strings; pointer-identity comparison of
-        // raw byte buffers is not a pattern Pride code can rely on.
-        Sb s; s.init(); s.putc('(');
-        s.put((char*)"strcmp((const char *)"); s.put(a.op);
-        s.put((char*)", (const char *)"); s.put(b.op);
-        s.put((char*)") ");
-        s.put(p.bop == ABIN_EQ ? (char*)"== 0" : (char*)"!= 0");
-        s.putc(')');
-        v.op = s.take(); v.ty = c.m.t_bool;
-        return v;
-    }
+    // NOTE: pointer equality is POINTER equality here -- the same icmp air_ll
+    // emits for the identical AIR. An earlier draft rewrote ptr(u8)/ptr(char)
+    // equality into strcmp ("byte-pointer equality is content equality"), but
+    // the low profile cannot tell a string from a byte buffer: the rewrite
+    // turned `cont != null` into `strcmp(cont, NULL)` -- a guaranteed
+    // segfault (44_hybrid_scoped_effects, 46_mlcee_contextual_effects), and
+    // `p == q` for two interior pointers into one buffer silently changed
+    // meaning against the reference consumer. Content equality for a real
+    // string type is the ATYP_STR branch above, where the type says string.
     Sb s; s.init(); s.putc('('); s.put(a.op); s.putc(' '); s.put(opn); s.putc(' '); s.put(b.op); s.putc(')');
     v.op = s.take();
     v.ty = cmp ? c.m.t_bool : t;
@@ -1892,8 +1884,15 @@ fn void Ctx.cmd(Ctx* c, AirCmd* cmd, Sb* o)
                         // assign an array, so this is the same memcpy the `let`
                         // and `store` arms use for an aggregate.
                         o.put((char*)"memcpy((void *)(&"); c.name(o, k.tail.bind, false); o.put((char*)"), ");
-                        if (Ctx.decayed_param_op(c, rhs)) { o.put(rhs); } else { o.putc('&'); o.put(rhs); }
-                        o.put((char*)"), sizeof("); c.ty(o, ft); o.put((char*)"));\n");
+                        // The src operand must be the same spell agg_src prints
+                        // for the let/store arms: `(const void *)(&rhs)`. The
+                        // old hand-rolled `&rhs` printed `&(_r).vals)` whose
+                        // closing paren ENDED THE MEMCPY CALL, and the size
+                        // argument became a syntax error (38's
+                        // slice-from-struct-field did not even compile).
+                        if (Ctx.decayed_param_op(c, rhs)) { o.put((char*)"(const void *)("); o.put(rhs); o.putc(')'); }
+                        else { o.put((char*)"(const void *)(&"); o.put(rhs); o.putc(')'); }
+                        o.put((char*)", sizeof("); c.ty(o, ft); o.put((char*)"));\n");
                     }
                     else
                     {
