@@ -1292,7 +1292,9 @@ fn bool Rd.decl(Rd* r, AirModule* m)
         if (r.eat_p('=')) { d.def_body = r.cmd(); }
         r.expect_p(';');
         if (r.failed) { return false; }
-        if (m.decl_count >= 4096) { r.fail("more than 4096 declarations"); return false; }
+        // (The reader used to refuse at 4096 declarations in lockstep with
+        // the writer's fixed array; both grow on demand now -- a
+        // whole-program module is as wide as its import graph.)
         return m.add_decl(d);
     }
     if (r.is_kw("global"))

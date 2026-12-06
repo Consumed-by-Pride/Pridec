@@ -95,18 +95,31 @@ def test_BOTH_writers_refuse_an_overflowed_module():
     assert "refusing to write" in head, "the refusal must say so on stderr"
 
 
-def test_the_cap_is_still_4096_so_the_fix_matches_the_array():
-    """The bound in add_decl must agree with the declared array size.
+def test_decls_grow_so_no_cap_can_truncate():
+    """The decls array grows on demand; there is no width to overrun.
 
-    If someone widens the array without touching the guard (or vice versa) the
-    guard stops protecting the array, and the memcpy-equivalent overruns.
+    The array used to be a fixed `AirDecl*[4096]` with a matching guard, and
+    stdlib/os/linux.pie (whose whole-program module carries its import graph)
+    blew through the cap -- the write side honestly refused, but the honest
+    refusal is still a file that does not exist. Grown on demand (the
+    AirPrd.subs shape) there is no cap to mismatch, so the invariant is:
+
+      * the array is a pointer + capacity, not a fixed width;
+      * add_decl doubles it, copies, and keeps the OLD pointer freed;
+      * decl_overflow latches ONLY when the allocation itself fails, so the
+        writer's refusal stays a real out-of-memory net, never a cap.
     """
     src = IR.read_text()
-    assert "AirDecl*[4096] decls;" in src, "the decls array is no longer [4096]"
+    assert "AirDecl** decls; usz decl_count, decl_cap;" in src, (
+        "decls must be a grown pointer array, not a fixed width"
+    )
     i = src.find("fn bool AirModule.add_decl(")
     body = src[i : src.find("\n}", i) + 2]
-    assert "decl_count >= 4096" in body, (
-        "add_decl's bound no longer matches the [4096] array width"
+    assert "decl_count >= m.decl_cap" in body, "add_decl must grow against decl_cap"
+    assert "* 2" in body, "the growth must be geometric (doubling)"
+    assert "free((void*)m.decls)" in body, "the old array must be freed after the copy"
+    assert body.count("decl_overflow = true") == 1 and "ns == null" in body, (
+        "decl_overflow may latch only on allocation failure"
     )
 
 
