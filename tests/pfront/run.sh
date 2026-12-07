@@ -1911,6 +1911,21 @@ else
   fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "commute" "$cm_why"
 fi
 
+# Schedule-window sinking: a pure local assign commutes with its
+# conflict-free neighbours and bubbles down to its first read. The census
+# swap count must be nonzero (the consumer fires), and the swapped program
+# still checks clean.
+sk=$("$BIN" tests/pfront/95_schedsink.pie -I stdlib -I . --lint 2>&1)
+sk_ok=1; sk_why=""
+skneed() { echo "$sk" | grep -q "$1" || { sk_ok=0; sk_why="$sk_why missing[$2]"; }; }
+skneed 'crdt-schedule    : [1-9][0-9]* swap(s) of pure local assigns past conflict-free neighbours, [1-9][0-9]* live-range statement(s) saved' "sunk to first read"
+skneed 'errors    : 0' "clean check"
+if [ $sk_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (pure assign bubbled past conflict-free neighbours to its first read, live range shortened)\n' "schedsink"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "schedsink" "$sk_why"
+fi
+
 # Type strata: alias cycles rejected (also the fuzz case `type T = T`),
 # recursive decls flagged for the backend, by-value recursion through a
 # variant / negative occurrence / non-regular generic recursion each named.

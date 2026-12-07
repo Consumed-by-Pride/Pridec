@@ -1563,28 +1563,60 @@ fn bool Optimizer.flatten_blocks(Optimizer* o, Node* b, int depth)
      written slot. Earlier indices "staying valid" is exactly what FORWARD
      guarantees; the backward comment had it inverted.
     */
-    usz write = 0;
-    for (usz read = 0; read < b.child_count; read++)
+    /*
+     Compact BACK TO FRONT over precomputed output spans. Each input child
+     contributes a span of 1 (kept) or c.child_count (spliced block); child r's
+     output starts at off[r] >= r because every earlier child contributes at
+     least one output. Walking r downward and writing only at indices
+     [off[r], off[r] + span) therefore never touches a slot that a LATER
+     (not-yet-read) input occupies: the smallest index written for input r is
+     off[r] >= r, and every index > r was already consumed.
+
+     B16 (found by the reduction-split consumer): the previous forward loop
+     was NOT that safe shape. With children [block p q, r], processing the
+     block at read=0 writes p,q into slots 0,1 -- slot 1 is then read AGAIN as
+     the next input, so `r` is never seen and q (now sitting in slot 1) is
+     written twice: q replaced r in the output and the block's own q vanished.
+     The observed damage: a two-copy unrolled loop body [copy1, copy2] came
+     out as [copy1.acc, copy1.step, copy1.step] -- copy2's accumulator update
+     deleted, copy2's step replaced by copy1's. Forward compaction is only
+     safe when every step writes at most the slot it reads; a splice that
+     emits several statements breaks that invariant.
+    */
+    usz* off = (usz*)o.arena.alloc(b.child_count * (usz)8, 8);
+    if (off == null) { return changed; }
     {
+        usz run0 = 0;
+        for (usz i = 0; i < b.child_count; i++)
+        {
+            off[i] = run0;
+            Node* c = b.children[i];
+            if (c != null && c.kind == Nk.N_BLOCK && block_declares_nothing(c)) { run0 = run0 + c.child_count; }
+            else { run0 = run0 + 1; }
+        }
+    }
+    for (usz rd2 = b.child_count; rd2 > 0; rd2--)
+    {
+        usz read = rd2 - 1;
         Node* c = b.children[read];
         if (c != null && c.kind == Nk.N_BLOCK && block_declares_nothing(c))
         {
-            for (usz k = 0; k < c.child_count; k++)
+            usz w = off[read] + c.child_count;
+            for (usz k = c.child_count; k > 0; k--)
             {
-                b.children[write] = c.children[k];
-                if (c.children[k] != null) { c.children[k].parent = b; }
-                write = write + 1;
+                w = w - 1;
+                b.children[w] = c.children[k - 1];
+                if (c.children[k - 1] != null) { c.children[k - 1].parent = b; }
             }
             o.blocks_flattened = o.blocks_flattened + 1;
             changed = true;
         }
         else
         {
-            b.children[write] = c;
-            write = write + 1;
+            b.children[off[read]] = c;
         }
     }
-    b.child_count = write;   // == needed
+    b.child_count = needed;
     return changed;
 }
 

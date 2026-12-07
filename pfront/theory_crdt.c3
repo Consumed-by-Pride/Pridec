@@ -159,6 +159,19 @@ struct CrdtAnalysis
     usz n_n4230, n_n4231;
     usz n_calls_pure, n_calls_world;
     usz n_sched_moved, n_sched_saved, n_sched_blocked;
+    usz n_red_split;
+
+    // the NF_REDUCTION consumer (unroll-by-2 + accumulator split): off unless
+    // the pipeline runs optimizing — the census pins the ANALYSIS view, the
+    // transform belongs to -O builds.
+    bool split_enabled;
+
+    // ident-relink scratch for the transform's clones: idents whose `resolved`
+    // is rel_from[r] are re-spelled to rel_to_name[r] / rel_to[r] / sym=null.
+    Node*[16] rel_from;
+    Node*[16] rel_to;
+    uint[16]  rel_to_name;
+    usz      rel_n;
 }
 
 fn void CrdtAnalysis.init(CrdtAnalysis* c, Arena* a)
@@ -175,6 +188,7 @@ fn void CrdtAnalysis.init(CrdtAnalysis* c, Arena* a)
     c.n_flag_indep = 0; c.n_flag_red = 0; c.n_n4230 = 0; c.n_n4231 = 0;
     c.n_calls_pure = 0; c.n_calls_world = 0;
     c.n_sched_moved = 0; c.n_sched_saved = 0; c.n_sched_blocked = 0;
+    c.n_red_split = 0; c.split_enabled = false; c.rel_n = 0;
 }
 
 fn void CrdtAnalysis.attach(CrdtAnalysis* c, pfront_core::DiagBag* d, pfront_core::Interner* it, char* file)
@@ -1134,6 +1148,10 @@ fn void CrdtAnalysis.analyse_loop(CrdtAnalysis* c, Node* loop)
             c.diags.note(pfront_core::Phase.PH_RESOLVE, 4230, loop.line, loop.col, m, c.file);
             c.n_n4230 = c.n_n4230 + 1;
         }
+        // The consumer: a proven-commutative reduction may run its iterations
+        // in any order, which is exactly the licence unroll-by-2 with an
+        // accumulator split needs. Runs only under -O (split_enabled).
+        c.try_reduction_split(loop);
     }
     else
     {
@@ -1163,10 +1181,395 @@ fn void CrdtAnalysis.analyse_loop(CrdtAnalysis* c, Node* loop)
     (void)n_named;
 }
 
+
+// ── NF_REDUCTION consumer: unroll-by-2 with an accumulator split ────────────
+// A loop stamped NF_REDUCTION (every written local is an ACI accumulator or a
+// constant-step induction variable, no other writes) may run its iterations in
+// any order. This transform spends that licence: the loop runs TWO body copies
+// per pass — the second with the induction variable and every SPLIT accumulator
+// re-spelled to a fresh twin — so the accumulator dependence chain (s = s + e)
+// breaks into two independent chains (s += e_i; s2 += e_{i+1}) and the final
+// value is one combine (s = s + s2). Both chains hold the same op, which the
+// CRDT classification proved associative and commutative; the original value
+// of s is folded in by construction (s keeps accumulating copy 1 from its own
+// identity initializer, s2 starts at the identity too, combine s = s op s2).
+//
+// Soundness rests on exactly what the flag proves:
+//   - iteration ORDER is preserved (copy 1 = iteration i, copy 2 = i+1, step
+//     statements advance both twins; the condition reads the twin, so a pair
+//     is executed only when BOTH iterations are in range);
+//   - the trip-count leftover (odd count) falls to an UNCHANGED copy of the
+//     original loop appended after the unrolled one — it runs zero or one
+//     iterations, decided by its own condition;
+//   - only split-eligible accumulators (op + * | ^, other-reads == 0, not
+//     self-reading, literal identity initializer) are re-spelled; everything
+//     else (max/min via if, LWW registers, mixed, minus-counters) stays on
+//     the original binder in BOTH copies, so their serialization order is
+//     byte-for-byte the original one;
+//   - no heap/world writes and no barriers (the flag's own premise).
+//
+// Everything is built by cloning: fresh binders are clones of the original
+// let-declarations with a re-interned name, fresh idents are clones of the
+// original ident nodes re-spelled the same way — no new node kinds, no
+// literal synthesis, and every type_id/payload travels with the clone. All
+// synthesized nodes carry NF_SYNTHETIC so the walk (and every dump) can tell
+// compiler-generated code from source.
+//
+// Deliberately NOT split: minus-counters (`s = s - e` is assoc+comm as a
+// multiset of signed steps, but `s op s2` is then NOT the combine), AND-joins
+// (identity is the all-ones word and the width lives in the type, not in a
+// literal the transform can copy), MAXMIN (combine is max/min, and the guard
+// shape makes the clone surgery not worth it).
+
+const usz CR_RED_MAX = 8;   // split accumulators per loop
+
+fn Node* CrdtAnalysis.red_decl_of(CrdtAnalysis* c, Node* b)
+{
+    Node* n = b;
+    while (n != null && n.kind != Nk.N_DECL_LET && n.kind != Nk.N_DECL_PARAM && n.kind != Nk.N_DECL_STATIC) { n = n.parent; }
+    if (n == null || n.kind != Nk.N_DECL_LET) { return null; }
+    return n;
+}
+
+// The init expression of a let declaration: its last expression child.
+fn Node* CrdtAnalysis.red_decl_init(CrdtAnalysis* c, Node* decl)
+{
+    for (usz i = decl.child_count; i > 0; i--)
+    {
+        Node* ch = decl.children[i - 1];
+        if (ch != null && pfront_core::is_expr(ch.kind)) { return ch; }
+    }
+    return null;
+}
+
+fn bool CrdtAnalysis.red_static_bound(CrdtAnalysis* c, Node* n, long* out)
+{
+    if (n == null) { return false; }
+    if (n.kind == Nk.N_EXPR_INT) { *out = (long)n.p.ival; return true; }
+    if (n.kind == Nk.N_EXPR_IDENT && n.resolved != null)
+    {
+        Node* d = c.red_decl_of(n.resolved);
+        if (d != null)
+        {
+            Node* ini = c.red_decl_init(d);
+            if (ini != null && ini.kind == Nk.N_EXPR_INT) { *out = (long)ini.p.ival; return true; }
+        }
+    }
+    return false;
+}
+
+// The node inside a cloned declaration that idents of this variable resolve
+// to — the same kind the ORIGINAL resolver anchored (decl or pattern ident).
+fn Node* CrdtAnalysis.red_anchor(CrdtAnalysis* c, Node* declclone, NodeKind kind)
+{
+    if (declclone.kind == kind) { return declclone; }
+    for (usz i = 0; i < declclone.child_count; i++)
+    {
+        Node* ch = declclone.children[i];
+        if (ch != null && ch.kind == kind) { return ch; }
+    }
+    return declclone;   // fall back to the decl itself
+}
+
+fn void CrdtAnalysis.red_relink_walk(CrdtAnalysis* c, Node* n, int depth)
+{
+    if (n == null || depth > CR_MAX_DEPTH) { return; }
+    if (n.kind == Nk.N_EXPR_IDENT || n.kind == Nk.N_PAT_IDENT)
+    {
+        for (usz r = 0; r < c.rel_n; r++)
+        {
+            if (n.resolved == c.rel_from[r])
+            {
+                n.name_id = c.rel_to_name[r];
+                n.resolved = c.rel_to[r];
+                n.sym = null;
+                break;
+            }
+        }
+    }
+    for (usz i = 0; i < n.child_count; i++) { c.red_relink_walk(n.children[i], depth + 1); }
+}
+
+// clone + relink in one step (the rel scratch is set by the caller)
+fn Node* CrdtAnalysis.red_clone(CrdtAnalysis* c, Node* n)
+{
+    Node* cl = theory_term::clone_term(c.arena, n, 0);
+    if (cl == null) { return null; }
+    c.red_relink_walk(cl, 0);
+    return cl;
+}
+
+// Statements the transform's copies may contain. CRDT already proved there
+// are no writes beyond the accumulators and no barriers; this keeps the clone
+// surgery inside shapes the relink fully covers.
+fn bool CrdtAnalysis.red_body_ok(CrdtAnalysis* c, Node* n, int depth)
+{
+    if (n == null || depth > CR_MAX_DEPTH) { return false; }
+    if (n.kind == Nk.N_STMT_ASSIGN || n.kind == Nk.N_STMT_COMPOUND_ASSIGN || n.kind == Nk.N_STMT_EXPR) { return true; }
+    if (n.kind == Nk.N_EXPR_IF)
+    {
+        for (usz i = 0; i < n.child_count; i++)
+        {
+            Node* ch = n.children[i];
+            if (ch == null) { continue; }
+            if (pfront_core::is_expr(ch.kind) && ch.kind != Nk.N_BLOCK && !c.red_body_ok(ch, depth + 1)) { return false; }
+            if (ch.kind == Nk.N_BLOCK && !c.red_body_ok(ch, depth + 1)) { return false; }
+        }
+        return true;
+    }
+    if (n.kind == Nk.N_BLOCK)
+    {
+        for (usz i = 0; i < n.child_count; i++) { if (!c.red_body_ok(n.children[i], depth + 1)) { return false; } }
+        return true;
+    }
+    return false;
+}
+
+fn void CrdtAnalysis.try_reduction_split(CrdtAnalysis* c, Node* loop)
+{
+    if (!c.split_enabled) { return; }
+    if (loop == null || loop.kind != Nk.N_EXPR_WHILE || loop.child_count < 2) { return; }
+    Node* cond = loop.children[0];
+    Node* body = loop.children[1];
+    if (cond == null || body == null || body.kind != Nk.N_BLOCK || body.child_count == 0) { return; }
+    if (cond.kind != Nk.N_EXPR_BINARY || cond.child_count != 2 || (Tk)cond.p.op != Tk.TOKEN_LT) { return; }
+    Node* iv = cond.children[0];
+    Node* bound = cond.children[1];
+    if (iv == null || iv.kind != Nk.N_EXPR_IDENT || iv.resolved == null) { return; }
+
+    // exactly one induction accumulator, and it is the condition's variable,
+    // stepping +1 (`i = i + 1`)
+    Acc* ia = null;
+    for (usz i = 0; i < c.n_accs; i++)
+    {
+        Acc* a = &c.accs[i];
+        if (!a.induction) { continue; }
+        if (ia != null) { return; }
+        if (a.binder != iv.resolved) { return; }
+        ia = a;
+    }
+    if (ia == null || ia.op != Tk.TOKEN_PLUS || ia.first_update == null) { return; }
+    Node* step = ia.first_update;
+    if (step.kind != Nk.N_STMT_ASSIGN || step.child_count < 2) { return; }
+    // the step must be the body's LAST top-level statement: every read of the
+    // induction variable inside a copy then precedes the step, so rewriting the
+    // step cannot change what any read in that copy observes
+    if (body.children[body.child_count - 1] != step) { return; }
+    Node* step_lhs = step.children[0];
+    Node* step_rhs = step.children[1];
+    if (step_lhs == null || step_lhs.kind != Nk.N_EXPR_IDENT || step_lhs.resolved != iv.resolved) { return; }
+    if (step_rhs == null || step_rhs.kind != Nk.N_EXPR_BINARY || step_rhs.child_count != 2
+     || (Tk)step_rhs.p.op != Tk.TOKEN_PLUS) { return; }
+    Node* one = step_rhs.children[1];
+    if (one == null || one.kind != Nk.N_EXPR_INT || (long)one.p.ival != 1) { return; }
+
+    // static trip count: the bound and i's initializer are both literals,
+    // and the loop runs at least four iterations before the split pays
+    long bnd = 0;
+    if (!c.red_static_bound(bound, &bnd)) { return; }
+    Node* idecl = c.red_decl_of(iv.resolved);
+    if (idecl == null) { return; }
+    Node* iinit = c.red_decl_init(idecl);
+    if (iinit == null || iinit.kind != Nk.N_EXPR_INT) { return; }
+    long trip = bnd - (long)iinit.p.ival;
+    if (trip < 4) { return; }
+    if (!c.red_body_ok(body, 0)) { return; }
+
+    // split-eligible accumulators: + * | ^ with a literal identity initializer,
+    // no reads outside their own updates, not self-reading
+    Node*[CR_RED_MAX] s_from; Node*[CR_RED_MAX] s2_pat; uint[CR_RED_MAX] s2_name; long[CR_RED_MAX] s_ident;
+    Node*[CR_RED_MAX] s2_decl;
+    usz ns = 0;
+    for (usz i = 0; i < c.n_accs && ns < CR_RED_MAX; i++)
+    {
+        Acc* a = &c.accs[i];
+        if (a.induction || a.binder == null) { continue; }
+        if (a.n_other_reads != 0 || a.self_ref) { continue; }
+        long idy = -1;
+        if (a.op == Tk.TOKEN_PLUS || a.op == Tk.TOKEN_PIPE || a.op == Tk.TOKEN_XOR) { idy = 0; }
+        else if (a.op == Tk.TOKEN_STAR) { idy = 1; }
+        else { continue; }
+        Node* d = c.red_decl_of(a.binder);
+        if (d == null) { continue; }
+        Node* ini = c.red_decl_init(d);
+        if (ini == null || ini.kind != Nk.N_EXPR_INT || (long)ini.p.ival != idy) { continue; }
+        s_from[ns] = a.binder; s_ident[ns] = idy; ns++;
+    }
+    if (ns == 0) { return; }   // nothing to split: the unroll has no consumer
+
+    // fresh names: <name>_u2_<k> with the transform counter, unique per split
+    char[96] nb;
+    usz tag = c.n_red_split;
+    uint i2_id = 0;
+    {
+        char* orig = c.name(iv.resolved);
+        if (orig == null) { return; }
+        int ln = snprintf(&nb[0], 96, (char*)"%s_u2_%d", orig, (int)tag);
+        if (ln <= 0) { return; }
+        i2_id = c.interner.intern(&nb[0], (usz)ln);
+    }
+
+    // i2's declaration: a clone of i's, renamed, initialized to `i + 1`
+    Node* i2d = theory_term::clone_term(c.arena, idecl, 0);
+    if (i2d == null) { return; }
+    i2d.name_id = i2_id;
+    i2d.flags = i2d.flags | pfront_core::NF_SYNTHETIC;
+    Node* i2_anchor = c.red_anchor(i2d, iv.resolved.kind);
+    Node* i2_init = theory_term::clone_term(c.arena, step_rhs, 0);   // `i + 1`, reads the original i
+    if (i2_init == null) { return; }
+    i2_init.flags = i2_init.flags | pfront_core::NF_SYNTHETIC;
+    for (usz i = i2d.child_count; i > 0; i--)
+    {
+        Node* ch = i2d.children[i - 1];
+        if (ch != null && pfront_core::is_expr(ch.kind)) { i2d.set_child(i - 1, i2_init); break; }
+    }
+
+    // per split accumulator: a twin declaration initialized to the identity;
+    // the relink targets are these exact (emitted) clone nodes
+    for (usz k = 0; k < ns; k++)
+    {
+        Node* d = c.red_decl_of(s_from[k]);
+        char* orig = c.name(s_from[k]);
+        if (d == null || orig == null) { return; }
+        int ln = snprintf(&nb[0], 96, (char*)"%s_u2_%d", orig, (int)tag);
+        if (ln <= 0) { return; }
+        uint nid = c.interner.intern(&nb[0], (usz)ln);
+        Node* d2 = theory_term::clone_term(c.arena, d, 0);
+        if (d2 == null) { return; }
+        d2.name_id = nid;
+        d2.flags = d2.flags | pfront_core::NF_SYNTHETIC;
+        bool patched = false;
+        for (usz i = d2.child_count; i > 0; i--)
+        {
+            Node* ch = d2.children[i - 1];
+            if (ch != null && pfront_core::is_expr(ch.kind) && ch.kind == Nk.N_EXPR_INT) { ch.p.ival = (ulong)s_ident[k]; patched = true; break; }
+        }
+        if (!patched) { return; }
+        Node* anchor = c.red_anchor(d2, s_from[k].kind);
+        s2_decl[k] = d2; s2_pat[k] = anchor; s2_name[k] = nid;
+    }
+
+    // the full relink map: i -> i2 and every split accumulator -> its twin
+    c.rel_n = 0;
+    c.rel_from[c.rel_n] = iv.resolved; c.rel_to[c.rel_n] = i2_anchor; c.rel_to_name[c.rel_n] = i2_id; c.rel_n++;
+    for (usz k = 0; k < ns; k++)
+    {
+        c.rel_from[c.rel_n] = s_from[k]; c.rel_to[c.rel_n] = s2_pat[k]; c.rel_to_name[c.rel_n] = s2_name[k]; c.rel_n++;
+    }
+
+    // the unrolled loop's condition reads the TWIN: a pair runs only when
+    // both of its iterations (i and i2 = i+1) are in range
+    Node* cond2 = c.red_clone(cond);
+    if (cond2 == null) { return; }
+    cond2.flags = cond2.flags | pfront_core::NF_SYNTHETIC;
+
+    // copy 1: the original body verbatim, EXCEPT its step becomes `i = i2 + 1`
+    // (the step is last, so nothing inside copy 1 observes the difference —
+    // the reads still see the even iteration's value)
+    Node* copy1 = theory_term::clone_term(c.arena, body, 0);
+    if (copy1 == null) { return; }
+    copy1.flags = copy1.flags | pfront_core::NF_SYNTHETIC;
+    {
+        Node* rhs12 = c.red_clone(step_rhs);   // relink map currently full: i -> i2 inside the rhs
+        if (rhs12 == null) { return; }
+        Node* lhs1 = theory_term::clone_term(c.arena, step_lhs, 0);
+        if (lhs1 == null) { return; }
+        Node* step1 = c.arena.node2(Nk.N_STMT_ASSIGN, lhs1, rhs12, step.line, step.col);
+        if (step1 == null) { return; }
+        step1.flags = step1.flags | pfront_core::NF_SYNTHETIC;
+        step1.type_id = step_lhs.type_id;
+        copy1.set_child(copy1.child_count - 1, step1);
+    }
+
+    // copy 2: every i re-spelled to i2 and every split accumulator to its twin,
+    // EXCEPT its step, which becomes `i2 = i + 1` — the two steps leapfrog:
+    // copy 1 advances i to the odd value, copy 2 advances i2 past it
+    Node* copy2 = c.red_clone(body);
+    if (copy2 == null) { return; }
+    copy2.flags = copy2.flags | pfront_core::NF_SYNTHETIC;
+    {
+        Node* lhs2 = theory_term::clone_term(c.arena, step_lhs, 0);
+        if (lhs2 == null) { return; }
+        lhs2.name_id = i2_id; lhs2.resolved = i2_anchor; lhs2.sym = null;
+        Node* rhs2 = theory_term::clone_term(c.arena, step_rhs, 0);   // `i + 1`, reads the ALREADY-advanced i
+        if (rhs2 == null) { return; }
+        rhs2.flags = rhs2.flags | pfront_core::NF_SYNTHETIC;
+        Node* step2 = c.arena.node2(Nk.N_STMT_ASSIGN, lhs2, rhs2, step.line, step.col);
+        if (step2 == null) { return; }
+        step2.flags = step2.flags | pfront_core::NF_SYNTHETIC;
+        step2.type_id = step_lhs.type_id;
+        copy2.set_child(copy2.child_count - 1, step2);
+    }
+
+    Node* body2 = c.arena.node(Nk.N_BLOCK, body.line, body.col);
+    if (body2 == null) { return; }
+    body2.flags = body2.flags | pfront_core::NF_SYNTHETIC;
+    c.arena.add_child(body2, copy1);
+    c.arena.add_child(body2, copy2);
+    Node* w2 = c.arena.node2(Nk.N_EXPR_WHILE, cond2, body2, loop.line, loop.col);
+    if (w2 == null) { return; }
+    w2.flags = w2.flags | pfront_core::NF_SYNTHETIC;
+
+    // epilogue: the ORIGINAL loop, unchanged — its condition reads i, the first
+    // NOT-yet-consumed iteration, so it runs zero times (even trip) or once
+    // (odd trip) with the original serialization
+    Node* ep = theory_term::clone_term(c.arena, loop, 0);
+    if (ep == null) { return; }
+    ep.flags = ep.flags | pfront_core::NF_SYNTHETIC;
+
+    // the wrapper replaces the loop in place; twin declarations come first
+    // (i2 reads i, which is declared earlier in the enclosing block)
+    Node* wrapper = c.arena.node(Nk.N_BLOCK, loop.line, loop.col);
+    if (wrapper == null) { return; }
+    wrapper.flags = wrapper.flags | pfront_core::NF_SYNTHETIC;
+    c.arena.add_child(wrapper, i2d);
+    for (usz k = 0; k < ns; k++) { c.arena.add_child(wrapper, s2_decl[k]); }
+    c.arena.add_child(wrapper, w2);
+    c.arena.add_child(wrapper, ep);
+
+    // combines: s = s op s2 — s holds the even iterations' chain, s2 the odd
+    // ones; op is associative and commutative (the flag's premise), so the
+    // sum of the two chains is the original reduction's value
+    for (usz k = 0; k < ns; k++)
+    {
+        Acc* a = null;
+        for (usz i = 0; i < c.n_accs; i++) { if (c.accs[i].binder == s_from[k]) { a = &c.accs[i]; break; } }
+        if (a == null || a.first_update == null) { return; }
+        Node* up = a.first_update;
+        if (up.child_count < 1 || up.children[0] == null) { return; }
+        Node* lhs = theory_term::clone_term(c.arena, up.children[0], 0);
+        if (lhs == null) { return; }
+        Node* is2 = theory_term::clone_term(c.arena, up.children[0], 0);
+        if (is2 == null) { return; }
+        is2.name_id = s2_name[k]; is2.resolved = s2_pat[k]; is2.sym = null;
+        Node* rhs = c.arena.node2(Nk.N_EXPR_BINARY, lhs, is2, loop.line, loop.col);
+        if (rhs == null) { return; }
+        Payload zp;
+        zp.ival = 0; zp.op = (int)a.op; zp.aux = 0; zp.width = lhs.p.width; zp.is_signed = lhs.p.is_signed;
+        rhs.p = zp;
+        rhs.type_id = lhs.type_id;
+        rhs.flags = rhs.flags | pfront_core::NF_SYNTHETIC;
+        Node* comb = c.arena.node2(Nk.N_STMT_ASSIGN, lhs, rhs, loop.line, loop.col);
+        if (comb == null) { return; }
+        comb.flags = comb.flags | pfront_core::NF_SYNTHETIC;
+        comb.type_id = lhs.type_id;
+        c.arena.add_child(wrapper, comb);
+    }
+
+    // splice: the loop's slot in its parent becomes the wrapper
+    Node* parent = loop.parent;
+    if (parent == null) { return; }
+    for (usz i = 0; i < parent.child_count; i++)
+    {
+        if (parent.children[i] == loop) { parent.set_child(i, wrapper); c.n_red_split = c.n_red_split + 1; return; }
+    }
+}
+
 // ── Driver ──────────────────────────────────────────────────────────────
 fn void CrdtAnalysis.walk(CrdtAnalysis* c, Node* n, int depth)
 {
     if (n == null || depth > CR_MAX_DEPTH) { return; }
+    if ((n.flags & pfront_core::NF_SYNTHETIC) != 0) { return; }   // the transform's output is not re-analysed
     if (n.kind == Nk.N_BLOCK) { c.analyse_block(n); }
     if (n.kind == Nk.N_EXPR_WHILE || n.kind == Nk.N_EXPR_FOR || n.kind == Nk.N_EXPR_LOOP) { c.analyse_loop(n); }
     for (usz i = 0; i < n.child_count; i++) { c.walk(n.children[i], depth + 1); }
@@ -1183,4 +1586,6 @@ fn void CrdtAnalysis.report(CrdtAnalysis* c)
            (int)c.n_calls_pure, (int)c.n_calls_world);
     printf("  crdt-schedule    : %d swap(s) of pure local assigns past conflict-free neighbours, %d live-range statement(s) saved, %d sink(s) stopped by a dependence\n",
            (int)c.n_sched_moved, (int)c.n_sched_saved, (int)c.n_sched_blocked);
+    printf("  crdt-split       : %d reduction loop(s) unrolled-by-2 with an accumulator split\n",
+           (int)c.n_red_split);
 }

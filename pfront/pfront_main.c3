@@ -633,6 +633,7 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
                 tp.emit_cps = emit_cps;
                 tp.emit_dtree = emit_dtree;
                 tp.optimize = optimize;
+                if (tp.crdt != null) { tp.crdt.split_enabled = optimize; }   // the reduction split is an -O transform
                 tp.opt_level = opt_level;
                 entry.ast = tp.run(entry.ast);
             }
