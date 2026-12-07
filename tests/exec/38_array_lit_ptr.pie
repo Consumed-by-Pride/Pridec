@@ -1,0 +1,48 @@
+-- EXPECT: 65\n9\n7\n3\n
+-- EXIT: 0
+-- Array literals bound to a raw pointer (`let xs : *i64 = [...]` and the
+-- repeat form `[v; n]`): the lowering materializes the array into a stack
+-- slot and binds element 0's address. Computed elements are ordinary
+-- expressions (sq(5), 2 + 5), evaluated in source order into the slot. The
+-- value-typed literal (`[i64; 3]` decl) pins the computed-element path too.
+
+fn print_i64_nl : i64 -> () ! [IO, Alloc]
+  | n ->
+      let buf : *u8 = alloc [u8; 25]
+      let mut pos : i64 = 0
+      let mut x : i64 = n
+      if x == 0
+        buf[pos] = 48u8
+        pos = pos + 1
+      else
+        let tmp : *u8 = alloc [u8; 21]
+        let mut tlen : i64 = 0
+        while x > 0
+          tmp[tlen] = (x % 10 + 48) as u8
+          x = x / 10
+          tlen = tlen + 1
+        let mut k : i64 = tlen - 1
+        while k >= 0
+          buf[pos] = tmp[k]
+          pos = pos + 1
+          k = k - 1
+        free tmp
+      buf[pos] = 10u8
+      syscall(1, 1, buf as i64, pos + 1)
+      free buf
+
+fn sq : i64 -> i64
+  | x -> x * x
+
+fn main : () -> () ! [IO, Alloc]
+  | () ->
+      let xs : *i64 = [10i64, sq(5i64), 30i64]
+      let ys : *i64 = [1i64; 4]
+      let mut arr : [i64; 3] = [1, 2 + 1, 3]
+      let zs : *i64 = [2 + 5i64]
+      print_i64_nl(xs[0] + xs[1] + xs[2])
+      ys[3] = 9i64
+      print_i64_nl(ys[3])
+      print_i64_nl(zs[0])
+      print_i64_nl(arr[1])
+      syscall(231, 0)

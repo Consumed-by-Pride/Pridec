@@ -1,0 +1,21 @@
+-- NF_REDUCTION consumer, two-accumulator variant: a sum AND a product in the
+-- same loop, both split-eligible (+ with identity 0, * with identity 1). The
+-- transform splits BOTH into independent chains and emits two combines.
+-- Trip count 4 keeps the pinned exit under 256 (exit codes wrap): sum 0..3
+-- = 6, 2^4 = 16, total 22.
+-- EXIT: 22
+
+fn sumprod : () -> i64
+  | () ->
+      let mut s : i64 = 0i64
+      let mut p : i64 = 1i64
+      let mut i : i64 = 0i64
+      while i < 4i64 do {
+        s = s + i
+        p = p * 2i64
+        i = i + 1i64
+      }
+      s + p
+
+fn main : () -> i64
+  | () -> sumprod()

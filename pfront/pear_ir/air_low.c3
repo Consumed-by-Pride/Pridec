@@ -1458,6 +1458,41 @@ fn Vx Low.repeat_slot(Low* lw, Node* n, AirTyp* want, AirTyp** aty)
 }
 fn Vx Low.array_lit(Low* lw, Node* n, AirTyp* want)
 {
+    // A literal bound to a RAW POINTER (`let xs : *i64 = [10, 20, 30]` or the
+    // repeat form `[v; n]`): materialize the array into a stack slot and bind
+    // element 0's address. Same stack-copy semantics array_to_slice already
+    // gives slice bindings of array values; `alloc [T; n]` stays the explicit
+    // heap form. Computed elements are ordinary expressions, evaluated in
+    // source order into the slot.
+    if (want != null && want.tag == ATYP_PTR)
+    {
+        AirTyp* el = want.args[0];
+        if (el == null) { lw.err(n, "array literal bound to a pointer without a known element type", null); return lw.unit(); }
+        AirTyp* rat = null;
+        Vx slot;
+        if (n.p.aux == 8)
+        {
+            slot = lw.repeat_slot(n, null, &rat);
+            if (!lw.live() || rat == null) { return lw.unit(); }
+        }
+        else
+        {
+            usz cnt = n.child_count;
+            rat = air_ir::air_mk_typ_array(lw.a, el, (long)cnt);
+            slot = lw.alloca_(rat);
+            for (usz i = 0; i < cnt; i++)
+            {
+                Vx v = lw.expr(n.children[i], el);
+                if (el != null) { v = lw.coerce_arg(n.children[i], v, el); }
+                if (!lw.live()) { return lw.unit(); }
+                Vx[2] gi; gi[0] = lw.lit_int(0, lw.m.t_i64); gi[1] = lw.lit_int((long)i, lw.m.t_i64);
+                Vx ep = lw.gep(slot.p, rat, &gi[0], 2, el);
+                lw.store(ep.p, v);
+            }
+        }
+        Vx[2] zi; zi[0] = lw.lit_int(0, lw.m.t_i64); zi[1] = lw.lit_int(0, lw.m.t_i64);
+        return lw.gep(slot.p, rat, &zi[0], 2, el);
+    }
     if (n.p.aux == 8)   // the repeat form
     {
         AirTyp* rat = null; Vx sl = lw.repeat_slot(n, want, &rat);
