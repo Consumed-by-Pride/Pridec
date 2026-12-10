@@ -1465,19 +1465,25 @@ fn Vx Low.repeat_slot(Low* lw, Node* n, AirTyp* want, AirTyp** aty)
  the runtime cursor; each integer expression formats as decimal into a
  21-byte scratch (digit loop, sign handled on the magnitude) and its digit
  run is copied to the cursor, so the pieces stay contiguous no matter how
- many digits each value produced. A `str` (fat {ptr,len}) binding gets the
- exact runtime length for free. Non-integer expressions are an honest
- refusal: floats and pointers need an explicit conversion, and a nested
- *u8 has an unknown length (no heap builder yet).
+ many digits each value produced. String VALUES interpolate too: a `str`
+ (fat {ptr,len}) or a raw `*u8` is byte-copied to the cursor (a strlen loop
+ for the raw pointer). Any interpolation whose length is only known at run
+ time switches the whole buffer to a fixed 4096-byte stack array guarded by
+ a bounds trap on every store (a byte-copied piece cannot be sized
+ statically). Floats and pointers to non-u8 are an honest refusal: they
+ need an explicit conversion, and there is no heap builder yet.
 */
 const usz SI_MAX_PIECES = 256;
 
 fn Vx Low.string_interp(Low* lw, Node* n, AirTyp* want)
 {
     if (n.child_count > SI_MAX_PIECES) { lw.err(n, "string interpolation with more than 256 pieces (split the literal)", null); return lw.unit(); }
+    AirTyp* u8t = lw.m.t_u8;
     char[4096] acc;
     usz[SI_MAX_PIECES] coff;
     usz[SI_MAX_PIECES] clen;
+    usz[SI_MAX_PIECES] pkind;   // 0 = integer (or an unknown hint: +21 and a guard), 1 = fat str, 2 = raw *u8
+    bool has_dyn = false;
     usz total = 0;
     for (usz i = 0; i < n.child_count; i++)
     {
@@ -1494,15 +1500,29 @@ fn Vx Low.string_interp(Low* lw, Node* n, AirTyp* want)
             coff[i] = total; clen[i] = dl;
             total = total + dl;
         }
-        else { coff[i] = 0; clen[i] = 0; total = total + 21; }
+        else
+        {
+            usz pk = 0;
+            AirTyp* ht = lw.hint(c);
+            if (ht != null)
+            {
+                AirTyp* fe = lw.fat_elem(ht);
+                if (fe != null && air_util::ty_eq(fe, u8t)) { pk = 1; }
+                else if (ht.tag == ATYP_PTR && ht.arg_count > 0 && air_util::ty_eq(ht.args[0], u8t)) { pk = 2; }
+            }
+            pkind[i] = pk;
+            if (pk != 0) { has_dyn = true; }
+            else if (ht == null) { has_dyn = true; total = total + 21; }   // an unresolvable hint may still be a string at run time
+            else { total = total + 21; }
+            coff[i] = 0; clen[i] = 0;
+        }
     }
     if (total + 1 > (usz)4096)
     {
         lw.err(n, "interpolated string larger than 4096 bytes (split the literal)", null);
         return lw.unit();
     }
-    AirTyp* u8t = lw.m.t_u8;
-    AirTyp* buft = air_ir::air_mk_typ_array(lw.a, u8t, (long)(total + 1));
+    AirTyp* buft = air_ir::air_mk_typ_array(lw.a, u8t, (long)(has_dyn ? (usz)4096 : total + 1));
     Vx buf = lw.alloca_(buft);
     Vx curslot = lw.alloca_(lw.m.t_usz);
     lw.store(curslot.p, lw.lit_int(0, lw.m.t_usz));
@@ -1523,6 +1543,7 @@ fn Vx Low.string_interp(Low* lw, Node* n, AirTyp* want)
             {
                 Vx cur = lw.load(curslot.p, lw.m.t_usz);
                 Vx dsti = lw.binop(ABIN_ADD, cur, lw.lit_int((long)j, lw.m.t_usz));
+                if (has_dyn) { lw.bounds(dsti, lw.lit_int(4096, lw.m.t_usz)); }
                 Vx gi2 = lw.coerce(dsti, lw.m.t_i64);
                 Vx[2] gi; gi[0] = lw.lit_int(0, lw.m.t_i64); gi[1] = gi2;
                 Vx ep = lw.gep(buf.p, buft, &gi[0], 2, u8t);
@@ -1536,12 +1557,70 @@ fn Vx Low.string_interp(Low* lw, Node* n, AirTyp* want)
         {
             Vx v = lw.expr(c, null);
             if (!lw.live()) { return lw.unit(); }
+            AirTyp* fel = lw.fat_elem(v.t);
+            bool isfat = fel != null && air_util::ty_eq(fel, u8t);
+            bool israw = !isfat && v.t.tag == ATYP_PTR && v.t.arg_count > 0 && air_util::ty_eq(v.t.args[0], u8t);
+            if ((isfat || israw) && !has_dyn)
+            {
+                lw.err(c, "a string-valued interpolation needs the run-time-sized buffer (the static type of this expression was not known at sizing time)", null);
+                return lw.unit();
+            }
+            if (isfat || israw)
+            {
+                // byte-copy the value to the cursor: a fat str walks
+                // {ptr,len}; a raw *u8 walks to the NUL. Every store is
+                // bounds-guarded (has_dyn), so an over-long run traps
+                // instead of smashing the frame.
+                Vx sp;
+                Vx sl;
+                if (isfat)
+                {
+                    sp = lw.field_of(v, "ptr", 0, lw.ptr(u8t));
+                    sl = lw.coerce(lw.field_of(v, "len", 1, lw.m.t_usz), lw.m.t_u64);
+                }
+                else
+                {
+                    sp = v;
+                    sl = lw.lit_int(0, lw.m.t_u64);   // unused on the raw path
+                }
+                lw.store(magslot.p, lw.lit_int(0, lw.m.t_u64));
+                usz fh = lw.blk("si.fhead"); usz fb = lw.blk("si.fbody"); usz fx = lw.blk("si.fexit");
+                lw.t_jump0(fh); lw.cur = fh;
+                Vx fi = lw.load(magslot.p, lw.m.t_u64);
+                Vx fmore;
+                if (isfat) { fmore = lw.binop(ABIN_LT, fi, sl); }
+                else
+                {
+                    Vx[1] ix1; ix1[0] = lw.coerce(fi, lw.m.t_i64);
+                    Vx srcp = lw.gep(sp.p, u8t, &ix1[0], 1, u8t);
+                    Vx b0 = lw.load(srcp.p, u8t);
+                    fmore = lw.binop(ABIN_NEQ, lw.coerce(b0, lw.m.t_u64), lw.lit_int(0, lw.m.t_u64));
+                }
+                lw.t_cond(fmore, fb, fx);
+                lw.cur = fb;
+                Vx byte;
+                {
+                    Vx[1] ix1; ix1[0] = lw.coerce(fi, lw.m.t_i64);
+                    Vx srcp = lw.gep(sp.p, u8t, &ix1[0], 1, u8t);
+                    byte = lw.load(srcp.p, u8t);
+                }
+                Vx dst = lw.load(curslot.p, lw.m.t_usz);
+                if (has_dyn) { lw.bounds(dst, lw.lit_int(4096, lw.m.t_usz)); }
+                Vx[2] gi; gi[0] = lw.lit_int(0, lw.m.t_i64); gi[1] = lw.coerce(dst, lw.m.t_i64);
+                Vx ep = lw.gep(buf.p, buft, &gi[0], 2, u8t);
+                lw.store(ep.p, byte);
+                lw.store(curslot.p, lw.binop(ABIN_ADD, dst, lw.lit_int(1, lw.m.t_usz)));
+                lw.store(magslot.p, lw.binop(ABIN_ADD, fi, lw.lit_int(1, lw.m.t_u64)));
+                lw.t_jump0(fh);
+                lw.cur = fx;
+                continue;
+            }
             AirTypTag vt = v.t.tag;
             bool isint = (vt >= AirTypTag.ATYP_I8 && vt <= AirTypTag.ATYP_U128)
                       || vt == AirTypTag.ATYP_ISZ || vt == AirTypTag.ATYP_USZ;
             if (!isint)
             {
-                lw.err(c, "string interpolation takes integer expressions (floats and pointers need an explicit conversion, and a *u8 has no known length)", null);
+                lw.err(c, "string interpolation takes integer and string expressions (floats and pointers to non-u8 need an explicit conversion)", null);
                 return lw.unit();
             }
             bool sgn = air_util::ty_is_signed(v.t);
@@ -1617,6 +1696,7 @@ fn Vx Low.string_interp(Low* lw, Node* n, AirTyp* want)
                 Vx sp = lw.gep(scratch.p, sct, &gi3[0], 2, u8t);
                 Vx cv = lw.load(sp.p, u8t);
                 Vx dst = lw.load(curslot.p, lw.m.t_usz);
+                if (has_dyn) { lw.bounds(dst, lw.lit_int(4096, lw.m.t_usz)); }
                 Vx[2] gi; gi[0] = lw.lit_int(0, lw.m.t_i64); gi[1] = lw.coerce(dst, lw.m.t_i64);
                 Vx ep = lw.gep(buf.p, buft, &gi[0], 2, u8t);
                 lw.store(ep.p, cv);
@@ -1630,6 +1710,7 @@ fn Vx Low.string_interp(Low* lw, Node* n, AirTyp* want)
     if (!lw.live()) { return lw.unit(); }
     {
         Vx dst = lw.load(curslot.p, lw.m.t_usz);
+        if (has_dyn) { lw.bounds(dst, lw.lit_int(4096, lw.m.t_usz)); }
         Vx[2] gi; gi[0] = lw.lit_int(0, lw.m.t_i64); gi[1] = lw.coerce(dst, lw.m.t_i64);
         Vx ep = lw.gep(buf.p, buft, &gi[0], 2, u8t);
         lw.store(ep.p, lw.lit_int(0, u8t));

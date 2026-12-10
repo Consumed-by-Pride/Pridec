@@ -984,13 +984,11 @@ fn void w(pfront_fmt::Fmt* f, pfront_core::PNode* n)
                 if (c == null) { continue; }
                 if (c.kind == Nk.N_EXPR_STRING)
                 {
-                    if (c.p.sptr != null && c.p.slen > 0)
-                    {
-                        // the first chunk keeps its opening quote; a
-                        // continuation chunk (mid-string) has none to keep
-                        usz b = (i > 0 && c.p.sptr[0] == '"') ? 1 : 0;
-                        fstrn(f, c.p.sptr + b, c.p.slen - b);
-                    }
+                    // chunks are verbatim slices of the literal: the first
+                    // carries the opening quote, the last carries the closing
+                    // one, and a chunk between two adjacent interps is empty
+                    // — emit every chunk as-is
+                    if (c.p.sptr != null && c.p.slen > 0) { fstrn(f, c.p.sptr, c.p.slen); }
                 }
                 else
                 {

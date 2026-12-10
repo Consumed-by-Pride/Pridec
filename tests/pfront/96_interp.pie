@@ -9,7 +9,11 @@ fn sq : i64 -> i64
 fn label : (i64, i64) -> *u8
   | (a, b) -> "a=\{a} b=\{sq(b)} u=\{a as u64}\n"
 
+fn greet : (str, *u8) -> *u8
+  | (who, punct) -> "hey \{who}\{punct}"
+
 fn main : () -> i64
   | () ->
       let s : *u8 = label(1i64, 2i64)
-      s[0] as i64
+      let t : *u8 = greet("Ada", "!")
+      s[0] as i64 + t[4] as i64

@@ -1,0 +1,56 @@
+-- EXPECT: hi Ada + Lovelace!\nn=5 by Ada\n[]\ncall:dyn!\n
+-- EXIT: 0
+-- String values interpolate too: a `str` (fat {ptr,len}) byte-copies through
+-- the len field, a raw `*u8` runs a strlen loop, and any interpolation with
+-- a run-time length switches the buffer to a bounds-guarded 4096-byte stack
+-- array (a call result whose static type is unknown takes the same path).
+-- Pins: both value forms, the mixed digits+string layout, the empty string
+-- (zero-length copy), and the hint-less call-result path.
+
+fn print_i64_nl : i64 -> () ! [IO, Alloc]
+  | n ->
+      let buf : *u8 = alloc [u8; 25]
+      let mut pos : i64 = 0
+      let mut x : i64 = n
+      if x == 0
+        buf[pos] = 48u8
+        pos = pos + 1
+      else
+        let tmp : *u8 = alloc [u8; 21]
+        let mut tlen : i64 = 0
+        while x > 0
+          tmp[tlen] = (x % 10 + 48) as u8
+          x = x / 10
+          tlen = tlen + 1
+        let mut k : i64 = tlen - 1
+        while k >= 0
+          buf[pos] = tmp[k]
+          pos = pos + 1
+          k = k - 1
+        free tmp
+      buf[pos] = 10u8
+      syscall(1, 1, buf as i64, pos + 1)
+      free buf
+
+fn mk : () -> str
+  | () -> "dyn"
+
+fn show : (i64) -> () ! [IO, Alloc]
+  | n ->
+      let nm : str = "Ada"
+      let raw : *u8 = "Lovelace"
+      let s1 : *u8 = "hi \{nm} + \{raw}!\n"
+      syscall(1, 1, s1 as i64, 19)
+      let s2 : str = "n=\{n} by \{nm}\n"
+      syscall(1, 1, s2.ptr as i64, s2.len)
+      let e : str = ""
+      let s3 : *u8 = "[\{e}]\n"
+      syscall(1, 1, s3 as i64, 4)
+      let s4 : *u8 = "call:\{mk()}!\n"
+      syscall(1, 1, s4 as i64, 10)
+      syscall(231, 0)
+
+fn main : () -> () ! [IO, Alloc]
+  | () ->
+      show(5i64)
+      syscall(231, 0)
