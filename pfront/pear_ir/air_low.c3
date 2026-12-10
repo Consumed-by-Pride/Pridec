@@ -1102,6 +1102,7 @@ fn AirTyp* Low.hint(Low* lw, Node* n)
             AirTyp* qr = n.child_count > 0 ? lw.hint_or_lit(n.children[0]) : null;
             return qr == null ? null : lw.clo_ty(null, 0, qr);
         }
+        case Nk.N_EXPR_INTERP: return lw.ptr(lw.m.t_u8);
         case Nk.N_EXPR_SPLICE:
         case Nk.N_EXPR_EVAL:
         {
@@ -1456,6 +1457,189 @@ fn Vx Low.repeat_slot(Low* lw, Node* n, AirTyp* want, AirTyp** aty)
     lw.cur = exit;
     return slot;
 }
+/*
+ String interpolation `"text \{e} more"` (N_EXPR_INTERP, children
+ [chunk, expr, chunk, expr, ..., chunk]) builds a NUL-terminated C string in
+ a stack buffer and yields element 0's address. Chunks decode statically
+ (lit_decode, the same decoder plain string literals use) and are stored at
+ the runtime cursor; each integer expression formats as decimal into a
+ 21-byte scratch (digit loop, sign handled on the magnitude) and its digit
+ run is copied to the cursor, so the pieces stay contiguous no matter how
+ many digits each value produced. A `str` (fat {ptr,len}) binding gets the
+ exact runtime length for free. Non-integer expressions are an honest
+ refusal: floats and pointers need an explicit conversion, and a nested
+ *u8 has an unknown length (no heap builder yet).
+*/
+const usz SI_MAX_PIECES = 256;
+
+fn Vx Low.string_interp(Low* lw, Node* n, AirTyp* want)
+{
+    if (n.child_count > SI_MAX_PIECES) { lw.err(n, "string interpolation with more than 256 pieces (split the literal)", null); return lw.unit(); }
+    char[4096] acc;
+    usz[SI_MAX_PIECES] coff;
+    usz[SI_MAX_PIECES] clen;
+    usz total = 0;
+    for (usz i = 0; i < n.child_count; i++)
+    {
+        Node* c = n.children[i];
+        if (c == null) { continue; }
+        if (c.kind == Nk.N_EXPR_STRING)
+        {
+            usz sl = c.p.sptr == null ? 0 : (usz)c.p.slen;
+            // a chunk that closed the string still spans the terminating
+            // quote (interp chunks have no leading quote for lit_decode to
+            // pair it with), so drop it before decoding
+            if (sl > 0 && c.p.sptr[sl - 1] == '"') { sl = sl - 1; }
+            usz dl = sl == 0 ? 0 : air_lower::lit_decode(c.p.sptr, sl, &acc[total]);
+            coff[i] = total; clen[i] = dl;
+            total = total + dl;
+        }
+        else { coff[i] = 0; clen[i] = 0; total = total + 21; }
+    }
+    if (total + 1 > (usz)4096)
+    {
+        lw.err(n, "interpolated string larger than 4096 bytes (split the literal)", null);
+        return lw.unit();
+    }
+    AirTyp* u8t = lw.m.t_u8;
+    AirTyp* buft = air_ir::air_mk_typ_array(lw.a, u8t, (long)(total + 1));
+    Vx buf = lw.alloca_(buft);
+    Vx curslot = lw.alloca_(lw.m.t_usz);
+    lw.store(curslot.p, lw.lit_int(0, lw.m.t_usz));
+    AirTyp* sct = air_ir::air_mk_typ_array(lw.a, u8t, 21);
+    Vx scratch = lw.alloca_(sct);
+    Vx magslot = lw.alloca_(lw.m.t_u64);
+    Vx idxslot = lw.alloca_(lw.m.t_u64);
+    Vx negslot = lw.alloca_(lw.m.t_u64);   // 1 = the signed value was negative
+    for (usz i = 0; i < n.child_count && lw.live(); i++)
+    {
+        Node* c = n.children[i];
+        if (c == null) { continue; }
+        if (c.kind == Nk.N_EXPR_STRING)
+        {
+            usz off = coff[i];
+            usz dl = clen[i];
+            for (usz j = 0; j < dl; j++)
+            {
+                Vx cur = lw.load(curslot.p, lw.m.t_usz);
+                Vx dsti = lw.binop(ABIN_ADD, cur, lw.lit_int((long)j, lw.m.t_usz));
+                Vx gi2 = lw.coerce(dsti, lw.m.t_i64);
+                Vx[2] gi; gi[0] = lw.lit_int(0, lw.m.t_i64); gi[1] = gi2;
+                Vx ep = lw.gep(buf.p, buft, &gi[0], 2, u8t);
+                char bb = acc[off + j];
+                lw.store(ep.p, lw.lit_int((long)bb, u8t));
+            }
+            Vx cur2 = lw.load(curslot.p, lw.m.t_usz);
+            lw.store(curslot.p, lw.binop(ABIN_ADD, cur2, lw.lit_int((long)dl, lw.m.t_usz)));
+        }
+        else
+        {
+            Vx v = lw.expr(c, null);
+            if (!lw.live()) { return lw.unit(); }
+            AirTypTag vt = v.t.tag;
+            bool isint = (vt >= AirTypTag.ATYP_I8 && vt <= AirTypTag.ATYP_U128)
+                      || vt == AirTypTag.ATYP_ISZ || vt == AirTypTag.ATYP_USZ;
+            if (!isint)
+            {
+                lw.err(c, "string interpolation takes integer expressions (floats and pointers need an explicit conversion, and a *u8 has no known length)", null);
+                return lw.unit();
+            }
+            bool sgn = air_util::ty_is_signed(v.t);
+            Vx vi = lw.coerce(v, lw.m.t_i64);
+            lw.store(negslot.p, lw.lit_int(0, lw.m.t_u64));
+            if (sgn)
+            {
+                Vx negc = lw.binop(ABIN_LT, vi, lw.lit_int(0, lw.m.t_i64));
+                usz bn = lw.blk("si.neg"); usz bp = lw.blk("si.pos"); usz bj = lw.blk("si.join");
+                lw.t_cond(negc, bn, bp);
+                lw.cur = bn;
+                lw.store(negslot.p, lw.lit_int(1, lw.m.t_u64));
+                lw.store(magslot.p, lw.binop(ABIN_SUB, lw.lit_int(0, lw.m.t_u64), lw.coerce(vi, lw.m.t_u64)));
+                lw.t_jump0(bj);
+                lw.cur = bp;
+                lw.store(magslot.p, lw.coerce(vi, lw.m.t_u64));
+                lw.t_jump0(bj);
+                lw.cur = bj;
+            }
+            else
+            {
+                lw.store(magslot.p, lw.coerce(v, lw.m.t_u64));
+            }
+            lw.store(idxslot.p, lw.lit_int(20, lw.m.t_u64));
+            usz hd = lw.blk("si.digit"); usz bd = lw.blk("si.dback"); usz dx = lw.blk("si.dexit");
+            lw.t_jump0(hd); lw.cur = hd;
+            Vx m = lw.load(magslot.p, lw.m.t_u64);
+            Vx ix = lw.load(idxslot.p, lw.m.t_u64);
+            Vx d = lw.binop(ABIN_MOD, m, lw.lit_int(10, lw.m.t_u64));
+            Vx ch = lw.binop(ABIN_ADD, d, lw.lit_int(48, lw.m.t_u64));
+            {
+                Vx[2] gi; gi[0] = lw.lit_int(0, lw.m.t_i64); gi[1] = lw.coerce(ix, lw.m.t_i64);
+                Vx ep = lw.gep(scratch.p, sct, &gi[0], 2, u8t);
+                lw.store(ep.p, lw.coerce(ch, u8t));
+            }
+            Vx m2 = lw.binop(ABIN_DIV, m, lw.lit_int(10, lw.m.t_u64));
+            lw.store(magslot.p, m2);
+            lw.store(idxslot.p, lw.binop(ABIN_SUB, ix, lw.lit_int(1, lw.m.t_u64)));
+            Vx more = lw.binop(ABIN_NEQ, m2, lw.lit_int(0, lw.m.t_u64));
+            lw.t_cond(more, bd, dx);
+            lw.cur = bd;
+            lw.t_jump0(hd);
+            lw.cur = dx;
+            // the sign (only when the value was negative)
+            usz sn = lw.blk("si.sign"); usz sj = lw.blk("si.signed");
+            Vx negv = lw.load(negslot.p, lw.m.t_u64);
+            Vx isneg = lw.binop(ABIN_NEQ, negv, lw.lit_int(0, lw.m.t_u64));
+            lw.t_cond(isneg, sn, sj);
+            lw.cur = sn;
+            Vx i3 = lw.load(idxslot.p, lw.m.t_u64);
+            {
+                Vx[2] gi; gi[0] = lw.lit_int(0, lw.m.t_i64); gi[1] = lw.coerce(i3, lw.m.t_i64);
+                Vx ep = lw.gep(scratch.p, sct, &gi[0], 2, u8t);
+                lw.store(ep.p, lw.lit_int(45, u8t));
+            }
+            lw.store(idxslot.p, lw.binop(ABIN_SUB, i3, lw.lit_int(1, lw.m.t_u64)));
+            lw.t_jump0(sj);
+            lw.cur = sj;
+            // copy scratch[run_start .. 20] to the cursor; idxslot holds
+            // run_start - 1 after the digit/sign handling, so jump it forward
+            {
+                Vx j0 = lw.load(idxslot.p, lw.m.t_u64);
+                lw.store(idxslot.p, lw.binop(ABIN_ADD, j0, lw.lit_int(1, lw.m.t_u64)));
+            }
+            usz chd = lw.blk("si.copy"); usz cbd = lw.blk("si.cback"); usz cex = lw.blk("si.cexit");
+            lw.t_jump0(chd); lw.cur = chd;
+            Vx jj = lw.load(idxslot.p, lw.m.t_u64);
+            Vx cmore = lw.binop(ABIN_LE, jj, lw.lit_int(20, lw.m.t_u64));
+            lw.t_cond(cmore, cbd, cex);
+            lw.cur = cbd;
+            {
+                Vx[2] gi3; gi3[0] = lw.lit_int(0, lw.m.t_i64); gi3[1] = lw.coerce(jj, lw.m.t_i64);
+                Vx sp = lw.gep(scratch.p, sct, &gi3[0], 2, u8t);
+                Vx cv = lw.load(sp.p, u8t);
+                Vx dst = lw.load(curslot.p, lw.m.t_usz);
+                Vx[2] gi; gi[0] = lw.lit_int(0, lw.m.t_i64); gi[1] = lw.coerce(dst, lw.m.t_i64);
+                Vx ep = lw.gep(buf.p, buft, &gi[0], 2, u8t);
+                lw.store(ep.p, cv);
+                lw.store(curslot.p, lw.binop(ABIN_ADD, dst, lw.lit_int(1, lw.m.t_usz)));
+                lw.store(idxslot.p, lw.binop(ABIN_ADD, jj, lw.lit_int(1, lw.m.t_u64)));
+            }
+            lw.t_jump0(chd);
+            lw.cur = cex;
+        }
+    }
+    if (!lw.live()) { return lw.unit(); }
+    {
+        Vx dst = lw.load(curslot.p, lw.m.t_usz);
+        Vx[2] gi; gi[0] = lw.lit_int(0, lw.m.t_i64); gi[1] = lw.coerce(dst, lw.m.t_i64);
+        Vx ep = lw.gep(buf.p, buft, &gi[0], 2, u8t);
+        lw.store(ep.p, lw.lit_int(0, u8t));
+    }
+    Vx[2] zi; zi[0] = lw.lit_int(0, lw.m.t_i64); zi[1] = lw.lit_int(0, lw.m.t_i64);
+    Vx r = lw.gep(buf.p, buft, &zi[0], 2, u8t);
+    if (want != null && lw.is_str_t(want)) { return lw.mk_fat(want, r, lw.coerce(lw.load(curslot.p, lw.m.t_usz), lw.m.t_i64)); }
+    return r;
+}
+
 fn Vx Low.array_lit(Low* lw, Node* n, AirTyp* want)
 {
     // A literal bound to a RAW POINTER (`let xs : *i64 = [10, 20, 30]` or the
@@ -3159,6 +3343,7 @@ fn Vx Low.expr(Low* lw, Node* n, AirTyp* want)
         }
         case Nk.N_EXPR_STRUCT_LIT: return lw.struct_lit(n, want);
         case Nk.N_EXPR_ARRAY: return lw.array_lit(n, want);
+        case Nk.N_EXPR_INTERP: return lw.string_interp(n, want);
         case Nk.N_EXPR_LAMBDA: return lw.lambda(n, want);
         case Nk.N_EXPR_QUOTE: return lw.lambda(n, want);
         case Nk.N_EXPR_SPLICE:

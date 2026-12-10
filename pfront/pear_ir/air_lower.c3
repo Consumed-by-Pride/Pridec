@@ -979,6 +979,14 @@ fn AirPrd* AirLower.prd(AirLower* lr, Node* n)
             lr.total_prd++;
             return ap;
         }
+        case Nk.N_EXPR_INTERP:
+        {
+            // the HIGH profile has no lowering for interpolated strings (the
+            // runtime builder lives in the low profile); say so instead of
+            // emitting an unhandled node
+            lr.note_bad("string interpolation is not lowered on the high profile: use the low profile (--emit-air-low / --emit-c)");
+            return null;
+        }
         case Nk.N_EXPR_LAMBDA: return lr.lambda_prd(n);
         case Nk.N_EXPR_STRUCT_LIT: return lr.struct_lit_prd(n);
         default: return lr.prd_or_bind(n);

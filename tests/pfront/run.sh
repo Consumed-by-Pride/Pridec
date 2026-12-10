@@ -1926,6 +1926,22 @@ else
   fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "schedsink" "$sk_why"
 fi
 
+# String interpolation: `\{expr}` inside a literal parses to an interp node
+# (string chunks + integer expressions), checks clean, and refuses in a
+# pattern position.
+it=$("$BIN" tests/pfront/96_interp.pie -I stdlib -I . --lint --emit-ast 2>&1)
+it_ok=1; it_why=""
+itneed() { echo "$it" | grep -q "$1" || { it_ok=0; it_why="$it_why missing[$2]"; }; }
+itneed 'interp !\[IO\]  @10:15' "interp node in the AST"
+itneed 'errors    : 0' "clean check"
+ip=$("$BIN" tests/pfront/fuzz/interp_pattern.pie 2>&1)
+echo "$ip" | grep -q 'E1024' || { it_ok=0; it_why="$it_why missing[pattern refusal E1024]"; }
+if [ $it_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (interp node with chunks + exprs, clean check, pattern position refuses E1024)\n' "interp"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "interp" "$it_why"
+fi
+
 # Type strata: alias cycles rejected (also the fuzz case `type T = T`),
 # recursive decls flagged for the backend, by-value recursion through a
 # variant / negative occurrence / non-regular generic recursion each named.

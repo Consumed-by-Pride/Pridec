@@ -1592,6 +1592,10 @@ fn Node* Parser.parse_pattern_atom(Parser* p)
         case TOKEN_LIT_STRING:
         case TOKEN_LIT_NULL:
         {
+            if (t.type == Tk.TOKEN_LIT_STRING && t.interp_open)
+            {
+                p.err_at(1024, t.line, t.col, "string interpolation is not allowed in a pattern");
+            }
             Node* lit = p.parse_literal();
             Node* n = p.mk_at(Nk.N_PAT_LITERAL, t);
             n.flags = n.flags | pfront_core::NF_REFUTABLE;
@@ -2823,6 +2827,45 @@ fn long Parser.char_value(Parser* p, Tok t)
     return (long)value;
 }
 
+/*
+ A string literal whose lexing ended at `\{`: build N_EXPR_INTERP with
+ children [chunk, expr, chunk, expr, ..., chunk] — every chunk is an
+ N_EXPR_STRING node carrying the raw token text (aux 2 marks "inside an
+ interpolation"; lit_decode strips the leading quote and tolerates the
+ missing trailing one), every expression is an ordinary expression the
+ lowerer must format as a decimal integer. The interp-mode machine in the
+ lexer already resumed the string for us after each closing `}`, so the
+ continuation token arrives as the next token.
+*/
+fn Node* Parser.parse_interp_rest(Parser* p, Tok t0)
+{
+    Node* n = p.mk_at(Nk.N_EXPR_INTERP, t0);
+    Node* c0 = p.mk_at(Nk.N_EXPR_STRING, t0);
+    c0.p.sptr = t0.start;
+    c0.p.slen = t0.len;
+    c0.p.aux = 2;
+    p.add(n, c0);
+    while (true)
+    {
+        p.expect(Tk.TOKEN_LBRACE, 1021, "expected '{' to open a string interpolation");
+        p.add(n, p.parse_expr());
+        p.expect(Tk.TOKEN_RBRACE, 1022, "expected '}' to close a string interpolation");
+        Tok t2 = p.advance();
+        if (t2.type != Tk.TOKEN_LIT_STRING)
+        {
+            p.err_at(1023, t2.line, t2.col, "expected the continuation of an interpolated string");
+            p.add(n, p.mk_error(t2));
+            return n;
+        }
+        Node* c2 = p.mk_at(Nk.N_EXPR_STRING, t2);
+        c2.p.sptr = t2.start;
+        c2.p.slen = t2.len;
+        c2.p.aux = 2;
+        p.add(n, c2);
+        if (!t2.interp_open) { return n; }
+    }
+}
+
 fn Node* Parser.parse_literal(Parser* p)
 {
     Tok t = p.advance();
@@ -2867,9 +2910,11 @@ fn Node* Parser.parse_literal(Parser* p)
         }
         case TOKEN_LIT_STRING:
         {
+            if (t.interp_open) { return p.parse_interp_rest(t); }
             Node* n = p.mk_at(Nk.N_EXPR_STRING, t);
             n.p.sptr = t.start;
             n.p.slen = t.len;
+            n.p.aux = 0;
             return n;
         }
         case TOKEN_LIT_RAW_BYTES:

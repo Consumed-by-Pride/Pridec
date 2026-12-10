@@ -258,7 +258,8 @@ fn Sort GradualChecker.sort_of(GradualChecker* g, Node* e, int depth)
         case N_EXPR_FLOAT:       return Sort.SORT_FLOAT;
         case N_EXPR_BOOL:        return Sort.SORT_BOOL;
         case N_EXPR_CHAR:        return Sort.SORT_CHAR;
-        case N_EXPR_STRING:      return Sort.SORT_STRING;
+        case N_EXPR_STRING:
+        case N_EXPR_INTERP:      return Sort.SORT_STRING;
         case N_EXPR_BYTES:       return Sort.SORT_AGGREGATE;
         case N_EXPR_UNIT:        return Sort.SORT_UNIT;
         case N_EXPR_NULL:        return Sort.SORT_POINTER;

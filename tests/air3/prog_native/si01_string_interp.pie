@@ -1,0 +1,20 @@
+-- String interpolation on the native line: `\{expr}` builds a
+-- NUL-terminated stack string piecewise. main walks the buffer, adds the
+-- byte count (7) and the digit values of the two formatted numbers
+-- ('1'+'2' = 99), so the exit pins both the packing and the decimal
+-- formatting: 7 + 99 = 106.
+-- EXIT: 106
+
+fn build : (i64, i64) -> *u8
+  | (a, b) -> "a=\{a};b=\{b};"
+
+fn main : () -> i64
+  | () ->
+      let s : *u8 = build(1i64, 2i64)
+      let mut i : i64 = 0
+      let mut digits : i64 = 0
+      while s[i] != 0
+        if s[i] >= 48u8 && s[i] <= 57u8
+          digits = digits + s[i] as i64
+        i = i + 1
+      (i - 1) + digits

@@ -137,6 +137,7 @@ enum NodeKind : int
     N_EXPR_BOOL,
     N_EXPR_CHAR,
     N_EXPR_STRING,
+    N_EXPR_INTERP,
     N_EXPR_BYTES,
     N_EXPR_NULL,
     N_EXPR_UNIT,
@@ -1157,6 +1158,7 @@ fn char* kind_name(NodeKind k)
         case N_EXPR_BOOL:      return "bool";
         case N_EXPR_CHAR:      return "char";
         case N_EXPR_STRING:    return "string";
+        case N_EXPR_INTERP:    return "interp";
         case N_EXPR_BYTES:     return "bytes";
         case N_EXPR_NULL:      return "null";
         case N_EXPR_UNIT:      return "unit";

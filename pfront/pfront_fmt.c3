@@ -972,6 +972,34 @@ fn void w(pfront_fmt::Fmt* f, pfront_core::PNode* n)
             }
             else { fstr(f, "?lit"); }
         }
+        case Nk.N_EXPR_INTERP:
+        {
+            // children [chunk, expr, chunk, expr, ..., chunk]: every chunk is
+            // a raw string token (the first starts with the opening quote,
+            // the last ends with the closing one); re-emit each chunk without
+            // its leading quote, with `\{expr}` between the pieces.
+            for (usz i = 0; i < n.child_count; i++)
+            {
+                pfront_core::PNode* c = n.children[i];
+                if (c == null) { continue; }
+                if (c.kind == Nk.N_EXPR_STRING)
+                {
+                    if (c.p.sptr != null && c.p.slen > 0)
+                    {
+                        // the first chunk keeps its opening quote; a
+                        // continuation chunk (mid-string) has none to keep
+                        usz b = (i > 0 && c.p.sptr[0] == '"') ? 1 : 0;
+                        fstrn(f, c.p.sptr + b, c.p.slen - b);
+                    }
+                }
+                else
+                {
+                    fstr(f, "\\{");
+                    w(f, c);
+                    fstr(f, "}");
+                }
+            }
+        }
         case Nk.N_EXPR_BOOL:   { fstr(f, n.p.ival != 0 ? "true" : "false"); }
         case Nk.N_EXPR_NULL:   { fstr(f, "null"); }
         case Nk.N_EXPR_UNIT:   { fstr(f, "()"); }

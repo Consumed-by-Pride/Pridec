@@ -1,0 +1,15 @@
+-- String interpolation: `\{int-expr}` in a string literal. The AST carries
+-- an interp node (string chunks + the expressions); the check stays clean;
+-- a pattern position refuses (E1024).
+-- EXPECT: 0 errors
+
+fn sq : i64 -> i64
+  | x -> x * x
+
+fn label : (i64, i64) -> *u8
+  | (a, b) -> "a=\{a} b=\{sq(b)} u=\{a as u64}\n"
+
+fn main : () -> i64
+  | () ->
+      let s : *u8 = label(1i64, 2i64)
+      s[0] as i64
