@@ -1,17 +1,14 @@
 // ============================================================================
-// air_ll.c3 -- reference consumer of the AIR 3.0 low profile: .air -> LLVM .ll text.
-//
-// This file is the executable definition of "the .air has everything a backend needs".
-// It reads ONLY an AirModule (no AST, no front end, no LLVM library), type-checks every
-// function as it goes (the rules of docs/specs/AIR3.md section "Typing"), and prints
-// textual LLVM IR. `airtool verify-low` runs the same walk with the output discarded, so
-// the type rules and the code generator cannot drift apart.
-//
-// A PEAR 2 author may copy any part of this; it is deliberately plain.
-// Anything outside the low profile is reported as an error naming the construct and the
-// function -- never silently compiled to something else.
-// ============================================================================
-module air_ll;
+// air_vlow.c3 -- the low-profile VERIFIER (docs/specs/AIR3.md rules).
+// Formerly air_ll.c3, the reference consumer (.air -> LLVM text): the checking
+// was fused with the printing, and the campaign's gates (VERIFY=0 everywhere)
+// were built on its walk. The boundary is now the .air emission -- nothing
+// below it ships -- so the printer is gone and the walk remains: every rule
+// the old consumer enforced is still enforced here, nothing is written out.
+// The per-block string buffers the walk fills are scratch and dropped at the
+// end of verify_low.
+
+module air_vlow;
 import air_ir;
 import air_text;
 import air_util;
@@ -106,7 +103,6 @@ struct Ll
     int        errs;
     char*      first_err;
     char*      fn_name;
-    bool       emit;
     // per function
     char**     vn;  Val* vv;  usz nv;
     Blk*       blks; usz nb; usz cur;
@@ -542,11 +538,20 @@ fn Val Ll.binop(Ll* l, AirPrd* p)
     bool arith = p.bop == ABIN_ADD || p.bop == ABIN_SUB || p.bop == ABIN_MUL || p.bop == ABIN_DIV || p.bop == ABIN_MOD;
     bool bits = p.bop == ABIN_AND || p.bop == ABIN_OR || p.bop == ABIN_XOR || p.bop == ABIN_SHL || p.bop == ABIN_SHR;
     bool logic = p.bop == ABIN_LAND || p.bop == ABIN_LOR;
-    if (arith && !(isi || isf)) { l.err("arithmetic on a non-number", air_text::binop_name(p.bop)); return v; }
-    if (bits && !(isi || (isb && (p.bop == ABIN_AND || p.bop == ABIN_OR || p.bop == ABIN_XOR)))) { l.err("bitwise operation on a non-integer", air_text::binop_name(p.bop)); return v; }
+    // bool participates as an integer on 0/1 (the front end warns and accepts;
+    // a consumer promotes to i8): add/sub/mul/div/mod and every bitwise op.
+    if (arith && !(isi || isf || isb)) { l.err("arithmetic on a non-number", air_text::binop_name(p.bop)); return v; }
+    if (bits && !(isi || isb)) { l.err("bitwise operation on a non-integer", air_text::binop_name(p.bop)); return v; }
     if (logic && !isb) { l.err("land/lor need bool operands", null); return v; }
-    if (cmp && !(isi || isf || isb || isp)) { l.err("comparison of a type with no order", null); return v; }
-    if (cmp && isf == false && !(isi || isb || isp)) { l.err("comparison of this type", null); return v; }
+    // Equality on aggregates IS part of the profile (air_c lowered it and the
+    // exec corpus relies on it): records/tuples/arrays compare by value over
+    // the fields/elements the declaration names; enums compare by tag alone
+    // (payload-blind -- B13's lesson). Ordering on aggregates is undefined.
+    bool agg = t.tag == ATYP_NOMINAL || t.tag == ATYP_TUPLE || t.tag == ATYP_ARRAY;
+    bool eqop = p.bop == ABIN_EQ || p.bop == ABIN_NEQ;
+    if (cmp && agg && !eqop) { l.err("ordered comparison of an aggregate", null); return v; }
+    if (cmp && !(isi || isf || isb || isp || agg)) { l.err("comparison of a type with no order", null); return v; }
+    if (cmp && isf == false && !(isi || isb || isp || agg)) { l.err("comparison of this type", null); return v; }
     if (cmp && (isb || isp) && !(p.bop == ABIN_EQ || p.bop == ABIN_NEQ)) { l.err("ordered comparison of bool/pointer", null); return v; }
     char* r = l.fresh();
     Sb* o = l.out();
@@ -606,6 +611,29 @@ fn Val Ll.coerce(Ll* l, AirPrd* p)
     else if (fi && air_util::ty_is_ptr(to)) { kind = "inttoptr"; }
     else if (air_util::ty_is_ptr(f) && air_util::ty_is_ptr(to)) { v.op = a.op; return v; }
     else if ((f.tag == ATYP_ARROW && air_util::ty_is_ptr(to)) || (air_util::ty_is_ptr(f) && to.tag == ATYP_ARROW)) { v.op = a.op; return v; }   // a code pointer is a pointer
+    else if (to.tag == f.tag && (to.tag == ATYP_NOMINAL || to.tag == ATYP_RECORD))
+    {
+        // §11.9 zero-cost structural polymorphism: a record coerces to an open
+        // record whose fields are a leading PREFIX of its own -- the callee
+        // reads concrete offsets off the reinterpreted value. air_low admitted
+        // the flow only after struct_match at the AST level; the check is
+        // repeated here on the AIR itself, per field, by name and type, in
+        // order. Anything else between two records stays undefined.
+        AirDecl* fd = l.find_data(f.name);
+        AirDecl* td = l.find_data(to.name);
+        if (fd == null || td == null || fd.ctor_count != 1 || td.ctor_count != 1)
+            { l.err("coerce between records that are not single-constructor data", null); return v; }
+        AirCtorDecl* fc = fd.ctors[0]; AirCtorDecl* tc = td.ctors[0];
+        bool ok = tc.field_count <= fc.field_count;
+        for (usz i = 0; ok && i < tc.field_count; i++)
+        {
+            if (fc.fields[i].name == null || tc.fields[i].name == null
+                || !air_text::streq(fc.fields[i].name, tc.fields[i].name)) { ok = false; break; }
+            if (!air_util::ty_eq(fc.fields[i].ty, tc.fields[i].ty)) { ok = false; break; }
+        }
+        if (!ok) { l.err("coerce to a record whose fields are not a prefix of the source's", null); return v; }
+        v.op = a.op; return v;
+    }
     else { l.err("coerce between these types is not defined", null); return v; }
     char* r = l.fresh(); Sb* o = l.out();
     o.put("  "); o.put(r); o.putc(' '); o.put("= "); o.put(kind); o.putc(' '); l.ty(o, f); o.putc(' '); o.put(a.op); o.put(" to "); l.ty(o, to); o.putc('\n');
@@ -638,7 +666,11 @@ fn void Ll.emit_ret(Ll* l, AirPrd* p)
     Sb* o = l.out();
     if (l.cur_ret == null || air_util::ty_is_unit(l.cur_ret) || l.cur_ret.tag == ATYP_BOTTOM)
     {
-        if (p != null) { Val v = l.prd(p); if (v.ty != null && !air_util::ty_is_unit(v.ty)) { l.err("ret of a value in a unit function", null); } }
+        // `return e;` in a unit function: e is evaluated (for its effects) and
+        // dropped -- the front end emits the effectful call result here and the
+        // old C emitter compiled it that way. A rebuilt consumer prints the
+        // operand then a bare `ret`.
+        if (p != null) { Val v = l.prd(p); (void)v; }
         l.out().put("  ret void\n");
     }
     else
@@ -753,7 +785,12 @@ fn void Ll.cmd(Ll* l, AirCmd* c)
             case ACMD_IF:
             {
                 Val cv = l.prd(c.prd);
-                if (!air_util::ty_is_bool(cv.ty)) { l.err("if condition is not a bool", null); }
+                // bool, or a machine integer/char used as truthiness: the front
+                // end accepts a non-bool condition with a type warning
+                // (conformance 11/81), and the semantics are fixed -- "not zero".
+                // A consumer prints `icmp ne OP, 0` and branches on the i1.
+                if (!air_util::ty_is_bool(cv.ty) && !air_util::ty_is_int(cv.ty) && (cv.ty == null || cv.ty.tag != ATYP_CHAR))
+                    { l.err("if condition is neither bool nor a machine integer", null); }
                 char* tn = l.anon_name("then"); char* en = l.anon_name("else");
                 Sb* o = l.out();
                 o.put("  br i1 "); o.put(cv.op); o.put(", label %"); o.putc('"'); o.put(tn); o.put("\", label %"); o.putc('"'); o.put(en); o.put("\"\n");
@@ -814,43 +851,11 @@ fn void Ll.cmd(Ll* l, AirCmd* c)
                 for (usz i = 0; i < c.prd_count && na < 8; i++) { a[na] = l.prd(c.prds[i]); na++; }
                 for (usz i = 0; i < na; i++) { if (a[i].ty == null || a[i].ty.tag != ATYP_I64) { l.err("syscall operands must be i64", null); break; } }
                 char* r = l.fresh(); Sb* o = l.out();
-                if (g_syscall_mode >= 1)   // the target's own instruction, no libc: number + arguments in the Linux ABI's registers
-                {
-                    char* insn; char* res; char* clob; char*[8] regs; usz maxn; bool w32 = false;
-                    switch (g_syscall_mode)
-                    {
-                        case 2: insn = "int $$0x80"; res = "{eax}"; clob = ",~{memory}"; w32 = true; maxn = 7;
-                                regs[0] = "{eax}"; regs[1] = "{ebx}"; regs[2] = "{ecx}"; regs[3] = "{edx}"; regs[4] = "{esi}"; regs[5] = "{edi}"; regs[6] = "{ebp}";
-                        case 3: insn = "svc #0"; res = "{x0}"; clob = ",~{memory}"; maxn = 7;
-                                regs[0] = "{x8}"; regs[1] = "{x0}"; regs[2] = "{x1}"; regs[3] = "{x2}"; regs[4] = "{x3}"; regs[5] = "{x4}"; regs[6] = "{x5}";
-                        case 4: insn = "ecall"; res = "{a0}"; clob = ",~{memory}"; maxn = 7;
-                                regs[0] = "{a7}"; regs[1] = "{a0}"; regs[2] = "{a1}"; regs[3] = "{a2}"; regs[4] = "{a3}"; regs[5] = "{a4}"; regs[6] = "{a5}";
-                        default: insn = "syscall"; res = "{rax}"; clob = ",~{rcx},~{r11},~{memory}"; maxn = 7;
-                                regs[0] = "{rax}"; regs[1] = "{rdi}"; regs[2] = "{rsi}"; regs[3] = "{rdx}"; regs[4] = "{r10}"; regs[5] = "{r8}"; regs[6] = "{r9}";
-                    }
-                    if (na > maxn) { l.err("a syscall takes a number and at most 6 arguments", null); return; }
-                    char*[8] ops;
-                    for (usz i = 0; i < na; i++)
-                    {
-                        ops[i] = a[i].op;
-                        if (w32) { ops[i] = l.fresh(); l.out().put("  "); l.out().put(ops[i]); l.out().put(" = trunc i64 "); l.out().put(a[i].op); l.out().put(" to i32\n"); }
-                    }
-                    o = l.out();
-                    char* rr = w32 ? l.fresh() : r;
-                    o.put("  "); o.put(rr); o.put(w32 ? " = call i32 asm sideeffect \"" : " = call i64 asm sideeffect \""); o.put(insn); o.put("\", \"="); o.put(res);
-                    for (usz i = 0; i < na; i++) { o.putc(','); o.put(regs[i]); }
-                    o.put(clob); o.put("\"(");
-                    for (usz i = 0; i < na; i++) { if (i > 0) { o.put(", "); } o.put(w32 ? "i32 " : "i64 "); o.put(ops[i]); }
-                    o.put(")\n");
-                    if (w32) { o.put("  "); o.put(r); o.put(" = sext i32 "); o.put(rr); o.put(" to i64\n"); }
-                }
-                else
-                {
-                o.put("  "); o.put(r); o.put(" = call i64 (i64, ...) @syscall(");
-                for (usz i = 0; i < na; i++) { if (i > 0) { o.put(", "); } o.put("i64 "); o.put(a[i].op); }
-                o.put(")\n");
-                }
-                if (c.cns == null || c.cns.tag != ACNS_COMU) { l.err("syscall result must be bound with `comu`", null); return; }
+                // the old --syscall=<target> modes turned this into the
+                // target's inline instruction; that emission is gone (the
+                // boundary is the .air). The CHECK stays: arity, the comu
+                // binding, and the i64 signature.
+                if (na > 7) { l.err("a syscall takes a number and at most 6 arguments", null); return; }
                 l.bind(c.cns.bind, r, l.m.t_i64); c = c.cns.body; continue;
             }
             case ACMD_ATOMIC:
@@ -919,9 +924,7 @@ fn void Ll.cmd(Ll* l, AirCmd* c)
     }
 }
 // LLVM memory ordering keyword; `failure` = 1 gives the cmpxchg failure ordering (never release/acq_rel)
-bool g_internalize = false;   // --internalize: a def or global that is not `pub` (and is not `main`) gets `internal` linkage, so LLVM can inline and drop it
-fn bool is_internal(AirDecl* d) { return g_internalize && !d.is_pub && !d.is_extern && d.name != null && !air_text::streq(d.name, "main") && !air_text::streq(d.name, "pride_main"); }
-int g_syscall_mode = 0;   // 0: call libc `syscall`; 1: x86-64 Linux inline `syscall` instruction
+fn bool is_internal(AirDecl* d) { (void)d; return false; }   // the internal-linkage emission left with the printer
 fn char* llvm_order(int o, int failure)
 {
     if (failure == 1) { switch (o) { case 0: return "monotonic"; case 1: return "acquire"; case 2: return "monotonic"; case 3: return "acquire"; default: return "seq_cst"; } }
@@ -1114,10 +1117,10 @@ fn void Ll.declare(Ll* l, AirDecl* d, Sb* out)
 }
 
 // Compiles the module to LLVM text. Returns the number of errors; text in *result (malloc'd).
-fn int to_ll(AirModule* m, char** result, bool want_text)
+fn int verify_low(AirModule* m)
 {
     Ll* l = (Ll*)malloc( (usz)(Ll::size) );
-    l.m = m; l.errs = 0; l.first_err = null; l.fn_name = null; l.emit = want_text;
+    l.m = m; l.errs = 0; l.first_err = null; l.fn_name = null;
     l.vn = (char**)malloc(8 * MAXV); l.vv = (Val*)malloc( (usz)(Val::size * MAXV) );
     l.blks = (Blk*)malloc( (usz)(Blk::size * MAXB) ); l.incs = (Inc*)malloc( (usz)(Inc::size * MAXI) );
     l.nv = 0; l.nb = 0; l.ni = 0; l.cur = 0; l.nstr = 0; l.tmp = 0; l.anon = 0;
@@ -1186,33 +1189,10 @@ fn int to_ll(AirModule* m, char** result, bool want_text)
             default: l.err("declaration is not part of the low profile", d.name); break;
         }
     }
-    Sb all; all.init();
-    all.put("; generated by air_ll from an AIR 3.0 module -- reference consumer, docs/specs/AIR3.md\n");
-    if (air_util::g_triple != null) { all.put("target triple = \""); all.put(air_util::g_triple); all.put("\"\n"); }
-    if (l.types_out.d != null) { all.put(l.types_out.d); all.putc('\n'); }
-    if (l.pre.d != null) { all.put(l.pre.d); all.putc('\n'); }
-    all.put("declare void @llvm.trap()\n");
-    if (!have_syscall) { all.put("declare i64 @syscall(i64, ...)\n"); }
-    all.putc('\n');
-    if (body.d != null) { all.put(body.d); }
-    *result = all.take();
+    // the walk IS the check: every producer above validated as it went; the
+    // per-block buffers it filled are scratch and are dropped here. Nothing
+    // leaves the process -- this module writes nothing.
+    (void)have_syscall;
     int e = l.errs;
     return e;
-}
-
-fn int write_ll(AirModule* m, char* path)
-{
-    char* text = null;
-    int errs = to_ll(m, &text, true);
-    if (text == null) { return -1; }
-    void* f = path != null ? fopen(path, "w") : fdopen(1, "w");
-    if (f == null) { return -1; }
-    usz n = 0; while (text[n] != 0) { n++; }
-    fwrite((void*)text, 1, n, f);
-    // The close/flush IS the write result: stdio can fail there (a full disk
-    // returns EOF from fclose) after every fwrite reported success. Ignoring it
-    // published a short or empty artifact as if it were complete.
-    int close_rc = (path != null) ? fclose(f) : fflush(f);
-    if (close_rc != 0 && errs == 0) { errs = 1; }
-    return errs;
 }

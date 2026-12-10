@@ -8,6 +8,17 @@ Run: `bash tests/grown/hunt/run.sh` (builds and runs from /tmp — fresh
 executables inside the workspace cannot be executed under the sandbox, and
 exact exit codes can wobble between runs; see the caveat below).
 
+## Boundary note (round 15, 2026-11-27)
+
+The `.air -> C` emitter and the executors below it are DELETED (the campaign
+boundary is the `.air` emission; the backend is rebuilt later). `run.sh` now
+pins the frontier the boundary can see: FRONT / NOLOWER / VERIFY / EMITTED,
+and VERIFY=0 is the gate. The table below is the HISTORICAL record from the
+era when these repros were classified by executing the generated C; rows
+marked WRONG/SIGNAL/CC/CAUGHT describe what the C-target pipeline did back
+then. Several repros (B01..B03, B05, B09, B10) have since been fixed and now
+EMIT+VERIFY clean -- the fix history is in BUGS.md and the campaign ledger.
+
 ## Expected outcome per repro (pfrontc 0.8.6 build, 2026-11-28)
 
 | repro | expected today | evidence |

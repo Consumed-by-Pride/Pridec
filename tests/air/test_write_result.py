@@ -28,7 +28,7 @@ IR = ROOT / "pfront" / "pear_ir"
 
 # Writers that own the artifact on disk. `slurp`/`read_file` are readers -- a
 # failed fclose there can lose nothing, so they are out of scope.
-WRITERS = ["air_write.c3", "air_ll.c3", "air_emit.c3"]
+WRITERS = ["air_write.c3", "air_emit.c3"]
 
 
 def _strip_comments(src):

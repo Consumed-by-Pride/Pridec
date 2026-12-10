@@ -75,8 +75,7 @@ AIR_EMIT  := pfront/pear_ir/air_low.c3 pfront/pear_ir/air_lower.c3 pfront/pear_i
              pfront/pear_ir/air_scope.c3 pfront/pear_ir/air_types.c3 pfront/pear_ir/air_audit.c3 \
              pfront/pear_ir/air_fold.c3 pfront/pear_ir/air_write.c3 pfront/pear_ir/air.c3
 AIR_USE   := pfront/pear_ir/air_read.c3 pfront/pear_ir/air_verify.c3 \
-             pfront/pear_ir/air_lint.c3 pfront/pear_ir/air_ll.c3 pfront/pear_ir/air_c3.c3 \
-             pfront/pear_ir/air_c.c3
+             pfront/pear_ir/air_lint.c3 pfront/pear_ir/air_vlow.c3
 # MID is neither side: it reads a module, rewrites it, and writes it back, so it
 # needs both. It splits into three kinds, and the difference matters:
 #
@@ -109,7 +108,7 @@ AIR_READ_CORE := pfront/pfront_core.c3 pfront/pear_ir/air_ir.c3 pfront/pear_ir/a
 
 # ── Top-level targets ───────────────────────────────────────────────────
 .PHONY: test-modules all c3c air-boundary air-pass lint-pride test test-pfront test-conform test-fmt test-bounty test-grown test-tokei test-harness test-experiments test-subtype test-type-store test-air-contracts test-air test-air3 test-lowering airtool clean \
-        runtime air-everything
+        air-everything
 
 all: $(BINARY)
 
@@ -120,11 +119,9 @@ all: $(BINARY)
 # text printer. `air_roundtrip` is the single consumer-side module it links, and
 # only because --air-roundtrip is a self-test of the writer that has to read its
 # own output back.
-# air_read and air_c are here because pfrontc --emit-c reads back the .low.air it
-# just wrote and hands it to air_c -- the same contract the standalone airc obeys,
-# so a program that compiles here also compiles from the .air alone.
-PFRONT_SRC := $(PFRONT) $(THEORY) $(AIR_CORE) $(AIR_EMIT) pfront/pear_ir/air_facts.c3 \
-              pfront/pear_ir/air_read.c3 pfront/pear_ir/air_c.c3
+# pfrontc ends at the .air emission: no C/C3/LLVM transpiler is linked, so
+# nothing below the .air boundary exists in the compiler binary.
+PFRONT_SRC := $(PFRONT) $(THEORY) $(AIR_CORE) $(AIR_EMIT) pfront/pear_ir/air_facts.c3
 $(BINARY): $(PFRONT_SRC) | c3c
 	$(C3_RUNTIME_ENV) $(C3C) compile --stdlib $(C3C_LIB) $(PFRONT_SRC) --max-stack-object-size 262144 -o $(BINARY)
 
@@ -146,7 +143,7 @@ c3c:
 	@$(C3C) --version >/dev/null && echo "c3c available: $(C3C)"
 
 # ── Tests ───────────────────────────────────────────────────────────────
-test: test-pfront test-conform test-fmt test-modules test-harness test-experiments test-subtype test-type-store test-air-contracts test-air test-air3 test-lowering test-bounty test-grown test-tokei check-targets
+test: test-pfront test-conform test-fmt test-modules test-harness test-experiments test-subtype test-type-store test-air-contracts test-air test-air3 test-lowering test-bounty test-grown test-tokei
 
 # Test the test infrastructure too: missing/crashing compilers must never
 # produce a false EXPECT-CLEAN pass.
@@ -171,7 +168,7 @@ test-conform: $(BINARY)
 # end-to-end execution suite left with the backend layer; its .pie corpus is
 # kept under tests/exec for the reworked backend and as frontend gate input.)
 test-modules: $(BINARY)
-	@echo "==> module pipeline (multi-file, runtime)"
+	@echo "==> module pipeline (multi-file, emission + verify)"
 	bash tests/modules/run.sh
 
 # Cross-cutting probes for theory contracts, diagnostics, and module loading.
@@ -213,30 +210,6 @@ $(AIRTOOL): $(CONSUMER_SRC) | c3c
 	mkdir -p tmp
 	$(C3C) compile --stdlib $(C3C_LIB) $(CONSUMER_SRC) --max-stack-object-size 262144 -o $(AIRTOOL)
 
-# The transpilation targets. Both air_c3 (-> C3) and air_c (-> C) are consumers
-# of AIR, so they type-check in the same link as every other consumer
-# (CONSUMER_SRC already contains AIR_USE), and their textual contracts are checked
-# without a producer:
-#   * every tag either handles is a tag air_ll handles too (the consumers may not
-#     disagree about what the low profile is);
-#   * C3: no emitted template contains `goto`, and the type names printed exist in
-#     c3c v0.8.4, the tag pinned above;
-#   * C: the emitted prelude declares every __pride_ name the emitter prints.
-check-targets: | c3c
-	$(C3C) compile -C --no-entry --stdlib $(C3C_LIB) $(CONSUMER_SRC) --max-stack-object-size 262144
-	python3 tests/air3/test_c3_target.py
-	python3 tests/air3/test_c_target.py
-	python3 tests/air3/test_c_target.py --emit-prelude-check
-	bash tests/air3/c/cdiff.sh ./pfrontc
-
-# The C target's OUTPUT is executed, not just inspected: the C text for every
-# awkward AIR form, plus the prelude extracted from the emitter's own literals,
-# compiled with gcc at -Werror, ASan and UBSan. Needs a C compiler and nothing
-# else -- no c3c, no pfrontc, no .air fixture.
-test-c-target:
-	bash tests/air3/c/run.sh
-	bash tests/air3/c/opt/run.sh
-
 # The documents a program is written from, checked by the rules they teach.
 # Static only: no compiler, no LLVM, so this runs anywhere.
 lint-pride:
@@ -273,11 +246,9 @@ test-air: $(BINARY) $(AIRTOOL)
 # with the known-failing cases recorded exactly (tests/lowering/KNOWN.tsv).
 # AIR 3.0 low profile: hand-written good/bad .air + the reference consumer (.air -> .ll -> executable)
 test-air3: $(BINARY) $(AIRTOOL)
-	@echo "==> AIR 3.0 -> C3 target (source only; no producer, no compiler)"
-	python3 tests/air3/test_c3_target.py
-	@echo "==> AIR 3.0 low profile (reference consumer)"
+	@echo "==> AIR 3.0 low profile (fixture contract: good verified, bad refused)"
 	bash tests/air3/run.sh $(AIRTOOL)
-	@echo "==> AIR 3.0 lowering gate (pfrontc --emit-air-low -> LLVM -> run)"
+	@echo "==> AIR 3.0 lowering gate (pfrontc --emit-air-low -> air_vlow verify/lint, nothing executed)"
 	bash tests/air3/gate.sh
 
 test-lowering: $(BINARY) $(AIRTOOL)

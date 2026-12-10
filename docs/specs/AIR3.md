@@ -6,9 +6,14 @@ evaluation*. It is the level of LLVM's `.ll`: typed values, explicit `alloca`/`l
 structure, calls through pointers, `syscall`, atomics.
 
 Producer: `pfrontc FILE.pie --emit-air-low` → `FILE.low.air` (pfront/pear_ir/air_low.c3).
-Reference consumer: `tmp/airtool verify-low F.low.air` (validity) → `tmp/airtool emit-ll F.low.air -o F.ll`
-(pfront/pear_ir/air_ll.c3) → `python3 scripts/ll-exe.py F.ll -o F` (LLVM 23).
-A consumer is correct when it agrees with that chain on `tests/air3/` and `tests/exec/`.
+Reference consumer: `tmp/airtool verify-low F.low.air` (validity) → `tmp/airtool verify` (V5) →
+`tmp/airtool lint` (pfront/pear_ir/air_vlow.c3, air_verify.c3, air_lint.c3).
+
+**Campaign boundary (2026-11-27):** the profile's translators (air_ll → LLVM text, air_c → C,
+air_c3 → C3) and their runners (scripts/ll-exe.py, tests/air3/c/, the runtime/) are DELETED.
+Everything a consumer needs to agree on is stated in this document and enforced by verify-low
+`verify` and `lint`; a consumer is correct when its output matches those rules on `tests/air3/`,
+`tests/exec/` and the corpus. The rebuilt backend re-implements this document one form at a time.
 
 Header: `air 3.0 Main "src";`. A file is a list of declarations; the syntax is that of `docs/specs/AIR.md` plus:
 
@@ -54,8 +59,8 @@ Header: `air 3.0 Main "src";`. A file is a list of declarations; the syntax is t
 | `fence ORDER` | `fence` | acquire … seq_cst; Pride: `fence("release")`, `fence()` = seq_cst |
 | `asm [intel] "template" "constraints" : [T] (operands) · comu r.` | `call T asm sideeffect [inteldialect] "template", "constraints"(operands)` | the template and constraints are LLVM's (`$0`, `=r,r,~{memory}`); the Pride front end takes GCC-style `asm { "leaq 2(%1), %0" : "=r"(out) : "r"(in) : "memory" }` (`%N` → `$N`, `%%` → `%`, literal `$` escaped), at most one output (an lvalue, which receives the result), no `+` operands yet. `T` is the output type or `unit`. Always `sideeffect` |
 
-Everything above is gated by `tests/air3/prog/at01_atomics.pie` (native and wasm32) and `tests/air3/prog_x86/asm01_inline.pie`
-(x86-64 hosts only).
+Everything above is gated by `tests/air3/prog/at01_atomics.pie` and `tests/air3/prog_x86/asm01_inline.pie`
+(emission + verify: `tests/air3/gate.sh`; execution is suspended behind the boundary).
 
 ## Declaration attributes
 
@@ -78,20 +83,23 @@ Gated by `tests/air3/prog/at02_decl_attrs.pie`, `tests/air3/good/attrs_packed_se
 
 ## Freestanding
 
-`airtool emit-ll X.air --syscall=T` with T ∈ `x86_64-linux`, `i386-linux` (`int $0x80`, operands truncated to i32, result sign-extended), `aarch64-linux` (`svc #0`, number in x8), `riscv64-linux` (`ecall`, number in a7) lowers `syscall(n, …)` (≤ 7 operands) to that target's instruction instead of a libc call (the number is the target's own: the program picks it; checked by `tests/air3/syscall_arch.sh` by the instruction bytes in the objects, and run for x86-64 and i386);
-`scripts/ll-exe.py --freestanding` links with `-nostdlib -static -Wl,-e,_start`. A program supplying its own `_start` (naked, asm that aligns the stack
-and calls a Pride function, see `fs02`) then runs with no libc and no crt. Gated (x86-64 hosts) by `tests/air3/prog_fs/`.
+The `syscall` command (≤ 7 operands) is part of the profile: `syscall(n, …)` with the number as
+the target defines it. The per-target inline-instruction lowering (`--syscall=x86_64-linux` →
+`syscall` instruction, i386 `int $0x80`, aarch64 `svc #0`, riscv64 `ecall`) belonged to the
+deleted LLVM translator and is re-implemented by the rebuilt backend; verify-low checks the
+shape only (a number and at most 6 arguments, bound with `comu`). A program may supply its own
+`_start` (naked, asm that aligns the stack and calls a Pride function). Gated by
+`tests/air3/prog_fs/` and `tests/air3/prog_bare/` (emission + verify).
 
 ## Target
 
-`usz` and `isz` are as wide as a pointer of the target. `airtool emit-ll X.air --target=TRIPLE` writes `target triple = "TRIPLE"` into the `.ll` and
-prints them as `i32` for a 32-bit triple (wasm32, i386..i686, arm, thumb, riscv32, mips, powerpc, ...) and `i64` otherwise (no `--target`: `i64`).
-`sizeof`/`alignof` yield `usz`; a slice's or `str`'s stored `len` is `usz` (the language-level `.len` reads as `i64`); the runtime entry points the lowering
-calls keep the signatures Pride source declares for them (`malloc(i64) -> ptr`, `free(ptr)`); on 32-bit targets the C ABIs read the low word of that first `i64` argument (cdecl, EABI, RISC-V, the wasm shim), so it works, but a definition exported as `malloc` takes an `i64`. `ll-exe.py` honours the module's triple (cross targets give an object file) and takes
-`--cpu`, `--features=-sse,+soft-float`, `--reloc static`, `--code-model kernel`, and `--ld-script FILE` (bare metal: `ld -nostdlib -static -T FILE`).
-Verified: every `tests/air3/prog` program builds for i686, aarch64, riscv64, riscv32 and armv7; runs under wasmtime (wasm32) and natively as a 32-bit x86
-musl executable (`low_corpus.sh --i386`). `-- WASM32-EXIT:` in a test header gives the expected status where the pointer width matters (wasm and i386).
-Externs keep their Pride-declared signatures: a Pride `i64` is not a C `long` on a 32-bit target.
+`usz` and `isz` are as wide as a pointer of the target: a consumer lower()s them as `i32` for a
+32-bit triple (wasm32, i386..i686, arm, thumb, riscv32, mips, powerpc, ...) and `i64` otherwise.
+`sizeof`/`alignof` yield `usz`; a slice's or `str`'s stored `len` is `usz` (the language-level
+`.len` reads as `i64`); the runtime entry points the lowering calls keep the signatures Pride
+source declares for them (`malloc(i64) -> ptr`, `free(ptr)`). Externs keep their Pride-declared
+signatures: a Pride `i64` is not a C `long` on a 32-bit target. (The `--target=` triple selector
+belonged to the deleted LLVM translator; the rebuilt backend picks the triple itself.)
 
 ## OS-level definitions
 
@@ -102,23 +110,24 @@ Externs keep their Pride-declared signatures: a Pride `i64` is not a C `long` on
 | `#noredzone`, `#no_builtins` | `noredzone`, `"no-builtins"` (a body that is `memcpy` must not be turned into a call to `memcpy`) |
 | `asm { "..." : "={eax}"(a), "={ebx}"(b) : "{eax}"(leaf) }` | several outputs: the call returns a tuple, each output is stored to its place; `+r`(x) is an output tied to an input holding x |
 
-Bare metal (`tests/air3/bare.sh`): `tests/air3/prog_bare/kernel.pie` (naked `_start` in `.text.boot`, packed 16-aligned GDT in `.gdt`, port I/O and `cpuid`
-through asm, volatile VGA MMIO, naked ISR stub, `#noredzone`) is built for `x86_64-unknown-none-elf` with `-sse +soft-float`, the kernel code model and
-`kernel.ld`; the image is inspected (entry `0x100000`, no undefined symbol, GDT bytes, no SSE register), not run: there is no QEMU here.
+Bare metal: `tests/air3/prog_bare/kernel.pie` (naked `_start` in `.text.boot`, packed 16-aligned GDT in `.gdt`, port I/O and `cpuid`
+through asm, volatile VGA MMIO, naked ISR stub, `#noredzone`) is a profile-legal program; the object-image checks (entry
+`0x100000`, no undefined symbol, GDT bytes, no SSE register) belonged to the deleted chain and are re-implemented by
+the rebuilt backend. Gated by emission + verify (`tests/air3/gate.sh`).
 
 ## Linkage, extern and exported globals
 
 * `pub` on a `def` / `global` marks it visible to the linker. The lowering sets `pub` for Pride `pub`, `main`, `_start`, `#export`, `#used`,
-  `#section`, `#naked` and `#callconv` items; lambdas, adapters, handler arms and effect cells are not `pub`. By default `emit-ll` keeps every symbol external;
-  `emit-ll --internalize` gives every non-`pub`, non-extern def and global (except `main`) `internal` linkage. A function that only assembly text names
-  must therefore be `pub` or `#used` (the kernel image does this for `kmain`/`timer_isr`). Gated: corpus results are identical with and without it.
+  `#section`, `#naked` and `#callconv` items; lambdas, adapters, handler arms and effect cells are not `pub`. A function that only assembly text
+  names must be `pub` or `#used`. (The `--internalize` linkage pass belonged to the deleted LLVM translator; the rebuilt backend may internalise
+  non-`pub`, non-extern symbols except `main`.)
 * `extern global [mut] NAME : T;` (no initialiser, V5 rejects one) declares storage defined elsewhere under exactly that symbol: libc's `environ`, a linker-script
   symbol (`__kernel_end`: only its address is meaningful), a symbol defined in assembly. Pride: `#extern("sym") let [mut] X : T`. A second declaration of the
   same symbol is the same storage. `#export("sym") let mut X : T = c` names a definition's symbol exactly.
 
 * Library mode (a module without `main`): the top-level functions and globals of the entry module are `pub` (Pride has no private marker for them; the
-  stdlib declares no `pub` at all); everything reached from other modules is not. Stdlib objects at -O2: 805,424 bytes plain, 543,528 with `--internalize`.
-  Checked on the objects by `tests/air3/internalize.sh` (nm letters).
+  stdlib declares no `pub` at all); everything reached from other modules is not. (Object-size and `nm`-letter checks belonged to the deleted chain;
+  the rebuilt backend re-measures them.)
 * A function with `#callconv` used as a function value is called through an adapter that uses its own convention (`cc01`); its address as a raw pointer
   (`f as ptr`: IDT / vector tables) is just the address — calling a raw pointer uses the C convention, so that is the caller's affair.
 
@@ -131,7 +140,7 @@ For these modules V2 accepts a jump to any label of the same def (the labels of 
 rule (a single-constructor `data` is the layout, not H8). Gated: `tests/air3/bad_verify/` (13 rejected files), every `good/*.air`, every program of the corpus
 and every stdlib module go through `verify` and `lint` as well as `verify-low`.
 
-## Consumer limits (air_ll)
+## Consumer limits (air_vlow)
 
 16384 names, 4096 blocks, 16384 phi edges and 8192 strings per function/module; aggregates ≤ 64 parts;
 calls ≤ 16 arguments; types: tuples and arrow domains ≤ 16 elements. A violation is a *diagnostic*, never a
@@ -140,3 +149,21 @@ silent truncation.
 ## Not lowered (producer reports a diagnostic instead of a file)
 
 See `docs/pear2/AIR3_PLAN.md` §3 for the current list.
+
+## Profile semantics pinned by the round-15 census (2026-11-27)
+
+Decisions the verify-only consumer makes explicit (each was de-facto behaviour of the deleted
+C translator; the rebuilt backend implements them):
+
+* equality (`==`, `!=`) on records, tuples, arrays and enum data is value equality over the
+  declared fields/elements (enums compare by tag alone, payload-blind); ORDERED comparison
+  (`< > <= >=`) on aggregates and on bool is refused;
+* arithmetic and bitwise operators on `bool` are defined as integer operators on 0/1 (the front
+  end warns and accepts); `shl`/`shr` on floats are refused;
+* an `if` condition may be a machine integer or char: it is truthiness ("not zero"; the front
+  end warns), and the producer normalises `&&`/`||` operands to bool before they reach a join;
+* `return e;` in a unit function evaluates `e` (for its effects) and drops the value;
+* a `coerce` between two nominal records is defined exactly when the target's fields are a
+  leading prefix of the source's (§11.9 structural polymorphism, zero-cost address pun);
+* known rifts the verifier catches but the front end still warns-and-accepts are recorded in
+  the census (`tmp/tv/sweep.sh`, 8 expected VERIFY rows).

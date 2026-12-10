@@ -18,9 +18,7 @@ import air_write;
 import air_facts;
 import air_verify;
 import air_lint;
-import air_ll;
-import air_c3;
-import air_c;
+import air_vlow;
 import air_util;
 import air_pass;
 
@@ -39,23 +37,12 @@ fn int main(String[] args)
 {
     if (args.len < 3)
     {
-        printf("usage: airtool check|verify|lint|fmt|opt|roundtrip|emit-ll|emit-c3|emit-c FILE.air [-o OUT] [--passes=LIST]\n");
+        printf("usage: airtool check|verify|verify-low|lint|fmt|opt|roundtrip FILE.air [-o OUT] [--passes=LIST]\n");
         return 2;
     }
     char* cmd = (char*)args[1].ptr;
     char* path = (char*)args[2].ptr;
     char* out = null;
-    for (usz ai = 3; ai < args.len; ai++) { if (eq((char*)args[ai].ptr, "--syscall=x86_64-linux")) { air_ll::g_syscall_mode = 1; }
-        if (eq((char*)args[ai].ptr, "--internalize")) { air_ll::g_internalize = true; }
-        if (eq((char*)args[ai].ptr, "--syscall=i386-linux")) { air_ll::g_syscall_mode = 2; }
-        if (eq((char*)args[ai].ptr, "--syscall=aarch64-linux")) { air_ll::g_syscall_mode = 3; }
-        if (eq((char*)args[ai].ptr, "--syscall=riscv64-linux")) { air_ll::g_syscall_mode = 4; } }   // emit-ll: `syscall` as the x86-64 Linux instruction (no libc)
-    for (usz ai = 3; ai < args.len; ai++)   // emit-ll --target=TRIPLE: `target triple`, and usz/isz as wide as that target's pointer
-    {
-        char* ar = (char*)args[ai].ptr;
-        if (ar[0] == '-' && ar[1] == '-' && ar[2] == 't' && ar[3] == 'a' && ar[4] == 'r' && ar[5] == 'g' && ar[6] == 'e' && ar[7] == 't' && ar[8] == '=')
-        { air_util::g_triple = ar + 9; air_util::g_ptr_bits = air_util::triple_ptr_bits(ar + 9); }
-    }
     if (args.len >= 5 && eq((char*)args[3].ptr, "-o")) { out = (char*)args[4].ptr; }
     AirArena arena;
     if (!arena.init()) { return 3; }
@@ -82,53 +69,12 @@ fn int main(String[] args)
         arena.destroy();
         return n == 0 ? 0 : 1;
     }
-    if (eq(cmd, "verify-low") || eq(cmd, "emit-ll"))
+    if (eq(cmd, "verify-low"))
     {
         // verify-low: type-check against the low profile (docs/specs/AIR3.md), exit 0 iff clean.
-        // emit-ll FILE.air [-o OUT.ll]: the reference consumer, .air -> LLVM text (same checks).
-        bool emit = eq(cmd, "emit-ll");
-        char* txt = null;
-        int errs = air_ll::to_ll(&mod, &txt, emit);
-        if (emit && errs == 0 && txt != null)
-        {
-            int w = air_ll::write_ll(&mod, out);
-            if (w != 0) { errs = errs + 1; }
-        }
-        else { printf("verify-low: %d error(s)\n", errs); }
-        arena.destroy();
-        return errs == 0 ? 0 : 1;
-    }
-    if (eq(cmd, "emit-c3"))
-    {
-        // emit-c3 FILE.air [-o OUT.c3]: the AIR 3.0 low profile -> C3 source.
-        // The second complete consumer (docs/pear2/C3_TARGET.md). It runs the
-        // same walk and the same typing rules as emit-ll; the two are asserted to
-        // agree on every tag by tests/air3/test_c3_target.py.
-        char* txt = null;
-        int errs = air_c3::to_c3(&mod, &txt, true);
-        if (errs == 0 && txt != null)
-        {
-            int w = air_c3::write_c3(&mod, out);
-            if (w != 0) { errs = errs + 1; }
-        }
-        else { printf("emit-c3: %d error(s)\n", errs); }
-        arena.destroy();
-        return errs == 0 ? 0 : 1;
-    }
-    if (eq(cmd, "emit-c"))
-    {
-        // emit-c FILE.air [-o OUT.c]: the AIR 3.0 low profile -> C11 source.
-        // C needs no dispatch loop and no relooper for AIR's label/jump CFG, which
-        // is why it is the target (docs/pear2/C_TARGET.md §1). The emitted text is
-        // compiled and executed by `make test-c-target`.
-        char* txt = null;
-        int errs = air_c::to_c(&mod, &txt, true);
-        if (errs == 0 && txt != null)
-        {
-            int w = air_c::write_c(&mod, out);
-            if (w != 0) { errs = errs + 1; }
-        }
-        else { printf("emit-c: %d error(s)\n", errs); }
+        // (air_vlow: the old reference consumer's validating walk, printer gone.)
+        int errs = air_vlow::verify_low(&mod);
+        printf("verify-low: %d error(s)\n", errs);
         arena.destroy();
         return errs == 0 ? 0 : 1;
     }

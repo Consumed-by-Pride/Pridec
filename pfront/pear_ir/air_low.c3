@@ -962,6 +962,12 @@ fn void Low.t_jump0(Low* lw, usz to) { Vx[1] none; lw.t_jump(to, &none[0], 0); }
 fn void Low.t_cond(Low* lw, Vx c, usz yes, usz no)
 {
     if (lw.cur == NOBLK) { return; }
+    // A non-bool condition is TRUTHINESS ("not zero"): the front end accepts it
+    // with a type warning (conformance 11/81), so the producer normalises it
+    // here -- every branch the low profile sees tests a bool, and the old C
+    // emitter compiled exactly this coercion in C's own `if (x)` semantics.
+    if (c.t != null && c.t.tag != ATYP_BOOL && lw.live())
+        { c = lw.binop(ABIN_NEQ, c, lw.zero_of(c.t)); }
     Blk* b = &lw.blks[lw.cur]; b.tk = T_COND; b.tp = c.p; b.t1 = yes; b.t2 = no;
     lw.mark_pred(yes); lw.mark_pred(no); lw.cur = NOBLK;
 }
@@ -4018,6 +4024,10 @@ fn Vx Low.shortcircuit(Low* lw, Node* n, bool is_and)
     { Vx[1] a; a[0] = lw.lit_bool(!is_and); lw.t_jump(join, &a[0], 1); }
     lw.cur = rhs;
     Vx r = lw.expr(n.children[1], lw.m.t_bool);
+    // the rhs flows into the bool join parameter: a truthy non-bool operand is
+    // coerced here (the same warning the front end issued for the lhs)
+    if (lw.live() && r.t != null && r.t.tag != ATYP_BOOL)
+        { r = lw.binop(ABIN_NEQ, r, lw.zero_of(r.t)); }
     if (lw.live()) { Vx[1] a; a[0] = r; lw.t_jump(join, &a[0], 1); }
     lw.cur = join;
     return lw.vref(pn, lw.m.t_bool);
