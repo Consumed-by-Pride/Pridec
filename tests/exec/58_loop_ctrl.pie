@@ -1,0 +1,106 @@
+-- EXPECT: 6\n6\n436\n4\n4\n6\n9\n5\n4950\n
+-- EXIT: 0
+-- Round-15 probe 3 (structured loop emission, verify-and-document): the
+-- goto shape air_c emits for while/for/do-while is correct for every
+-- break/continue case probed -- no restructuring was needed. Pins: (a)
+-- while with continue-then-early-break; (b) NESTED while where inner
+-- break/continue must leave the outer loop's state alone; (c) for with
+-- break/continue; (d) do-while where continue must jump to the CONDITION
+-- test (jumping to the body top would spin forever -- this program would
+-- hang, not just print a wrong number); (e) a plain counting sum. All
+-- five agree with the LLVM line value for value. (The queue's `loop`
+-- keyword does not exist in the grammar: the parser has while/for/do.)
+-- (The C/LLVM translators were deleted at the .air boundary after this
+-- probe; EXPECT/EXIT stay for the backend rebuild, low_corpus verifies
+-- this file air-side only.)
+
+fn print_i64_nl : i64 -> () ! [IO, Alloc]
+  | n ->
+      let buf : *u8 = alloc [u8; 25]
+      let mut pos : i64 = 0
+      let mut x : i64 = n
+      if x == 0
+        buf[pos] = 48u8
+        pos = pos + 1
+      else
+        let tmp : *u8 = alloc [u8; 21]
+        let mut tlen : i64 = 0
+        while x > 0
+          tmp[tlen] = (x % 10 + 48) as u8
+          x = x / 10
+          tlen = tlen + 1
+        let mut k : i64 = tlen - 1
+        while k >= 0
+          buf[pos] = tmp[k]
+          pos = pos + 1
+          k = k - 1
+        free tmp
+      buf[pos] = 10u8
+      syscall(1, 1, buf as i64, pos + 1)
+      free buf
+
+fn main : () -> () ! [IO, Alloc]
+  | () ->
+      -- (a) while + continue + break: stop at i==6, sum the evens below
+      let mut s : i64 = 0
+      let mut i : i64 = 0
+      while i < 10
+        i = i + 1
+        if i == 6
+          break
+        if i % 2 == 1
+          continue
+        s = s + i
+      print_i64_nl(s)
+      print_i64_nl(i)
+
+      -- (b) nested while: inner break/continue must not touch the outer
+      let mut total : i64 = 0
+      let mut outer : i64 = 0
+      while outer < 4
+        outer = outer + 1
+        let mut inner : i64 = 0
+        while inner < 10
+          inner = inner + 1
+          if inner % 2 == 0
+            continue
+          if inner > 5
+            break
+          total = total + inner
+        total = total + 100
+      print_i64_nl(total)
+      print_i64_nl(outer)
+
+      -- (c) for + break/continue
+      let mut fs : i64 = 0
+      let mut fi : i64 = 0
+      for x in 0..8
+        fi = fi + 1
+        if x == 5
+          break
+        if x % 2 == 0
+          continue
+        fs = fs + x
+      print_i64_nl(fs)
+      print_i64_nl(fi)
+
+      -- (d) do-while + continue: continue must test the condition
+      let mut d : i64 = 0
+      let mut n : i64 = 0
+      do
+        n = n + 1
+        if n % 2 == 0
+          continue
+        d = d + n
+      while n < 5
+      print_i64_nl(d)
+      print_i64_nl(n)
+
+      -- (e) plain counting sum
+      let mut c : i64 = 0
+      let mut acc : i64 = 0
+      while c < 100
+        acc = acc + c
+        c = c + 1
+      print_i64_nl(acc)
+      syscall(231, 0)
