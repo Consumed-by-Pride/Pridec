@@ -79,6 +79,7 @@ const uint NF_STRUCTURAL  = 33554432; // synthesized structural record type: equ
 const uint NF_OPENROW     = 67108864; // structural record with a row tail: `{ x : i64, .. }` (§11.9)
 const uint NF_HND_INERT   = 134217728; // handle site whose body cannot perform any handled op (theory_cps census; air_low elides the handler)
 const uint NF_HND_PERFORMS = 268435456; // handle site whose body CAN perform a handled op (theory_cps census; pairs with NF_HND_INERT for the cross-model check)
+const uint NF_MATCH_INEXHAUST = 536870912; // match already diagnosed non-exhaustive (pfront_sema): the theory certificate must not repeat it
 
 // ── AST vocabulary ──────────────────────────────────────────────────────────
 // Grouped so range checks (is_decl / is_expr / is_pattern / is_type) are

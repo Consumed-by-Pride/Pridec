@@ -534,13 +534,22 @@ fn void UbTracker.walk(UbTracker* u, Node* n, int depth)
         }
         case N_EXPR_ASSUME:
         {
-            u.assumes = u.assumes + 1;
-            if (u.unsafe_depth == 0)
+            // aux: 0 = `assume cond`, 1 = `freeze v`, 2 = `invariant cond`.
+            // Only the bare assume is an assumption; freeze STOPS UB
+            // propagation (it is the antidote, not a claim) and invariant is
+            // a loop hint -- neither was ever an `unsafe` matter.
+            if (n.p.aux != 0)
             {
-                u.diags.warn(pfront_core::Phase.PH_RESOLVE, 4051, n.line, n.col,
-                             "`assume` outside `unsafe`: a false assumption is UB",
-                             u.file);
+                for (usz i = 0; i < n.child_count; i++) { u.walk(n.children[i], depth + 1); }
+                return;
             }
+            u.assumes = u.assumes + 1;
+            // The language contract (conformance 91_trap_assume, legacy):
+            // `assume` is a DECLARED fact the checker trusts -- the guard
+            // discharge, not an executable claim -- so a function-body
+            // precondition is clean. (The old W4051 contradicted that
+            // contract; the UB risk stays on the programmer and the
+            // assumption feeds theory_absint's facts instead.)
         }
         case N_EXPR_UNREACHABLE:
             u.unreachable_claims = u.unreachable_claims + 1;

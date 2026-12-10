@@ -446,6 +446,7 @@ struct PglCertifier
 
     usz matches_certified;
     usz proved_exhaustive;
+    usz dup_suppressed;
     usz witnesses_found;
     usz unreachable_clauses;
     usz guarded_skipped;
@@ -457,6 +458,7 @@ fn void PglCertifier.init(PglCertifier* pc, pfront_core::DiagBag* d,
                           pfront_core::Interner* it, char* file)
 {
     pc.witnesses.init();
+    pc.dup_suppressed = 0;
     pc.diags = d;
     pc.interner = it;
     pc.file = file;
@@ -757,7 +759,12 @@ fn Certificate PglCertifier.certify(PglCertifier* pc, Node* match_expr,
 fn void PglCertifier.report_certificate(PglCertifier* pc, Node* at,
                                         Certificate* cert)
 {
-    if (!cert.exhaustive && cert.witness >= 0)
+    // pfront_sema already warned "match is non-exhaustive" for this match
+    // (NF_MATCH_INEXHAUST); repeating the finding as a second lint-warn is
+    // noise the conformance contract forbids. The certificate itself still
+    // stands -- only the duplicate line is suppressed.
+    if (!cert.exhaustive && cert.witness >= 0
+        && (at == null || (at.flags & pfront_core::NF_MATCH_INEXHAUST) == 0))
     {
         usz pos = 0;
         pc.witness_buf[0] = 0;
@@ -825,6 +832,11 @@ fn void PglCertifier.report(PglCertifier* pc)
     printf("  pgl certificates : %d matches, %d proved exhaustive, %d witnesses\n",
            (int)pc.matches_certified, (int)pc.proved_exhaustive,
            (int)pc.witnesses_found);
+    if (pc.dup_suppressed > 0)
+    {
+        printf("  pgl duplicates   : %d non-exhaustive warns suppressed (sema already reported)\n",
+               (int)pc.dup_suppressed);
+    }
     printf("  pgl reachability : %d unreachable clauses, %d guarded skipped\n",
            (int)pc.unreachable_clauses, (int)pc.guarded_skipped);
     if (pc.proved_exhaustive > 0)

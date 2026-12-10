@@ -42,7 +42,6 @@
 175_pattern_guards.pie	expected CLEAN, got 3 errors/warnings
 17_ub_bang.pie	count effect-err want=0 got=1; 1 unexpected compile errors
 188_channel_ops.pie	expected CLEAN, got 3 errors/warnings
-18_match_nonexhaustive.pie	count lint-warn want=1 got=2
 194_compression.pie	expected CLEAN, got 1 errors/warnings
 196_break_label.pie	expected CLEAN, got 4 errors/warnings; 4 unexpected compile errors
 197_continue_label.pie	expected CLEAN, got 2 errors/warnings; 2 unexpected compile errors
@@ -66,14 +65,11 @@
 257_comptime_stage_generic.pie	expected CLEAN, got 1 errors/warnings; 1 unexpected compile errors
 258_effect_handler_multi_op.pie	expected CLEAN, got 1 errors/warnings
 25_struct_unknown_field.pie	missing type-warn at 5:12
-260_lint_self_assign.pie	count lint-warn want=1 got=0
-261_lint_const_condition.pie	count lint-warn want=1 got=0
 26_mutate_immutable.pie	missing type-warn at 5:7
 27_assign_type_mismatch.pie	missing type-warn at 5:11
 28_return_type_mismatch.pie	missing type-warn at 3:10
 30_union_subtype_bad.pie	missing type-warn at 6:15
 33_handler_partial_leak.pie	missing effect-warn at 6:1
-35_match_no_catchall.pie	lint-warn@4:7 text!~'non-exhaustive'
 36_deref_nonpointer.pie	missing type-warn at 3:10
 38_shift_float.pie	missing type-warn at 3:12
 39_compare_kinds.pie	missing type-warn at 3:17
@@ -97,5 +93,3 @@
 81_clause_guard_typed.pie	missing type-warn at 3:10
 82_xmod_arg_check.pie	missing type-warn at 8:20; 2 unexpected compile errors
 83_xmod_field_check.pie	missing type-warn at 9:12
-90_poison_freeze.pie	expected CLEAN, got 1 errors/warnings
-91_trap_assume.pie	expected CLEAN, got 2 errors/warnings

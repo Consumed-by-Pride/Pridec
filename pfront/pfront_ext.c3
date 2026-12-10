@@ -912,6 +912,8 @@ struct Linter
     usz  dead_after_return;
     usz  empty_blocks;
     usz  shadowed;
+    usz  self_assigns;
+    usz  const_conditions;
     usz  checked;
 }
 
@@ -925,6 +927,8 @@ fn void Linter.init(Linter* l, pfront_core::DiagBag* d,
     l.dead_after_return = 0;
     l.empty_blocks = 0;
     l.shadowed = 0;
+    l.self_assigns = 0;
+    l.const_conditions = 0;
     l.checked = 0;
 }
 
@@ -950,6 +954,38 @@ fn void Linter.walk(Linter* l, Node* n, int depth)
             l.unused_bindings = l.unused_bindings + 1;
             l.diags.warn(pfront_core::Phase.PH_RESOLVE, 4001, n.line, n.col,
                          "unused binding (prefix with '_' if intentional)", l.file);
+        }
+    }
+
+    // lint (legacy 7): `y = y` with both sides the SAME binder -- a leftover,
+    // or the author meant to read something else. Fires once per site.
+    if ((n.kind == Nk.N_STMT_ASSIGN || n.kind == Nk.N_EXPR_ASSIGN) && n.child_count == 2)
+    {
+        Node* lhs = n.children[0];
+        Node* rhs = n.children[1];
+        if (lhs != null && rhs != null && lhs.kind == Nk.N_EXPR_IDENT
+            && rhs.kind == Nk.N_EXPR_IDENT && lhs.resolved != null
+            && lhs.resolved == rhs.resolved)
+        {
+            l.self_assigns = l.self_assigns + 1;
+            l.diags.warn(pfront_core::Phase.PH_RESOLVE, 4060, n.line, n.col,
+                         "self-assignment: both sides are the same binding", l.file);
+        }
+    }
+
+    // lint (legacy 6): a literal `if true` / `if false` makes one arm
+    // statically dead. `while true` is a blessed idiom and is NOT linted,
+    // and the optimizer's own const-fold note (N4132) stays a note.
+    if (n.kind == Nk.N_EXPR_IF && n.child_count > 0)
+    {
+        Node* c = n.children[0];
+        if (c != null && c.kind == Nk.N_EXPR_BOOL)
+        {
+            l.const_conditions = l.const_conditions + 1;
+            l.diags.warn(pfront_core::Phase.PH_RESOLVE, 4061, c.line, c.col,
+                         c.p.ival != 0 ? "condition is the literal true: the else arm is dead"
+                                       : "condition is the literal false: the then arm is dead",
+                         l.file);
         }
     }
 

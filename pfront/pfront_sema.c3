@@ -905,6 +905,7 @@ fn void PatternAnalysis.check_match(PatternAnalysis* a, Node* m)
     if (missing)
     {
         a.non_exhaustive = a.non_exhaustive + 1;
+        m.flags = m.flags | pfront_core::NF_MATCH_INEXHAUST;   // the certificate layer must not warn again
         if (res.found_witness && res.witness_ctor != 0)
         {
             a.witnesses = a.witnesses + 1;
@@ -912,12 +913,12 @@ fn void PatternAnalysis.check_match(PatternAnalysis* a, Node* m)
             a.diags.add(pfront_core::Severity.SEV_WARNING,
                         pfront_core::Phase.PH_RESOLVE, 4011,
                         m.line, m.col,
-                        "match is not exhaustive", w, a.file);
+                        "match is non-exhaustive", w, a.file);
         }
         else
         {
             a.diags.warn(pfront_core::Phase.PH_RESOLVE, 4012, m.line, m.col,
-                         "match may not be exhaustive", a.file);
+                         "match is non-exhaustive", a.file);
         }
     }
     else

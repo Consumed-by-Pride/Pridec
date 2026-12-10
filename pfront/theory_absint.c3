@@ -1188,6 +1188,19 @@ fn void AbstractInterpreter.transfer(AbstractInterpreter* ai, Node* s, int depth
             return;
         }
 
+        case N_EXPR_ASSUME:
+        {
+            // `assume cond` is a DECLARED fact: the interpreter records the
+            // condition the way it records an `if` guard, so the downstream
+            // division lint (W4130) stays quiet -- the programmer has already
+            // discharged that obligation (conformance 91_trap_assume).
+            // `freeze` (aux=1) is a value op and `invariant` (aux=2) a loop
+            // hint; neither asserts a fact here.
+            if (s.p.aux == 0 && s.child_count > 0)
+                { ai.assume(s.child(0), true, depth + 1); }
+            return;
+        }
+
         case N_BLOCK:
         {
             for (usz i = 0; i < s.child_count && ai.state.reachable; i++) { ai.transfer(s.children[i], depth + 1); }
