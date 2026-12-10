@@ -1,0 +1,70 @@
+-- EXPECT: 1\n2\n3\n0\n2\n0\n
+-- EXIT: 0
+-- Round-15 probe 2 (string switch on the C line), raw `*u8` direction:
+-- a match over string literals lowers through the general arm chain as
+-- pointer equality (air_low's `eq`), and the reference consumer's LLVM
+-- codegen MERGES identical constants -- so the pattern's `"a"` and the
+-- caller's `"a"` are one object there (1,2,3,0). air_c used to emit a
+-- fresh `static const char __sN[]` per occurrence, which made every one
+-- of those comparisons false: the same program printed 0,0,0,0 through
+-- C alone. str_const now deduplicates by content (one constant per
+-- distinct byte sequence), and this pin locks the agreement: literals
+-- hit (1,2,3), the wildcard catches the rest (0), a SECOND source
+-- occurrence of "bb" is the same object (2), and a runtime-built buffer
+-- holding the same bytes is a DIFFERENT object (0) -- identity, not
+-- content, on both lines. The fat `str` direction (content match through
+-- air_low's length jump table) works on the C line too but could not be
+-- pinned: air_ll refused `eq` on the fat nominal (air-ll: in `code_str`:
+-- comparison of a type with no order), and gate.sh required LLVM=0.
+-- Both translators are since deleted by the .air boundary (5adf0c1);
+-- EXPECT/EXIT stay for the backend rebuild, low_corpus verifies air-side.
+
+fn print_i64_nl : i64 -> () ! [IO, Alloc]
+  | n ->
+      let buf : *u8 = alloc [u8; 25]
+      let mut pos : i64 = 0
+      let mut x : i64 = n
+      if x == 0
+        buf[pos] = 48u8
+        pos = pos + 1
+      else
+        let tmp : *u8 = alloc [u8; 21]
+        let mut tlen : i64 = 0
+        while x > 0
+          tmp[tlen] = (x % 10 + 48) as u8
+          x = x / 10
+          tlen = tlen + 1
+        let mut k : i64 = tlen - 1
+        while k >= 0
+          buf[pos] = tmp[k]
+          pos = pos + 1
+          k = k - 1
+        free tmp
+      buf[pos] = 10u8
+      syscall(1, 1, buf as i64, pos + 1)
+      free buf
+
+fn code_ptr : *u8 -> i64
+  | "a" -> 1
+  | "bb" -> 2
+  | "ccc" -> 3
+  | _ -> 0
+
+fn one : () -> str
+  | () -> "a"
+
+fn main : () -> () ! [IO, Alloc]
+  | () ->
+      print_i64_nl(code_ptr("a"))
+      print_i64_nl(code_ptr("bb"))
+      print_i64_nl(code_ptr("ccc"))
+      print_i64_nl(code_ptr("nope"))
+      -- a second SOURCE occurrence of "bb": same bytes, must be the
+      -- same object as the pattern's literal after dedup
+      let p : *u8 = "bb"
+      print_i64_nl(code_ptr(p))
+      -- a runtime-built buffer holding "a": content equal, object
+      -- different -- identity says 0 on both lines
+      let rt : *u8 = "\{one()}"
+      print_i64_nl(code_ptr(rt))
+      syscall(231, 0)

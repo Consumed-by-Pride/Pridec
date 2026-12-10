@@ -1,0 +1,80 @@
+-- EXPECT: 1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n13\n14\n17\n
+-- EXIT: 0
+-- Round-15 probe 1 (nested aggregate initializers, C line): a struct
+-- literal containing a struct literal containing an array literal, the
+-- array-literal-inside-record direction, and a five-level nesting
+-- (Pack -> [Wrap;2] -> Wrap -> [Inner;2] -> Inner) all survive --emit-c,
+-- gcc and ASan, and agree with the LLVM line value for value. Locks the
+-- aggregate path's nested C99 initializers at depth >= 3: the record with
+-- an array field goes through the __mk_ builder (memcpy for the array
+-- part), the array-of-records through a compound literal, and neither
+-- shape flattens, reorders or drops a leaf. (The C/LLVM translators were
+-- deleted at the .air boundary after this probe; EXPECT/EXIT stay for the
+-- backend rebuild, low_corpus verifies this file air-side only.)
+
+struct Inner
+  a : i64
+  b : i64
+
+struct Mid
+  d : Inner
+  c : i64
+
+struct Outer
+  m : Mid
+  xs : [i64; 2]
+
+struct Wrap
+  arr : [Inner; 2]
+
+struct Pack
+  ws : [Wrap; 2]
+
+fn print_i64_nl : i64 -> () ! [IO, Alloc]
+  | n ->
+      let buf : *u8 = alloc [u8; 25]
+      let mut pos : i64 = 0
+      let mut x : i64 = n
+      if x == 0
+        buf[pos] = 48u8
+        pos = pos + 1
+      else
+        let tmp : *u8 = alloc [u8; 21]
+        let mut tlen : i64 = 0
+        while x > 0
+          tmp[tlen] = (x % 10 + 48) as u8
+          x = x / 10
+          tlen = tlen + 1
+        let mut k : i64 = tlen - 1
+        while k >= 0
+          buf[pos] = tmp[k]
+          pos = pos + 1
+          k = k - 1
+        free tmp
+      buf[pos] = 10u8
+      syscall(1, 1, buf as i64, pos + 1)
+      free buf
+
+fn main : () -> () ! [IO, Alloc]
+  | () ->
+      -- three struct levels + array leaf: Outer { m: Mid { d: Inner }, xs }
+      let o = Outer { m: Mid { d: Inner { a: 1, b: 2 }, c: 3 }, xs: [4, 5] }
+      print_i64_nl(o.m.d.a)
+      print_i64_nl(o.m.d.b)
+      print_i64_nl(o.m.c)
+      print_i64_nl(o.xs[0])
+      print_i64_nl(o.xs[1])
+      -- array literal inside a record, elements are struct literals
+      let w = Wrap { arr: [Inner { a: 6, b: 7 }, Inner { a: 8, b: 9 }] }
+      print_i64_nl(w.arr[0].a)
+      print_i64_nl(w.arr[0].b)
+      print_i64_nl(w.arr[1].a)
+      print_i64_nl(w.arr[1].b)
+      -- five levels: Pack -> [Wrap;2] -> Wrap -> [Inner;2] -> Inner
+      let p = Pack { ws: [ Wrap { arr: [Inner { a: 10, b: 11 }, Inner { a: 12, b: 13 }] },
+                            Wrap { arr: [Inner { a: 14, b: 15 }, Inner { a: 16, b: 17 }] } ] }
+      print_i64_nl(p.ws[0].arr[0].a)
+      print_i64_nl(p.ws[0].arr[1].b)
+      print_i64_nl(p.ws[1].arr[0].a)
+      print_i64_nl(p.ws[1].arr[1].b)
+      syscall(231, 0)
