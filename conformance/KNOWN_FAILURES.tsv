@@ -75,7 +75,6 @@
 39_compare_kinds.pie	missing type-warn at 3:17
 41_matmul_mismatch.pie	missing type-warn at 6:18; 3 unexpected compile errors
 44_if_typed_branch_warns.pie	missing type-warn at 3:10
-47_class_guidance.pie	missing parse at 2:1; 4 unexpected compile errors
 50_realistic_kernel.pie	1 unexpected compile errors
 56_concrete_field_still_warns.pie	missing type-warn at 6:22
 59_cross_module_collision.pie	expected CLEAN, got 2 errors/warnings

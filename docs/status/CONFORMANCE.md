@@ -628,3 +628,37 @@ capabilities: pass=17 fail=0 (float ops, ptr arith, while+mut, tuples, arrays, n
                                closures, guards, multi-clause, mutual recursion, struct writes,
                                ptr writes, index writes, u8 arrays, float comparisons, fn ptrs, VM)
 ```
+
+---
+
+## Round 17 (boundary era, 2026-11-27) — three contract repairs
+
+29. **`freeze` / `invariant` were formatted as bare `assume`.** All three
+    syntaxes parse to `N_EXPR_ASSUME` (parser `p.aux` = 0/1/2), but the
+    formatter printed one spelling for all of them: text that round-tripped
+    while re-parsing to a DIFFERENT AST — `freeze v` became an assumption of
+    `v`, `invariant c` lost its per-iteration meaning. The formatter now
+    dispatches on `aux`, and `freeze` re-prints its operand at the unary
+    width it was parsed at (`freeze (x + 1)` keeps its parens; `freeze x + 1`
+    stays `(freeze x) + 1`). Pinned by `tests/pfront/97_modal_fmt.pie`
+    (idempotence + the UbTracker census: 1 assume, freeze/invariant not
+    counted) and the precedence shapes in the file header.
+30. **`assume` was diagnosed as UB, contradicting the language contract.**
+    `theory_modal` warned W4051 "`assume` outside `unsafe`" for every use —
+    but the legacy contract (case 91) treats `assume` as a DECLARED fact the
+    checker trusts, which is what discharges downstream lints. W4051 is gone;
+    `theory_absint` now records bare assumes as path facts (the same route an
+    `if` guard takes), so `assume b != 0` silences the W4130 division lint
+    downstream. `freeze` and `invariant` were exempted from the UB-claim walk
+    entirely (they are the antidote and a loop hint, not claims) — which is
+    what makes case 90 EXPECT-CLEAN again.
+31. **`class` (and `func`) headers produced resolver wreckage instead of
+    guidance.** `class Foo` parsed as two expression statements and died in
+    the resolver with four errors; the legacy contract is ONE parse error at
+    the keyword. The declaration parser now catches the refugee keyword at
+    top level (E1053: "Pride has no `class` -- declare it as `struct`", the
+    same shape for `func` → `fn`), consumes the header+indented body, and
+    recovers cleanly — an ordinary identifier named `class` is untouched.
+
+Floor: 172 pass / 90 fail (`tests/baselines.tsv`, KNOWN_FAILURES.tsv pruned
+accordingly). fmt gate 605/0 with the new modal pin in the swept corpus.

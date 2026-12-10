@@ -130,7 +130,10 @@ fn void Ll.err(Ll* l, char* what, char* who)
 {
     l.errs++;
     void* se = fdopen(2, "w");
-    if (l.errs <= 12) { fprintf(se, "air-ll: in `%s`: %s%s%s\n", l.fn_name == null ? "<module>" : l.fn_name, what, who == null ? "" : ": ", who == null ? "" : who); }
+    // The prefix names the WALK, not a history: this verifier was extracted
+    // from air_ll (the deleted LLVM printer), and its diagnostics kept saying
+    // "air-ll" for two rounds after that module was gone.
+    if (l.errs <= 12) { fprintf(se, "verify-low: in `%s`: %s%s%s\n", l.fn_name == null ? "<module>" : l.fn_name, what, who == null ? "" : ": ", who == null ? "" : who); }
     fflush(se);
 }
 

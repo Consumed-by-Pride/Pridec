@@ -6181,6 +6181,42 @@ fn Node* Parser.parse_decl(Parser* p)
         p.skip_newlines();
     }
 
+    // A C-family refugee keyword that looks like a declaration header. The
+    // honest diagnostic names the Pride spelling at the keyword itself, and
+    // the header+body are consumed so the resolver never sees the wreckage
+    // (47_class_guidance pins exactly ONE error, at the keyword). `class`
+    // followed by a name is never a legal decl, so this cannot steal a
+    // program that uses `class` as an ordinary identifier.
+    Tk nt = p.peek(1).type;
+    if (p.check(Tk.TOKEN_IDENT) && (nt == Tk.TOKEN_IDENT || nt == Tk.TOKEN_TYPEVAR))
+    {
+        char* kw = null;
+        if (p.cur().len == 5 && p.cur().start[0] == 'c' && p.cur().start[1] == 'l'
+            && p.cur().start[2] == 'a' && p.cur().start[3] == 's' && p.cur().start[4] == 's')
+            { kw = "Pride has no `class` -- declare it as `struct`"; }
+        else if (p.cur().len == 4 && p.cur().start[0] == 'f' && p.cur().start[1] == 'u'
+                 && p.cur().start[2] == 'n' && p.cur().start[3] == 'c')
+            { kw = "the declaration keyword is `fn`, not `func`"; }
+        if (kw != null)
+        {
+            p.err_at(1053, p.cur().line, p.cur().col, kw);
+            int depth = 0;
+            while (!p.at_end())
+            {
+                Tk tt = p.ct();
+                p.advance();
+                if (tt == Tk.TOKEN_INDENT) { depth = depth + 1; }
+                else if (tt == Tk.TOKEN_DEDENT)
+                {
+                    depth = depth - 1;
+                    if (depth < 0) { break; }
+                }
+            }
+            p.sync();
+            return null;
+        }
+    }
+
     bool is_pub = false;
     // `pub` is lexed as an identifier; treat it as a modifier when it precedes
     // a declaration keyword.

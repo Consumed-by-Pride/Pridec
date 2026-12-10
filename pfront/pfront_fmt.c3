@@ -1257,11 +1257,24 @@ fn void w(pfront_fmt::Fmt* f, pfront_core::PNode* n)
         case Nk.N_EXPR_ASSERT:
         case Nk.N_EXPR_ASSUME:
         {
-            fstr(f, n.kind == Nk.N_EXPR_ASSERT ? "assert " : "assume ");
+            // N_EXPR_ASSUME carries THREE syntaxes (parser p.aux): 0 = bare
+            // `assume e` (e parsed at full expression width), 1 = `freeze e`
+            // (e parsed at UNARY width -- `freeze x + 1` is `(freeze x) + 1`,
+            // so a wider operand must re-print parenthesised), 2 =
+            // `invariant e` (full width, like assume). Printing all three as
+            // `assume` round-tripped TEXT but re-parsed to a different AST:
+            // freeze became an assumption, invariant lost its per-iteration
+            // meaning. (Found by the round-17 modal-fmt probe.)
+            if (n.kind == Nk.N_EXPR_ASSERT) { fstr(f, "assert "); }
+            else if (n.p.aux == 1) { fstr(f, "freeze "); }
+            else if (n.p.aux == 2) { fstr(f, "invariant "); }
+            else { fstr(f, "assume "); }
             for (usz i = 0; i < n.child_count; i++)
             {
                 if (i > 0) { fstr(f, ", "); }
-                w(f, n.children[i]);
+                if (n.kind == Nk.N_EXPR_ASSUME && n.p.aux == 1)
+                    { wsub(f, n.children[i], 15, false); }   // the unary width parse_unary used
+                else { w(f, n.children[i]); }
             }
         }
         case Nk.N_EXPR_REIFY:
