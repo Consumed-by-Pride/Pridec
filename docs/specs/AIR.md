@@ -9,7 +9,7 @@ strict parser) and `air_verify.c3` (validity rules).
 AIR is Pride's intermediate representation, a sequent-calculus (λ̄μμ̃) term language. `pfrontc` ends at `.air`;
 everything after it — PEAR 1 (legacy, `legacy/pear1/`), PEAR 2 (new) — is a *backend* that starts from the
 file. This document is the whole interface between the two sides. The earlier design text is kept as
-[`AIR-1.0-vision.md`](AIR-1.0-vision.md); it is aspirational and does not describe what is emitted.
+`AIR-1.0-vision.md` (deleted); it was aspirational and does not describe what is emitted.
 
 Contents: 1 Why 2.x · 2 What a file is · 3 Lexical · 4 Grammar · 5 Names and scope · 6 Types · 7 Meaning of each
 form · 8 Conventions a consumer must implement · 9 Claims (`facts`) · 10 Validity (V1–V4) · 11 What the producer
@@ -19,7 +19,7 @@ gets wrong today · 12 Path to a strict calculus · 13 Tools and tests
 
 ## 1 Why 2.x
 
-AIR 1.0 (`AIR-1.0-vision.md`) was a design. The emitter printed a different, lossy notation (`μ̃%ret_2. <p|[0]·%ret_2>`,
+AIR 1.0 was a design (the vision document has been deleted). The emitter printed a different, lossy notation (`μ̃%ret_2. <p|[0]·%ret_2>`,
 `; air facts:` comments, only the entry module) that no parser could read back, and PEAR consumed the in-memory
 graph, never the text. AIR 2.x changed that contract:
 
@@ -220,7 +220,8 @@ literals from it). `as(T) · k` is an ascription/cast of the delivered value to 
 ## 7 Meaning of each form
 
 "Executable" = the legacy backend runs it correctly in the exec suites; "emitted" = the front end produces it but no
-backend runs it correctly yet. Frequencies of every form in real output: [`docs/pear2/COVERAGE.md`](../pear2/COVERAGE.md).
+backend runs it correctly yet. Frequencies of every form in real output were tabulated in `docs/pear2/COVERAGE.md`, deleted with the
+PEAR 2 documentation when that backend was removed.
 
 **The cut** `<p | k>` delivers the value of producer `p` to consumer `k`. All control flow is cuts.
 
@@ -350,7 +351,7 @@ test requires an exact match in both directions, so it is a ratchet (§12).
 
 ## 11 What the producer gets wrong today
 
-Measured on the real corpus (`tests/air/VERIFY_KNOWN.tsv` and `docs/pear2/COVERAGE.md`); each is a front-end defect,
+Measured on the real corpus (`tests/air/VERIFY_KNOWN.tsv`, plus `docs/pear2/COVERAGE.md` before it was deleted); each is a front-end defect,
 none is a property of the source programs:
 
 1. ~~**`syscall` loses its operands.**~~ Fixed in 2.1 (§7a). `syscall` programs now print: `01_hello` passes. The other
@@ -360,7 +361,8 @@ none is a property of the source programs:
    enum payload clauses (`{ A: a } -> a + 100`), and block-scope leaks. Fixed in 2.2 lowering: handler binders `q`/`k`, destructuring
    `let (a, b) = t`, rewrite-rule clauses (now classified compile-time-only and no longer lowered as garbage). A consumer must treat such a variable as **unsupported and diagnose it**; never as an external symbol.
 3. **Dropped statements.** Lowering no longer drops any statement of an entry module (`scripts/air-audit.py`: 0 of ~13,000
-   constructs unlowered, was 561 — see `docs/pear2/LOWERING.md`). One case remains, and it is not the lowering:
+   constructs unlowered, was 561 — measured by a doc since deleted with the PEAR 2
+tree). One case remains, and it is not the lowering:
    `tests/pfront/45_opt_branch.pie` at -O2 (`let r = if … ; while 0 …; r`) reaches the lowering as `(block (ident r))` — the
    middle-end optimizer (with the theory layer on) deleted the `let` but kept the use, and its own pass report says
    "1 declaration(s) vanished with no pass claiming them". At -O0 and with `--no-theory` the `.air` is complete.

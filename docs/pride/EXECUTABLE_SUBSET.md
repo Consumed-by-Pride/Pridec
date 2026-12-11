@@ -1,20 +1,24 @@
 # The Executable Subset
 
-What a Pride program may use if it is meant to **compile and run**, as opposed to
-merely parse. Read this before `SYNTAX.md` if you are writing code to execute.
+What a Pride program may use if it is meant to **compile and lower**, as opposed
+to merely parse. Read this before `SYNTAX.md` if you are writing real code.
+
+> **Nothing runs yet.** The execution step this document used to describe was
+> deleted at the `.air` boundary (round 15, `docs/design/FRONTEND_150K.md`).
+> "Proven" below now means *checked and lowered to a module that verifies* —
+> not executed.
 
 Every claim below is tied to a file in this repository that the gate
-(`tests/air3/gate.sh`) builds and runs, so it can be re-checked rather than
-believed.
+(`tests/air3/gate.sh`) checks, so it can be re-checked rather than believed.
 
 ---
 
 ## 0. The honest state of the evidence
 
-The pipeline that is *proven* to run programs is:
+The pipeline that is *proven* is:
 
 ```
-pfrontc --emit-air-low  ->  airtool verify-low  ->  airtool emit-ll  ->  LLVM  ->  run
+pfrontc --emit-air-low  ->  airtool verify-low  ->  (end of the road)
 ```
 
 Two corpora are held to it:
@@ -29,12 +33,10 @@ That is 119 programs, the largest of which is 211 lines. The 35 in
 the exec corpus is held to a floor rather than an absolute, so a specific exec
 case can be below the line in a given run.
 
-**What has *not* been proven:** the `pear2c` `.bc` backend. It reads the same
-`.air` and handles every AIR tag the lowering emits, but no LLVM exists in the
-workspace where it was developed, so it has never executed a program.
-`make test-pear2-corpus` is the command that closes this gap. Until it runs, a
-program written to this document is proven for the `airtool emit-ll` path and
-*expected* to work on `pear2c`.
+**What has *not* been proven:** execution. There is no backend below `.air` —
+the emitters were deleted at the boundary and no rebuild exists yet. A program
+written to this document is proven to parse, check and lower, and its module is
+proven to verify; it cannot yet be run.
 
 **Also not available to a program:** the standard library. `stdlib/` has 260
 modules that lower and optimise, but linking one into a program is not part of
@@ -106,7 +108,7 @@ that handles them.
 | Writing through a sub-slice | ✓ | `sl01_subslices.pie` (`bump(a[4..6])`) |
 | Pointers `*T`, `*p`, `p as *T`, `p[i]`, `p.f` | ✓ | `tests/lowering/c19_ptr_store.pie`, `dy01_static_vtable.pie` |
 | `&x` (address of a local) | ✗ | no address-of: `&` is only the bitwise operator, and the unary form is not lowered (`air_low.c3` `Low.unary`) — heap-allocate the object instead |
-| Indexing through a pointer *parameter* (`fn f(a: *i64, n: i64)`, then `a[i]`) | ✓ | `tests/pear2/param_pointer_main.air` — a parameter is a trusted base of unknown extent: constant and runtime offsets both lower, unchecked (see `PROGRAMMING.md` §9.2) |
+| Indexing through a pointer *parameter* (`fn f(a: *i64, n: i64)`, then `a[i]`) | ✓ | `tests/lowering/c19_ptr_store.pie` — a parameter is a trusted base of unknown extent: constant and runtime offsets both lower, unchecked (see `PROGRAMMING.md` §9.2) |
 | `alloc [T; n]` / `free p` | ✓ | `c19_ptr_store.pie`, `02_fibonacci.pie` |
 | Globals with constant initialisers | ✓ | `gl01_const_globals.pie`, `gl02_const_table_256.pie` |
 | `let mut` globals | ✓ | `gl01_const_globals.pie` (`COUNTER`) |
@@ -218,20 +220,13 @@ Structure accordingly:
 # 2. the AIR is well-formed
 tmp/airtool verify-low prog.low.air
 
-# 3. build and run through the reference consumer
-tmp/airtool emit-ll prog.low.air -o prog.ll
-python3 scripts/ll-exe.py prog.ll -o prog -O2 && ./prog; echo "exit=$?"
-
-# 4. the same program through pear2c (needs libLLVM-23)
-./pear2/pear2c prog.low.air --emit-ll
-python3 scripts/ll-exe.py prog.low.ll -o prog2 -O2 && ./prog2; echo "exit=$?"
-
-# 5. the whole corpus, both consumers
-make test-pear2-corpus
+# 3. the whole corpus, through the only consumer that exists
+bash tests/air3/low_corpus.sh
 ```
 
-Step 1 is enough to know a program is within the language. Step 3 is enough to
-know it runs. Step 4 is the one that says whether the `.bc` backend can do it.
+Step 1 is enough to know a program is within the language. Step 2 is enough to
+know the module is well-formed. **Step 3 is the end of the road today** — there
+is no execution step, because there is no backend.
 
 Building the toolchain those steps need — and what each failure means — is in
 `docs/pride/RUNNING.md`.

@@ -36,7 +36,8 @@ C3_RUNTIME_ENV = PATH="$(LLVM23_BIN):$(LLVM23_DIR)/../llvm-runtime-lld-linux-x64
 # the compiler links fine but every -O1/-O2 build dies inside
 # InstCombinePass::run -> CallBase::getArgOperandWithAttribute ("out of bounds
 # memory access") — i.e. optimisation is broken in a way that looks like a code
-# bug. Verified both ways: see legacy/A2A/from_agent3.md report #3.
+# bug. Verified both ways: see the 2026-08 agent report (legacy/A2A/ was
+# deleted with the other agent-coordination notes; the finding stands).
 #
 # If only LLVM 19 is installed, overriding works, but expect -O1/-O2 to crash:
 #     make LLVM_LIB=LLVM-19

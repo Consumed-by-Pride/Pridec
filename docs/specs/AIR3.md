@@ -148,7 +148,9 @@ silent truncation.
 
 ## Not lowered (producer reports a diagnostic instead of a file)
 
-See `docs/pear2/AIR3_PLAN.md` §3 for the current list.
+The producer reports `not lowered yet (<construct>)` and writes no file; the
+census in `scripts/sweep-air.sh` classifies every source in the tree, and its
+FRONT rows are the current list.
 
 ## Profile semantics pinned by the round-15 census (2026-11-27)
 

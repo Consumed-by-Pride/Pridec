@@ -230,13 +230,13 @@ mechanical braces (patched worktree-only, uncommitted).
   `use` resolution; import alias bound in NS_VALUE. Fixes conformance
   58_use_alias + 59_cross_module_collision (their runner's IMPROVED hint
   confirms both). Claimed 196→197 on their line.
-- `e747d8c` (Nov 28): `docs/status/RELEASE_001_PLAN.md` — measured release
+- `e747d8c` (Nov 28): `docs/status/RELEASE_001_PLAN.md` (deleted) — measured release
   path: 65 remaining failures grouped into clusters A (missing type-check
   diagnostics ~29), B (spurious warnings ~16 + irdl gaps ~4), C (resolution/
   parse cascades ~12), D (known limits ~4), E (opt-in lint ~4); documents
   that `--strict-types` is inert (`Inferencer.strict` never read) — matches
   our advisory design.
-- `docs/status/BUGFIX_ROUND.md` (Aug): 7 documented parse-layer defects
+- `docs/status/BUGFIX_ROUND.md` (Aug, deleted): 7 documented parse-layer defects
   (e.g. the `let x = if…` virtual-block DEDENT-theft — 3 failed attempts
   before the `prev_line` invariant fix; stale `implicit_block`; soft keyword
   `then` misreads).

@@ -45,17 +45,16 @@ that into a module and a program. 35 programs in `tests/air3/prog/` must pass
 that gate completely, and at least 84 of the 96 in `tests/exec/` must pass, with
 no wrong answers, no verifier rejections, and no link failures. Those 119
 programs — largest 211 lines (`tests/air3/prog_os/mini_os.pie`) — are the
-standard the documents here are written against. The `pear2c` `.bc` backend
-reads the same AIR and covers every tag the lowering emits, but no LLVM exists in
-the workspace it was written in, so it has never run a program;
-`make test-pear2-corpus` is the command that would close that gap.
+standard the documents here are written against. There is no backend below
+`.air` today: `pfrontc` ends at the module, and `airtool verify-low` is the only
+consumer that runs.
 
 ## Related documents
 
 * `docs/reference/v.md` — the long-form design reference. Aspirational in places;
   useful for intent, not for what compiles.
-* `docs/pear2/COMPLETENESS.md` — what "the backend is complete" means, measured.
-* `docs/pear2/AIR3_PLAN.md` — the AIR 3.0 low profile the backend consumes.
+* `docs/specs/AIR3.md` — the AIR 3.0 low profile the front end emits and a
+  backend consumes.
 * `examples/pride/template.pie` — a starter program built from the proven subset.
 * `scripts/pride-lint.py` — static checks for a `.pie` file (tabs, forbidden
   constructs, syscall byte counts, reserved names) plus a `pfrontc` run when the

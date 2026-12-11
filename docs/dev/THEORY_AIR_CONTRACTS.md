@@ -110,7 +110,8 @@ nounwind and both allocation kinds.
 
 ## What is still ahead
 
-See `A2A/n3-theory-owner.md` for the phased owner plan. Mandatory language
+The phased owner plan lived in `A2A/n3-theory-owner.md` (deleted with the
+agent-coordination notes). Mandatory language
 elaboration must be separated from optional analysis, IRDL rule registration
 needs a supported syntax/action path, the primary type contract needs a coherent
 shared judgment interface, and higher-order/effect runtime lowering needs real

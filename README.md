@@ -166,7 +166,7 @@ air_lower  →  AirModule (λ̄μμ̃ IR in slab arena)
 air_write  →  AIR 3.1 text  (.air file; pfrontc ends here, no LLVM)
    │
    ├─ legacy/pear1 (pear1c)  →  LLVM 23 bitcode / native ELF   (frozen reference + gate)
-   └─ PEAR 2                 →  built against docs/pear2/
+   └─ (the rebuild)          →  built against docs/specs/AIR3.md; does not exist yet
 ```
 
 ## Status
