@@ -31,7 +31,7 @@ alias Block   = pfront_cfg::Block;
 
 extern fn int printf(char* fmt, ...);
 
-const usz DU_MAX_LOCALS = 1024;
+const usz DU_MAX_LOCALS = 4096;
 
 struct DuEntry
 {

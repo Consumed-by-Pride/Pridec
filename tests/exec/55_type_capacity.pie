@@ -1,0 +1,916 @@
+-- EXPECT: 11\n22\n22\n8\n180\n
+
+-- Type-capacity lifts: shapes the lowerer refused outright now lower and
+-- run. 40 untagged unions (was 32), 70 enums (was 64), a generic function
+-- with 10 type parameters (was 8), and 60 distinct slice-element types
+-- (was 48). The union read of v after writing w is CORRECT untagged-union
+-- semantics: both fields are the same i64 storage (see 26_union_cell_writes).
+
+fn print_i64_nl : i64 -> () ! [IO, Alloc]
+  | n ->
+      let buf : *u8 = alloc [u8; 25]
+      let mut pos : i64 = 0
+      let mut x : i64 = n
+      if x == 0
+        buf[pos] = 48u8
+        pos = pos + 1
+      else
+        let tmp : *u8 = alloc [u8; 21]
+        let mut tlen : i64 = 0
+        while x > 0
+          tmp[tlen] = (x % 10 + 48) as u8
+          x = x / 10
+          tlen = tlen + 1
+        let mut k : i64 = tlen - 1
+        while k >= 0
+          buf[pos] = tmp[k]
+          pos = pos + 1
+          k = k - 1
+        free tmp
+      buf[pos] = 10u8
+      pos = pos + 1
+      syscall(1, 1, buf as i64, pos)
+      free buf
+
+type U0 = union
+  v : i64
+  w : i64
+
+type U1 = union
+  v : i64
+  w : i64
+
+type U2 = union
+  v : i64
+  w : i64
+
+type U3 = union
+  v : i64
+  w : i64
+
+type U4 = union
+  v : i64
+  w : i64
+
+type U5 = union
+  v : i64
+  w : i64
+
+type U6 = union
+  v : i64
+  w : i64
+
+type U7 = union
+  v : i64
+  w : i64
+
+type U8 = union
+  v : i64
+  w : i64
+
+type U9 = union
+  v : i64
+  w : i64
+
+type U10 = union
+  v : i64
+  w : i64
+
+type U11 = union
+  v : i64
+  w : i64
+
+type U12 = union
+  v : i64
+  w : i64
+
+type U13 = union
+  v : i64
+  w : i64
+
+type U14 = union
+  v : i64
+  w : i64
+
+type U15 = union
+  v : i64
+  w : i64
+
+type U16 = union
+  v : i64
+  w : i64
+
+type U17 = union
+  v : i64
+  w : i64
+
+type U18 = union
+  v : i64
+  w : i64
+
+type U19 = union
+  v : i64
+  w : i64
+
+type U20 = union
+  v : i64
+  w : i64
+
+type U21 = union
+  v : i64
+  w : i64
+
+type U22 = union
+  v : i64
+  w : i64
+
+type U23 = union
+  v : i64
+  w : i64
+
+type U24 = union
+  v : i64
+  w : i64
+
+type U25 = union
+  v : i64
+  w : i64
+
+type U26 = union
+  v : i64
+  w : i64
+
+type U27 = union
+  v : i64
+  w : i64
+
+type U28 = union
+  v : i64
+  w : i64
+
+type U29 = union
+  v : i64
+  w : i64
+
+type U30 = union
+  v : i64
+  w : i64
+
+type U31 = union
+  v : i64
+  w : i64
+
+type U32 = union
+  v : i64
+  w : i64
+
+type U33 = union
+  v : i64
+  w : i64
+
+type U34 = union
+  v : i64
+  w : i64
+
+type U35 = union
+  v : i64
+  w : i64
+
+type U36 = union
+  v : i64
+  w : i64
+
+type U37 = union
+  v : i64
+  w : i64
+
+type U38 = union
+  v : i64
+  w : i64
+
+type U39 = union
+  v : i64
+  w : i64
+
+enum E0
+  Tag0(i64)
+  Nil0
+
+enum E1
+  Tag1(i64)
+  Nil1
+
+enum E2
+  Tag2(i64)
+  Nil2
+
+enum E3
+  Tag3(i64)
+  Nil3
+
+enum E4
+  Tag4(i64)
+  Nil4
+
+enum E5
+  Tag5(i64)
+  Nil5
+
+enum E6
+  Tag6(i64)
+  Nil6
+
+enum E7
+  Tag7(i64)
+  Nil7
+
+enum E8
+  Tag8(i64)
+  Nil8
+
+enum E9
+  Tag9(i64)
+  Nil9
+
+enum E10
+  Tag10(i64)
+  Nil10
+
+enum E11
+  Tag11(i64)
+  Nil11
+
+enum E12
+  Tag12(i64)
+  Nil12
+
+enum E13
+  Tag13(i64)
+  Nil13
+
+enum E14
+  Tag14(i64)
+  Nil14
+
+enum E15
+  Tag15(i64)
+  Nil15
+
+enum E16
+  Tag16(i64)
+  Nil16
+
+enum E17
+  Tag17(i64)
+  Nil17
+
+enum E18
+  Tag18(i64)
+  Nil18
+
+enum E19
+  Tag19(i64)
+  Nil19
+
+enum E20
+  Tag20(i64)
+  Nil20
+
+enum E21
+  Tag21(i64)
+  Nil21
+
+enum E22
+  Tag22(i64)
+  Nil22
+
+enum E23
+  Tag23(i64)
+  Nil23
+
+enum E24
+  Tag24(i64)
+  Nil24
+
+enum E25
+  Tag25(i64)
+  Nil25
+
+enum E26
+  Tag26(i64)
+  Nil26
+
+enum E27
+  Tag27(i64)
+  Nil27
+
+enum E28
+  Tag28(i64)
+  Nil28
+
+enum E29
+  Tag29(i64)
+  Nil29
+
+enum E30
+  Tag30(i64)
+  Nil30
+
+enum E31
+  Tag31(i64)
+  Nil31
+
+enum E32
+  Tag32(i64)
+  Nil32
+
+enum E33
+  Tag33(i64)
+  Nil33
+
+enum E34
+  Tag34(i64)
+  Nil34
+
+enum E35
+  Tag35(i64)
+  Nil35
+
+enum E36
+  Tag36(i64)
+  Nil36
+
+enum E37
+  Tag37(i64)
+  Nil37
+
+enum E38
+  Tag38(i64)
+  Nil38
+
+enum E39
+  Tag39(i64)
+  Nil39
+
+enum E40
+  Tag40(i64)
+  Nil40
+
+enum E41
+  Tag41(i64)
+  Nil41
+
+enum E42
+  Tag42(i64)
+  Nil42
+
+enum E43
+  Tag43(i64)
+  Nil43
+
+enum E44
+  Tag44(i64)
+  Nil44
+
+enum E45
+  Tag45(i64)
+  Nil45
+
+enum E46
+  Tag46(i64)
+  Nil46
+
+enum E47
+  Tag47(i64)
+  Nil47
+
+enum E48
+  Tag48(i64)
+  Nil48
+
+enum E49
+  Tag49(i64)
+  Nil49
+
+enum E50
+  Tag50(i64)
+  Nil50
+
+enum E51
+  Tag51(i64)
+  Nil51
+
+enum E52
+  Tag52(i64)
+  Nil52
+
+enum E53
+  Tag53(i64)
+  Nil53
+
+enum E54
+  Tag54(i64)
+  Nil54
+
+enum E55
+  Tag55(i64)
+  Nil55
+
+enum E56
+  Tag56(i64)
+  Nil56
+
+enum E57
+  Tag57(i64)
+  Nil57
+
+enum E58
+  Tag58(i64)
+  Nil58
+
+enum E59
+  Tag59(i64)
+  Nil59
+
+enum E60
+  Tag60(i64)
+  Nil60
+
+enum E61
+  Tag61(i64)
+  Nil61
+
+enum E62
+  Tag62(i64)
+  Nil62
+
+enum E63
+  Tag63(i64)
+  Nil63
+
+enum E64
+  Tag64(i64)
+  Nil64
+
+enum E65
+  Tag65(i64)
+  Nil65
+
+enum E66
+  Tag66(i64)
+  Nil66
+
+enum E67
+  Tag67(i64)
+  Nil67
+
+enum E68
+  Tag68(i64)
+  Nil68
+
+enum E69
+  Tag69(i64)
+  Nil69
+
+fn pick10<T0, T1, T2, T3, T4, T5, T6, T7, T8, T9> : (T0, T1, T2, T3, T4, T5, T6, T7, T8, T9) -> i64
+  | (a, b, c, d, e, f, g, h, i, j) ->
+      let x0 : i64 = a as i64
+      let x9 : i64 = j as i64
+      x0 + x9
+
+type S0 = struct
+  x : i64
+
+type S1 = struct
+  x : i64
+
+type S2 = struct
+  x : i64
+
+type S3 = struct
+  x : i64
+
+type S4 = struct
+  x : i64
+
+type S5 = struct
+  x : i64
+
+type S6 = struct
+  x : i64
+
+type S7 = struct
+  x : i64
+
+type S8 = struct
+  x : i64
+
+type S9 = struct
+  x : i64
+
+type S10 = struct
+  x : i64
+
+type S11 = struct
+  x : i64
+
+type S12 = struct
+  x : i64
+
+type S13 = struct
+  x : i64
+
+type S14 = struct
+  x : i64
+
+type S15 = struct
+  x : i64
+
+type S16 = struct
+  x : i64
+
+type S17 = struct
+  x : i64
+
+type S18 = struct
+  x : i64
+
+type S19 = struct
+  x : i64
+
+type S20 = struct
+  x : i64
+
+type S21 = struct
+  x : i64
+
+type S22 = struct
+  x : i64
+
+type S23 = struct
+  x : i64
+
+type S24 = struct
+  x : i64
+
+type S25 = struct
+  x : i64
+
+type S26 = struct
+  x : i64
+
+type S27 = struct
+  x : i64
+
+type S28 = struct
+  x : i64
+
+type S29 = struct
+  x : i64
+
+type S30 = struct
+  x : i64
+
+type S31 = struct
+  x : i64
+
+type S32 = struct
+  x : i64
+
+type S33 = struct
+  x : i64
+
+type S34 = struct
+  x : i64
+
+type S35 = struct
+  x : i64
+
+type S36 = struct
+  x : i64
+
+type S37 = struct
+  x : i64
+
+type S38 = struct
+  x : i64
+
+type S39 = struct
+  x : i64
+
+type S40 = struct
+  x : i64
+
+type S41 = struct
+  x : i64
+
+type S42 = struct
+  x : i64
+
+type S43 = struct
+  x : i64
+
+type S44 = struct
+  x : i64
+
+type S45 = struct
+  x : i64
+
+type S46 = struct
+  x : i64
+
+type S47 = struct
+  x : i64
+
+type S48 = struct
+  x : i64
+
+type S49 = struct
+  x : i64
+
+type S50 = struct
+  x : i64
+
+type S51 = struct
+  x : i64
+
+type S52 = struct
+  x : i64
+
+type S53 = struct
+  x : i64
+
+type S54 = struct
+  x : i64
+
+type S55 = struct
+  x : i64
+
+type S56 = struct
+  x : i64
+
+type S57 = struct
+  x : i64
+
+type S58 = struct
+  x : i64
+
+type S59 = struct
+  x : i64
+
+fn main : () -> () ! [IO, Alloc]
+  | () ->
+      let p : i64 = pick10(1i64, 2u64, 3i32, 4u32, 5i16, 6u16, 7i8, 8u8, 9f64, 10f32)
+      print_i64_nl(p)
+      let mut u39 : U39 = U39 { v: 41i64 }
+      u39.w = 22i64
+      print_i64_nl(u39.w)
+      print_i64_nl(u39.v)
+      let e69 = E69.Tag69(7i64)
+      let m : i64 = match e69
+        | Tag69(v) -> v + 1i64
+        | Nil69 -> 0i64
+      print_i64_nl(m)
+      let a0 : [S0; 2] = [ S0 { x: 1i64 }, S0 { x: 2i64 } ]
+      let mut s0 : i64 = 0i64
+      for e0 in a0
+        s0 = s0 + e0.x
+      let a1 : [S1; 2] = [ S1 { x: 1i64 }, S1 { x: 2i64 } ]
+      let mut s1 : i64 = 0i64
+      for e1 in a1
+        s1 = s1 + e1.x
+      let a2 : [S2; 2] = [ S2 { x: 1i64 }, S2 { x: 2i64 } ]
+      let mut s2 : i64 = 0i64
+      for e2 in a2
+        s2 = s2 + e2.x
+      let a3 : [S3; 2] = [ S3 { x: 1i64 }, S3 { x: 2i64 } ]
+      let mut s3 : i64 = 0i64
+      for e3 in a3
+        s3 = s3 + e3.x
+      let a4 : [S4; 2] = [ S4 { x: 1i64 }, S4 { x: 2i64 } ]
+      let mut s4 : i64 = 0i64
+      for e4 in a4
+        s4 = s4 + e4.x
+      let a5 : [S5; 2] = [ S5 { x: 1i64 }, S5 { x: 2i64 } ]
+      let mut s5 : i64 = 0i64
+      for e5 in a5
+        s5 = s5 + e5.x
+      let a6 : [S6; 2] = [ S6 { x: 1i64 }, S6 { x: 2i64 } ]
+      let mut s6 : i64 = 0i64
+      for e6 in a6
+        s6 = s6 + e6.x
+      let a7 : [S7; 2] = [ S7 { x: 1i64 }, S7 { x: 2i64 } ]
+      let mut s7 : i64 = 0i64
+      for e7 in a7
+        s7 = s7 + e7.x
+      let a8 : [S8; 2] = [ S8 { x: 1i64 }, S8 { x: 2i64 } ]
+      let mut s8 : i64 = 0i64
+      for e8 in a8
+        s8 = s8 + e8.x
+      let a9 : [S9; 2] = [ S9 { x: 1i64 }, S9 { x: 2i64 } ]
+      let mut s9 : i64 = 0i64
+      for e9 in a9
+        s9 = s9 + e9.x
+      let a10 : [S10; 2] = [ S10 { x: 1i64 }, S10 { x: 2i64 } ]
+      let mut s10 : i64 = 0i64
+      for e10 in a10
+        s10 = s10 + e10.x
+      let a11 : [S11; 2] = [ S11 { x: 1i64 }, S11 { x: 2i64 } ]
+      let mut s11 : i64 = 0i64
+      for e11 in a11
+        s11 = s11 + e11.x
+      let a12 : [S12; 2] = [ S12 { x: 1i64 }, S12 { x: 2i64 } ]
+      let mut s12 : i64 = 0i64
+      for e12 in a12
+        s12 = s12 + e12.x
+      let a13 : [S13; 2] = [ S13 { x: 1i64 }, S13 { x: 2i64 } ]
+      let mut s13 : i64 = 0i64
+      for e13 in a13
+        s13 = s13 + e13.x
+      let a14 : [S14; 2] = [ S14 { x: 1i64 }, S14 { x: 2i64 } ]
+      let mut s14 : i64 = 0i64
+      for e14 in a14
+        s14 = s14 + e14.x
+      let a15 : [S15; 2] = [ S15 { x: 1i64 }, S15 { x: 2i64 } ]
+      let mut s15 : i64 = 0i64
+      for e15 in a15
+        s15 = s15 + e15.x
+      let a16 : [S16; 2] = [ S16 { x: 1i64 }, S16 { x: 2i64 } ]
+      let mut s16 : i64 = 0i64
+      for e16 in a16
+        s16 = s16 + e16.x
+      let a17 : [S17; 2] = [ S17 { x: 1i64 }, S17 { x: 2i64 } ]
+      let mut s17 : i64 = 0i64
+      for e17 in a17
+        s17 = s17 + e17.x
+      let a18 : [S18; 2] = [ S18 { x: 1i64 }, S18 { x: 2i64 } ]
+      let mut s18 : i64 = 0i64
+      for e18 in a18
+        s18 = s18 + e18.x
+      let a19 : [S19; 2] = [ S19 { x: 1i64 }, S19 { x: 2i64 } ]
+      let mut s19 : i64 = 0i64
+      for e19 in a19
+        s19 = s19 + e19.x
+      let a20 : [S20; 2] = [ S20 { x: 1i64 }, S20 { x: 2i64 } ]
+      let mut s20 : i64 = 0i64
+      for e20 in a20
+        s20 = s20 + e20.x
+      let a21 : [S21; 2] = [ S21 { x: 1i64 }, S21 { x: 2i64 } ]
+      let mut s21 : i64 = 0i64
+      for e21 in a21
+        s21 = s21 + e21.x
+      let a22 : [S22; 2] = [ S22 { x: 1i64 }, S22 { x: 2i64 } ]
+      let mut s22 : i64 = 0i64
+      for e22 in a22
+        s22 = s22 + e22.x
+      let a23 : [S23; 2] = [ S23 { x: 1i64 }, S23 { x: 2i64 } ]
+      let mut s23 : i64 = 0i64
+      for e23 in a23
+        s23 = s23 + e23.x
+      let a24 : [S24; 2] = [ S24 { x: 1i64 }, S24 { x: 2i64 } ]
+      let mut s24 : i64 = 0i64
+      for e24 in a24
+        s24 = s24 + e24.x
+      let a25 : [S25; 2] = [ S25 { x: 1i64 }, S25 { x: 2i64 } ]
+      let mut s25 : i64 = 0i64
+      for e25 in a25
+        s25 = s25 + e25.x
+      let a26 : [S26; 2] = [ S26 { x: 1i64 }, S26 { x: 2i64 } ]
+      let mut s26 : i64 = 0i64
+      for e26 in a26
+        s26 = s26 + e26.x
+      let a27 : [S27; 2] = [ S27 { x: 1i64 }, S27 { x: 2i64 } ]
+      let mut s27 : i64 = 0i64
+      for e27 in a27
+        s27 = s27 + e27.x
+      let a28 : [S28; 2] = [ S28 { x: 1i64 }, S28 { x: 2i64 } ]
+      let mut s28 : i64 = 0i64
+      for e28 in a28
+        s28 = s28 + e28.x
+      let a29 : [S29; 2] = [ S29 { x: 1i64 }, S29 { x: 2i64 } ]
+      let mut s29 : i64 = 0i64
+      for e29 in a29
+        s29 = s29 + e29.x
+      let a30 : [S30; 2] = [ S30 { x: 1i64 }, S30 { x: 2i64 } ]
+      let mut s30 : i64 = 0i64
+      for e30 in a30
+        s30 = s30 + e30.x
+      let a31 : [S31; 2] = [ S31 { x: 1i64 }, S31 { x: 2i64 } ]
+      let mut s31 : i64 = 0i64
+      for e31 in a31
+        s31 = s31 + e31.x
+      let a32 : [S32; 2] = [ S32 { x: 1i64 }, S32 { x: 2i64 } ]
+      let mut s32 : i64 = 0i64
+      for e32 in a32
+        s32 = s32 + e32.x
+      let a33 : [S33; 2] = [ S33 { x: 1i64 }, S33 { x: 2i64 } ]
+      let mut s33 : i64 = 0i64
+      for e33 in a33
+        s33 = s33 + e33.x
+      let a34 : [S34; 2] = [ S34 { x: 1i64 }, S34 { x: 2i64 } ]
+      let mut s34 : i64 = 0i64
+      for e34 in a34
+        s34 = s34 + e34.x
+      let a35 : [S35; 2] = [ S35 { x: 1i64 }, S35 { x: 2i64 } ]
+      let mut s35 : i64 = 0i64
+      for e35 in a35
+        s35 = s35 + e35.x
+      let a36 : [S36; 2] = [ S36 { x: 1i64 }, S36 { x: 2i64 } ]
+      let mut s36 : i64 = 0i64
+      for e36 in a36
+        s36 = s36 + e36.x
+      let a37 : [S37; 2] = [ S37 { x: 1i64 }, S37 { x: 2i64 } ]
+      let mut s37 : i64 = 0i64
+      for e37 in a37
+        s37 = s37 + e37.x
+      let a38 : [S38; 2] = [ S38 { x: 1i64 }, S38 { x: 2i64 } ]
+      let mut s38 : i64 = 0i64
+      for e38 in a38
+        s38 = s38 + e38.x
+      let a39 : [S39; 2] = [ S39 { x: 1i64 }, S39 { x: 2i64 } ]
+      let mut s39 : i64 = 0i64
+      for e39 in a39
+        s39 = s39 + e39.x
+      let a40 : [S40; 2] = [ S40 { x: 1i64 }, S40 { x: 2i64 } ]
+      let mut s40 : i64 = 0i64
+      for e40 in a40
+        s40 = s40 + e40.x
+      let a41 : [S41; 2] = [ S41 { x: 1i64 }, S41 { x: 2i64 } ]
+      let mut s41 : i64 = 0i64
+      for e41 in a41
+        s41 = s41 + e41.x
+      let a42 : [S42; 2] = [ S42 { x: 1i64 }, S42 { x: 2i64 } ]
+      let mut s42 : i64 = 0i64
+      for e42 in a42
+        s42 = s42 + e42.x
+      let a43 : [S43; 2] = [ S43 { x: 1i64 }, S43 { x: 2i64 } ]
+      let mut s43 : i64 = 0i64
+      for e43 in a43
+        s43 = s43 + e43.x
+      let a44 : [S44; 2] = [ S44 { x: 1i64 }, S44 { x: 2i64 } ]
+      let mut s44 : i64 = 0i64
+      for e44 in a44
+        s44 = s44 + e44.x
+      let a45 : [S45; 2] = [ S45 { x: 1i64 }, S45 { x: 2i64 } ]
+      let mut s45 : i64 = 0i64
+      for e45 in a45
+        s45 = s45 + e45.x
+      let a46 : [S46; 2] = [ S46 { x: 1i64 }, S46 { x: 2i64 } ]
+      let mut s46 : i64 = 0i64
+      for e46 in a46
+        s46 = s46 + e46.x
+      let a47 : [S47; 2] = [ S47 { x: 1i64 }, S47 { x: 2i64 } ]
+      let mut s47 : i64 = 0i64
+      for e47 in a47
+        s47 = s47 + e47.x
+      let a48 : [S48; 2] = [ S48 { x: 1i64 }, S48 { x: 2i64 } ]
+      let mut s48 : i64 = 0i64
+      for e48 in a48
+        s48 = s48 + e48.x
+      let a49 : [S49; 2] = [ S49 { x: 1i64 }, S49 { x: 2i64 } ]
+      let mut s49 : i64 = 0i64
+      for e49 in a49
+        s49 = s49 + e49.x
+      let a50 : [S50; 2] = [ S50 { x: 1i64 }, S50 { x: 2i64 } ]
+      let mut s50 : i64 = 0i64
+      for e50 in a50
+        s50 = s50 + e50.x
+      let a51 : [S51; 2] = [ S51 { x: 1i64 }, S51 { x: 2i64 } ]
+      let mut s51 : i64 = 0i64
+      for e51 in a51
+        s51 = s51 + e51.x
+      let a52 : [S52; 2] = [ S52 { x: 1i64 }, S52 { x: 2i64 } ]
+      let mut s52 : i64 = 0i64
+      for e52 in a52
+        s52 = s52 + e52.x
+      let a53 : [S53; 2] = [ S53 { x: 1i64 }, S53 { x: 2i64 } ]
+      let mut s53 : i64 = 0i64
+      for e53 in a53
+        s53 = s53 + e53.x
+      let a54 : [S54; 2] = [ S54 { x: 1i64 }, S54 { x: 2i64 } ]
+      let mut s54 : i64 = 0i64
+      for e54 in a54
+        s54 = s54 + e54.x
+      let a55 : [S55; 2] = [ S55 { x: 1i64 }, S55 { x: 2i64 } ]
+      let mut s55 : i64 = 0i64
+      for e55 in a55
+        s55 = s55 + e55.x
+      let a56 : [S56; 2] = [ S56 { x: 1i64 }, S56 { x: 2i64 } ]
+      let mut s56 : i64 = 0i64
+      for e56 in a56
+        s56 = s56 + e56.x
+      let a57 : [S57; 2] = [ S57 { x: 1i64 }, S57 { x: 2i64 } ]
+      let mut s57 : i64 = 0i64
+      for e57 in a57
+        s57 = s57 + e57.x
+      let a58 : [S58; 2] = [ S58 { x: 1i64 }, S58 { x: 2i64 } ]
+      let mut s58 : i64 = 0i64
+      for e58 in a58
+        s58 = s58 + e58.x
+      let a59 : [S59; 2] = [ S59 { x: 1i64 }, S59 { x: 2i64 } ]
+      let mut s59 : i64 = 0i64
+      for e59 in a59
+        s59 = s59 + e59.x
+      let tot : i64 = s0 + s1 + s2 + s3 + s4 + s5 + s6 + s7 + s8 + s9 + s10 + s11 + s12 + s13 + s14 + s15 + s16 + s17 + s18 + s19 + s20 + s21 + s22 + s23 + s24 + s25 + s26 + s27 + s28 + s29 + s30 + s31 + s32 + s33 + s34 + s35 + s36 + s37 + s38 + s39 + s40 + s41 + s42 + s43 + s44 + s45 + s46 + s47 + s48 + s49 + s50 + s51 + s52 + s53 + s54 + s55 + s56 + s57 + s58 + s59
+      print_i64_nl(tot)
+      syscall(231, 0)

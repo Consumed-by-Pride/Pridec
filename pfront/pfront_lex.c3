@@ -150,6 +150,8 @@ enum TokenType : int
     TOKEN_KW_ATOMIC_XOR,
     TOKEN_KW_ATOMIC_XCHG,
     TOKEN_KW_ATOMIC_CMPXCHG,
+    TOKEN_KW_ATOMIC_LOAD, TOKEN_KW_ATOMIC_STORE, TOKEN_KW_ATOMIC_NAND, TOKEN_KW_ATOMIC_MAX, TOKEN_KW_ATOMIC_MIN,
+    TOKEN_KW_ATOMIC_UMAX, TOKEN_KW_ATOMIC_UMIN,
 
     /*
      Metaprogramming keywords
@@ -292,6 +294,7 @@ struct Token
     usz len;      // byte length (NOT codepoints for unicode operators)
     int line;     // 1-based line number
     int col;      // 1-based column number
+    bool interp_open;  // a string chunk that ended at `\{`: interpolation continues
 }
 
 // A lex-time error. We collect all of them rather than aborting on the first.
@@ -317,6 +320,19 @@ struct Lexer
 
     bool bol;          // true when we're at the start of a new line and haven't processed indentation yet
     bool eof_checked;  // guards against running the EOF bracket-balance check more than once
+
+    /*
+     String-interpolation state machine. lex_string ends a chunk token at
+     `\{` and switches interp_mode on; while it is on, next() tracks brace
+     depth so the interp-closing `}` (the one that brings the depth back to
+     0) flips interp_resume on instead, and the NEXT token request continues
+     the string with lex_string(prefix 0). The parser sees ordinary
+     STRING/LBRACE/RBRACE tokens either way, so token-buffered lookahead
+     stays correct: every speculative token is lexed in the right mode.
+    */
+    bool interp_mode;
+    int  interp_depth;
+    bool interp_resume;
 
     /*
      Indentation stack. indents[0] is always 0 (the base level).
@@ -374,6 +390,9 @@ fn void Lexer.init(Lexer* self, char* source, usz length)
     self.brace_depth = 0;
     self.q_head = 0;
     self.q_tail = 0;
+    self.interp_mode = false;
+    self.interp_depth = 0;
+    self.interp_resume = false;
     self.diag_count = 0;
     self.had_error = false;
 }
@@ -391,6 +410,7 @@ fn Token make_token(TokenType type, char* start, usz len, int line, int col) @pr
     t.len = len;
     t.line = line;
     t.col = col;
+    t.interp_open = false;
     return t;
 }
 
@@ -968,6 +988,7 @@ fn Token lex_string(Lexer* self, TokenType kind, int prefix) @private
     char* start = self.source + self.pos;
     int start_line = self.line;
     int start_col = self.col;
+    bool broke_at_interp = false;
 
     for (int i = 0; i < prefix; i++)
     {
@@ -994,6 +1015,19 @@ fn Token lex_string(Lexer* self, TokenType kind, int prefix) @private
 
         if (c == '\\')
         {
+            if (peek_at(self, 1) == '{')
+            {
+                // string interpolation `\{ expr }`: the chunk token ends
+                // BEFORE the backslash (lit_decode must not see it); the
+                // interp-mode machine in next() skips the `\{` pair, tracks
+                // the braces of the expression, and resumes this string after
+                // the closing `}`
+                terminated = true;
+                broke_at_interp = true;
+                if (!self.interp_mode) { self.interp_mode = true; self.interp_depth = 0; }
+                break;
+            }
+
             advance(self);
 
             if (at_end(self)) break;
@@ -1063,7 +1097,9 @@ fn Token lex_string(Lexer* self, TokenType kind, int prefix) @private
         return make_token(TokenType.TOKEN_INVALID, start, (usz)(self.source + self.pos - start), start_line, start_col);
     }
 
-    return make_token(kind, start, (usz)(self.source + self.pos - start), start_line, start_col);
+    Token t = make_token(kind, start, (usz)(self.source + self.pos - start), start_line, start_col);
+    t.interp_open = broke_at_interp;
+    return t;
 }
 
 fn Token lex_char(Lexer* self) @private
@@ -1458,15 +1494,22 @@ fn TokenType keyword_type(char* p, usz len) @private
             if (span_eq(p, len, "atomic_sub", 10)) return TokenType.TOKEN_KW_ATOMIC_SUB;
             if (span_eq(p, len, "atomic_and", 10)) return TokenType.TOKEN_KW_ATOMIC_AND;
             if (span_eq(p, len, "atomic_xor", 10)) return TokenType.TOKEN_KW_ATOMIC_XOR;
+            if (span_eq(p, len, "atomic_max", 10)) return TokenType.TOKEN_KW_ATOMIC_MAX;
+            if (span_eq(p, len, "atomic_min", 10)) return TokenType.TOKEN_KW_ATOMIC_MIN;
             break;
 
         case 11:
             if (span_eq(p, len, "unreachable", 11)) return TokenType.TOKEN_KW_UNREACHABLE;
             if (span_eq(p, len, "atomic_xchg", 11)) return TokenType.TOKEN_KW_ATOMIC_XCHG;
+            if (span_eq(p, len, "atomic_load", 11)) return TokenType.TOKEN_KW_ATOMIC_LOAD;
+            if (span_eq(p, len, "atomic_nand", 11)) return TokenType.TOKEN_KW_ATOMIC_NAND;
+            if (span_eq(p, len, "atomic_umax", 11)) return TokenType.TOKEN_KW_ATOMIC_UMAX;
+            if (span_eq(p, len, "atomic_umin", 11)) return TokenType.TOKEN_KW_ATOMIC_UMIN;
             break;
 
         case 12:
             if (span_eq(p, len, "thread_local", 12)) return TokenType.TOKEN_KW_THREAD_LOCAL;
+            if (span_eq(p, len, "atomic_store", 12)) return TokenType.TOKEN_KW_ATOMIC_STORE;
             break;
 
         case 13:
@@ -2024,6 +2067,12 @@ fn Token emit_eof(Lexer* self) @private
 *>
 fn Token Lexer.next(Lexer* self)
 {
+    if (self.interp_resume)
+    {
+        self.interp_resume = false;
+        return lex_string(self, TokenType.TOKEN_LIT_STRING, 0);
+    }
+
     if (q_has(self))
     {
         return q_pop(self);
@@ -2046,6 +2095,19 @@ fn Token Lexer.next(Lexer* self)
     if (at_end(self))
     {
         return emit_eof(self);
+    }
+
+    if (self.interp_mode)
+    {
+        char ic = peek(self);
+        if (ic == '\\' && peek_at(self, 1) == '{') { advance(self); ic = peek(self); }   // the pair a chunk ended at
+        if (ic == '{') { self.interp_depth = self.interp_depth + 1; }
+        else if (ic == '}')
+        {
+            if (self.interp_depth > 0) { self.interp_depth = self.interp_depth - 1; }
+            // the interp closes at the `}` that brings the depth back to 0
+            if (self.interp_depth == 0) { self.interp_mode = false; self.interp_resume = true; }
+        }
     }
 
     char c = peek(self);
@@ -2237,6 +2299,13 @@ fn char* token_type_name(TokenType t)
         case TOKEN_KW_ATOMIC_XOR:     return "atomic_xor";
         case TOKEN_KW_ATOMIC_XCHG:    return "atomic_xchg";
         case TOKEN_KW_ATOMIC_CMPXCHG: return "atomic_cmpxchg";
+        case TOKEN_KW_ATOMIC_LOAD:    return "atomic_load";
+        case TOKEN_KW_ATOMIC_STORE:   return "atomic_store";
+        case TOKEN_KW_ATOMIC_NAND:    return "atomic_nand";
+        case TOKEN_KW_ATOMIC_MAX:     return "atomic_max";
+        case TOKEN_KW_ATOMIC_MIN:     return "atomic_min";
+        case TOKEN_KW_ATOMIC_UMAX:    return "atomic_umax";
+        case TOKEN_KW_ATOMIC_UMIN:    return "atomic_umin";
         case TOKEN_KW_ASSERT:     return "assert";
         case TOKEN_KW_INVARIANT:  return "invariant";
         case TOKEN_KW_UNREACHABLE:return "unreachable";

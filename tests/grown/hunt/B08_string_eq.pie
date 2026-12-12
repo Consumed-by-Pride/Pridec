@@ -1,0 +1,12 @@
+-- B08: string equality compares literal POINTERS, not bytes
+-- Found by hunt probe h30. Two identical literals are distinct objects, so
+-- `"abc" == "abc"` is FALSE. Generated C: `_t4 = (a == b);` on char*.
+-- Expected: byte compare (or reject == on strings).
+fn main : () -> i64
+  | () ->
+      let a = "abc"
+      let b = "abc"
+      if a == b
+        0i64
+      else
+        1i64

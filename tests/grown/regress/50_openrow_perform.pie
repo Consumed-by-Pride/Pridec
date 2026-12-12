@@ -1,0 +1,24 @@
+-- EXIT: 12
+-- Effect polymorphism (r53): the open row [..r] FORWARDS the callee's
+-- effects, so a call through a row-polymorphic function can perform
+-- anything. Both inert-handle censuses (theory_cps and air_low) matched
+-- row elements against concrete effects only; a row-tail variable
+-- (parser aux=1) matched nothing, the handler of a forwarded perform was
+-- elided as inert by BOTH models (so the cross-model check never fired),
+-- and the perform trapped at runtime (SIGILL). An open tail now answers
+-- may-perform in both censuses.
+effect Log
+  log : i64 -> ()
+
+fn inc_log : i64 -> i64 ! [Log]
+  | n -> (Log.log(n); n + 1)
+
+-- the open row forwards the callee's effects
+fn twice<A> : (A -> A ! [..r], A) -> A ! [..r]
+  | (f, x) -> f(f(x))
+
+fn main : () -> i64
+  | () ->
+      let r : i64 = handle twice(inc_log, 10)
+        | Log.log v k -> k ()
+      r

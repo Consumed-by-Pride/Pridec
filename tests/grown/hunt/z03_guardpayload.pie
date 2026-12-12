@@ -1,0 +1,15 @@
+enum Tok
+  Num(i64)
+  Eof
+
+fn cls : Tok -> i64
+  | Num(v) if v > 100i64 -> 1i64
+  | Num(v) -> 2i64
+  | Eof -> 3i64
+
+fn main : () -> i64
+  | () ->
+      let mut s = cls(Num(500i64))
+      s = s + cls(Num(5i64)) * 10i64
+      s = s + cls(Eof) * 100i64
+      s - 321i64

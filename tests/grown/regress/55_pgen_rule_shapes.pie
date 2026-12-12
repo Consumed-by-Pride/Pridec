@@ -1,0 +1,25 @@
+-- EXIT: 41
+-- pgen rule shapes. The rule loop fed every line after the bindings to
+-- parse_pattern: the mid-loop `where` accept sat behind a stale NEWLINE
+-- token (accept matches the current token only), so the conditions were
+-- parsed as an ARRAY PATTERN and died on the first operator ("expected
+-- ']' to close array pattern"), the action arrow on its own line was
+-- skipped the same way ("expected a pattern" ON the arrow), and the
+-- one-line conditions-only spelling never entered the loop at all (no
+-- INDENT after the arrow broke out before the first rule). All three
+-- shapes below were refused at the parent commit; the pgen decl itself
+-- lowers as metadata (like a rewrite block), so main just runs.
+pgen elim_add_zero<T> ->
+  [x : T]
+  where [x + 0]
+  ↦ x
+
+pgen halve_even<T> -> where [x * 2] ↦ x >> 1
+
+pgen fma_like<T> ->
+  [a : T, b : T, c : T]
+  where [a * b + c]
+  ↦ c
+
+fn main : () -> i64
+  | () -> 41

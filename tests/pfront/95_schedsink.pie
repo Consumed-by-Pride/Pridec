@@ -1,0 +1,20 @@
+-- Schedule-window sinking (NF_INDEPENDENT consumer): `t = sq(x)` commutes
+-- with both neighbouring u-updates, so the scheduler bubbles it two slots
+-- down, right before its only read (`y = t + u`), shortening t's live range.
+-- The pin: the census must report a NONZERO swap count (0 would mean the
+-- scheduler never fires), and the scheduled lets keep their order.
+-- EXPECT: 0 errors
+
+fn sq : i64 -> i64
+  | x -> x * x
+
+fn sinkprobe : i64 -> i64
+  | x ->
+      let mut t : i64 = 0i64
+      let mut u : i64 = 0i64
+      let mut y : i64 = 0i64
+      t = sq(x)
+      u = sq(x)
+      u = u + 1i64
+      y = t + u
+      y

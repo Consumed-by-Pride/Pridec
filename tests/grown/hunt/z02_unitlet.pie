@@ -1,0 +1,7 @@
+fn show : i64 -> ()
+  | v -> syscall(1, 1, "." as i64, 1i64)
+
+fn main : () -> i64
+  | () ->
+      let u = show(5i64)
+      0i64

@@ -1,0 +1,60 @@
+-- EXPECT: 6\n5\n
+-- EXIT: 0
+-- FMT pin (round-17 formatter fix): the modal syntaxes round-trip. `assume`/`freeze`/
+-- `invariant` all parse to N_EXPR_ASSUME with p.aux = 0/1/2; the formatter
+-- used to print all three as bare `assume` -- text that round-tripped but
+-- re-parsed to a DIFFERENT AST (freeze became an assumption, invariant lost
+-- its per-iteration meaning). The precedence shapes are the pin: freeze at
+-- unary width needs its wider operand re-printed parenthesised
+-- (`freeze (x + 1)`), `freeze x + 1` stays `(freeze x) + 1`, and
+-- `1 + freeze x` needs no parens at all (the keyword binds tighter than +).
+-- The declare-a-fact contract: `assume b != 0` discharges the division lint
+-- (W4130 stays quiet; conformance 91/90 are the diagnostic pins).
+
+fn print_i64_nl : i64 -> () ! [IO, Alloc]
+  | n ->
+      let buf : *u8 = alloc [u8; 25]
+      let mut pos : i64 = 0
+      let mut x : i64 = n
+      if x == 0
+        buf[pos] = 48u8
+        pos = pos + 1
+      else
+        let tmp : *u8 = alloc [u8; 21]
+        let mut tlen : i64 = 0
+        while x > 0
+          tmp[tlen] = (x % 10 + 48) as u8
+          x = x / 10
+          tlen = tlen + 1
+        let mut k : i64 = tlen - 1
+        while k >= 0
+          buf[pos] = tmp[k]
+          pos = pos + 1
+          k = k - 1
+        free tmp
+      buf[pos] = 10u8
+      syscall(1, 1, buf as i64, pos + 1)
+      free buf
+
+fn add3 : (i64, i64, i64) -> i64
+  | (a, b, c) -> a + b + c
+
+fn main : () -> () ! [IO, Alloc]
+  | () ->
+      let x : i64 = 2
+      let a = freeze x + 1        -- (freeze 2) + 1 = 3
+      let b = freeze (x + 1)      -- freeze (x+1) = 3, parens re-printed
+      let c = freeze add3(1, 2, 3)-- freeze through a call operand = 6
+      print_i64_nl(c)
+      let d = 1 + freeze x        -- no parens needed: 1 + (freeze 2) = 3
+      let e = invariant x > 0
+      let h = assume x > 0 && x < 9
+      let mut t : i64 = 0
+      if e && h
+        t = a + b                 -- 3 + 3 = 6
+      unsafe
+        ub! "round-17 pin: declared UB inside unsafe is the legal spelling"
+      t = t - 1                   -- 5
+      print_i64_nl(t)
+      print_i64_nl(d)
+      syscall(231, 0)

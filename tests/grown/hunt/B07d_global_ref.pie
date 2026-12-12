@@ -1,0 +1,7 @@
+-- B07(d): global initialiser referencing another global -- "not a constant: binary"
+let k : i64 = 5i64
+let k2 : i64 = k * 2i64
+
+fn main : () -> i64
+  | () ->
+      k2 - 10i64

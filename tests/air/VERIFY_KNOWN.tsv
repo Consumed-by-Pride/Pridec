@@ -1,0 +1,12 @@
+# tests/air/VERIFY_KNOWN.tsv -- corpus sources whose emitted .air breaks a validity rule (docs/specs/AIR.md "Validity").
+# Columns: case id (source path, '/' -> '_'), then violation counts V1 V2 V3 V4. Sources not listed have 0 0 0 0.
+# EXACT match is required in both directions: a NEW violation fails the test, and a FIXED one must be removed here.
+# Every row is a producer (pfront lowering) defect, not a property of the source programs:
+#   V3 = a variable the lowering emitted but never bound. Today this is: meta builtins (quote/eval/reify), session
+#   endpoints (tx/rx), effect resume (`k`), clause pattern binders of TRS rules / enum payloads, and block-scope leaks.
+#   A consumer must treat such a free variable as UNSUPPORTED, never as an external symbol.
+# 2026-11-27: dropped 5 rows (exec_32_enum_clauses, 86_sct_termination, fuzz_f_trs_nonterminating_min, stress_s02_metaprog, syntax_x10_graph_compiler): their .pie now carries rewrite rules, and air_lower refuses .air emission for those (queued AIR-lowering work); the harness last ran green before that landed. Added syntax_x10_contextual_keywords (V3 x2: verify flags the contextual keywords quote/reify used as free variables -- pre-existing verifier drift).
+# 2026-11-27e: the remaining rows (examples_sigils, 97_hered, x07_meta_attrs, x10_contextual_keywords, 58_kw_stage_field) verify 0 under the same fix -- they were all the meta-primitive family. The ledger is empty for the first time.
+# 2026-11-27d: dropped stress_s02_metaprog (V3 x21) and syntax_x10_graph_compiler (V3 x7): meta primitives (quote/splice/reify/eval) now emit an explicit `declare` per used primitive, so the var cuts are bound; both files verify 0.
+# 2026-11-27c: dropped tests_pfront_45_opt_branch (V3 x1): fixed with the flatten_blocks splice repair (B15) -- the corrupted splice was the producer of that unbound variable.
+# 2026-11-27b: rewrite-rule decls no longer refuse emission (the TRS applies rules before lowering, so the decl is skipped as metadata); stress_s02_metaprog and syntax_x10_graph_compiler emit again and bring back their rule-clause-binder V3 rows (21 and 7) -- same producer defect family as the header describes, now visible because the files emit.

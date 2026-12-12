@@ -1,0 +1,27 @@
+-- EXIT: 19
+-- #packed must attach to the STRUCT in the emitted C, not to the typedef:
+-- `__attribute__((packed)) typedef struct H {...}` reads as an attribute on
+-- the typedef DECLARATION, GCC ignores it, and sizeof(H) came out as the
+-- unpacked 24. After the tag is the placement both GCC and Clang honour.
+-- This is tests/air3/prog/at02_decl_attrs.pie's core, pinned through the C
+-- target: 2 + 3 + 10 (packed u8/i64/u8) + 4 = 19.
+#packed
+struct H
+  a: u8
+  b: i64
+  c: u8
+
+#align(64)
+#section(".mydata")
+let mut BUF : [i64; 4] = [1i64, 2i64, 3i64, 4i64]
+
+#noinline
+fn attrs_f : (i64) -> i64
+  | (x) -> x + 1i64
+
+#[cold, section(".text.cold")]
+fn attrs_g : (i64) -> i64
+  | (x) -> x + 2i64
+
+fn main : () -> i64
+  | () -> attrs_f(1i64) + attrs_g(1i64) + sizeof(H) as i64 + BUF[3i64]

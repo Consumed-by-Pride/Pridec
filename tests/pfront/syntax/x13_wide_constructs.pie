@@ -6,7 +6,13 @@
 -- through `uint[64]`. Everything past the bound was DROPPED, mostly with
 -- no diagnostic. D6 forbids exactly this.
 --
--- Each construct here is deliberately wider than its old cap.
+-- Each construct here is deliberately wider than its old cap. Since the
+-- 2.0 emitter grew its operand handling, all-value calls/tuples/arrays
+-- are UNBOUNDED (the tests/pfront wide_constructs check reads the widths
+-- back from the .air). Calls mixing compound (effectful) arguments still
+-- cap at 16 — wider than that is an HONEST refusal with a diagnostic,
+-- pinned by tests/lowering/wide_refut.pie (KNOWN.tsv row, rc NOBIN):
+-- refusing beats publishing a truncated call.
 mod wide_constructs
 
 struct Wide
@@ -38,9 +44,15 @@ fn take20 : (i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i6
 fn call20 : () -> i64
   | () -> take20(0i64, 1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64, 8i64, 9i64, 10i64, 11i64, 12i64, 13i64, 14i64, 15i64, 16i64, 17i64, 18i64, 19i64)
 
--- Nested wide calls: proves the operand stack is re-entrant.
+-- Nested wide calls: proves the operand stack is re-entrant. The inner
+-- calls are compound arguments, so this is the 16-compound path (exactly
+-- at the cap); the >16-compound shape is the honest refusal pinned by
+-- tests/lowering/wide_refut.pie.
+fn take16 : (i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) -> i64
+  | (a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15) -> a0 + a15
+
 fn nested : () -> i64
-  | () -> take20(take20(0i64, 1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64, 8i64, 9i64, 10i64, 11i64, 12i64, 13i64, 14i64, 15i64, 16i64, 17i64, 18i64, 19i64), 1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64, 8i64, take20(0i64, 1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64, 8i64, 9i64, 10i64, 11i64, 12i64, 13i64, 14i64, 15i64, 16i64, 17i64, 18i64, 19i64), 10i64, 11i64, 12i64, 13i64, 14i64, 15i64, 16i64, 17i64, take20(0i64, 1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64, 8i64, 9i64, 10i64, 11i64, 12i64, 13i64, 14i64, 15i64, 16i64, 17i64, 18i64, 19i64), 19i64)
+  | () -> take16(take16(0i64, 1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64, 8i64, 9i64, 10i64, 11i64, 12i64, 13i64, 14i64, 15i64), 1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64, take16(0i64, 1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64, 8i64, 9i64, 10i64, 11i64, 12i64, 13i64, 14i64, 15i64), 9i64, 10i64, 11i64, 12i64, take16(0i64, 1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64, 8i64, 9i64, 10i64, 11i64, 12i64, 13i64, 14i64, 15i64), 14i64, 15i64)
 
 -- 20 struct fields, old cap 16.
 fn make20 : () -> Wide

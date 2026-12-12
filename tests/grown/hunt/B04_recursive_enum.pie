@@ -1,0 +1,21 @@
+-- B04: recursive enum payload layout truncates (silent corruption / traps)
+-- Seen in corpus 25_enum_recursion (SIGILL) and probes bt/b9 (wrong values).
+-- The emitted C is  struct Tree { int64_t tag; int64_t payload[2]; }  -- the
+-- payload slot count is the LARGEST VARIANT'S FIELD COUNT (2), but a Node's
+-- payload is 2 x sizeof(Tree) = 48 bytes. Self-referential fields are sized
+-- as ONE slot. Every tag/payload access overlaps; results are garbage and
+-- recursive matches eventually trap (exit 132).
+-- Non-recursive enums with struct payloads size correctly (bv probe: a
+-- 3-field struct variant yields payload[3]).
+enum Tree
+  Leaf(i64)
+  Node(Tree, Tree)
+
+fn total : Tree -> i64
+  | Leaf(v) -> v
+  | Node(l, r) -> total(l) + total(r)
+
+fn main : () -> i64
+  | () ->
+      let t : Tree = Node(Leaf(1i64), Leaf(2i64))
+      total(t) - 3i64

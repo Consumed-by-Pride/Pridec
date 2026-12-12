@@ -136,6 +136,19 @@ struct Parser
     // have introduced the following block. See settle_continuation.
     bool  implicit_block;
 
+    /*
+     Set by parse_rewrite_decl when an UN-BRACED rewrite block ends because
+     the next token sits left of the rule column -- i.e. the following
+     statement has begun. A block-shaped construct in expression position
+     cannot otherwise stop the enclosing expression parser: after the
+     construct returns, parse_postfix would fold a leading `(` of the next
+     line into the construct as a call, and parse_expr_prec would absorb a
+     following `|>` as an infix continuation. Every loop between here and
+     the enclosing statement honors the flag and stops; the next parse_stmt
+     / parse_arm_body clears it, so the following statement parses fresh.
+    */
+    bool  expr_stop;
+
     // One-slot pushback buffer, for splitting `>>` at a generic close.
     // See Parser.push_back: without it the ring silently drops a real
     // token when a synthesised one is inserted.
@@ -171,6 +184,7 @@ fn void Parser.init(Parser* p, pfront_lex::Lexer* lx, Arena* a,
     p.stmt_indent = 0;
     p.init_block_level = 0;
     p.implicit_block = false;
+    p.expr_stop = false;
     p.prev_line = 0;
     p.pending_count = 0;
     p.fill();
@@ -386,11 +400,40 @@ fn void Parser.sync(Parser* p)
     }
 }
 
+/*
+ Depth guard.
+
+ `enter` increments depth; every caller is written
+
+     if (!p.enter()) { Tok c = p.cur(); return p.mk_error(c); }
+
+ and returns WITHOUT calling leave(), so the frame that failed to enter was
+ never balanced. It happened to come out right because the normal path calls
+ leave() once per frame, but the imbalance is real and the failed frame leaked.
+
+ The second half of the bug was the diagnosis itself. `mk_error` runs while the
+ parser is still parked on the offending token, so hitting the limit produced
+
+     error[E1001]: expression nests too deeply
+     error[E1041]: expected ')' after expression
+
+ The second error is noise: it reads like a missing paren in the source and
+ sends the reader looking for one that is not missing. A nesting limit is not a
+ syntax error. Entering the existing panic state on the limit hit makes
+ `err`/`err_hint` suppress the cascade, so only the real cause is reported.
+*/
 fn bool Parser.enter(Parser* p)
 {
     p.depth = p.depth + 1;
     if (p.depth > MAX_DEPTH)
     {
+        p.depth = p.depth - 1;          // balance the frame that never entered
+        // Enter the parser's existing panic state. `err`/`err_hint` already
+        // return early while panicking, so the follow-on diagnostics that used
+        // to accompany a limit hit ("expected ')' after expression") are
+        // suppressed by the mechanism that exists for exactly this purpose:
+        // after one real error, stop piling on.
+        p.panicking = true;
         if (!p.depth_reported)
         {
             Tok c = p.cur();
@@ -404,6 +447,8 @@ fn bool Parser.enter(Parser* p)
 }
 
 fn void Parser.leave(Parser* p) { p.depth = p.depth - 1; }
+
+
 
 // ── Node helpers ────────────────────────────────────────────────────────────
 fn Node* Parser.mk(Parser* p, Nk k, int line, int col)
@@ -684,6 +729,23 @@ fn bool Parser.arrow_follows_group(Parser* p, usz from)
 
 // True when the token run starting at `from` is only layout before `want`.
 // Used for lookahead across line breaks without mutating parser state.
+// An `else` that starts its own line at a SHALLOWER indent than the block this
+// `if` sits in belongs to an enclosing `if`, not to this one (the offside rule;
+// without this the else of an outer `if` was captured by the inner one, which
+// silently changed the program: `if a / if b / x / else / y` bound `else` to b).
+fn bool Parser.else_is_outer(Parser* p)
+{
+    usz look = 0;
+    while (look + 1 < LA_SIZE)
+    {
+        Tk t = p.peek(look).type;
+        if (t == Tk.TOKEN_NEWLINE || t == Tk.TOKEN_INDENT || t == Tk.TOKEN_DEDENT) { look = look + 1; continue; }
+        break;
+    }
+    if (p.peek(look).type != Tk.TOKEN_KW_ELSE) { return false; }
+    return p.peek(look).col - 1 < p.stmt_indent;
+}
+
 fn bool Parser.layout_then(Parser* p, Tk want)
 {
     usz look = 0;
@@ -988,19 +1050,147 @@ fn Node* Parser.parse_type_postfix(Parser* p)
     return base;
 }
 
+// inside parentheses an arrow belongs to the type: `A -> B [! row]` after an already parsed `first` makes the function type
+fn Node* Parser.arrow_tail(Parser* p, Node* first)
+{
+    if (!(p.check(Tk.TOKEN_ARROW) || p.check(Tk.TOKEN_ARROW_ASCII))) { return first; }
+    Tok ar = p.advance();
+    Node* ret = p.parse_type_with_arrow();
+    Node* fnty = p.mk_at(Nk.N_TY_FN, ar);
+    p.add(fnty, first);
+    if (ret != null)
+    {
+        Node* rw = p.mk_at(Nk.N_TY_CONSTRAINT, ar);
+        p.add(rw, ret);
+        p.add(fnty, rw);
+    }
+    if (p.check(Tk.TOKEN_BANG))
+    {
+        Node* row = p.parse_effect_row();
+        if (row != null) { p.add(fnty, row); }
+    }
+    return fnty;
+}
 fn Node* Parser.parse_type_atom(Parser* p)
 {
     Tok t = p.cur();
     switch (t.type)
     {
+        /*
+         §11.9 structural parameter: `{ x : i64, y : i64 }` in a type
+         position. A brace in TYPE context cannot be a struct LITERAL (that
+         is expression context), so the whole record type is unambiguous
+         here. Fields are `name : type` separated by commas; at least one is
+         required (a `{}` record type is not a thing -- `unit` is).
+         The RESOLVER turns the node into a private nominal struct, so this
+         is pure sugar with a real declaration behind it.
+        */
+        case TOKEN_LBRACE:
+        {
+            p.advance();
+            p.skip_newlines();
+            Node* n = p.mk_at(Nk.N_TY_STRUCT, t);
+            while (true)
+            {
+                if (p.check(Tk.TOKEN_RBRACE)) { break; }
+                Tok f = p.cur();
+                if (!tok_is_member_name(f.type))
+                {
+                    p.err(1088, "expected a field name inside a record type");
+                    break;
+                }
+                p.advance();
+                Node* fld = p.mk_at(Nk.N_DECL_FIELD, f);
+                fld.name_id = p.interner.intern(f.start, f.len);
+                fld.p.sptr = f.start;
+                fld.p.slen = f.len;
+                if (p.accept(Tk.TOKEN_COLON)) { fld.type_ann = p.parse_type(); }
+                else { p.err(1089, "expected ':' and a type after a record field name"); }
+                p.add(n, fld);
+                p.skip_newlines();
+                if (!p.accept(Tk.TOKEN_COMMA)) { break; }
+                p.skip_newlines();
+                // row tail: `{ x : i64, .. }` -- an OPEN record. The
+                // parameter accepts any struct whose LEADING fields match the
+                // written ones (see struct_match); the callee sees exactly
+                // those fields. A NAMED tail (`..r`) would need row-variable
+                // unification and is refused honestly.
+                if (p.check(Tk.TOKEN_DOTDOT))
+                {
+                    p.advance();
+                    Tok nx9 = p.cur();
+                    if (tok_is_member_name(nx9.type))
+                    {
+                        p.err(1092, "a named row tail is not supported; use a bare `..`");
+                        p.advance();
+                    }
+                    n.flags = n.flags | pfront_core::NF_OPENROW;
+                    break;   // the tail closes the field list
+                }
+            }
+            p.skip_newlines();
+            if (!p.accept(Tk.TOKEN_RBRACE)) { p.err(1090, "expected '}' to close the record type"); }
+            if (n.child_count == 0) { p.err(1091, "a record type needs at least one field"); }
+            return n;
+        }
         case TOKEN_IDENT:
         case TOKEN_TYPEVAR:
         {
             p.advance();
+            // `anytype` -- §11.9 duck-typed parameter. parse_fn_decl absorbs
+            // the marker into a fresh function type parameter; a marker that
+            // survives to lowering is refused there (anytype is a parameter
+            // concept, not a first-class type).
+            if (t.len == 7 && t.start[0] == 'a' && t.start[1] == 'n' && t.start[2] == 'y'
+                && t.start[3] == 't' && t.start[4] == 'y' && t.start[5] == 'p' && t.start[6] == 'e')
+            {
+                return p.mk_at(Nk.N_TY_ANYTYPE, t);
+            }
+            // `Tensor<T; d1, d2, ...>` is a ranked array: the nested fixed arrays [[T; dk] ...; d1]
+            if (t.len == 6 && t.start[0] == 'T' && t.start[1] == 'e' && t.start[2] == 'n' && t.start[3] == 's' && t.start[4] == 'o' && t.start[5] == 'r' && p.check(Tk.TOKEN_LT))
+            {
+                p.advance();
+                Node* elem = p.parse_type();
+                p.expect(Tk.TOKEN_SEMI, 1013, "expected ';' and the dimensions after the element type of a Tensor");
+                Node*[8] dims; usz nd = 0;
+                while (nd < 8)
+                {
+                    dims[nd] = p.parse_expr_prec(7);
+                    nd++;
+                    if (!p.accept(Tk.TOKEN_COMMA)) { break; }
+                }
+                p.expect(Tk.TOKEN_GT, 1010, "expected '>' to close the Tensor type");
+                Node* cur = elem;
+                for (usz di = nd; di > 0; di--)
+                {
+                    Node* arr = p.mk_at(Nk.N_TY_ARRAY, t);
+                    p.add(arr, cur);
+                    p.add(arr, dims[di - 1]);
+                    cur = arr;
+                }
+                return cur;
+            }
+            // `dyn Shape`: a trait object (data pointer + vtable) for the interface Shape; the node names the interface, aux 77 marks it
+            if (t.len == 3 && t.start[0] == 'd' && t.start[1] == 'y' && t.start[2] == 'n' && (p.cur().type == Tk.TOKEN_IDENT || p.cur().type == Tk.TOKEN_TYPEVAR))
+            {
+                Tok it = p.advance();
+                Node* dn = p.mk_at(Nk.N_TY_NAME, it);
+                dn.name_id = p.intern_tok(it);
+                dn.p.sptr = it.start;
+                dn.p.slen = it.len;
+                dn.p.aux = 77;
+                return dn;
+            }
             Node* n = p.mk_at(Nk.N_TY_NAME, t);
             n.name_id = p.intern_tok(t);
             n.p.sptr = t.start;
             n.p.slen = t.len;
+            // `Str` is the capitalised spelling of the primitive `str` (tests/exec/24, 35 write it that way)
+            if (t.len == 3 && t.start[0] == 'S' && t.start[1] == 't' && t.start[2] == 'r')
+            {
+                n.name_id = p.interner.intern("str", 3);
+                n.p.sptr = "str";
+            }
             return n;
         }
         case TOKEN_WILDCARD:
@@ -1069,6 +1259,8 @@ fn Node* Parser.parse_type_atom(Parser* p)
             }
 
             Node* first = p.parse_type();
+            bool had_arrow = p.check(Tk.TOKEN_ARROW) || p.check(Tk.TOKEN_ARROW_ASCII);
+            first = p.arrow_tail(first);   // `(A -> B)` is a function type; `(A -> B, C)` has it as one component of a tuple
             if (p.check(Tk.TOKEN_COMMA))
             {
                 Node* tup = p.mk_at(Nk.N_TY_TUPLE, t);
@@ -1084,7 +1276,7 @@ fn Node* Parser.parse_type_atom(Parser* p)
                         p.add(tup, p.mk_at(Nk.N_TY_INFER, el));
                         break;
                     }
-                    p.add(tup, p.parse_type());
+                    p.add(tup, p.arrow_tail(p.parse_type()));
                 }
                 p.expect(Tk.TOKEN_RPAREN, 1012, "expected ')' to close tuple type");
                 return tup;
@@ -1102,25 +1294,10 @@ fn Node* Parser.parse_type_atom(Parser* p)
              path, so downstream sees one representation of a function
              type rather than three.
             */
-            if (p.check(Tk.TOKEN_ARROW) || p.check(Tk.TOKEN_ARROW_ASCII))
+            if (had_arrow)
             {
-                Tok ar = p.advance();
-                Node* ret = p.parse_type_with_arrow();
-                Node* fnty = p.mk_at(Nk.N_TY_FN, ar);
-                p.add(fnty, first);
-                if (ret != null)
-                {
-                    Node* rw = p.mk_at(Nk.N_TY_CONSTRAINT, ar);
-                    p.add(rw, ret);
-                    p.add(fnty, rw);
-                }
-                if (p.check(Tk.TOKEN_BANG))
-                {
-                    Node* row = p.parse_effect_row();
-                    if (row != null) { p.add(fnty, row); }
-                }
                 p.expect(Tk.TOKEN_RPAREN, 1012, "expected ')' after parenthesised function type");
-                return fnty;
+                return first;
             }
             p.expect(Tk.TOKEN_RPAREN, 1012, "expected ')' after parenthesised type");
             return first;
@@ -1157,6 +1334,16 @@ fn Node* Parser.parse_type_atom(Parser* p)
                         if (!p.accept(Tk.TOKEN_COMMA)) { break; }
                         if (p.check(Tk.TOKEN_RPAREN)) { break; }
                     }
+                }
+                else
+                {
+                    // B02: `fn() -> r` must carry its (empty) domain EXPLICITLY
+                    // as a unit child, exactly like the arrow form `() -> r`.
+                    // Without it the type is a single-child ty-fn and every
+                    // consumer that reads the signature refused it as "function
+                    // type shape" — a fn VALUE with zero parameters could not
+                    // exist, so returning/calling one failed.
+                    p.add(fnty, p.mk(Nk.N_TY_UNIT, t.line, t.col));
                 }
                 p.expect(Tk.TOKEN_RPAREN, 1014, "expected ')' in function type");
             }
@@ -1405,6 +1592,10 @@ fn Node* Parser.parse_pattern_atom(Parser* p)
         case TOKEN_LIT_STRING:
         case TOKEN_LIT_NULL:
         {
+            if (t.type == Tk.TOKEN_LIT_STRING && t.interp_open)
+            {
+                p.err_at(1024, t.line, t.col, "string interpolation is not allowed in a pattern");
+            }
             Node* lit = p.parse_literal();
             Node* n = p.mk_at(Nk.N_PAT_LITERAL, t);
             n.flags = n.flags | pfront_core::NF_REFUTABLE;
@@ -1702,7 +1893,8 @@ fn int infix_prec(Tk t)
         case TOKEN_PERCENT:
         case TOKEN_STAR_QUESTION:
         case TOKEN_STAR_PERCENT:
-        case TOKEN_STAR_PIPE:     return 13;
+        case TOKEN_STAR_PIPE:
+        case TOKEN_AT:            return 13;   // `a @ b`: matrix/vector product of ranked arrays
         case TOKEN_KW_AS:         return 14;
         /*
          0 means "not an infix operator" and is load-bearing: callers loop
@@ -1736,6 +1928,51 @@ fn Node* Parser.parse_expr_prec(Parser* p, int min_prec)
     while (true)
     {
         Tk t = p.ct();
+        // An un-braced rewrite block ended and the next statement has begun;
+        // see Parser.expr_stop. Do not continue the finished expression.
+        if (p.expr_stop) { break; }
+        // EXPLICIT GENERIC INSTANTIATION (B03): `f<T>(args)` — the '<' would
+        // otherwise be read as less-than. See the comment on
+        // generic_inst_follows for the disambiguation rule.
+        if (t == Tk.TOKEN_LT && left != null
+            && (left.kind == Nk.N_EXPR_IDENT || left.kind == Nk.N_EXPR_PATH))
+        {
+        }
+        if (t == Tk.TOKEN_LT && left != null
+            && (left.kind == Nk.N_EXPR_IDENT || left.kind == Nk.N_EXPR_PATH)
+            && p.generic_inst_follows())
+        {
+            p.advance(); // '<'
+            Node* gc = p.mk_at(Nk.N_EXPR_GENERIC_CALL, p.cur());
+            p.add(gc, left);
+            Node* tg = p.mk_at(Nk.N_TY_GENERIC, p.cur());
+            if (!p.check(Tk.TOKEN_GT))
+            {
+                while (true)
+                {
+                    p.add(tg, p.parse_type());
+                    if (!p.accept(Tk.TOKEN_COMMA)) { break; }
+                    if (p.check(Tk.TOKEN_GT)) { break; }
+                }
+            }
+            p.expect(Tk.TOKEN_GT, 1032, "expected '>' to close type arguments");
+            p.add(gc, tg);
+            if (p.accept(Tk.TOKEN_LPAREN))
+            {
+                p.skip_layout();
+                while (!p.check(Tk.TOKEN_RPAREN) && !p.at_end())
+                {
+                    p.add(gc, p.parse_expr());
+                    p.skip_layout();
+                    if (!p.accept(Tk.TOKEN_COMMA)) { break; }
+                    p.skip_layout();
+                }
+                p.expect(Tk.TOKEN_RPAREN, 1030, "expected ')' to close call arguments");
+            }
+            gc.effects = gc.effects | pfront_core::EFF_IO;
+            left = gc;
+            continue;
+        }
         // Inside a clause/match/handler arm body, a bare `|` starts the NEXT
         // arm and must terminate this expression rather than parse as
         // bitwise-or. `match o | Some(_) -> true | None -> false` depends on
@@ -1814,7 +2051,29 @@ fn Node* Parser.parse_expr_prec(Parser* p, int min_prec)
                 if (p.peek(look).col - 1 <= p.stmt_indent) { continues = false; }
             }
             if (!continues) { break; }
-            for (usz k = 0; k < look; k++) { p.advance(); }
+            /*
+             An INDENT absorbed here belongs to the continuation line and MUST
+             be balanced by end_stmt. It was assumed "the block parser tolerates
+             an extra" DEDENT, and that was wrong: the block parser reads a
+             DEDENT as the end of the block. So
+
+                 let dot = 1i64
+                   || 2i64           <- deeper continuation, INDENT absorbed
+                 name_cstr as i64     <- DEDENT lands, block ends HERE
+
+             ejected every statement after the continuation out of the clause
+             body. The s-expression for a three-line function showed the final
+             expression as a TOP-LEVEL `(ident dot)` beside `(fn f ...)`, so the
+             name was reported unresolved at its use site while the binding sat
+             inside the function. That is the shape of the tokei walker errors.
+
+             Count them so end_stmt closes exactly as many as were opened.
+            */
+            for (usz k = 0; k < look; k++)
+            {
+                if (p.ct() == Tk.TOKEN_INDENT) { p.cont_indents = p.cont_indents + 1; }
+                p.advance();
+            }
             t = p.ct();
         }
 
@@ -1977,6 +2236,48 @@ fn Node* Parser.parse_expr_prec(Parser* p, int min_prec)
     return left;
 }
 
+// the AIR atomic operation number (air_text::atomic_op_name) of an `atomic_*` keyword
+fn int atomic_op_index(Tk t)
+{
+    switch (t)
+    {
+        case TOKEN_KW_ATOMIC_LOAD:    return 0;
+        case TOKEN_KW_ATOMIC_STORE:   return 1;
+        case TOKEN_KW_ATOMIC_XCHG:    return 2;
+        case TOKEN_KW_ATOMIC_ADD:     return 3;
+        case TOKEN_KW_ATOMIC_SUB:     return 4;
+        case TOKEN_KW_ATOMIC_AND:     return 5;
+        case TOKEN_KW_ATOMIC_OR:      return 6;
+        case TOKEN_KW_ATOMIC_XOR:     return 7;
+        case TOKEN_KW_ATOMIC_NAND:    return 8;
+        case TOKEN_KW_ATOMIC_MAX:     return 9;
+        case TOKEN_KW_ATOMIC_MIN:     return 10;
+        case TOKEN_KW_ATOMIC_UMAX:    return 11;
+        case TOKEN_KW_ATOMIC_UMIN:    return 12;
+        case TOKEN_KW_ATOMIC_CMPXCHG: return 13;
+        default: return 3;
+    }
+}
+// `atomic_add(p, v, "acquire")` / `fence("release")`: a trailing string literal naming a memory order is the order,
+// not an operand (the default is seq_cst = 4)
+fn void take_order(pfront_core::PNode* n)
+{
+    if (n.child_count == 0) { return; }
+    pfront_core::PNode* last = n.children[n.child_count - 1];
+    if (last == null || last.kind != pfront_core::NodeKind.N_EXPR_STRING || last.p.sptr == null) { return; }
+    char* q = last.p.sptr; usz ql = (usz)last.p.slen;
+    if (ql >= 2 && q[0] == '"') { q = q + 1; ql = ql - 2; }
+    char*[5] names = { "relaxed", "acquire", "release", "acq_rel", "seq_cst" };
+    for (int i = 0; i < 5; i++)
+    {
+        char* nm = names[i]; usz k = 0; while (nm[k] != 0) { k++; }
+        if (k != ql) { continue; }
+        bool same = true;
+        for (usz j = 0; j < k; j++) { if (q[j] != nm[j]) { same = false; } }
+        if (same) { n.p.ival = (ulong)i; n.child_count--; return; }
+    }
+}
+
 fn bool tok_starts_expr(Tk t)
 {
     switch (t)
@@ -2036,6 +2337,13 @@ fn bool tok_starts_expr(Tk t)
         case TOKEN_KW_ATOMIC_XOR:
         case TOKEN_KW_ATOMIC_XCHG:
         case TOKEN_KW_ATOMIC_CMPXCHG:
+        case TOKEN_KW_ATOMIC_LOAD:
+        case TOKEN_KW_ATOMIC_STORE:
+        case TOKEN_KW_ATOMIC_NAND:
+        case TOKEN_KW_ATOMIC_MAX:
+        case TOKEN_KW_ATOMIC_MIN:
+        case TOKEN_KW_ATOMIC_UMAX:
+        case TOKEN_KW_ATOMIC_UMIN:
         case TOKEN_KW_TAIL:
             return true;
         default:
@@ -2133,12 +2441,53 @@ fn bool tok_is_juxta_arg(Tk t)
     }
 }
 
+// B03 lookahead: at `name <`, decide generic-instantiation vs comparison.
+// A generic instantiation is a balanced <...> type list closed within the
+// lookahead ring and immediately followed by '('. Depth-bounded by the ring;
+// exhausting it answers false (comparison), the conservative reading.
+fn bool Parser.generic_inst_follows(Parser* p)
+{
+    // Called from parse_expr_prec with the current token at the operator
+    // position: ring[0] must be the opening '<' of a potential explicit
+    // instantiation "name< T... >(args)". C++-style rule: scan forward for
+    // the balanced close and require an immediate '(' after it; anything
+    // else (layout, EOF, a following non-'(' token) means this is an
+    // ordinary comparison chain, not an instantiation.
+    if (p.cur().type != Tk.TOKEN_LT) { return false; }
+    // ring[0] is the opening '<': we are already one level deep.
+    int depth = 1;
+    for (usz i = 1; i < LA_SIZE; i++)
+    {
+        Tk t = p.peek(i).type;
+        if (t == Tk.TOKEN_LT) { depth = depth + 1; }
+        else if (t == Tk.TOKEN_GT)
+        {
+            depth = depth - 1;
+            if (depth == 0)
+            {
+                Tk nx = p.peek(i + 1 < LA_SIZE ? i + 1 : LA_SIZE - 1).type;
+                return nx == Tk.TOKEN_LPAREN;
+            }
+            if (depth < 0) { return false; }
+        }
+        else if (t == Tk.TOKEN_EOF || t == Tk.TOKEN_NEWLINE
+            || t == Tk.TOKEN_DEDENT || t == Tk.TOKEN_INDENT)
+        {
+            return false;
+        }
+    }
+    return false;
+}
+
 fn Node* Parser.parse_postfix(Parser* p)
 {
     Node* e = p.parse_primary();
     while (true)
     {
         Tk t = p.ct();
+        // An un-braced rewrite block ended and the next statement has begun;
+        // see Parser.expr_stop. Do not postfix the finished expression.
+        if (p.expr_stop) { break; }
         /*
          Juxtaposition: `k v`. Only inside a handler arm (see
          Parser.juxta_apply), only when the argument is a bare identifier
@@ -2422,6 +2771,101 @@ fn void read_num_suffix(char* s, usz len, char* out_width, bool* out_signed)
     *out_width = (char)w;
 }
 
+// Character payloads are Unicode scalars, not the first source byte or
+// the backslash of an escape. Reject ambiguous multi-scalar literals rather
+// than silently handing AIR a different value.
+fn long Parser.char_value(Parser* p, Tok t)
+{
+    if (t.len < 3 || t.start == null) { p.err_at(1042, t.line, t.col, "invalid character literal"); return 0; }
+    usz n = t.len - 2;
+    char* bytes = t.start + 1;
+    if (bytes[0] == '\\')
+    {
+        if (n == 4 && bytes[1] == 'x')
+        {
+            long value = 0;
+            for (usz i = 2; i < 4; i++)
+            {
+                char c = bytes[i]; int digit = -1;
+                if (c >= '0' && c <= '9') { digit = (int)(c - '0'); }
+                else if (c >= 'a' && c <= 'f') { digit = 10 + (int)(c - 'a'); }
+                else if (c >= 'A' && c <= 'F') { digit = 10 + (int)(c - 'A'); }
+                if (digit < 0) { p.err_at(1042, t.line, t.col, "invalid character escape"); return 0; }
+                value = value * 16 + digit;
+            }
+            return value;
+        }
+        if (n == 2)
+        {
+            switch (bytes[1])
+            {
+                case 'n': return 10; case 'r': return 13; case 't': return 9;
+                case 'a': return 7; case 'b': return 8; case 'f': return 12;
+                case 'v': return 11; case '0': return 0;
+                case '\\': return 92; case '\'': return 39; case '"': return 34; case '?': return 63;
+                default: break;
+            }
+        }
+        p.err_at(1042, t.line, t.col, "invalid character escape"); return 0;
+    }
+    uint head = (uint)bytes[0] & 255;
+    usz width = 1; uint value = head; uint minimum = 0;
+    if (head >= 194 && head <= 223) { width = 2; value = head & 31; minimum = 128; }
+    else if (head >= 224 && head <= 239) { width = 3; value = head & 15; minimum = 2048; }
+    else if (head >= 240 && head <= 244) { width = 4; value = head & 7; minimum = 65536; }
+    else if (head >= 128) { width = 0; }
+    if (width == 0 || n != width)
+    { p.err_at(1042, t.line, t.col, "character literal must contain exactly one Unicode scalar"); return 0; }
+    for (usz i = 1; i < width; i++)
+    {
+        uint c = (uint)bytes[i] & 255;
+        if (c < 128 || c > 191) { p.err_at(1042, t.line, t.col, "invalid UTF-8 character literal"); return 0; }
+        value = (value << 6) | (c & 63);
+    }
+    if (value < minimum || value > 1114111 || (value >= 55296 && value <= 57343))
+    { p.err_at(1042, t.line, t.col, "invalid Unicode scalar in character literal"); return 0; }
+    return (long)value;
+}
+
+/*
+ A string literal whose lexing ended at `\{`: build N_EXPR_INTERP with
+ children [chunk, expr, chunk, expr, ..., chunk] — every chunk is an
+ N_EXPR_STRING node carrying the raw token text (aux 2 marks "inside an
+ interpolation"; lit_decode strips the leading quote and tolerates the
+ missing trailing one), every expression is an ordinary expression the
+ lowerer must format as a decimal integer. The interp-mode machine in the
+ lexer already resumed the string for us after each closing `}`, so the
+ continuation token arrives as the next token.
+*/
+fn Node* Parser.parse_interp_rest(Parser* p, Tok t0)
+{
+    Node* n = p.mk_at(Nk.N_EXPR_INTERP, t0);
+    Node* c0 = p.mk_at(Nk.N_EXPR_STRING, t0);
+    c0.p.sptr = t0.start;
+    c0.p.slen = t0.len;
+    c0.p.aux = 2;
+    p.add(n, c0);
+    while (true)
+    {
+        p.expect(Tk.TOKEN_LBRACE, 1021, "expected '{' to open a string interpolation");
+        p.add(n, p.parse_expr());
+        p.expect(Tk.TOKEN_RBRACE, 1022, "expected '}' to close a string interpolation");
+        Tok t2 = p.advance();
+        if (t2.type != Tk.TOKEN_LIT_STRING)
+        {
+            p.err_at(1023, t2.line, t2.col, "expected the continuation of an interpolated string");
+            p.add(n, p.mk_error(t2));
+            return n;
+        }
+        Node* c2 = p.mk_at(Nk.N_EXPR_STRING, t2);
+        c2.p.sptr = t2.start;
+        c2.p.slen = t2.len;
+        c2.p.aux = 2;
+        p.add(n, c2);
+        if (!t2.interp_open) { return n; }
+    }
+}
+
 fn Node* Parser.parse_literal(Parser* p)
 {
     Tok t = p.advance();
@@ -2461,14 +2905,16 @@ fn Node* Parser.parse_literal(Parser* p)
             Node* n = p.mk_at(Nk.N_EXPR_CHAR, t);
             n.p.sptr = t.start;
             n.p.slen = t.len;
-            n.p.ival = t.len >= 3 ? (ulong)(char)t.start[1] : 0;
+            n.p.ival = (ulong)p.char_value(t);
             return n;
         }
         case TOKEN_LIT_STRING:
         {
+            if (t.interp_open) { return p.parse_interp_rest(t); }
             Node* n = p.mk_at(Nk.N_EXPR_STRING, t);
             n.p.sptr = t.start;
             n.p.slen = t.len;
+            n.p.aux = 0;
             return n;
         }
         case TOKEN_LIT_RAW_BYTES:
@@ -2578,6 +3024,21 @@ fn Node* Parser.parse_primary(Parser* p)
                 p.no_struct_lit = saved;
                 return tup;
             }
+            if (p.check(Tk.TOKEN_SEMI))   // `(a; b; c)`: a sequence, its value is the last expression
+            {
+                Node* seq = p.mk_at(Nk.N_BLOCK, t);
+                p.add(seq, first);
+                while (p.accept(Tk.TOKEN_SEMI))
+                {
+                    p.skip_layout();
+                    if (p.check(Tk.TOKEN_RPAREN)) { break; }
+                    p.add(seq, p.parse_expr());
+                    p.skip_layout();
+                }
+                p.expect(Tk.TOKEN_RPAREN, 1041, "expected ')' to close a sequence");
+                p.no_struct_lit = saved;
+                return seq;
+            }
             p.expect(Tk.TOKEN_RPAREN, 1041, "expected ')' after expression");
             p.no_struct_lit = saved;
             return first;
@@ -2587,6 +3048,24 @@ fn Node* Parser.parse_primary(Parser* p)
         {
             p.advance();
             Node* arr = p.mk_at(Nk.N_EXPR_ARRAY, t);
+            if (p.check(Tk.TOKEN_PIPE))   // `[| a, b |]`: a ranked (tensor) literal -- an array literal; nest them for more ranks
+            {
+                p.advance();
+                bool sv_np = p.no_pipe_infix; bool sv_sl = p.no_struct_lit;
+                p.no_pipe_infix = true; p.no_struct_lit = false;
+                p.skip_layout();
+                while (!p.check(Tk.TOKEN_PIPE) && !p.at_end())
+                {
+                    p.add(arr, p.parse_expr());
+                    p.skip_layout();
+                    if (!p.accept(Tk.TOKEN_COMMA)) { break; }
+                    p.skip_layout();
+                }
+                p.no_pipe_infix = sv_np; p.no_struct_lit = sv_sl;
+                p.expect(Tk.TOKEN_PIPE, 1042, "expected '|]' to close a tensor literal");
+                p.expect(Tk.TOKEN_RBRACK, 1042, "expected '|]' to close a tensor literal");
+                return arr;
+            }
             bool saved = p.no_struct_lit;
             p.no_struct_lit = false;
             p.skip_layout();
@@ -2707,6 +3186,15 @@ fn Node* Parser.parse_primary(Parser* p)
             // same rule as TOKEN_KW_TAIL and TOKEN_KW_HANDLE: a staging
             // block is followed by a level or a body, never by a token that
             // closes or separates the enclosing expression.
+            // `stage y + 10`: an expression directly after `stage` (an identifier that is not
+            // the soft keyword `then`, or a float/string literal) is the spec's stage passthrough: it evaluates as the bare expression.
+            // An identifier right after an identifier is not valid in any other reading.
+            Tok nx1 = p.peek(1);
+            if ((nx1.type == Tk.TOKEN_IDENT && !tok_is_then(nx1)) || nx1.type == Tk.TOKEN_LIT_FLOAT || nx1.type == Tk.TOKEN_LIT_STRING)
+            {
+                p.advance();
+                return p.parse_expr();   // unwrapped: the operand runs at the enclosing stage (no quote node, no stage-escape)
+            }
             if (!tok_starts_stage_body(p.peek(1).type))
             {
                 p.advance();
@@ -2943,6 +3431,8 @@ fn Node* Parser.parse_primary(Parser* p)
                 if (!p.check(Tk.TOKEN_RPAREN)) { p.add(n, p.parse_expr()); }
                 p.expect(Tk.TOKEN_RPAREN, 1048, "expected ')' after fence");
             }
+            n.p.ival = 4;
+            pfront_parse::take_order(n);
             return n;
         }
 
@@ -2953,10 +3443,18 @@ fn Node* Parser.parse_primary(Parser* p)
         case TOKEN_KW_ATOMIC_XOR:
         case TOKEN_KW_ATOMIC_XCHG:
         case TOKEN_KW_ATOMIC_CMPXCHG:
+        case TOKEN_KW_ATOMIC_LOAD:
+        case TOKEN_KW_ATOMIC_STORE:
+        case TOKEN_KW_ATOMIC_NAND:
+        case TOKEN_KW_ATOMIC_MAX:
+        case TOKEN_KW_ATOMIC_MIN:
+        case TOKEN_KW_ATOMIC_UMAX:
+        case TOKEN_KW_ATOMIC_UMIN:
         {
             p.advance();
             Node* n = p.mk_at(Nk.N_EXPR_ATOMIC, t);
-            n.p.op = (int)t.type;
+            n.p.op = pfront_parse::atomic_op_index(t.type);   // the AIR atomic-op number (air_text::atomic_op_name), not the token
+            n.p.ival = 4;                                      // seq_cst unless a trailing order string says otherwise
             n.effects = n.effects | pfront_core::EFF_IO;
             p.expect(Tk.TOKEN_LPAREN, 1049, "expected '(' after atomic operation");
             while (!p.check(Tk.TOKEN_RPAREN) && !p.at_end())
@@ -2965,12 +3463,22 @@ fn Node* Parser.parse_primary(Parser* p)
                 if (!p.accept(Tk.TOKEN_COMMA)) { break; }
             }
             p.expect(Tk.TOKEN_RPAREN, 1049, "expected ')' to close atomic operation");
+            pfront_parse::take_order(n);
             return n;
         }
 
         case TOKEN_KW_REIFY:
         case TOKEN_KW_EVAL:
         {
+            if (pfront_meta_is_name(p))
+            {
+                p.advance();
+                Node* id = p.mk_at(Nk.N_EXPR_IDENT, t);
+                id.name_id = p.intern_tok(t);
+                id.p.sptr = t.start;
+                id.p.slen = t.len;
+                return id;
+            }
             /*
              `reify e` and `eval e` — MSP operators (spec §20's keyword
              list) with no parse rule at all. They fell through to the
@@ -2997,6 +3505,16 @@ fn Node* Parser.parse_primary(Parser* p)
         case TOKEN_SIGIL_DATA:
         case TOKEN_SIGIL_BYTES:
         {
+            // `quote` alone is far more often a variable than an operator.
+            if (t.type == Tk.TOKEN_KW_QUOTE && pfront_meta_is_name(p))
+            {
+                p.advance();
+                Node* id = p.mk_at(Nk.N_EXPR_IDENT, t);
+                id.name_id = p.intern_tok(t);
+                id.p.sptr = t.start;
+                id.p.slen = t.len;
+                return id;
+            }
             p.advance();
             Node* n = p.mk_at(Nk.N_EXPR_QUOTE, t);
             n.p.op = (int)t.type;
@@ -3032,6 +3550,15 @@ fn Node* Parser.parse_primary(Parser* p)
         case TOKEN_KW_SPLICE:
         case TOKEN_KW_UNQUOTE:
         {
+            if (pfront_meta_is_name(p))
+            {
+                p.advance();
+                Node* id = p.mk_at(Nk.N_EXPR_IDENT, t);
+                id.name_id = p.intern_tok(t);
+                id.p.sptr = t.start;
+                id.p.slen = t.len;
+                return id;
+            }
             p.advance();
             Node* n = p.mk_at(Nk.N_EXPR_SPLICE, t);
             p.add(n, p.parse_unary());
@@ -3076,6 +3603,20 @@ fn Node* Parser.parse_primary(Parser* p)
             return id;
         }
 
+        case TOKEN_DOTDOT:
+        case TOKEN_DOTDOTEQ:
+        {
+            // `..hi` / `..=hi` / `..`: a range with no lower bound (0) -- `xs[..n]`, `xs[..]`
+            p.advance();
+            Node* rng = p.mk_at(Nk.N_EXPR_RANGE, t);
+            if (t.type == Tk.TOKEN_DOTDOTEQ) { rng.flags = rng.flags | pfront_core::NF_INCLUSIVE; }
+            Node* z = p.mk_at(Nk.N_EXPR_INT, t);
+            z.p.ival = 0; z.p.sptr = "0"; z.p.slen = 1;
+            { char w0; bool sg0; read_num_suffix("0", 1, &w0, &sg0); z.p.width = w0; z.p.is_signed = sg0; }
+            p.add(rng, z);
+            if (tok_starts_expr(p.ct())) { p.add(rng, p.parse_expr_prec(12)); }
+            return rng;
+        }
         case TOKEN_LBRACE:
             return p.parse_brace_block();
 
@@ -3243,7 +3784,7 @@ fn Node* Parser.parse_if(Parser* p)
     // as "expected an expression" on the `else` line. Scan the whole run.
     if (p.check(Tk.TOKEN_NEWLINE) || p.check(Tk.TOKEN_DEDENT))
     {
-        if (p.layout_then(Tk.TOKEN_KW_ELSE))
+        if (p.layout_then(Tk.TOKEN_KW_ELSE) && !p.else_is_outer())
         {
             while (p.check(Tk.TOKEN_NEWLINE) || p.check(Tk.TOKEN_DEDENT))
             {
@@ -3355,6 +3896,37 @@ fn bool tok_is_then(Tok c)
         && c.start[2] == 'e' && c.start[3] == 'n';
 }
 
+/*
+ Is a metaprogramming keyword being used as an ORDINARY NAME here?
+
+ `quote`, `splice`, `unquote`, `reify` and `eval` are real operators, but they
+ are also natural variable names -- and `quote` in particular shows up in every
+ lexer and scanner (`let quote = count(...)`, then `quote.code`).
+
+ The four cases in parse_primary below were UNCONDITIONAL prefix operators: the
+ parser consumed the keyword, then demanded an operand. So
+
+     let quote = selftest_count(...)     -- binds fine, keyword is in the
+                                            contextual-name range
+     quote.code == 1i64                  -- `quote` starts an operator, the
+                                            parser eats `.` as its operand and
+                                            reports "expected an expression"
+
+ at 43:27 -- the `.`, not the `let`. The binding and its use were parsed by two
+ different rules, and only the diagnostic at the use site was visible.
+
+ An operator form needs an operand to follow. If the next token cannot start an
+ expression -- an operator, a closing bracket, a comma, a line break, or the end
+ of the statement -- the keyword is a name. This mirrors the `tail` rule below,
+ and for the same reason.
+*/
+fn bool pfront_meta_is_name(Parser* p)
+{
+    Tok nx = p.peek(1);
+    if (nx.line != p.cur().line) { return true; }
+    return !tok_starts_expr(nx.type);
+}
+
 fn Node* Parser.parse_while(Parser* p)
 {
     Tok t = p.advance();
@@ -3441,6 +4013,7 @@ fn Node* Parser.parse_match(Parser* p)
     bool braced = p.accept(Tk.TOKEN_LBRACE);
     p.skip_layout();
     bool indented = p.accept(Tk.TOKEN_INDENT);
+    bool arms_deeper = false;   // arms deeper than the statement: the lexer opened a level for the first `|` without an INDENT token
     p.skip_newlines();
     while (true)
     {
@@ -3486,6 +4059,7 @@ fn Node* Parser.parse_match(Parser* p)
             if (!p.check(Tk.TOKEN_PIPE)) { break; }
         }
         Tok bar = p.advance();
+        if (n.child_count == 1 && !indented && !braced && bar.col - 1 > p.stmt_indent) { arms_deeper = true; }   // see parse_handle
         Node* arm = p.mk_at(Nk.N_MATCH_ARM, bar);
         bool sv = p.in_fn_sig;
         p.in_fn_sig = false;
@@ -3540,6 +4114,7 @@ fn Node* Parser.parse_match(Parser* p)
         p.skip_newlines();
     }
     if (indented) { while (p.accept(Tk.TOKEN_DEDENT)) {} }
+    else if (arms_deeper && p.check(Tk.TOKEN_DEDENT)) { p.advance(); }   // the matching DEDENT, or the statements after the match leave their block
     if (braced) { p.skip_layout(); p.expect(Tk.TOKEN_RBRACE, 1062, "expected '}' to close match"); }
     if (n.child_count < 2)
     {
@@ -3558,10 +4133,17 @@ fn Node* Parser.parse_handle(Parser* p)
     p.no_pipe_infix = true;
     p.add(n, p.parse_block_or_expr());
     p.no_pipe_infix = saved_pipe;
+    bool arms_deeper = false;   // the first arm's `|` sits deeper than the statement: the lexer opened a level for it without an INDENT token
+    usz arm_indent = 0;         // that level's indent (bar.col - 1), so the closing DEDENT can be recognised by its carried level
     p.skip_layout();
     while (p.check(Tk.TOKEN_PIPE))
     {
         Tok bar = p.advance();
+        if (n.child_count == 1 && bar.col - 1 > p.stmt_indent)
+        {
+            arms_deeper = true;
+            arm_indent = (usz)(bar.col - 1);
+        }
         Node* arm = p.mk_at(Nk.N_HANDLER_ARM, bar);
         // Effect.op args -> body
         Tok en = p.cur();
@@ -3619,6 +4201,18 @@ fn Node* Parser.parse_handle(Parser* p)
         if (p.peek(look).col < bar.col) { break; }
         p.skip_layout();
     }
+    // ...and the DEDENT that closes that level comes after the last arm: take
+    // it, or the statements after the handler leave the enclosing block.
+    //
+    // ONLY take a DEDENT that carries the arm level itself. When the handler
+    // body was an indented block (body on the line after `handle`), the
+    // arm-body parse has already eaten the arm-level DEDENT, and the next one
+    // closes the BODY block -- consuming it here steals the block closer, the
+    // enclosing block then never ends and swallows the enclosing handler's
+    // own arms (E1050 "expected an expression" at the next `|`). The lexer
+    // carries the indent level being closed in the DEDENT's `len` field
+    // precisely so a parser can close exactly its own levels.
+    if (arms_deeper && p.check(Tk.TOKEN_DEDENT) && p.cur().len == arm_indent) { p.advance(); }
     return n;
 }
 
@@ -3825,6 +4419,7 @@ fn Node* Parser.parse_virtual_block(Parser* p)
 // in_fn_sig makes parse_expr_prec treat `|` as a terminator.
 fn Node* Parser.parse_arm_body(Parser* p)
 {
+    p.expr_stop = false;
     p.skip_newlines();
     if (p.check(Tk.TOKEN_INDENT)) { return p.parse_indented_block(); }
     // A brace block is explicitly delimited, so `|` inside it is unambiguous
@@ -4059,6 +4654,7 @@ fn Node* Parser.parse_stmt_expr_only(Parser* p)
 
 fn Node* Parser.parse_stmt(Parser* p)
 {
+    p.expr_stop = false;
     p.skip_newlines();
     Tok t = p.cur();
     switch (t.type)
@@ -4364,6 +4960,101 @@ fn Node* Parser.parse_param(Parser* p)
     return prm;
 }
 
+// ── §11.9 `anytype` absorption ──────────────────────────────────────────────
+fn bool pseq9(char* a, char* b)
+{
+    if (a == null || b == null) { return false; }
+    usz i = 0;
+    while (a[i] != 0 && b[i] != 0 && a[i] == b[i]) { i++; }
+    return a[i] == 0 && b[i] == 0;
+}
+
+// does any type NAME spelled in this subtree collide with `nm`?
+fn bool ty_uses_name9(Parser* p, Node* ty, char* nm)
+{
+    if (ty == null) { return false; }
+    if (ty.kind == Nk.N_TY_NAME && ty.name_id != 0)
+    {
+        char* et = p.interner.text(ty.name_id);
+        if (pseq9(et, nm)) { return true; }
+    }
+    for (usz i = 0; i < ty.child_count; i++)
+    {
+        if (ty_uses_name9(p, ty.children[i], nm)) { return true; }
+    }
+    return false;
+}
+
+// names are minted against the fn's declared typarams AND every type name the
+// signature already spells, so `fn f<A> : (A, anytype) -> i64` never lets the
+// absorbed parameter capture a use of struct `A`.
+fn bool any_name_free9(Parser* p, Node* fn_node, char* nm)
+{
+    for (usz i = 0; i < fn_node.child_count; i++)
+    {
+        Node* c = fn_node.children[i];
+        if (c != null && c.kind == Nk.N_DECL_TYPEPARAM && c.name_id != 0)
+        {
+            char* et = p.interner.text(c.name_id);
+            if (pseq9(et, nm)) { return false; }
+        }
+    }
+    return !ty_uses_name9(p, fn_node.type_ann, nm);
+}
+
+fn void Parser.absorb_any_in(Parser* p, Node* ty, Node* fn_node)
+{
+    if (ty == null || fn_node == null) { return; }
+    if (ty.kind == Nk.N_TY_ANYTYPE)
+    {
+        char[24] nb; usz nl = 0;
+        for (usz k = 0; k < 60; k++)
+        {
+            if (k == 0) { nb[0] = 'A'; nb[1] = 0; nl = 1; }
+            else
+            {
+                nb[0] = 'A';
+                usz v = k; usz i2 = 1;
+                char[20] dg;
+                usz nd2 = 0;
+                while (v > 0) { dg[nd2] = (char)('0' + (char)(v % 10)); v = v / 10; nd2++; }
+                for (usz j = nd2; j > 0; j--) { nb[i2] = dg[j - 1]; i2++; }
+                nb[i2] = 0; nl = i2;
+            }
+            if (any_name_free9(p, fn_node, &nb[0])) { break; }
+        }
+        Node* tp = p.mk(Nk.N_DECL_TYPEPARAM, ty.line, ty.col);
+        tp.name_id = p.interner.intern(&nb[0], nl);
+        p.add(fn_node, tp);
+        // the marker becomes a plain name bound to the fresh parameter
+        ty.kind = Nk.N_TY_NAME;
+        ty.name_id = tp.name_id;
+        ty.flags = ty.flags | pfront_core::NF_RESOLVED;
+        ty.resolved = tp;
+        pfront_core::g_st_absorbed = pfront_core::g_st_absorbed + 1;
+        return;
+    }
+    for (usz i = 0; i < ty.child_count; i++) { p.absorb_any_in(ty.children[i], fn_node); }
+}
+
+/*
+ Absorb `anytype` markers in a function signature into fresh function type
+ parameters: `fn size : (anytype) -> i64` parses into the same shape
+ `fn size<A> : (A) -> i64` produces, so ONE lowering path serves both. Both
+ fn forms are covered -- the signature form (`fn f : (T) -> r`) and the
+ parameter-list form (`fn f(a : anytype) -> r`).
+*/
+fn void Parser.absorb_anytype(Parser* p, Node* fn_node)
+{
+    if (fn_node == null) { return; }
+    p.absorb_any_in(fn_node.type_ann, fn_node);
+    for (usz i = 0; i < fn_node.child_count; i++)
+    {
+        Node* c = fn_node.children[i];
+        if (c != null && c.kind == Nk.N_DECL_PARAM) { p.absorb_any_in(c.type_ann, fn_node); }
+    }
+}
+
 fn void Parser.parse_typarams(Parser* p, Node* owner)
 {
     if (!p.check(Tk.TOKEN_LT)) { return; }
@@ -4458,12 +5149,12 @@ fn Node* Parser.parse_fn_decl(Parser* p, bool is_pub)
             cl.flags = cl.flags | pfront_core::NF_SYNTHETIC;
             if (init != null) { p.add(cl, init); }
             p.add(n, cl);
-            p.skip_trailing_attrs();
+            p.skip_trailing_attrs(); p.attach_ext(n);
             p.skip_newlines();
             return n;
         }
 
-        p.skip_trailing_attrs();
+        p.skip_trailing_attrs(); p.attach_ext(n);
         p.skip_newlines();
         bool indented = p.accept(Tk.TOKEN_INDENT);
         p.skip_newlines();
@@ -4485,7 +5176,7 @@ fn Node* Parser.parse_fn_decl(Parser* p, bool is_pub)
          Skipped here, after the INDENT, so both spellings work and
          neither needs its own rule.
         */
-        p.skip_trailing_attrs();
+        if (indented) { p.skip_trailing_attrs(); p.attach_ext(n); }   // (an unindented `#attr` here belongs to the NEXT declaration)
         p.skip_newlines();
 
         /*
@@ -4615,6 +5306,7 @@ fn Node* Parser.parse_fn_decl(Parser* p, bool is_pub)
             p.add(n, cl);
             p.skip_newlines();
         }
+        p.absorb_anytype(n);
         if (indented) { while (p.accept(Tk.TOKEN_DEDENT)) {} }
         return n;
     }
@@ -4638,7 +5330,7 @@ fn Node* Parser.parse_fn_decl(Parser* p, bool is_pub)
         Node* row = p.parse_effect_row();
         if (row != null) { p.add(n, row); }
     }
-    p.skip_trailing_attrs();
+    p.skip_trailing_attrs(); p.attach_ext(n);
     if (p.check(Tk.TOKEN_KW_WHERE))
     {
         p.advance();
@@ -4650,6 +5342,7 @@ fn Node* Parser.parse_fn_decl(Parser* p, bool is_pub)
         }
         p.add(n, w);
     }
+    p.absorb_anytype(n);
     p.skip_newlines();
     if (p.check(Tk.TOKEN_INDENT) || p.check(Tk.TOKEN_LBRACE))
     {
@@ -4973,6 +5666,19 @@ fn Node* Parser.parse_effect_decl(Parser* p, bool is_pub)
         {
             if (p.check(Tk.TOKEN_NEWLINE)) { p.advance(); continue; }
             break;
+        }
+        // `op ask : () -> i64`: the `op` keyword is not the operation's name.
+        // It used to become a phantom operation called `op` in every effect,
+        // which made every handler "incomplete" (W4072) and every second
+        // effect a shadowing binding (W3010).
+        if (on.len == 2 && on.start[0] == 'o' && on.start[1] == 'p')
+        {
+            Tok nx = p.peek(1);
+            if (tok_is_member_name(nx.type) && !(nx.len == 2 && nx.start[0] == 'o' && nx.start[1] == 'p'))
+            {
+                p.advance();
+                on = p.cur();
+            }
         }
         p.advance();
         Node* op = p.mk_at(Nk.N_DECL_EFFECT_OP, on);
@@ -5348,6 +6054,33 @@ fn int Parser.parse_stage_offset(Parser* p)
 // ── Attributes ──────────────────────────────────────────────────────────────
 // #[attr] / #[attr(args)] and #attr forms. Attributes are attached to the
 // following declaration as trailing metadata children.
+// records `name` or `name(arg)` (the argument's first token: a string or an integer) as a pending attribute of the next declaration;
+// consumes through the closing parenthesis. The cursor is on the name token.
+fn void Parser.grab_attr(Parser* p)
+{
+    Tok nm = p.cur();
+    if (p.check(Tk.TOKEN_NEWLINE) || p.at_end() || p.check(Tk.TOKEN_RBRACK)) { return; }
+    p.advance();
+    char* ap = null; usz al = 0; bool isstr = false;
+    if (p.check(Tk.TOKEN_LPAREN))
+    {
+        p.advance();
+        if (p.check(Tk.TOKEN_LIT_STRING))
+        {
+            Tok st = p.cur(); ap = st.start; al = st.len; isstr = true;
+            if (al >= 2 && ap[0] == '"') { ap = ap + 1; al = al - 2; }
+        }
+        else if (p.check(Tk.TOKEN_LIT_INT)) { Tok it = p.cur(); ap = it.start; al = it.len; }
+        int depth = 1;
+        while (depth > 0 && !p.at_end())
+        {
+            if (p.check(Tk.TOKEN_LPAREN)) { depth = depth + 1; }
+            if (p.check(Tk.TOKEN_RPAREN)) { depth = depth - 1; }
+            p.advance();
+        }
+    }
+    if (nm.type != Tk.TOKEN_KW_EXTERN || isstr) { pfront_core::pend_attr(nm.start, nm.len, ap, al, isstr); }   // (a leading `#extern("sym")` is recorded as an attribute; globals read it)
+}
 fn void Parser.skip_attributes(Parser* p)
 {
     while (p.check(Tk.TOKEN_HASH) || p.check(Tk.TOKEN_AT))
@@ -5355,28 +6088,20 @@ fn void Parser.skip_attributes(Parser* p)
         p.advance();
         if (p.accept(Tk.TOKEN_LBRACK))
         {
-            int depth = 1;
-            while (depth > 0 && !p.at_end())
+            while (!p.check(Tk.TOKEN_RBRACK) && !p.at_end())
+            {
+                p.grab_attr();
+                if (!p.accept(Tk.TOKEN_COMMA)) { break; }
+            }
+            int depth = 1;   // anything unexpected up to the closing bracket is skipped
+            while (!p.at_end())
             {
                 if (p.check(Tk.TOKEN_LBRACK)) { depth = depth + 1; }
-                if (p.check(Tk.TOKEN_RBRACK)) { depth = depth - 1; }
+                if (p.check(Tk.TOKEN_RBRACK)) { depth = depth - 1; if (depth == 0) { p.advance(); break; } }
                 p.advance();
             }
         }
-        else
-        {
-            if (p.check(Tk.TOKEN_IDENT) || p.check(Tk.TOKEN_TYPEVAR)) { p.advance(); }
-            if (p.accept(Tk.TOKEN_LPAREN))
-            {
-                int depth = 1;
-                while (depth > 0 && !p.at_end())
-                {
-                    if (p.check(Tk.TOKEN_LPAREN)) { depth = depth + 1; }
-                    if (p.check(Tk.TOKEN_RPAREN)) { depth = depth - 1; }
-                    p.advance();
-                }
-            }
-        }
+        else { p.grab_attr(); }
         p.skip_newlines();
     }
 }
@@ -5384,6 +6109,12 @@ fn void Parser.skip_attributes(Parser* p)
 // Trailing attributes: `fn f : T -> U   #extern("name") #cc(c)`. These sit at
 // the END of a signature line, so every declaration parser must tolerate them
 // before the layout terminator. Skipping them here keeps that in one place.
+fn void Parser.attach_ext(Parser* p, Node* n)
+{
+    if (pfront_core::g_pend_ext_ptr == null) { return; }
+    pfront_core::set_ext_sym(n, pfront_core::g_pend_ext_ptr, pfront_core::g_pend_ext_len);
+    pfront_core::g_pend_ext_ptr = null; pfront_core::g_pend_ext_len = 0;
+}
 fn void Parser.skip_trailing_attrs(Parser* p)
 {
     while (p.check(Tk.TOKEN_HASH) || p.check(Tk.TOKEN_AT))
@@ -5403,10 +6134,19 @@ fn void Parser.skip_trailing_attrs(Parser* p)
         }
         // #name or #name(args) — also accept keyword-valued attribute names
         // such as #extern / #inline / #packed, which the lexer keywordises.
+        bool is_ext_attr = p.check(Tk.TOKEN_KW_EXTERN);
+        if (!is_ext_attr) { p.grab_attr(); continue; }
         if (!p.check(Tk.TOKEN_NEWLINE) && !p.at_end()) { p.advance(); }
         if (p.check(Tk.TOKEN_LPAREN))
         {
             p.advance();
+            if (is_ext_attr && p.check(Tk.TOKEN_LIT_STRING))
+            {
+                Tok st = p.cur();
+                char* sp = st.start; usz sl = st.len;
+                if (sl >= 2 && sp[0] == '"') { sp = sp + 1; sl = sl - 2; }
+                pfront_core::g_pend_ext_ptr = sp; pfront_core::g_pend_ext_len = sl;
+            }
             int depth = 1;
             while (depth > 0 && !p.at_end())
             {
@@ -5421,7 +6161,9 @@ fn void Parser.skip_trailing_attrs(Parser* p)
 fn Node* Parser.parse_decl(Parser* p)
 {
     p.skip_newlines();
+    pfront_core::g_pa_n = 0;
     p.skip_attributes();
+    pfront_core::PendAttrs lead_attrs = pfront_core::pa_take();   // (nested declarations reset the pending list)
     p.skip_newlines();
     if (p.at_end()) { return null; }
 
@@ -5437,6 +6179,42 @@ fn Node* Parser.parse_decl(Parser* p)
             doc.p.slen = d.len;
         }
         p.skip_newlines();
+    }
+
+    // A C-family refugee keyword that looks like a declaration header. The
+    // honest diagnostic names the Pride spelling at the keyword itself, and
+    // the header+body are consumed so the resolver never sees the wreckage
+    // (47_class_guidance pins exactly ONE error, at the keyword). `class`
+    // followed by a name is never a legal decl, so this cannot steal a
+    // program that uses `class` as an ordinary identifier.
+    Tk nt = p.peek(1).type;
+    if (p.check(Tk.TOKEN_IDENT) && (nt == Tk.TOKEN_IDENT || nt == Tk.TOKEN_TYPEVAR))
+    {
+        char* kw = null;
+        if (p.cur().len == 5 && p.cur().start[0] == 'c' && p.cur().start[1] == 'l'
+            && p.cur().start[2] == 'a' && p.cur().start[3] == 's' && p.cur().start[4] == 's')
+            { kw = "Pride has no `class` -- declare it as `struct`"; }
+        else if (p.cur().len == 4 && p.cur().start[0] == 'f' && p.cur().start[1] == 'u'
+                 && p.cur().start[2] == 'n' && p.cur().start[3] == 'c')
+            { kw = "the declaration keyword is `fn`, not `func`"; }
+        if (kw != null)
+        {
+            p.err_at(1053, p.cur().line, p.cur().col, kw);
+            int depth = 0;
+            while (!p.at_end())
+            {
+                Tk tt = p.ct();
+                p.advance();
+                if (tt == Tk.TOKEN_INDENT) { depth = depth + 1; }
+                else if (tt == Tk.TOKEN_DEDENT)
+                {
+                    depth = depth - 1;
+                    if (depth < 0) { break; }
+                }
+            }
+            p.sync();
+            return null;
+        }
     }
 
     bool is_pub = false;
@@ -5474,6 +6252,7 @@ fn Node* Parser.parse_decl(Parser* p)
         case TOKEN_KW_EXTERN:    d = p.parse_extern_decl(is_pub);
         case TOKEN_KW_MACRO:     d = p.parse_macro_decl();
         case TOKEN_KW_REWRITE:   d = p.parse_rewrite_decl();
+        case TOKEN_KW_RULE:      d = p.parse_rule_decl();
         case TOKEN_KW_DIALECT:   d = p.parse_dialect_decl();
         case TOKEN_KW_PGEN:      d = p.parse_pgen_decl();
         case TOKEN_KW_IRDL:      d = p.parse_irdl_decl();
@@ -5495,6 +6274,8 @@ fn Node* Parser.parse_decl(Parser* p)
     {
         if (is_pub) { d.flags = d.flags | pfront_core::NF_PUB; }
         if (doc != null) { d.type_slot = null; p.add(d, doc); }
+        pfront_core::attach_attrs(d);                      // trailing attributes of this declaration
+        pfront_core::attach_saved(d, &lead_attrs);         // leading ones
     }
     return d;
 }
@@ -5511,6 +6292,7 @@ fn Node* Parser.parse_program(Parser* p)
     int guard = 0;
     while (!p.at_end())
     {
+        p.expr_stop = false;
         usz before_line = (usz)p.cur().line;
         char* before_ptr = p.cur().start;
         Node* d = p.parse_decl();

@@ -27,7 +27,9 @@
 module pfront_resolve;
 
 import pfront_lex;
+import libc;
 import pfront_core;
+import air_text;
 import pfront_source;
 import pfront_parse;
 
@@ -54,6 +56,9 @@ const usz MAX_MODULES  = 1024;
 const usz MAX_ROOTS    = 16;
 const usz MAX_SCOPES   = 512;
 const usz PATH_MAX_LEN = 1024;
+const usz MAX_IFACE_FNS = 4096;
+Node*[MAX_IFACE_FNS] g_iface_fns;   // every interface method declaration seen so far (the bare-call fallback `m(x)` for `x.m()`)
+usz g_iface_nfns = 0;
 
 // ── Loader ──────────────────────────────────────────────────────────────────
 struct Loader
@@ -325,16 +330,42 @@ fn void Loader.load_imports_of(Loader* l, Mod* m)
     l.walk_imports(m, m.ast, 0);
 }
 
+// Search an AST tree for an inline `mod` node with the given name_id.
+// Used by the loader as a fallback when a `use` target is not found on disk.
+// (Ported from arena/ab4be01a-pridec e215ebe.)
+fn Node* Loader.find_inline_mod(Loader* l, Node* root, uint name_id)
+{
+    if (root == null) { return null; }
+    if (root.kind == Nk.N_MODULE && root.name_id == name_id) { return root; }
+    for (usz i = 0; i < root.child_count; i++)
+    {
+        Node* found = l.find_inline_mod(root.children[i], name_id);
+        if (found != null) { return found; }
+    }
+    return null;
+}
+
 fn void Loader.walk_imports(Loader* l, Mod* m, Node* n, int depth)
 {
     if (n == null || depth > 64) { return; }
     if (n.kind == Nk.N_USE)
     {
-        Mod* dep = l.load(n.name_id, n.line, n.col, m.path);
-        if (dep != null)
+        // Try an inline `mod` declared in this module's AST first. Inline
+        // mods are not on disk, so the loader can't find them; checking the
+        // AST before load() avoids a spurious E2002 for them.
+        Node* inline_mod = l.find_inline_mod(m.ast, n.name_id);
+        if (inline_mod != null)
         {
-            m.add_import(dep);
-            n.resolved = dep.ast;
+            n.resolved = inline_mod;
+        }
+        else
+        {
+            Mod* dep = l.load(n.name_id, n.line, n.col, m.path);
+            if (dep != null)
+            {
+                m.add_import(dep);
+                n.resolved = dep.ast;
+            }
         }
     }
     for (usz i = 0; i < n.child_count; i++)
@@ -344,6 +375,28 @@ fn void Loader.walk_imports(Loader* l, Mod* m, Node* n, int depth)
 }
 
 // Load a root file directly by path (the file named on the command line).
+// ── Module table accessors ──────────────────────────────────────────────────
+// The driver emits an executable for the whole PROGRAM (every loaded module),
+// not just the entry file, so it needs to walk the module table without
+// depending on the loader's internals.
+fn usz Loader.module_total(Loader* l)
+{
+    if (l == null) return 0;
+    return l.module_count;
+}
+
+fn PNode* Loader.module_ast_at(Loader* l, usz i)
+{
+    if (l == null || i >= l.module_count) return null;
+    return l.modules[i].ast;
+}
+
+fn char* Loader.module_path_at(Loader* l, usz i)
+{
+    if (l == null || i >= l.module_count) return null;
+    return l.modules[i].path;
+}
+
 fn Mod* Loader.load_entry(Loader* l, char* path)
 {
     usz src_len = 0;
@@ -504,6 +557,11 @@ fn void Resolver.pop_scope(Resolver* r)
     if (r.scopes != null) { r.scopes = r.scopes.parent; }
 }
 
+fn Node* Resolver.iface_method_named(Resolver* r, uint name_id)
+{
+    for (usz i = 0; i < g_iface_nfns; i++) { if (g_iface_fns[i].name_id == name_id) { return g_iface_fns[i]; } }
+    return null;
+}
 fn Sym* Resolver.declare(Resolver* r, uint name_id, pfront_core::SymKind k,
                          int ns, Node* decl, bool is_pub)
 {
@@ -526,7 +584,13 @@ fn Sym* Resolver.declare(Resolver* r, uint name_id, pfront_core::SymKind k,
         {
             // Function clauses and overloads legitimately repeat a name; only
             // flag genuinely conflicting value bindings in the same scope.
-            if (k != pfront_core::SymKind.SYM_FN && prev.kind != pfront_core::SymKind.SYM_FN)
+            // A source definition of a name the compiler pre-declares
+            // (`type byte = u8` in the prelude over the builtin `byte`) is
+            // the intended override, not a shadowing accident. Before this
+            // every compile printed two W3010s from stdlib/prelude.pie.
+            bool over_builtin = prev.kind == pfront_core::SymKind.SYM_BUILTIN_TYPE
+                             || prev.kind == pfront_core::SymKind.SYM_BUILTIN_FN;
+            if (k != pfront_core::SymKind.SYM_FN && prev.kind != pfront_core::SymKind.SYM_FN && !over_builtin)
             {
                 char* nm = r.interner.text(name_id);
                 r.diags.warn(pfront_core::Phase.PH_RESOLVE, 3010,
@@ -551,7 +615,7 @@ fn Sym* Resolver.declare(Resolver* r, uint name_id, pfront_core::SymKind k,
 // scope so `i64`, `bool`, `printf` etc. resolve without a prelude file.
 fn void Resolver.install_builtins(Resolver* r)
 {
-    char*[25] tynames = {
+    char*[27] tynames = {
         "i8", "i16", "i32", "i64", "i128",
         "u8", "u16", "u32", "u64", "u128",
         "f32", "f64", "bool", "char", "str",
@@ -562,9 +626,14 @@ fn void Resolver.install_builtins(Resolver* r)
         // spec §13.1's canonical example is `T ∩ ¬null`, and without this
         // the resolver rejected it as an unknown type name even once the
         // parser accepted it.
-        "null"
+        "null",
+        // Compile-time values of the MSP stage, spec §16: a `rewrite` block
+        // has type Rewrite, a `rule` declaration type Rule. Neither exists
+        // at runtime, but `let r : Rewrite = rewrite ...` -- the spec's
+        // own example -- must not fail with "unknown type name".
+        "Rewrite", "Rule"
     };
-    for (usz i = 0; i < 25; i++)
+    for (usz i = 0; i < 27; i++)
     {
         uint id = r.interner.intern(tynames[i], cstr_len(tynames[i]));
         r.declare(id, pfront_core::SymKind.SYM_BUILTIN_TYPE, pfront_core::NS_TYPE, null, true);
@@ -640,7 +709,16 @@ fn void Resolver.hoist_one(Resolver* r, Node* d)
             }
         }
         case N_DECL_INTERFACE:
+        {
             r.declare(d.name_id, pfront_core::SymKind.SYM_INTERFACE, pfront_core::NS_TYPE, d, pub);
+            // the interface's methods can be called as `m(x, ..)` as well as `x.m(..)`; remember them for the fallback
+            for (usz i = 0; i < d.child_count; i++)
+            {
+                Node* m = d.children[i];
+                if (m != null && m.kind == Nk.N_DECL_FN && m.name_id != 0 && g_iface_nfns < MAX_IFACE_FNS)
+                { g_iface_fns[g_iface_nfns] = m; g_iface_nfns = g_iface_nfns + 1; }
+            }
+        }
         case N_DECL_CONST:
         case N_DECL_STATIC:
             r.declare(d.name_id, pfront_core::SymKind.SYM_VALUE, pfront_core::NS_VALUE, d, pub);
@@ -676,6 +754,67 @@ fn void Resolver.bind_one_import(Resolver* r, Node* use_node)
     Mod* dep = r.loader.find_module(use_node.name_id);
     if (dep == null || dep.ast == null)
     {
+        // INLINE-MOD FALLBACK. walk_imports may have resolved this `use` to
+        // an inline `mod` declared in the same AST (not on disk). Bind the
+        // alias as a module symbol and bring the mod's declarations into
+        // scope. The alias lands in NS_TYPE, where try_resolve_qualified_call's
+        // alias path looks for SYM_MODULE candidates.
+        // (Ported from arena/ab4be01a-pridec e215ebe, adapted to this line's
+        // NS_TYPE alias lookup.)
+        Node* inline_mod = null;
+        if (use_node.resolved != null && use_node.resolved.kind == Nk.N_MODULE)
+        {
+            inline_mod = use_node.resolved;
+        }
+        if (inline_mod != null)
+        {
+            for (usz i = 0; i < inline_mod.child_count; i++)
+            {
+                Node* d = inline_mod.children[i];
+                if (d == null || !pfront_core::is_decl(d.kind) || d.name_id == 0) { continue; }
+                int ns = pfront_core::NS_VALUE;
+                pfront_core::SymKind k = pfront_core::SymKind.SYM_VALUE;
+                if (d.kind == Nk.N_DECL_FN || d.kind == Nk.N_DECL_EXTERN_FN)
+                {
+                    k = pfront_core::SymKind.SYM_FN;
+                }
+                else
+                {
+                    k = pfront_core::SymKind.SYM_TYPE;
+                    ns = pfront_core::NS_TYPE;
+                }
+                Sym* s = (Sym*)r.arena.alloc(Sym::size, 8);
+                if (s == null) { continue; }
+                s.name_id = d.name_id;
+                s.kind = k;
+                s.ns = ns;
+                s.decl = d;
+                s.owner = null;
+                s.next = null;
+                s.is_pub = true;
+                s.used = false;
+                if (r.scopes != null) { r.scopes.insert(s); }
+            }
+            if (!(use_node.flags & pfront_core::NF_GLOB))
+            {
+                uint bind_name = use_node.p.aux != 0 ? (uint)use_node.p.aux : use_node.name_id;
+                Sym* ms = (Sym*)r.arena.alloc(Sym::size, 8);
+                if (ms != null)
+                {
+                    ms.name_id = bind_name;
+                    ms.kind = pfront_core::SymKind.SYM_MODULE;
+                    ms.ns = pfront_core::NS_TYPE;
+                    ms.decl = inline_mod;
+                    ms.owner = null;
+                    ms.next = null;
+                    ms.is_pub = false;
+                    ms.used = false;
+                    if (r.scopes != null) { r.scopes.insert(ms); }
+                }
+                use_node.flags = use_node.flags | pfront_core::NF_RESOLVED;
+            }
+            return;
+        }
         // HARD ERROR. The old front end silently swallowed this and exited 0,
         // which is what let 253 broken stdlib modules look healthy.
         char* nm = r.interner.text(use_node.name_id);
@@ -1003,6 +1142,20 @@ fn void Resolver.resolve_type(Resolver* r, Node* t)
                                    r.cur_file);
             }
         }
+        case N_TY_ANYTYPE:
+        {
+            // §11.9: parse_fn_decl absorbs anytype in a signature into a
+            // fresh type parameter, so a marker that still exists here sat in
+            // a non-parameter position (a let annotation, a struct field, a
+            // fn return outside the two fn forms). Refuse it here, not in
+            // lowering: the position, not the type, is the mistake.
+            r.unresolved_count = r.unresolved_count + 1;
+            r.diags.error_hint(pfront_core::Phase.PH_RESOLVE, 3011, t.line, t.col,
+                               "anytype is only valid as a function parameter type",
+                               "write the record shape { x : i64, ... } here, or move anytype into a fn signature",
+                               r.cur_file);
+            break;
+        }
         case N_TY_PATH:
             r.resolve_path_type(t, t);
         case N_TY_EFFECT_ROW:
@@ -1055,11 +1208,135 @@ fn void Resolver.resolve_type(Resolver* r, Node* t)
             // the enclosing scope.
             for (usz i = 0; i < t.child_count; i++) { r.resolve_expr(t.children[i]); }
         }
+        case N_TY_ARRAY:
+        {
+            // children[0] is the element type; every further child is a SIZE
+            // EXPRESSION (`alloc [i64; v.cap * 2i64]`, `Tensor<T; d1, d2>`).
+            // The default recursion resolved sizes as TYPES, which is a no-op
+            // for expressions, so `v` inside a computed size stayed unresolved
+            // and lowering refused the whole access path (B09).
+            if (t.child_count > 0) { r.resolve_type(t.children[0]); }
+            for (usz i = 1; i < t.child_count; i++)
+            {
+                if (t.children[i] != null) { r.resolve_expr(t.children[i]); }
+            }
+        }
+        case N_TY_STRUCT:
+        {
+            // §11.9: `{ x : i64, y : i64 }` -- resolve every field's type,
+            // then synthesize ONE private nominal struct declaration for the
+            // record shape (cached by structural signature, so the same shape
+            // written twice is one declaration) and rewrite this node into a
+            // plain N_TY_NAME bound to it. Downstream, the parameter is an
+            // ordinary struct; only the registry knows it is structural, and
+            // the monomorphiser uses that to specialise per call site.
+            for (usz i = 0; i < t.child_count; i++)
+            {
+                Node* f = t.children[i];
+                if (f != null && f.type_ann != null) { r.resolve_type(f.type_ann); }
+            }
+            // structural signature: every field name and its full type shape.
+            // Openness is part of the shape: `{ x : i64, .. }` and the closed
+            // `{ x : i64 }` are different parameters and never share a decl.
+            char[512] kb; usz kn = 0;
+            if ((t.flags & pfront_core::NF_OPENROW) != 0 && kn + 1 < 480) { kb[kn] = '.'; kn++; kb[kn] = '.'; kn++; }
+            for (usz i = 0; i < t.child_count && kn < 480; i++)
+            {
+                Node* f = t.children[i];
+                if (f == null) { continue; }
+                char* fnm = r.interner.text(f.name_id);
+                for (usz j = 0; fnm != null && fnm[j] != 0 && kn < 480; j++) { kb[kn] = fnm[j]; kn++; }
+                if (kn < 480) { kb[kn] = ':'; kn++; }
+                kn = r.ty_sig(f.type_ann, &kb[0], kn, 480, 0);
+                if (kn < 480) { kb[kn] = ';'; kn++; }
+            }
+            kb[kn < 512 ? kn : 511] = 0;
+            // already synthesized for this shape?
+            PNode* decl = null;
+            for (usz i = 0; i < pfront_core::g_anon_n; i++)
+            {
+                char* en = r.interner.text(pfront_core::g_anon_decl[i].name_id);
+                if (en != null && air_text::streq(en, &kb[0])) { decl = pfront_core::g_anon_decl[i]; break; }
+            }
+            if (decl == null)
+            {
+                decl = r.arena.node(Nk.N_DECL_STRUCT, t.line, t.col);
+                if (decl == null) { break; }
+                decl.name_id = r.interner.intern(&kb[0], kn);
+                decl.flags = decl.flags | pfront_core::NF_STRUCTURAL;
+                decl.flags = decl.flags | (t.flags & pfront_core::NF_OPENROW);
+                for (usz i = 0; i < t.child_count; i++)
+                {
+                    Node* f = t.children[i];
+                    if (f == null || f.kind != Nk.N_DECL_FIELD) { continue; }
+                    Node* fc = r.arena.node(Nk.N_DECL_FIELD, f.line, f.col);
+                    if (fc == null) { continue; }
+                    fc.name_id = f.name_id;
+                    fc.flags = f.flags;
+                    fc.type_ann = f.type_ann;   // type nodes are immutable and shared
+                    r.arena.add_child(decl, fc);
+                }
+                // attach to the file root so every pass sees a real
+                // declaration. The module's AST root is the authority here: a
+                // parent walk from `t` stops at the N_TY_FN because type
+                // annotations carry no parent link, and appending to that made
+                // sig_of read the synthesized struct as a second parameter.
+                Node* root = r.cur_module != null ? r.cur_module.ast : t;
+                if (root == t)
+                {
+                    int hops = 0;
+                    while (root.parent != null && hops < 64) { root = root.parent; hops++; }
+                }
+                r.arena.add_child(root, decl);
+                pfront_core::anon_register(t, decl);
+            }
+            // the type node becomes a plain name bound to the declaration
+            t.kind = NodeKind.N_TY_NAME;
+            t.name_id = decl.name_id;
+            t.resolved = decl;
+            t.flags = t.flags | pfront_core::NF_RESOLVED;
+            t.child_count = 0;
+            t.children = null;
+            t.child_cap = 0;
+            t.type_slot = null;
+            break;
+        }
         default:
         {
             for (usz i = 0; i < t.child_count; i++) { r.resolve_type(t.children[i]); }
         }
     }
+}
+
+// the structural signature of a TYPE NODE: kind letter, the bound name for
+// N_TY_NAME (so [i64;4] and [i64;8] differ), and the children recursively
+fn usz Resolver.ty_sig(Resolver* r, Node* ty, char* buf, usz kn, usz cap, int depth)
+{
+    if (ty == null || depth > 12) { if (kn < cap) { buf[kn] = '?'; kn++; } return kn; }
+    if (kn >= cap - 2) { return kn; }
+    buf[kn] = (char)('('); kn++;
+    buf[kn] = (char)((int)ty.kind & 0xFF); kn++;
+    if (ty.kind == Nk.N_TY_NAME && ty.resolved != null)
+    {
+        char* tn = r.interner.text(ty.resolved.name_id);
+        for (usz j = 0; tn != null && tn[j] != 0 && kn < cap; j++) { buf[kn] = tn[j]; kn++; }
+    }
+    for (usz i = 0; i < ty.child_count && kn < cap; i++)
+    {
+        kn = r.ty_sig(ty.children[i], buf, kn, cap, depth + 1);
+        if (ty.children[i] == null) { continue; }
+        // a fixed array's size expression: only a literal's VALUE is part of
+        // the shape; anything else makes the two types incomparable
+        if (ty.kind == Nk.N_TY_ARRAY && i >= 1)
+        {
+            Node* sze = ty.children[i];
+            if (kn < cap) { buf[kn] = '='; kn++; }
+            if (sze.kind == Nk.N_EXPR_INT && kn < cap) { kn += (usz)libc::snprintf(&buf[kn], cap - kn, "%ld", sze.p.ival); }
+            else if (kn < cap) { buf[kn] = 'e'; kn++; }
+        }
+    }
+    if (kn < cap) { buf[kn] = (char)(')'); kn++; }
+    return kn;
 }
 
 
@@ -1351,7 +1628,15 @@ fn bool Resolver.seg_is_local_value(Resolver* r, uint seg)
     if (v == null) { return false; }
     // A module alias bound by `use` also lands in scope; it is exactly what
     // the module path SHOULD match, so it must not count as shadowing.
-    return v.kind != pfront_core::SymKind.SYM_MODULE;
+    if (v.kind == pfront_core::SymKind.SYM_MODULE) { return false; }
+    // A module-level FUNCTION imported by `use` lands in NS_VALUE too:
+    // `use os.linux` brings fn mmap into scope, and jit.pie's
+    // `mmap.mmap_anon(sz, flags)` means the os.mmap MODULE (alias mmap),
+    // never a method call on the 6-arg mmap fn. A receiver that names a
+    // module-level fn is not a local value; only genuine locals (params,
+    // let/const/static -- SYM_VALUE) shadow the module reading.
+    if (v.kind == pfront_core::SymKind.SYM_FN) { return false; }
+    return true;
 }
 
 // Try to read a field chain as <module-path>.<member>. Returns true when the
@@ -1465,6 +1750,17 @@ fn bool Resolver.try_resolve_qualified_call(Resolver* r, Node* call, Node* recv)
                     {
                         s.decl.flags = s.decl.flags | pfront_core::NF_USED;
                     }
+                    // The receiver chain must ALSO carry a value: air_low's
+                    // qualified-call test reads `recv.resolved.kind ==
+                    // N_MODULE` to keep the module path out of the argument
+                    // list. Leaving it null sent every `module.fn(args)`
+                    // through the UFCS path, which prepends the module path
+                    // as argument 0 -- "wrong number of arguments: fn" for
+                    // anything with a fixed arity (bits.gcd(48, 18) was the
+                    // report; every zero-arg call looked fine by accident).
+                    // dep.ast is the N_MODULE root: exactly the marker the
+                    // lowerer already understood.
+                    if (dep.ast != null) { recv.resolved = dep.ast; }
                     // Mark the receiver chain resolved too, so the unresolved
                     // sweep and the did-you-mean pass skip it.
                     mark_chain_resolved(recv);
@@ -1520,9 +1816,51 @@ fn bool Resolver.try_resolve_qualified_call(Resolver* r, Node* call, Node* recv)
                         {
                             s.decl.flags = s.decl.flags | pfront_core::NF_USED;
                         }
+                        // The alias path needs the same receiver marker the
+                        // literal-name path above sets: air_low's qualified-
+                        // call test reads `recv.resolved.kind == N_MODULE`
+                        // and the UFCS fallback PREPENDS the receiver as
+                        // argument 0. `use pride.effects` + `effects.fiber_spawn(a, b)`
+                        // resolved the member fine but left the receiver
+                        // null, so the module path was passed as a value --
+                        // "wrong number of arguments: __pride_fiber_spawn"
+                        // for every 2-arg extern, and "wrong number of
+                        // arguments: assume" when the shifted call fell
+                        // into the dyn path. The alias Sym's decl is the
+                        // module's AST root (an aggregate N_PROGRAM root
+                        // for the stdlib umbrella modules, N_MODULE for
+                        // leaf modules) -- both are module namespaces.
+                        if (cand.decl != null && (cand.decl.kind == Nk.N_MODULE || cand.decl.kind == Nk.N_PROGRAM))
+                        {
+                            recv.resolved = cand.decl;
+                        }
                         mark_chain_resolved(recv);
                         return true;
                     }
+                }
+            }
+            else if (cand.kind == pfront_core::SymKind.SYM_MODULE && cand.owner == null
+                     && cand.decl != null && cand.decl.kind == Nk.N_MODULE)
+            {
+                // INLINE MOD: no Mod* owner, the members live in the AST.
+                Node* member = find_decl_by_name(cand.decl, call.name_id, 0);
+                if (member != null)
+                {
+                    call.resolved = member;
+                    call.sym = cand;
+                    cand.used = true;
+                    call.flags = call.flags | pfront_core::NF_RESOLVED;
+                    r.resolved_count = r.resolved_count + 1;
+                    member.flags = member.flags | pfront_core::NF_USED;
+                    // Same receiver marker as the owner branch above: an
+                    // inline `mod` alias must also keep the module path out
+                    // of the argument list (air_low's qualified-call test).
+                    if (cand.decl != null && (cand.decl.kind == Nk.N_MODULE || cand.decl.kind == Nk.N_PROGRAM))
+                    {
+                        recv.resolved = cand.decl;
+                    }
+                    mark_chain_resolved(recv);
+                    return true;
                 }
             }
             cand = cand.next;
@@ -1546,6 +1884,21 @@ fn bool Resolver.try_resolve_qualified_call(Resolver* r, Node* call, Node* recv)
         }
     }
     return false;
+}
+
+// Find a declaration (fn/var/type) with the given name inside a module
+// subtree — the inline-`mod` analogue of Mod.find_export. Nested inline mods
+// are searched too, depth-bounded.
+fn Node* find_decl_by_name(Node* n, uint name_id, int depth)
+{
+    if (n == null || depth > 16) { return null; }
+    if (n != null && pfront_core::is_decl(n.kind) && n.name_id == name_id) { return n; }
+    for (usz i = 0; i < n.child_count; i++)
+    {
+        Node* f = find_decl_by_name(n.children[i], name_id, depth + 1);
+        if (f != null) { return f; }
+    }
+    return null;
 }
 
 // Flag every node of a receiver chain as resolved. The chain names a module,
@@ -1628,6 +1981,15 @@ fn void Resolver.resolve_expr_inner(Resolver* r, Node* e)
                 }
                 if (s.decl != null) { s.decl.flags = s.decl.flags | pfront_core::NF_USED; }
             }
+            else if (r.iface_method_named(e.name_id) != null)
+            {
+                // `area(x)` where `area` is an interface method: bound to the interface's declaration, lowered as `x.area()`
+                Node* im = r.iface_method_named(e.name_id);
+                e.resolved = im;
+                e.flags = e.flags | pfront_core::NF_RESOLVED;
+                r.resolved_count = r.resolved_count + 1;
+                im.flags = im.flags | pfront_core::NF_USED;
+            }
             else
             {
                 r.unresolved_count = r.unresolved_count + 1;
@@ -1687,6 +2049,24 @@ fn void Resolver.resolve_expr_inner(Resolver* r, Node* e)
                     r.resolve_expr(e.children[i]);
                 }
                 break;
+            }
+            // UFCS (B01): the receiver is a VALUE, so look the method name up
+            // as a plain function. Binding it here lets air-low lower
+            // `q.area()` as `area(q)` — the receiver becomes the first
+            // argument — and `Type.method(inst)` the same way with the type
+            // name acting as disambiguation only. A failed lookup keeps the
+            // old behaviour (air-low reports the unsupported method form).
+            if (e.name_id != 0)
+            {
+                Sym* fs = r.scopes == null ? null : r.scopes.lookup(e.name_id, pfront_core::NS_VALUE);
+                if (fs != null && fs.decl != null
+                    && (fs.decl.kind == Nk.N_DECL_FN || fs.decl.kind == Nk.N_DECL_EXTERN_FN)
+                    && !(fs.decl.parent != null && fs.decl.parent.kind == Nk.N_DECL_INTERFACE))
+                {
+                    e.resolved = fs.decl;
+                    fs.used = true;
+                    r.resolved_count = r.resolved_count + 1;
+                }
             }
             for (usz i = 0; i < e.child_count; i++) { r.resolve_expr(e.children[i]); }
         }
@@ -1881,6 +2261,67 @@ fn void Resolver.resolve_expr_inner(Resolver* r, Node* e)
             for (usz i = 0; i < e.child_count; i++) { r.resolve_expr(e.children[i]); }
         }
 
+        case N_EXPR_GENERIC_CALL:
+        {
+            // B03: explicit instantiation `f<T>(args)`. Resolve the callee,
+            // check the type-argument count against the callee's declared
+            // type parameters, then rewrite the node into a plain
+            // N_EXPR_CALL so inference and lowering keep one call path.
+            // NOTE: this case is deliberately separate from the
+            // ALLOC/SIZEOF/ALIGNOF/OFFSETOF/TRANSMUTE group above -- that
+            // group only resolves, while this one rewrites node kind and
+            // children; sharing a body would corrupt every alloc.
+            if (e.child_count >= 1) { r.resolve_expr(e.child(0)); }
+            Node* tg = null;
+            for (usz i = 1; i < e.child_count; i++)
+            {
+                if (e.children[i] != null && e.children[i].kind == Nk.N_TY_GENERIC) { tg = e.children[i]; break; }
+            }
+            if (tg != null) { r.resolve_type(tg); }
+            for (usz i = 0; i < e.child_count; i++)
+            {
+                Node* c = e.children[i];
+                if (c != null && c.kind != Nk.N_TY_GENERIC) { r.resolve_expr(c); }
+            }
+            Node* callee = e.child_count >= 1 ? e.child(0) : null;
+            Node* decl = callee != null ? callee.resolved : null;
+            if (decl != null)
+            {
+                usz ntp = 0;
+                for (usz i = 0; i < decl.child_count; i++)
+                {
+                    Node* c = decl.children[i];
+                    if (c != null && c.kind == Nk.N_DECL_TYPEPARAM) { ntp = ntp + 1; }
+                }
+                usz ng = tg != null ? tg.child_count : 0;
+                // A non-generic callee given explicit type arguments accepts
+                // them as redundant annotation and drops them (the ledger's
+                // B03 repro declares `pairify : (i64, i64) -> (i64, i64)`
+                // and calls `pairify<i64>(...)` expecting it to run).
+                if (ntp != ng && !(ntp == 0 && ng > 0))
+                {
+                    r.unresolved_count = r.unresolved_count + 1;
+                    r.diags.error(pfront_core::Phase.PH_RESOLVE, 3040, e.line, e.col,
+                                  ng > ntp ? "too many type arguments for this generic function"
+                                           : "too few type arguments for this generic function",
+                                  r.cur_file);
+                }
+            }
+            else if (callee == null || !(callee.flags & pfront_core::NF_RESOLVED))
+            {
+                // The callee itself failed to resolve (its own case already
+                // reported); just keep the counts honest here.
+                r.unresolved_count = r.unresolved_count + 1;
+            }
+            // Rewrite: [callee, tyg, a1..an] -> [callee, a1..an].
+            if (tg != null)
+            {
+                for (usz i = 2; i < e.child_count; i++) { e.children[i - 1] = e.children[i]; }
+                e.child_count = e.child_count - 1;
+            }
+            e.kind = Nk.N_EXPR_CALL;
+            break;
+        }
         default:
         {
             for (usz i = 0; i < e.child_count; i++)

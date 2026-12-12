@@ -1,0 +1,19 @@
+-- B09: alloc with a computed size containing a field access is unlowered
+-- Seen in corpus 32_heap_vec. `alloc [i64; v.cap * 2i64]` (v is a *Vec
+-- parameter) hits:
+--   air-low: error: not lowered yet (this access path): field-access
+-- Literal sizes and plain local arithmetic sizes work; the field-access
+-- path in the size expression does not.
+struct Vec
+  cap : i64
+
+fn main : () -> i64
+  | () ->
+      let v : *Vec = alloc [Vec; 1]
+      v.cap = 4i64
+      let b = alloc [i64; v.cap * 2i64]
+      b[0] = 7i64
+      let r = b[0] - 7i64   -- read BEFORE the frees: a post-free read is UB and made this repro flaky once it lowered
+      free b
+      free v
+      r

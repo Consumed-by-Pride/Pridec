@@ -1,0 +1,17 @@
+-- B12: NONDETERMINISTIC resolver failure (highest priority)
+-- The EXACT same input compiled by the EXACT same binary succeeds ~5/6 runs
+-- and fails ~1/6 with:
+--   air-low: error: 6:12: in `main`: name does not resolve to a local,
+--   function or global: i64
+-- pointing at the lambda parameter annotation. Observed on this file:
+-- 5 consecutive OK runs, then a failure burst; identical bytes throughout.
+-- Suspected hash/resolver UB (module rehash path). Any "cannot find module"
+-- or unbound-name error that appears intermittently is probably this.
+fn make_adder : () -> (fn(i64) -> i64)
+  | () ->
+      fn (x : i64) -> i64 { x + 1i64 }
+
+fn main : () -> i64
+  | () ->
+      let f = make_adder()
+      f(41i64) - 42i64

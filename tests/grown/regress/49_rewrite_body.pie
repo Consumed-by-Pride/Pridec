@@ -1,0 +1,21 @@
+-- EXIT: 40
+-- An un-braced `rewrite` block bound to a value must END the expression it
+-- sits in when the next token is left of the rule column. The rule loop's
+-- own bottom skip_layout ate the DEDENT between rules, so after the last
+-- rule the DEDENT check could never fire, and the let initializer's
+-- FOLLOWING expression (`(n + 0) |> opt` here) was swallowed as a barless
+-- rule with no arrow: the function body truncated to its rule block and
+-- air-low reported "argument type differs: unit given, i64 wanted".
+-- parse_rewrite_decl now anchors on the first rule's COLUMN, sets
+-- Parser.expr_stop, and the postfix/binary loops honor it so the next
+-- statement parses fresh (the `|>` site survives; the rules fire: x+0 ↦ x,
+-- x*8 ↦ x<<3 turn (40+0) into 40).
+fn f : i64 -> i64
+  | n ->
+      let opt : Rewrite = rewrite
+        | x + 0 ↦ x
+        | x * 8 ↦ x << 3
+      (n + 0) |> opt
+
+fn main : () -> i64
+  | () -> f(40)

@@ -1,0 +1,6 @@
+-- EXIT: 42
+-- PEAR v0.8.9: clause-style single-arm body (`fn f : () -> i64 | () -> 42`).
+-- ACMD_MATCH dispatches to ACNS_CASE; single-irrefutable-arm matches
+-- (wildcard / unit-pattern `()`) run the body directly without a condbr.
+fn main : () -> i64
+  | () -> 42

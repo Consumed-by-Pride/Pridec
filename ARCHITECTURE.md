@@ -47,7 +47,7 @@ pfront_resolve.c3   ModuleLoader + Resolver:
 ─────────────────────────────────────────────
   │
   ▼
-theory_check.c3     TheoryPipeline (pfront/theory/), ~40 passes in a fixed
+theory_check.c3     TheoryPipeline (theory_*.c3 in pfront/), ~40 passes in a fixed
                     order over the PNode tree:
                       0.  feature scan + audit
                       1.  register IRDL dialects + effect ops; validate uses
@@ -65,10 +65,13 @@ theory_check.c3     TheoryPipeline (pfront/theory/), ~40 passes in a fixed
                       2f. principal-type effect rows
                       ── verifier snapshot ("before") ──
                       3.  PGL decision trees (BEFORE TRS touches patterns)
-                      3a. TRS rule collection → critical-pair check →
-                          rewriter.run_fixpoint (≤ 8 rounds)
+                      3a. rewrite VALUES (theory_rwsite): evaluate
+                          rewrite/rule/++ bindings in scope; per set, once:
+                          LPO termination + critical pairs → confluence
+                          verdict; apply at `|>` (one pass) / `|>*` (normal
+                          form, then e-graph extraction). Nothing else is
+                          rewritten.
                       3b. comptime eval + partial evaluation/specialisation
-                      3c. equality saturation via e-graph
                       4.  IRDL dialect lowering → core terms
                       5.  conttree build + normalise (scoped effects)
                       6.  explicit UB accounting
@@ -106,16 +109,21 @@ air_lower.c3        AirLower walks the tree and builds AirModule in AirArena:
                       N_USE→import, N_MODULE→module_decl, clause-syntax params
   │
   ▼
-air_emit.c3         Emitter walks AirModule and prints AIR 1.0 text:
-                    • ACMD_CUT: <()|μ̃x.c> → c (admin-nop elimination)
-                    • ACMD_SEQ: drops nop/terminal rest
-                    • ACNS_CALL: args collected top-of-stack first so they
-                      print in source order as call(arg1,…,argN; k)
-                    • param/return types elided when ATYP_INFER (no ': _')
-                    • indentation, pub/extern flags, typaram lists, codata/data
+air_write.c3        THE `.air` printer (AIR 3.1, docs/specs/AIR.md): whole program,
+                    canonical, lossless; air_text.c3 holds the shared vocabulary.
+                    air_read.c3 is its strict parser (used by airtool, by
+                    `--air-roundtrip`, and by every backend); air_verify.c3
+                    checks the validity rules V1-V4. air_emit.c3 is the old
+                    lossy pretty-printer kept as `--emit-air-pretty` (diagnostic).
   │
   ▼
-  file.air  (stable text format; see docs/specs/AIR.md)
+  file.air  (AIR 3.1 text; THE interface; pfrontc ends here and links no LLVM)
+  │
+  ▼  a backend starts from the file and nowhere else
+  ├─ legacy/pear1/pear1c   PEAR 1: .air → LLVM 23 → bitcode / native ELF (frozen;
+  │                         the regression gate for the front end)
+  └─ (the rebuild)          a new backend, built against docs/specs/AIR3.md;
+                            nothing below this line exists yet
 ```
 
 ## PNode, the universal tree
@@ -178,7 +186,8 @@ Roughly where to hook in:
      form. Use `bind_x_then`/right-to-left μ̃ wrapping, not `lr.nop()`.
   3. If it introduces a binder, push/pop the scope and ret-stack as
      appropriate (see `decl_fn`/`lambda_prd`/`decl_letconst` for models).
-  4. Add an emitter case in `air_emit.c3` (`emit_cmd`/`emit_prd`/`emit_cns`).
+  4. Add the printer case in `air_write.c3`, the parser case in `air_read.c3` (the round-trip test
+     `pfrontc --air-roundtrip` fails until both carry every field), a row in `docs/specs/AIR.md`.
 * **New analysis pass** → drop a new file under `pfront/` (pattern-match
   the NodeKind you care about; use `walk(n.children[i])` to recurse) and
   call it from `pfront_main.c3::compile_one` in the right spot, or, if it
@@ -188,7 +197,8 @@ Roughly where to hook in:
   transformations go after the TRS).
 * **New AIR syntactic form** → add a tag to `AirPrdTag`/`AirCnsTag`/
   `AirCmdTag`, a smart constructor in `air_ir.c3`, cases in lower +
-  emit, and document the form in `docs/specs/AIR.md`.
+  write + read, and document the form in `docs/specs/AIR.md`; a backend must refuse it until implemented
+  (the contract a rebuild must satisfy is in `docs/specs/AIR3.md`).
 
 ## Invariants worth not breaking
 
@@ -234,6 +244,31 @@ most often:
   `return;`.
 * Stack allocs >64KB are rejected; `T[0]` is disallowed.
 
+## Repository map (active vs legacy)
+
+Active — everything the current pipeline needs:
+
+* `pfront/` the frontend (this document's subject), `runtime/` its C
+  runtime, `stdlib/` the Pride standard library.
+* `tests/exec` + `tests/pfront` + `tests/air` + `tests/grown` + `tests/harness`
+  + `tests/modsys` + `tests/air3` + `tests/lowering` — the gates.
+* `tools/air` the AIR checker/printer, `docs/specs` + `docs/design` the
+  contracts, `scripts/` the build/verify helpers.
+* `examples/` and `conformance/` — corpus inputs.
+
+Legacy — retired or superseded, kept under `legacy/` for reference; no
+active pipeline step reads them:
+
+* `legacy/pride1/` the previous monolithic compiler (see below).
+* (deleted) `legacy/pear2/` the second backend attempt (direct AIR → x64/ELF,
+  plus its opt driver) and `legacy/lair/` the AIR → LAIR → .ll/.bc slice — both
+  removed with their documentation and gates.
+* `legacy/experiments/` the theory demo corpus (`make test-experiments`).
+* `legacy/bench/` old benchmarking inputs.
+
+The planned successor to the retired backends is a new backend built against
+the `.air` contract in `docs/specs/AIR3.md`. Nothing of it exists yet.
+
 ## Legacy code
 
 * `legacy/pride1/` is the previous monolithic compiler (module `pride`,
@@ -241,5 +276,3 @@ most often:
   root-level `.c3` files). It is kept for reference only; it is not built
   by `make all`. Use `make legacy` to try building it (expects c3c 0.8.1
   at /tmp/c3/c3c and an LLVM 22 toolchain).
-* `tests/legacy/c89c/` is a C89 subset written in Pride, kept as parser/
-  layout regression inputs.

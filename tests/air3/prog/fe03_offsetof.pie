@@ -1,0 +1,67 @@
+-- EXIT: 31
+-- Pin for `offsetof(T, f)`, which had TWO defects with different shapes.
+--
+-- The low profile refused it: "not lowered yet (expression): offsetof", so the
+-- program simply did not emit. The 2.x emitter did worse -- it answered
+-- `<sizeof(usz) | %ret>`, i.e. the SIZE OF A WORD. That is 8 for every field of
+-- every type. It verified, it was well formed, and it was wrong: nothing about
+-- `offsetof(P, c)` in a 24-byte struct is 8 unless the field happens to start
+-- there. A wrong answer that passes every check is worse than a refusal, and it
+-- is the reason this fixture exists separately from the emission pin.
+--
+-- Both paths now emit APRD_OFFSETOF, and the LLVM consumer computes it with the
+-- gep-null idiom `getelementptr T, ptr null, i32 0, i32 <slot>` -> ptrtoint.
+--
+-- The whole program is a chain of `if` arms, each adding a power of two when a
+-- claim holds, so exit code 31 means all five agree. A broken claim does not
+-- shift the others; it just drops its own bit, so the delta names the failure.
+--    1  a field at a non-zero offset is not 0     (the sizeof(usz) bug)
+--    2  two distinct fields differ                (folding everything to one)
+--    4  a field at offset 0 is 0                  (over-correcting to garbage)
+--    8  the LAST field differs from the first     (24-byte struct)
+--   16  three f32 fields are 4 apart, not 8      (alignment, not wc())
+--
+-- `f(())`, not `f()`: `() -> i64` declares ONE parameter of type unit, so a
+-- zero-argument call is an arity mismatch (advisory, and it emits anyway, but
+-- a fixture should not lean on advisory diagnostics).
+struct Wide
+  a : i64
+  b : i64
+  c : i64
+
+struct Mixed
+  p : f32
+  q : f32
+  r : f32
+
+fn wide : () -> i64
+  | () -> offsetof(Wide, c)
+
+fn wide_first : () -> i64
+  | () -> offsetof(Wide, a)
+
+fn wide_mid : () -> i64
+  | () -> offsetof(Wide, b)
+
+fn mixed_last : () -> i64
+  | () -> offsetof(Mixed, r)
+
+fn main : () -> i64
+  | () ->
+      let mut f : i64 = 0
+      -- (1) the sizeof(usz) bug made wide_first == wide (both 8)
+      if wide(()) != wide_first(())
+        f = f + 1
+      -- (2) three separate fields must not share one offset
+      if wide(()) != wide_mid(())
+        f = f + 2
+      -- (4) the first field is at offset 0
+      if wide_first(()) == 0
+        f = f + 4
+      -- (8) 24-byte struct: last field is 16 past the first
+      if wide(()) - wide_first(()) == 16
+        f = f + 8
+      -- (16) three f32 (4 bytes each): r is 8 past p
+      if mixed_last(()) == 8
+        f = f + 16
+      f

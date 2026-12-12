@@ -1,0 +1,18 @@
+-- B06: struct equality emits an undefined value into the C
+-- Found by hunt probe h14. `a == b` on two struct values lowers the result
+-- as a literal comment expression:
+--   _t6 = /*undef*/;
+-- gcc rejects it ("expected expression before ';'"). Expected: field-wise
+-- compare or memcmp; or a front-end rejection if struct == is not defined.
+struct P
+  x : i64
+  y : i64
+
+fn main : () -> i64
+  | () ->
+      let a : P = P { x: 1i64, y: 2i64 }
+      let b : P = P { x: 1i64, y: 2i64 }
+      if a == b
+        0i64
+      else
+        1i64

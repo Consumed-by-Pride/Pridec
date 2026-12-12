@@ -51,7 +51,7 @@ cd /home/user/pride
 git checkout -- stdlib/                 # restores 4 vanishing stdlib/target/*.pie
 git config user.name "…"; git config user.email "…"
 chmod +x pfrontc pearc pear_a1_test pear_a2   # snapshots drop the exec bit
-/tmp/c3/c3c compile pfront/*.c3 pfront/theory/*.c3 -o pfrontc && chmod +x pfrontc
+/tmp/c3/c3c compile pfront/*.c3 pfront/pear_ir/*.c3 -o pfrontc && chmod +x pfrontc
 bash pear/build.sh && chmod +x pearc pear_a1_test pear_a2
 ```
 

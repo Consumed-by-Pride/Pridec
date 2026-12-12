@@ -1,0 +1,30 @@
+-- NF_REDUCTION consumer: the reduction-split transform (unroll-by-2 with an
+-- accumulator split). Both loops are pure commutative reductions with static
+-- bounds (8 and 9 iterations), so the transform rewrites each into two
+-- independent accumulator chains plus a combine and a zero-or-one-iteration
+-- epilogue. The answer pins the combined value: sum 0..7 = 28 and
+-- sum 0..8 = 36 (odd trip count exercises the epilogue).
+-- EXIT: 64
+
+fn sum8 : () -> i64
+  | () ->
+      let mut s : i64 = 0i64
+      let mut i : i64 = 0i64
+      while i < 8i64 do {
+        s = s + i
+        i = i + 1i64
+      }
+      s
+
+fn sum9 : () -> i64
+  | () ->
+      let mut s : i64 = 0i64
+      let mut i : i64 = 0i64
+      while i < 9i64 do {
+        s = s + i
+        i = i + 1i64
+      }
+      s
+
+fn main : () -> i64
+  | () -> sum8() + sum9()

@@ -25,6 +25,7 @@ module pfront_check;
 
 import pfront_lex;
 import pfront_core;
+import air_util;
 import pfront_types;
 import pfront_narrow;
 
@@ -786,6 +787,11 @@ fn bool AccessChecker.check_assignable(AccessChecker* a, Node* lhs)
 
 fn void AccessChecker.report(AccessChecker* a)
 {
+    printf("  structural       : %d anytype params absorbed, %d anon shapes, %d zero-cost matches\n",
+           (int)pfront_core::g_st_absorbed, (int)pfront_core::g_anon_n, (int)pfront_core::g_st_match);
+    printf("  dormant facts    : %d noescape envs kept on stack, %d recursive fwd typedefs, %d tail calls fused\n",
+           (int)pfront_core::g_st_noescape, (int)air_util::g_rec_fwd, (int)air_util::g_tail_fused);
+    printf("  callconv         : %d callconv attribute ride(s) to GCC (prototype + definition each)\n", (int)air_util::g_cc_plumb);
     printf("  field access     : %d lookups (%d hit, %d miss), %d auto-deref\n",
            (int)a.field_lookups, (int)a.field_hits,
            (int)a.field_misses, (int)a.auto_derefs);
@@ -1120,6 +1126,19 @@ fn void Checker.check_expr(Checker* ck, Node* e, int depth)
                 usz idx = 0;
                 Node* f = ck.access.lookup_field(bdecl, e.name_id, &idx);
                 if (f != null) { e.resolved = f; }
+                else if (bdecl != null && (bdecl.flags & pfront_core::NF_STRUCTURAL) != 0)
+                {
+                    // A structural parameter's field list IS the contract:
+                    // the callee sees exactly the written fields, and the
+                    // zero-cost pass reads them at their declared offsets.
+                    // No later pass can know more than the row says, so a
+                    // miss here is an error even with strict mode off.
+                    ck.errors = ck.errors + 1;
+                    ck.diags.error_hint(pfront_core::Phase.PH_RESOLVE, 3353, e.line, e.col,
+                                        "no field with this name is known on the required row",
+                                        "name it in the row type { x : i64, .. } at the fn signature",
+                                        ck.file);
+                }
                 else if (ck.strict)
                 {
                     ck.errors = ck.errors + 1;
@@ -1135,7 +1154,20 @@ fn void Checker.check_expr(Checker* ck, Node* e, int depth)
             ck.access.method_calls = ck.access.method_calls + 1;
             Node* recv = e.child(0);
             ck.check_expr(recv, depth + 1);
-            Node* recv_ty = recv == null ? null : recv.type_ann;
+            // `Area.area(x)` (B01): the base names an INTERFACE, so the type
+            // that selects the impl is the FIRST ARGUMENT's, not the base's.
+            // The argument must be checked before the lookup so its type is
+            // known, and the arg loop below stays harmless (double check_expr
+            // on one node is fine).
+            bool iface_base = recv != null && recv.resolved != null
+                && recv.resolved.kind == Nk.N_DECL_INTERFACE;
+            Node* ty_src = recv;
+            if (iface_base && e.child_count > 1 && e.children[1] != null)
+            {
+                ck.check_expr(e.children[1], depth + 1);
+                ty_src = e.children[1];
+            }
+            Node* recv_ty = ty_src == null ? null : ty_src.type_ann;
             int m = ck.traits.lookup_method(recv_ty == null ? null : recv_ty.resolved,
                                             e.name_id);
             if (m == -2)

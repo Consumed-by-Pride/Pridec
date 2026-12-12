@@ -1,0 +1,45 @@
+-- EXPECT: a=41 b=42 neg=-7 zero=0\nu=18000000000000000000\ntab\there\n
+-- EXIT: 0
+-- String interpolation `\{expr}`: the literal lowers to a NUL-terminated
+-- stack string built piecewise (static chunks at a runtime cursor, decimal
+-- digits from a 21-byte scratch). Pins the C line: signed/unsigned/negative/
+-- zero formatting, contiguous packing across several interps, escape
+-- sequences inside chunks, and the interp->str fat binding with its exact
+-- runtime length.
+
+fn print_i64_nl : i64 -> () ! [IO, Alloc]
+  | n ->
+      let buf : *u8 = alloc [u8; 25]
+      let mut pos : i64 = 0
+      let mut x : i64 = n
+      if x == 0
+        buf[pos] = 48u8
+        pos = pos + 1
+      else
+        let tmp : *u8 = alloc [u8; 21]
+        let mut tlen : i64 = 0
+        while x > 0
+          tmp[tlen] = (x % 10 + 48) as u8
+          x = x / 10
+          tlen = tlen + 1
+        let mut k : i64 = tlen - 1
+        while k >= 0
+          buf[pos] = tmp[k]
+          pos = pos + 1
+          k = k - 1
+        free tmp
+      buf[pos] = 10u8
+      syscall(1, 1, buf as i64, pos + 1)
+      free buf
+
+fn main : () -> () ! [IO, Alloc]
+  | () ->
+      let a : i64 = 41i64
+      let u : u64 = 18000000000000000000u64
+      let s1 : *u8 = "a=\{a} b=\{a + 1} neg=\{0 - 7} zero=\{a - a}\n"
+      syscall(1, 1, s1 as i64, 24)
+      let s2 : str = "u=\{u}\n"
+      syscall(1, 1, s2.ptr as i64, s2.len)
+      let s3 : *u8 = "tab\there\n"
+      syscall(1, 1, s3 as i64, 9)
+      syscall(231, 0)

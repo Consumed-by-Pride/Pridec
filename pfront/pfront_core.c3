@@ -56,6 +56,7 @@ const uint NF_ERROR       = 4096;   // error-recovery placeholder
 const uint NF_SYNTHETIC   = 8192;   // compiler-generated, not from source
 const uint NF_ADDR_TAKEN  = 16384;  // `&x` appears somewhere
 const uint NF_TAIL        = 32768;  // tail-call annotated
+const uint NF_BOUNDS_PROVEN = 65536; // abstract analysis proved an index in bounds
 /*
  A `do ... while cond` loop: the body runs BEFORE the first test.
 
@@ -66,6 +67,19 @@ const uint NF_TAIL        = 32768;  // tail-call annotated
  the difference, and it is exactly one bit of difference.
 */
 const uint NF_POSTTEST    = 65536;  // do { body } while cond
+const uint NF_NOESCAPE    = 131072; // lambda proven not to escape its creating function (theory_defun)
+const uint NF_DENSE_SWITCH = 262144; // match/clauses whose root test is a dense int/enum switch: emit a jump table (theory_matching)
+const uint NF_PURE_FN     = 524288;  // fn proven side-effect free: readnone/readonly (theory_quals)
+const uint NF_INDEPENDENT = 2097152; // statement commutes with its predecessor (theory_crdt)
+const uint NF_REDUCTION   = 4194304; // loop is a commutative reduction (theory_crdt)
+const uint NF_RECURSIVE_TY = 8388608; // type decl in a recursive definition cycle (theory_stratified)
+const uint NF_READONLY_PARAM = 1048576; // parameter never written through nor retained (theory_quals)
+const uint NF_QUALS_COMPLETE = 16777216; // conservative qualifier analysis finished on this final AST
+const uint NF_STRUCTURAL  = 33554432; // synthesized structural record type: equality is shape, not name (§11.9)
+const uint NF_OPENROW     = 67108864; // structural record with a row tail: `{ x : i64, .. }` (§11.9)
+const uint NF_HND_INERT   = 134217728; // handle site whose body cannot perform any handled op (theory_cps census; air_low elides the handler)
+const uint NF_HND_PERFORMS = 268435456; // handle site whose body CAN perform a handled op (theory_cps census; pairs with NF_HND_INERT for the cross-model check)
+const uint NF_MATCH_INEXHAUST = 536870912; // match already diagnosed non-exhaustive (pfront_sema): the theory certificate must not repeat it
 
 // ── AST vocabulary ──────────────────────────────────────────────────────────
 // Grouped so range checks (is_decl / is_expr / is_pattern / is_type) are
@@ -124,6 +138,7 @@ enum NodeKind : int
     N_EXPR_BOOL,
     N_EXPR_CHAR,
     N_EXPR_STRING,
+    N_EXPR_INTERP,
     N_EXPR_BYTES,
     N_EXPR_NULL,
     N_EXPR_UNIT,
@@ -262,6 +277,34 @@ enum NodeKind : int
     */
     N_TY_REFINE,
 
+    // B03: `f<T>(args)` explicit instantiation; parsed as its own node and
+    // rewritten to N_EXPR_CALL during resolution. Kept at the END of the
+    // enum: inserting it mid-list shifted every later NodeKind value and
+    // broke passes that depend on the numbering.
+    N_EXPR_GENERIC_CALL,
+
+    /*
+     §11.9 structural parameter sugar: `{ x : i64, y : i64 }` written in a
+     type position. The RESOLVER immediately rewrites the node into an
+     N_TY_NAME bound to a synthesized private struct declaration, so no
+     pass downstream ever sees this kind -- it exists so the parser can
+     hand the resolver a record-type literal with its fields attached.
+     Appended at the END of the enum, like every late kind: inserting one
+     mid-list shifted every later NodeKind value once already.
+    */
+    N_TY_STRUCT,
+
+    /*
+     §11.9 `anytype`: duck-typed parameter marker. The parser emits it; only
+     parse_fn_decl absorbs it (into a fresh function type parameter), so
+     `fn size : (anytype) -> i64` is exactly `fn size<A> : (A) -> i64` after
+     parsing, and the records engine solves the parameter structurally at
+     each call site. A marker anywhere else is refused by lowering -- anytype
+     is a parameter concept, not a first-class type. Appended at the END of
+     the enum like every late kind.
+    */
+    N_TY_ANYTYPE,
+
     N_KIND_COUNT
 }
 
@@ -344,6 +387,126 @@ struct PNode
     PNode**  children;
 
     Payload  p;
+}
+
+// `fn f : T -> U  #extern("symbol")`: the attribute is not an AST node; the symbol is kept in a side table keyed by the
+// declaration (the parser fills it, the AIR lowering reads it).
+// ── §11.9 structural polymorphism side tables ──────────────────────────────
+// Anonymous record types (`{ x : i64, y : i64 }`) synthesize a private
+// N_DECL_STRUCT; the resolver caches them by structural signature so the
+// same record shape written twice is ONE declaration, and the registry
+// below is how the monomorphiser recognises a structural parameter.
+const usz MAX_ANON_TYS = 4096;
+PNode*[MAX_ANON_TYS] g_anon_decl;
+PNode*[MAX_ANON_TYS] g_anon_of;     // the N_TY_STRUCT node the decl came from
+usz                  g_anon_n;
+usz                  g_st_absorbed;   // §11.9: `anytype` markers absorbed into fn type parameters
+usz                  g_st_match;      // §11.9: zero-cost structural matches accepted at call boundaries
+usz                  g_st_noescape;   // §dormant: NF_NOESCAPE lambdas whose env stayed on the stack
+// g_rec_fwd / g_tail_fused / g_cc_plumb moved to air_util (the shared floor):
+// the C consumer bumps them while emitting, and a consumer may only use
+// that floor.
+fn void anon_register(PNode* ty_node, PNode* decl)
+{
+    if (g_anon_n >= MAX_ANON_TYS) { return; }
+    g_anon_of[g_anon_n] = ty_node;
+    g_anon_decl[g_anon_n] = decl;
+    g_anon_n++;
+}
+fn bool anon_is_structural(PNode* decl)
+{
+    for (usz i = 0; i < g_anon_n; i++) { if (g_anon_decl[i] == decl) { return true; } }
+    return false;
+}
+fn PNode* anon_of_param(PNode* param_ty)
+{
+    if (param_ty == null || param_ty.resolved == null) { return null; }
+    for (usz i = 0; i < g_anon_n; i++) { if (g_anon_decl[i] == param_ty.resolved) { return g_anon_decl[i]; } }
+    return null;
+}
+// Instantiation cache: one structural fn specialised per concrete record
+// shape. Keyed by the (original fn, concrete struct decl) pair of pointers.
+const usz MAX_MONO_INST = 2048;
+PNode*[MAX_MONO_INST] g_mono_fn;
+PNode*[MAX_MONO_INST] g_mono_ty;
+PNode*[MAX_MONO_INST] g_mono_clone;
+usz                   g_mono_n;
+fn PNode* mono_find(PNode* fnd, PNode* ty)
+{
+    for (usz i = 0; i < g_mono_n; i++) { if (g_mono_fn[i] == fnd && g_mono_ty[i] == ty) { return g_mono_clone[i]; } }
+    return null;
+}
+fn void mono_add(PNode* fnd, PNode* ty, PNode* clone)
+{
+    if (g_mono_n >= MAX_MONO_INST) { return; }
+    g_mono_fn[g_mono_n] = fnd; g_mono_ty[g_mono_n] = ty; g_mono_clone[g_mono_n] = clone; g_mono_n++;
+}
+
+const usz MAX_EXT_SYMS = 16384;
+PNode*[MAX_EXT_SYMS] g_ext_node;
+char*[MAX_EXT_SYMS]  g_ext_ptr;
+usz[MAX_EXT_SYMS]    g_ext_len;
+usz                  g_ext_n;
+char*                g_pend_ext_ptr;
+usz                  g_pend_ext_len;
+fn void set_ext_sym(PNode* n, char* s, usz len)
+{
+    if (g_ext_n >= MAX_EXT_SYMS) { return; }
+    g_ext_node[g_ext_n] = n; g_ext_ptr[g_ext_n] = s; g_ext_len[g_ext_n] = len; g_ext_n++;
+}
+// Declaration attributes other than #extern (`#section(".x")`, `#align(16)`, `#packed`, `#naked`, `#noinline`, ...): a side table
+// keyed by the declaration; the parser fills it, the AIR lowering reads the ones it understands.
+const usz MAX_ATTRS = 4096;
+PNode*[MAX_ATTRS] g_attr_node;
+char*[MAX_ATTRS]  g_attr_name; usz[MAX_ATTRS] g_attr_nlen;
+char*[MAX_ATTRS]  g_attr_arg;  usz[MAX_ATTRS] g_attr_alen; bool[MAX_ATTRS] g_attr_isstr;
+usz               g_attr_n;
+char*[16] g_pa_name; usz[16] g_pa_nlen; char*[16] g_pa_arg; usz[16] g_pa_alen; bool[16] g_pa_isstr; usz g_pa_n;   // pending, until the declaration exists
+fn void pend_attr(char* nm, usz nl, char* arg, usz al, bool isstr)
+{
+    if (g_pa_n >= 16) { return; }
+    g_pa_name[g_pa_n] = nm; g_pa_nlen[g_pa_n] = nl; g_pa_arg[g_pa_n] = arg; g_pa_alen[g_pa_n] = al; g_pa_isstr[g_pa_n] = isstr; g_pa_n++;
+}
+fn void attach_attrs(PNode* n)
+{
+    for (usz i = 0; i < g_pa_n && g_attr_n < MAX_ATTRS; i++)
+    {
+        g_attr_node[g_attr_n] = n; g_attr_name[g_attr_n] = g_pa_name[i]; g_attr_nlen[g_attr_n] = g_pa_nlen[i];
+        g_attr_arg[g_attr_n] = g_pa_arg[i]; g_attr_alen[g_attr_n] = g_pa_alen[i]; g_attr_isstr[g_attr_n] = g_pa_isstr[i]; g_attr_n++;
+    }
+    g_pa_n = 0;
+}
+struct PendAttrs { char*[16] name; usz[16] nlen; char*[16] arg; usz[16] alen; bool[16] isstr; usz n; }
+fn PendAttrs pa_take()   // the pending attributes, removed from the global list
+{
+    PendAttrs s; s.n = g_pa_n;
+    for (usz i = 0; i < g_pa_n; i++) { s.name[i] = g_pa_name[i]; s.nlen[i] = g_pa_nlen[i]; s.arg[i] = g_pa_arg[i]; s.alen[i] = g_pa_alen[i]; s.isstr[i] = g_pa_isstr[i]; }
+    g_pa_n = 0; return s;
+}
+fn void attach_saved(PNode* n, PendAttrs* s)
+{
+    for (usz i = 0; i < s.n && g_attr_n < MAX_ATTRS; i++)
+    {
+        g_attr_node[g_attr_n] = n; g_attr_name[g_attr_n] = s.name[i]; g_attr_nlen[g_attr_n] = s.nlen[i];
+        g_attr_arg[g_attr_n] = s.arg[i]; g_attr_alen[g_attr_n] = s.alen[i]; g_attr_isstr[g_attr_n] = s.isstr[i]; g_attr_n++;
+    }
+}
+// the k-th attribute of `n` (any name): returns false past the end
+fn bool attr_at(PNode* n, usz k, char** nm, usz* nl, char** arg, usz* al, bool* isstr)
+{
+    usz seen = 0;
+    for (usz i = 0; i < g_attr_n; i++)
+    {
+        if (g_attr_node[i] != n) { continue; }
+        if (seen == k) { *nm = g_attr_name[i]; *nl = g_attr_nlen[i]; *arg = g_attr_arg[i]; *al = g_attr_alen[i]; *isstr = g_attr_isstr[i]; return true; }
+        seen++;
+    }
+    return false;
+}
+fn char* ext_sym_of(PNode* n, usz* len)
+{
+    for (usz i = 0; i < g_ext_n; i++) { if (g_ext_node[i] == n) { *len = g_ext_len[i]; return g_ext_ptr[i]; } }
+    return null;
 }
 
 // ── Arena ───────────────────────────────────────────────────────────────────
@@ -996,6 +1159,7 @@ fn char* kind_name(NodeKind k)
         case N_EXPR_BOOL:      return "bool";
         case N_EXPR_CHAR:      return "char";
         case N_EXPR_STRING:    return "string";
+        case N_EXPR_INTERP:    return "interp";
         case N_EXPR_BYTES:     return "bytes";
         case N_EXPR_NULL:      return "null";
         case N_EXPR_UNIT:      return "unit";
@@ -1005,6 +1169,7 @@ fn char* kind_name(NodeKind k)
         case N_EXPR_BINARY:    return "binary";
         case N_EXPR_UNARY:     return "unary";
         case N_EXPR_CALL:      return "call";
+        case N_EXPR_GENERIC_CALL: return "generic-call";
         case N_EXPR_METHOD:    return "method";
         case N_EXPR_FIELD:     return "field-access";
         case N_EXPR_INDEX:     return "index";
@@ -1088,6 +1253,8 @@ fn char* kind_name(NodeKind k)
         case N_TY_EXISTS:      return "ty-exists";
         case N_TY_TYPEOF:      return "ty-typeof";
         case N_TY_REFINE:      return "ty-refine";
+        case N_TY_STRUCT:      return "ty-struct";
+        case N_TY_ANYTYPE:     return "ty-anytype";
         case N_KIND_COUNT:     return "?";
     }
 }

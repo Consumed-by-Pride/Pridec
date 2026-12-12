@@ -65,6 +65,7 @@ fn bool starts_declaration(Tk t)
         case TOKEN_KW_LET:
         case TOKEN_KW_MACRO:
         case TOKEN_KW_REWRITE:
+        case TOKEN_KW_RULE:
         case TOKEN_KW_DIALECT:
         case TOKEN_KW_PGEN:
         case TOKEN_KW_IRDL:
@@ -290,14 +291,37 @@ fn Node* Parser.parse_rewrite_decl(Parser* p)
     bool braced = p.accept(Tk.TOKEN_LBRACE);
     bool indented = false;
     if (!braced) { indented = p.accept(Tk.TOKEN_INDENT); }
+    int rule_col = -1;
+    /*
+     Anchor on the first rule token's COLUMN. The loop below breaks on
+     TOKEN_DEDENT, but its own bottom `skip_layout()` has already eaten
+     every DEDENT between rules -- so after the LAST rule that check
+     could never fire, and the function body that follows
+     (`(n + 0) |> opt` at the let's own indentation) was swallowed as a
+     barless rule with no arrow (`p.add(n, lhs)`), truncating the
+     function to its rule block. A next line that starts a DECLARATION
+     was saved by starts_declaration; a bare expression was not. The
+     column of the first rule (the `|` after the INDENT) is the honest
+     boundary: anything written left of the rule column is outside the
+     block.
+    */
     p.skip_layout();
+    if (indented && !p.at_end()) { rule_col = (int)p.cur().col; }
     while (!p.at_end())
     {
         if (braced && p.check(Tk.TOKEN_RBRACE)) { break; }
-        if (indented && p.check(Tk.TOKEN_DEDENT)) { break; }
+        if (indented && (p.check(Tk.TOKEN_DEDENT) || (rule_col > 0 && (int)p.cur().col < rule_col)))
+        {
+            // The next statement has begun (see Parser.expr_stop): without
+            // this, parse_postfix folded a leading `(` of the next line into
+            // the rewrite fn as a call, and `|>` was absorbed as infix.
+            p.expr_stop = true;
+            break;
+        }
         if (!braced && !indented) { break; }
         // Rules may be written `| lhs -> rhs` (matching clause syntax) or bare
         // `lhs ↦ rhs`. Accept both; the leading bar is purely visual.
+       
         p.accept(Tk.TOKEN_PIPE);
         if (p.check(Tk.TOKEN_RBRACE) || p.check(Tk.TOKEN_DEDENT) || p.at_end()) { break; }
         // A declaration keyword ends the block: an un-braced `rewrite` is
@@ -307,6 +331,24 @@ fn Node* Parser.parse_rewrite_decl(Parser* p)
         bool sv_bar = p.in_fn_sig;
         p.in_fn_sig = true;
         Node* lhs = p.parse_expr();
+        /*
+         Conditional rules, spec §16:
+             | x * n, is_power_of_2(n) ↦ x << log2(n)
+         Everything between the first comma and the arrow is a GUARD (up
+         to three, conjoined). Before this the comma ended the rule: the
+         lhs was filed as a bare pattern, and `is_power_of_2(n) ↦ ...`
+         became a second rule that rewrote every call to is_power_of_2.
+        */
+        Node*[3] guards;
+        usz guard_count = 0;
+        while (p.accept(Tk.TOKEN_COMMA))
+        {
+            if (p.check(Tk.TOKEN_MAPSTO) || p.check(Tk.TOKEN_ARROW)
+             || p.check(Tk.TOKEN_ARROW_ASCII) || p.check(Tk.TOKEN_FATARROW)) { break; }
+            Node* g = p.parse_expr();
+            if (g == null) { break; }
+            if (guard_count < 3) { guards[guard_count] = g; guard_count = guard_count + 1; }
+        }
         p.in_fn_sig = sv_bar;
         if (p.accept(Tk.TOKEN_MAPSTO) || p.accept(Tk.TOKEN_ARROW)
          || p.accept(Tk.TOKEN_ARROW_ASCII) || p.accept(Tk.TOKEN_FATARROW))
@@ -316,6 +358,7 @@ fn Node* Parser.parse_rewrite_decl(Parser* p)
                                             lhs == null ? 0 : lhs.col);
             p.add(rule, lhs);
             p.add(rule, rhs);
+            for (usz gi = 0; gi < guard_count; gi++) { p.add(rule, guards[gi]); }
             p.add(n, rule);
         }
         else { p.add(n, lhs); }
@@ -324,6 +367,56 @@ fn Node* Parser.parse_rewrite_decl(Parser* p)
     }
     if (indented) { while (p.accept(Tk.TOKEN_DEDENT)) {} }
     if (braced) { p.expect(Tk.TOKEN_RBRACE, 1230, "expected '}' to close rewrite block"); }
+    return n;
+}
+
+// `rule name = lhs ↦ rhs` / `rule name = lhs, guard ↦ rhs` — a single named
+// rule, spec §16. Produces the same synthetic N_DECL_FN as a one-rule
+// `rewrite name` block so every consumer treats the two spellings alike.
+fn Node* Parser.parse_rule_decl(Parser* p)
+{
+    Tok t = p.advance();
+    Node* n = p.mk_at(Nk.N_DECL_FN, t);
+    n.flags = n.flags | pfront_core::NF_SYNTHETIC;
+    if (pfront_parse::tok_is_member_name(p.ct()))
+    {
+        Tok nm = p.advance();
+        n.name_id = p.interner.intern(nm.start, nm.len);
+        n.p.sptr = nm.start;
+        n.p.slen = nm.len;
+    }
+    if (!p.accept(Tk.TOKEN_EQ)) { p.accept(Tk.TOKEN_COLON); }
+    p.accept(Tk.TOKEN_PIPE);
+    bool sv_bar = p.in_fn_sig;
+    p.in_fn_sig = true;
+    Node* lhs = p.parse_expr();
+    Node*[3] guards;
+    usz guard_count = 0;
+    while (p.accept(Tk.TOKEN_COMMA))
+    {
+        if (p.check(Tk.TOKEN_MAPSTO) || p.check(Tk.TOKEN_ARROW)
+         || p.check(Tk.TOKEN_ARROW_ASCII) || p.check(Tk.TOKEN_FATARROW)) { break; }
+        Node* g = p.parse_expr();
+        if (g == null) { break; }
+        if (guard_count < 3) { guards[guard_count] = g; guard_count = guard_count + 1; }
+    }
+    p.in_fn_sig = sv_bar;
+    if (p.accept(Tk.TOKEN_MAPSTO) || p.accept(Tk.TOKEN_ARROW)
+     || p.accept(Tk.TOKEN_ARROW_ASCII) || p.accept(Tk.TOKEN_FATARROW))
+    {
+        Node* rhs = p.parse_arm_body();
+        Node* rule = p.mk(Nk.N_CLAUSE, lhs == null ? t.line : lhs.line,
+                                        lhs == null ? t.col : lhs.col);
+        p.add(rule, lhs);
+        p.add(rule, rhs);
+        for (usz gi = 0; gi < guard_count; gi++) { p.add(rule, guards[gi]); }
+        p.add(n, rule);
+    }
+    else
+    {
+        p.err(1231, "expected '↦' in rule declaration");
+        if (lhs != null) { p.add(n, lhs); }
+    }
     return n;
 }
 
@@ -361,17 +454,42 @@ fn Node* Parser.parse_pgen_decl(Parser* p)
     bool indented = false;
     if (!braced) { indented = p.accept(Tk.TOKEN_INDENT); }
     p.skip_layout();
+    /*
+     A rule body need not be indented or braced: the one-line spelling
+
+         pgen e<T> -> where [x + 0] ↦ x
+
+     has no INDENT after the arrow. `first` lets exactly one rule parse in
+     that shape; the bottom skip_layout + the same checks end the loop
+     before the next statement is eaten.
+    */
+    bool first = true;
     while (!p.at_end())
     {
         if (braced && p.check(Tk.TOKEN_RBRACE)) { break; }
         if (indented && p.check(Tk.TOKEN_DEDENT)) { break; }
-        if (!braced && !indented) { break; }
+        if (!braced && !indented && !first) { break; }
+        first = false;
         // A declaration keyword ends the block, exactly as in a rewrite:
         // without this the next `pgen`/`fn` is eaten as a rule.
         if (starts_declaration(p.ct())) { break; }
-        p.accept(Tk.TOKEN_KW_WHERE);
+        /*
+         Two rule shapes share this loop. The bindings-first shape starts
+         at `[x : T]`; the conditions-only one-liner starts at `where`:
+
+             pgen e<T> -> where [x + 0] ↦ x
+
+         A leading `where` followed by `[` is the one-liner's condition
+         list, NOT a pattern -- parse_pattern on it dies at the first
+         operator ("expected ']' to close array pattern", measured on the
+         one-line spelling). The bracket is parsed as expressions by the
+         conditions section below; only a non-`where` head is a pattern.
+        */
+        p.skip_layout();
+        bool top_where = p.accept(Tk.TOKEN_KW_WHERE);
         p.accept(Tk.TOKEN_PIPE);
-        Node* pat = p.parse_pattern();
+        Node* pat = null;
+        if (!(top_where && p.check(Tk.TOKEN_LBRACK))) { pat = p.parse_pattern(); }
 
         Node* rule = p.mk(Nk.N_CLAUSE, pat == null ? t.line : pat.line,
                                         pat == null ? t.col : pat.col);
@@ -381,7 +499,21 @@ fn Node* Parser.parse_pgen_decl(Parser* p)
          part of the rule, between the binding pattern and the arrow.
          Skipping it left `where` sitting where the arrow was expected.
         */
-        if (p.accept(Tk.TOKEN_KW_WHERE))
+        /*
+         The conditions `where` sits on the NEXT line when the bindings
+         are: parse_pattern stopped at the `]` of `[x : T]` and left the
+         cursor on the NEWLINE before `where` — accept() matches the
+         CURRENT token only, so the mid-loop where-accept failed every
+         time, the rule closed without its conditions, and the next
+         iteration's top accept(WHERE) ate the real one, feeding
+         `[x + 0]` to parse_pattern as an array PATTERN: "expected ']'
+         to close array pattern" on the first operator. skip_layout
+         first so the accept sees the keyword.
+        */
+        p.skip_layout();
+        bool conds_now = p.accept(Tk.TOKEN_KW_WHERE);
+        if (!conds_now && top_where && p.check(Tk.TOKEN_LBRACK)) { conds_now = true; }   // one-liner: the top `where` was already taken
+        if (conds_now)
         {
             /*
              `[bindings] where [conditions] ↦ action`.
@@ -415,6 +547,14 @@ fn Node* Parser.parse_pgen_decl(Parser* p)
             }
         }
 
+        /*
+         The action arrow sits on the next line as often as not
+         (`[x * 2]\n  ↦ x << 1`); accept() matches the current token
+         only, so without skip_layout the body was skipped, the rule
+         closed body-less, and `↦ x` was parsed as the NEXT statement
+         ("expected a pattern" on the arrow).
+        */
+        p.skip_layout();
         if (p.accept(Tk.TOKEN_MAPSTO) || p.accept(Tk.TOKEN_ARROW)
          || p.accept(Tk.TOKEN_ARROW_ASCII) || p.accept(Tk.TOKEN_FATARROW))
         {
@@ -428,6 +568,8 @@ fn Node* Parser.parse_pgen_decl(Parser* p)
     if (braced) { p.expect(Tk.TOKEN_RBRACE, 1260, "expected '}' to close pgen"); }
     return n;
 }
+
+const int IRDL_VARIADIC_AUX = 7;   // marks a `..rest` operand in an irdl rule
 
 // `irdl` block: lowering rules of the form `Dialect.op [a, b] ↦ action`.
 fn Node* Parser.parse_irdl_decl(Parser* p)
@@ -496,7 +638,38 @@ fn Node* Parser.parse_irdl_decl(Parser* p)
             while (!p.check(Tk.TOKEN_RBRACK) && !p.at_end())
             {
                 Tok b = p.cur();
-                if (!pfront_parse::tok_is_member_name(b.type)) { break; }
+                /*
+                 A LITERAL operand pattern (`Arith.oadd [a, 0] ↦ a`) selects a
+                 rule only when the use site passes that exact literal. The
+                 tests/exec/13_irdl_lowering fixture is written this way; a
+                 literal here used to end the operand list at the digit.
+                */
+                if (b.type == Tk.TOKEN_LIT_INT || b.type == Tk.TOKEN_LIT_BOOL
+                    || b.type == Tk.TOKEN_LIT_CHAR)
+                {
+                    Node* lit = p.parse_literal();
+                    if (lit != null) { p.add(binds, lit); }
+                    if (!p.accept(Tk.TOKEN_COMMA)) { break; }
+                    continue;
+                }
+                // `_` ignores an operand (its evaluation is still checked by the
+                // lowering's operand-effect guard).
+                // `..rest` (variadic operand): parsed so it can be diagnosed as
+                // unsupported (E3222) rather than derailing the whole block.
+                if (b.type == Tk.TOKEN_DOTDOT && pfront_parse::tok_is_member_name(p.peek(1).type))
+                {
+                    p.advance();
+                    Tok vt = p.advance();
+                    Node* vn = p.mk_at(Nk.N_EXPR_IDENT, vt);
+                    vn.name_id = p.interner.intern(vt.start, vt.len);
+                    vn.p.sptr = vt.start;
+                    vn.p.slen = vt.len;
+                    vn.p.aux = IRDL_VARIADIC_AUX;
+                    p.add(binds, vn);
+                    if (!p.accept(Tk.TOKEN_COMMA)) { break; }
+                    continue;
+                }
+                if (!pfront_parse::tok_is_member_name(b.type) && b.type != Tk.TOKEN_WILDCARD) { break; }
                 p.advance();
                 Node* bn = p.mk_at(Nk.N_EXPR_IDENT, b);
                 bn.name_id = p.interner.intern(b.start, b.len);
@@ -519,6 +692,17 @@ fn Node* Parser.parse_irdl_decl(Parser* p)
             }
             p.expect(Tk.TOKEN_RBRACK, 1261, "expected ']' after IRDL operand list");
             p.add(rule, binds);
+            // `Dialect.op [a, b], b < 0 ↦ action`: a GUARD. Parsed so the rule
+            // is diagnosed as unsupported (E3222) instead of derailing the block;
+            // the guard becomes a third child, before the action.
+            if (p.accept(Tk.TOKEN_COMMA))
+            {
+                bool sv_g = p.in_fn_sig;
+                p.in_fn_sig = true;
+                Node* g = p.parse_expr();
+                p.in_fn_sig = sv_g;
+                if (g != null) { p.add(rule, g); }
+            }
         }
         if (p.accept(Tk.TOKEN_MAPSTO) || p.accept(Tk.TOKEN_ARROW)
          || p.accept(Tk.TOKEN_ARROW_ASCII))
@@ -728,6 +912,8 @@ struct Linter
     usz  dead_after_return;
     usz  empty_blocks;
     usz  shadowed;
+    usz  self_assigns;
+    usz  const_conditions;
     usz  checked;
 }
 
@@ -741,6 +927,8 @@ fn void Linter.init(Linter* l, pfront_core::DiagBag* d,
     l.dead_after_return = 0;
     l.empty_blocks = 0;
     l.shadowed = 0;
+    l.self_assigns = 0;
+    l.const_conditions = 0;
     l.checked = 0;
 }
 
@@ -766,6 +954,38 @@ fn void Linter.walk(Linter* l, Node* n, int depth)
             l.unused_bindings = l.unused_bindings + 1;
             l.diags.warn(pfront_core::Phase.PH_RESOLVE, 4001, n.line, n.col,
                          "unused binding (prefix with '_' if intentional)", l.file);
+        }
+    }
+
+    // lint (legacy 7): `y = y` with both sides the SAME binder -- a leftover,
+    // or the author meant to read something else. Fires once per site.
+    if ((n.kind == Nk.N_STMT_ASSIGN || n.kind == Nk.N_EXPR_ASSIGN) && n.child_count == 2)
+    {
+        Node* lhs = n.children[0];
+        Node* rhs = n.children[1];
+        if (lhs != null && rhs != null && lhs.kind == Nk.N_EXPR_IDENT
+            && rhs.kind == Nk.N_EXPR_IDENT && lhs.resolved != null
+            && lhs.resolved == rhs.resolved)
+        {
+            l.self_assigns = l.self_assigns + 1;
+            l.diags.warn(pfront_core::Phase.PH_RESOLVE, 4060, n.line, n.col,
+                         "self-assignment: both sides are the same binding", l.file);
+        }
+    }
+
+    // lint (legacy 6): a literal `if true` / `if false` makes one arm
+    // statically dead. `while true` is a blessed idiom and is NOT linted,
+    // and the optimizer's own const-fold note (N4132) stays a note.
+    if (n.kind == Nk.N_EXPR_IF && n.child_count > 0)
+    {
+        Node* c = n.children[0];
+        if (c != null && c.kind == Nk.N_EXPR_BOOL)
+        {
+            l.const_conditions = l.const_conditions + 1;
+            l.diags.warn(pfront_core::Phase.PH_RESOLVE, 4061, c.line, c.col,
+                         c.p.ival != 0 ? "condition is the literal true: the else arm is dead"
+                                       : "condition is the literal false: the then arm is dead",
+                         l.file);
         }
     }
 

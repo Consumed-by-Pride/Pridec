@@ -5,9 +5,11 @@ effect IO
   write_byte : u8 -> ()
   read_byte  : () -> u8
 
-effect State<S>
-  get : () -> S
-  put : S -> ()
+-- state as a SECOND effect: concrete rows keep the demo in the
+-- executable subset (parameterized `effect State<S>` is future grammar)
+effect State
+  get : () -> i64
+  put : i64 -> ()
 
 -- declares the IO it performs
 fn emit : u8 -> () ! [IO]
@@ -24,7 +26,7 @@ fn make : () -> *i32 ! [Alloc]
   | () -> alloc i32
 
 fn risky : i32 -> i32 ! [UB]
-  | 0 -> ub! "zero"
+  | 0 -> unsafe { ub! "zero" }
   | n -> n
 
 -- effect polymorphism: forwards whatever effects f has

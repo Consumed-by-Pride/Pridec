@@ -1,0 +1,24 @@
+-- String-value interpolation on the native line: `\{s}` byte-copies a `str`
+-- through its fat {ptr,len} into the guarded buffer. build("A") produces
+-- "x=Ay" (4 bytes + NUL); main walks the NUL-terminated result, verifies the
+-- packing (4 bytes), the interpolated position (s[2] == 'A') and the flanks
+-- (s[1] == '=', s[3] == 'y'), and folds them into the exit code:
+-- 4*10 + 1 = 41.
+-- EXIT: 41
+
+fn build : (str) -> *u8
+  | s -> "x=\{s}y"
+
+fn main : () -> i64
+  | () ->
+      let s : *u8 = build("A")
+      let mut i : i64 = 0
+      while s[i] != 0
+        i = i + 1
+      if s[1] != 61u8
+        i = 0
+      if s[2] != 65u8
+        i = 0
+      if s[3] != 121u8
+        i = 0
+      i * 10i64 + (s[2] as i64 - 64i64)

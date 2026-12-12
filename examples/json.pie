@@ -27,7 +27,7 @@ fn parse_bool : () -> Json ! [Parser, UB]
         return Json.Boolean(false)
       
       let _e = Parser.fail()
-      ub! "unreachable"
+      unsafe { ub! "unreachable" }
 
 fn stringify : Json -> i64 ! [IO, UB]
   | Json.Null -> 0
