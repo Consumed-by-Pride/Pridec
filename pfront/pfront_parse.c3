@@ -3102,6 +3102,40 @@ fn Node* Parser.parse_primary(Parser* p)
             return arr;
         }
 
+        /*
+         A LABELLED LOOP: `'rowscan: while r < rows`.
+
+         The lexer has always produced TOKEN_LABEL_REF for `'name`, and
+         `break 'name` / `continue 'name` have always been parsed -- but the
+         DECLARATION side was never implemented, so every labelled loop failed
+         with "expected an expression" at the colon. The label is recorded on the
+         loop node itself (name_id + sptr/slen, following the same convention the
+         break/continue statements already use for their target), which needs no
+         new node kind: a label changes where `break 'x` resolves, nothing else.
+        */
+        case TOKEN_LABEL_REF:
+        {
+            Tok lb = p.cur();
+            Tk t1 = (Tk)p.peek(1).type;
+            Tk t2 = (Tk)p.peek(2).type;
+            if (t1 == Tk.TOKEN_COLON
+                && (t2 == Tk.TOKEN_KW_WHILE || t2 == Tk.TOKEN_KW_FOR))
+            {
+                p.advance();          // the label token
+                p.advance();          // ':'
+                p.skip_layout();
+                Node* loop = p.ct() == Tk.TOKEN_KW_WHILE ? p.parse_while() : p.parse_for();
+                if (loop != null)
+                {
+                    uint lid = p.interner.intern(lb.start, lb.len);
+                    loop.name_id = lid;
+                    loop.p.sptr = lb.start;
+                    loop.p.slen = lb.len;
+                }
+                return loop;
+            }
+            return p.parse_expr();
+        }
         case TOKEN_KW_IF:      return p.parse_if();
         case TOKEN_KW_MATCH:   return p.parse_match();
         case TOKEN_KW_WHILE:   return p.parse_while();
@@ -5307,7 +5341,29 @@ fn Node* Parser.parse_fn_decl(Parser* p, bool is_pub)
             p.skip_newlines();
         }
         p.absorb_anytype(n);
-        if (indented) { while (p.accept(Tk.TOKEN_DEDENT)) {} }
+        /*
+         Consume the DEDENTs this function OPENED -- and no more. The old
+         `while (accept(DEDENT))` drained every DEDENT in the stream, including
+         the one that closes an enclosing `mod`, so the module's block loop then
+         saw a nested `mod` where its DEDENT should have been and adopted it as a
+         CHILD. The second module's functions were parsed inside the first, never
+         resolved in their own scope, and `a::f(b::f(x))` reported undefined names
+         on code that reads correctly.
+
+         `deferred_dedents` records DEDENTs an inner construct deliberately left
+         for its parent; those are ours to close. Anything beyond that belongs to
+         the enclosing block and must stay in the stream.
+        */
+        if (indented)
+        {
+            int owed = p.deferred_dedents;
+            p.deferred_dedents = 0;
+            while (owed > 0 && p.check(Tk.TOKEN_DEDENT))
+            {
+                p.advance();
+                owed = owed - 1;
+            }
+        }
         return n;
     }
 
@@ -5627,7 +5683,14 @@ fn Node* Parser.parse_newtype(Parser* p, bool is_pub)
     n.p.sptr = nm.start;
     n.p.slen = nm.len;
     p.parse_typarams(n);
-    if (p.accept(Tk.TOKEN_EQ)) { n.type_ann = p.parse_type(); }
+    /*
+     Both spellings are current in the tree: `newtype Meters = i64` and
+     `newtype Meters : f64`. Only `=` was accepted, so the colon form produced
+     "expected an expression" at the colon -- a parse error on a declaration the
+     language documents (docs/pfront/THEORY.md:210 "newtype -> body"). Accept
+     either separator; they mean the same thing.
+    */
+    if (p.accept(Tk.TOKEN_EQ) || p.accept(Tk.TOKEN_COLON)) { n.type_ann = p.parse_type(); }
     p.end_stmt();
     return n;
 }
@@ -5983,7 +6046,47 @@ fn Node* Parser.parse_mod(Parser* p)
     p.add(n, path);
     n.name_id = p.dotted_name_of(path);
     // `mod name` as a header line, or `mod name <block>` as a nested module.
+    /*
+     A NEWLINE between `mod name` and an indented decl is the header form
+     (`mod vec` declares this unit's module path). Check for it BEFORE
+     skip_newlines eats the line break, and consume it so the `mod` does not
+     swallow the declaration that follows. Only a module whose decls follow
+     IMMEDIATELY on the next line (no blank separation in the token stream) is a
+     header; reachability through the same indentation rule still applies.
+    */
+    if (p.check(Tk.TOKEN_NEWLINE))
+    {
+        p.advance();
+        p.skip_newlines();
+        if (p.check(Tk.TOKEN_INDENT))
+        {
+            p.advance();
+            p.skip_newlines();
+            while (!p.check(Tk.TOKEN_DEDENT) && !p.at_end())
+            {
+                Node* d = p.parse_decl();
+                if (d != null) { p.add(n, d); }
+                if (p.panicking) { p.sync(); }
+                p.skip_newlines();
+            }
+            p.accept(Tk.TOKEN_DEDENT);
+        }
+        return n;
+    }
     p.skip_newlines();
+    /*
+     HEADER form: `mod vec` on its own line declares this unit's module path
+     (docs/pride/SYNTAX.md:822) and owns nothing. Only an INDENTED block is a
+     nested module (docs/reference/v.md:943 `mod math` + indented fns).
+
+     Without this test the header form was not a header at all: `mod a` carried
+     no body, the following `fn f` became its SIBLING, and `fn f`'s body -- which
+     only ends at a dedent -- absorbed the next `mod b` as a nested child. The
+     visible damage was that the second module's functions never resolved their
+     own parameters, and `a::f(b::f(x))` reported undefined names on code that
+     reads correctly. A module at the same indentation is a SIBLING, so the block
+     has to stop at a `mod` that is not indented past this one.
+    */
     if (p.check(Tk.TOKEN_INDENT))
     {
         p.advance();

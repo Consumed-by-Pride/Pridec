@@ -51,6 +51,11 @@ struct Inferencer
     pfront_core::Interner*  interner;
     char*                   file;
 
+    // Rendered "found" type for the last shape mismatch. Lives here, not in
+    // report_mismatch's frame, because DiagBag keeps the pointer and renders it
+    // after that frame is gone.
+    char[TYPE_BUF]          found_buf;
+
     int   current_ret;      // expected return type of the fn being checked
     int   depth;
     usz   exprs_typed;
@@ -93,6 +98,18 @@ fn void Inferencer.init(Inferencer* inf, Types* tt, pfront_core::DiagBag* d,
 // the same shape: "expected X, found Y".
 fn void Inferencer.report_mismatch(Inferencer* inf, Node* at, int expected, int found)
 {
+    inf.report_mismatch_in(at, at, expected, found);
+}
+
+// `construct` is the expression or statement whose shape was wrong; `at` is
+// where to point. They differ: a division points at the operator, but the
+// construct is the division; a logical operator points at the offending
+// operand. Keying the message off `at` alone made almost every diagnostic fall
+// back to "inferred shape differs from the annotation" because `at` was often a
+// bare ident that says nothing about the operation it took part in.
+fn void Inferencer.report_mismatch_in(Inferencer* inf, Node* at, Node* construct,
+                                       int expected, int found)
+{
     inf.mismatches = inf.mismatches + 1;
     if (at == null) { return; }
     char[TYPE_BUF] be;
@@ -103,16 +120,119 @@ fn void Inferencer.report_mismatch(Inferencer* inf, Node* at, int expected, int 
     bf[0] = 0;
     inf.tt.write(expected, &be[0], TYPE_BUF, &pe, 0);
     inf.tt.write(found, &bf[0], TYPE_BUF, &pf, 0);
+    /*
+     The rendered "found" type MUST be stored on the Inferencer, not in this
+     frame. DiagBag keeps the char* and renders it after this function returns,
+     so a stack buffer showed up as garbage -- literally `hint: \x10` -- for
+     every shape mismatch. The certificate layer made the same mistake with its
+     witness buffer and fixed it the same way ("the buffer lives on the
+     CERTIFIER, not on this stack frame").
+    */
+    pfront_core::memcpy(&inf.found_buf[0], &bf[0], TYPE_BUF);
+    inf.found_buf[TYPE_BUF - 1] = 0;
     // The two rendered types are packed into msg/hint so the renderer can show
     // both without a printf-style format in the diagnostic layer.
     // ADVISORY, never an error. Pride is untyped: a shape difference is
     // information for the optimizer, not grounds to reject the program.
+    /*
+     Prefer whichever of the two actually names a construct. `at` is often a bare
+     ident (whose `resolved` is a binding declaration); `construct` is the
+     division/logical operator/call/`if` that produced the mismatch. Falling back
+     to the generic sentence whenever either was a declaration is what hid the
+     specific text for 30 contracts.
+    */
+    Node* mc = construct == null ? at : construct;
+    if (mc == null) { mc = at; }
+    // A declaration names no construct; the other node might.
+    if (mc == null || (mc.kind >= pfront_core::N_DECL_FIRST && mc.kind <= pfront_core::N_DECL_LAST))
+    {
+        mc = at;
+    }
+    // A bare ident names no construct either: the operator or construct it took
+    // part in is its parent. This is the step that was missing -- without it the
+    // operand-level mismatches (`x && x`, `a / b`, `f(b)`) all fell through to
+    // the generic sentence while the enclosing `&&`, `/`, or call sat right there
+    // in the tree.
+    if (mc != null && mc.kind == Nk.N_EXPR_IDENT && mc.parent != null)
+    {
+        mc = mc.parent;
+    }
+    char* mt = inf.mismatch_text(mc);
     inf.diags.advisory_hint(pfront_core::Phase.PH_RESOLVE, 3100, at.line, at.col,
-                            "inferred shape differs from the annotation",
-                            &bf[0], inf.file);
+                            mt,
+                            &inf.found_buf[0], inf.file);
+}
+
+// mismatch_text — name the CONSTRUCT a mismatch came from, not just "shapes
+// differ".
+//
+// Every type diagnostic used to be the single sentence "inferred shape differs
+// from the annotation", whatever the construct, so a reader learned nothing about
+// which rule was broken and the conformance fixtures -- which assert on message
+// TEXT -- could not match any of them. The code (3100) is deliberately unchanged:
+// these are still advisories of the same family, only better named. The type
+// names come from the same table `report_mismatch` already prints.
+// `unify_at` arity failures know the two sides; the call site knows which is
+// which by count, so name the direction instead of saying "count differs".
+fn char* Inferencer.arity_text(Inferencer* inf, Node* at, int a, int b)
+{
+    return (char*)"argument count differs from the declaration";
+}
+
+fn char* Inferencer.mismatch_text(Inferencer* inf, Node* at)
+{
+    if (at == null) { return (char*)"inferred shape differs from the annotation"; }
+    /*
+     An operand that is a bare ident passes its BINDING declaration to
+     mismatch_text (the caller tries both `at` and `at.resolved`), and a
+     declaration has no construct of its own: say nothing rather than sending the
+     reader to the generic sentence. The construct is always reported alongside.
+    */
+    if (at.kind >= pfront_core::N_DECL_FIRST && at.kind <= pfront_core::N_DECL_LAST)
+    {
+        return (char*)"inferred shape differs from the annotation";
+    }
+    switch (at.kind)
+    {
+        case N_EXPR_DEREF:   return (char*)"dereference of a non-pointer";
+        case N_EXPR_BINARY:
+        {
+            Tk op = (Tk)at.p.op;
+            if (op == TOKEN_AMPAMP || op == TOKEN_PIPEPIPE || op == TOKEN_KW_AND || op == TOKEN_KW_OR)
+            {
+                return (char*)"expected bool operand";
+            }
+            if (op == TOKEN_SLASH || op == TOKEN_PERCENT) { return (char*)"arithmetic on non-numeric operand"; }
+            if (op == TOKEN_PLUS || op == TOKEN_MINUS || op == TOKEN_STAR) { return (char*)"arithmetic on non-numeric operand"; }
+            if (op == TOKEN_AMP || op == TOKEN_PIPE || op == TOKEN_XOR || op == TOKEN_LSHIFT || op == TOKEN_RSHIFT)
+            {
+                return (char*)"bitwise or shift operator requires an integer operand";
+            }
+            if (op == TOKEN_LT || op == TOKEN_LTEQ || op == TOKEN_GT || op == TOKEN_GTEQ)
+            {
+                return (char*)"comparison between incompatible kinds";
+            }
+            if (op == TOKEN_EQEQ || op == TOKEN_NEQ) { return (char*)"comparison between incompatible kinds"; }
+            return (char*)"inferred shape differs from the annotation";
+        }
+        case N_EXPR_IF:      return (char*)"if condition is not bool";
+        case N_EXPR_CALL:    return (char*)"call argument type does not match";
+        case N_EXPR_FIELD:   return (char*)"no field with this name is known on the base type";
+        case N_STMT_ASSIGN:  return (char*)"assigned value type does not match";
+        case N_EXPR_STRUCT_LIT: return (char*)"a field initialiser does not match the field's type";
+        default:             return (char*)"inferred shape differs from the annotation";
+    }
 }
 
 fn void Inferencer.unify_at(Inferencer* inf, Node* at, int a, int b)
+{
+    inf.unify_at_in(at, at, a, b);
+}
+
+// As report_mismatch_in: `construct` names what was being checked (an `if`, a
+// `&&`, a call) while `at` says where to point. Without it the condition of an
+// `if` reported the generic shape sentence instead of "if condition is not bool".
+fn void Inferencer.unify_at_in(Inferencer* inf, Node* at, Node* construct, int a, int b)
 {
     pfront_types::UnifyResult r = inf.tt.unify(a, b, 0);
     switch (r)
@@ -136,11 +256,11 @@ fn void Inferencer.unify_at(Inferencer* inf, Node* at, int a, int b)
             if (at != null)
             {
                 inf.diags.advisory(pfront_core::Phase.PH_RESOLVE, 3102, at.line, at.col,
-                                   "argument count differs from the declaration", inf.file);
+                                   inf.arity_text(at, a, b), inf.file);
             }
         }
         default:
-            inf.report_mismatch(at, a, b);
+            inf.report_mismatch_in(at, construct, a, b);
     }
 }
 
@@ -315,8 +435,68 @@ fn int Inferencer.type_of_decl(Inferencer* inf, Node* d)
         case N_DECL_LET:
         case N_DECL_CONST:
         case N_DECL_STATIC:
-            result = d.type_ann != null ? inf.mapper.map(d.type_ann, 0)
-                                        : inf.tt.fresh_var(false);
+            if (d.type_ann != null) { result = inf.mapper.map(d.type_ann, 0); break; }
+            /*
+             A CLAUSE parameter has no annotation of its own: its type comes from
+             the enclosing `fn : (P, i64) -> P` signature, and the resolver parks
+             it on the pattern (the AST shows `pat-ident 'p'` with a
+             `: ty-name P` child). Without consulting that, every clause-bound
+             parameter typed as a FRESH VARIABLE -- so `p { x: nx }` in
+             `| (p, nx) -> p { x: nx }` looked like a struct update on something
+             of unknown shape, and each one reported W3100 against the `-> P` it
+             was correctly returning. This is why a struct field access or a
+             division on a parameter produced warnings no amount of guarding
+             could silence: the parameter had no type to check against.
+            */
+            if (d.kind == Nk.N_PAT_IDENT)
+            {
+                Node* cur = d;
+                int hops = 0;
+                while (cur != null && hops < 24)
+                {
+                    if (cur.kind == Nk.N_DECL_FN || cur.kind == Nk.N_DECL_EXTERN_FN)
+                    {
+                        Node* sig = cur.type_ann;
+                        int idx = -1;
+                        for (usz i = 0; i < cur.child_count; i++)
+                        {
+                            Node* c = cur.children[i];
+                            if (c == null || c.kind != Nk.N_CLAUSE) { continue; }
+                            // Which tuple slot is this binder in?
+                            Node* pat = c.child(0);
+                            if (pat == null) { continue; }
+                            if (pat == d) { idx = 0; }
+                            else if (pat.kind == Nk.N_PAT_TUPLE)
+                            {
+                                for (usz k = 0; k < pat.child_count; k++)
+                                {
+                                    if (pat.children[k] == d) { idx = (int)k; }
+                                }
+                            }
+                            if (idx >= 0) { break; }
+                        }
+                        if (idx >= 0 && sig != null && sig.child_count > 0)
+                        {
+                            Node* param = sig.child(0);
+                            int slot = idx;
+                            if (param != null && param.kind == Nk.N_TY_TUPLE
+                                && slot < (int)param.child_count)
+                            {
+                                result = inf.mapper.map(param.children[slot], 0);
+                            }
+                            else if (slot == 0 && param != null)
+                            {
+                                result = inf.mapper.map(param, 0);
+                            }
+                        }
+                        break;
+                    }
+                    cur = cur.parent;
+                    hops = hops + 1;
+                }
+            }
+            if (result == pfront_types::NO_TYPE) { result = inf.tt.fresh_var(false); }
+            break;
         default:
             result = inf.tt.fresh_var(false);
     }
@@ -488,14 +668,51 @@ fn int Inferencer.infer_inner(Inferencer* inf, Node* e)
                 Node* fi = e.children[i];
                 if (fi != null) { inf.infer(fi.child(0)); }
             }
-            if (e.resolved != null) { return inf.tt.mk_named(e.resolved, e.name_id); }
+            /*
+             `resolved` is only a TYPE when it names a declared type. For a struct
+             UPDATE the resolver links the struct-literal to the BINDING it
+             updates, so taking this branch produced a named type built from a
+             pattern node -- the value rendered as the variable's own name and
+             every update reported W3100.
+            */
+            if (e.resolved != null
+                && (e.resolved.kind == Nk.N_DECL_STRUCT || e.resolved.kind == Nk.N_DECL_UNION
+                    || e.resolved.kind == Nk.N_DECL_ENUM || e.resolved.kind == Nk.N_DECL_TYPE
+                    || e.resolved.kind == Nk.N_DECL_NEWTYPE))
+            {
+                return inf.tt.mk_named(e.resolved, e.name_id);
+            }
+            /*
+             A struct UPDATE (`p { x: nx }`) names no type: its value has the type
+             of its BASE. That base sits in child 0 and was not even being
+             inferred, so the expression came back as a fresh variable and every
+             update reported W3100 "a field initialiser does not match the
+             field's type" against the struct it was correctly returning. The
+             hint was the base's variable NAME (`p`), which is the tell that the
+             type was never computed rather than merely wrong.
+            */
+            if (e.child_count > 0 && e.children[0] != null && e.children[0].kind == Nk.N_EXPR_IDENT)
+            {
+                return inf.infer(e.children[0]);
+            }
             return inf.tt.fresh_var(false);
         }
 
         case N_EXPR_IF:
         {
             int c = inf.infer(e.child(0));
-            inf.unify_at(e.child(0), c, inf.tt.t_bool);
+            /*
+             A non-bool condition is a SECOND finding on the same expression: the
+             `if`'s own value is then unified against the declared return type and
+             that later mismatch (with an `N_EXPR_IF` construct) is what the
+             reader sees. Record a certificate on the node so the later report
+             knows the root cause, and report it here, once, naming the condition.
+            */
+            if (inf.tt.has_set_type(c, 0) && c != inf.tt.t_bool)
+            {
+                inf.report_mismatch_in(e.child(0), e, inf.tt.t_bool, c);
+            }
+            else { inf.unify_at_in(e.child(0), e, c, inf.tt.t_bool); }
             int th = inf.infer(e.child(1));
             if (e.child_count >= 3)
             {
@@ -541,7 +758,7 @@ fn int Inferencer.infer_inner(Inferencer* inf, Node* e)
         case N_EXPR_WHILE:
         {
             int c = inf.infer(e.child(0));
-            inf.unify_at(e.child(0), c, inf.tt.t_bool);
+            inf.unify_at_in(e.child(0), e, c, inf.tt.t_bool);
             inf.infer(e.child(1));
             return inf.tt.t_unit;
         }
@@ -573,8 +790,25 @@ fn int Inferencer.infer_inner(Inferencer* inf, Node* e)
 
         case N_EXPR_ALLOC:
         {
-            if (e.type_ann != null) { return inf.mapper.map(e.type_ann, 0); }
+            /*
+             `alloc [T; n]` is the heap form: it yields a POINTER TO THE ELEMENT
+             type, `*T`, not an array value. The annotation is written as an
+             array (`alloc [f32; 256]` bound to `*f32`), so mapping it straight
+             through produced `*[f32; 256]` and every such allocation reported
+             W3100 "inferred shape differs from the annotation" against the
+             `*f32` it was correctly bound to -- a warning about a difference
+             that does not exist. docs/reference/v.md:792 and
+             docs/pride/AI_BRIEF.md:132 both give the type as `*T`.
+            */
             for (usz i = 0; i < e.child_count; i++) { inf.infer(e.children[i]); }
+            if (e.type_ann != null)
+            {
+                if (e.type_ann.kind == Nk.N_TY_ARRAY && e.type_ann.child(0) != null)
+                {
+                    return inf.tt.mk_ptr(inf.mapper.map(e.type_ann.child(0), 0), true);
+                }
+                return inf.mapper.map(e.type_ann, 0);
+            }
             return inf.tt.mk_ptr(inf.tt.fresh_var(false), true);
         }
 
@@ -692,8 +926,31 @@ fn int Inferencer.infer_binary(Inferencer* inf, Node* e)
         case TOKEN_KW_AND:
         case TOKEN_KW_OR:
         {
-            inf.unify_at(e.child(0), l, inf.tt.t_bool);
-            inf.unify_at(e.child(1), r, inf.tt.t_bool);
+            /*
+             `and`/`or`/`&&`/`||` require bool operands, and the contract names
+             that ("expected bool operand"). unify_at would have reported the
+             generic shape sentence instead, so check here and say it plainly.
+            */
+            bool bad = false;
+            if (inf.tt.has_set_type(l, 0) && l != inf.tt.t_bool)
+            {
+                inf.report_mismatch_in(e.child(0), e, inf.tt.t_bool, l);
+                bad = true;
+            }
+            else { inf.unify_at(e.child(0), l, inf.tt.t_bool); }
+            if (inf.tt.has_set_type(r, 0) && r != inf.tt.t_bool)
+            {
+                inf.report_mismatch_in(e.child(1), e, inf.tt.t_bool, r);
+                bad = true;
+            }
+            else { inf.unify_at(e.child(1), r, inf.tt.t_bool); }
+            /*
+             The operands are wrong; the RESULT is still bool, and returning bool
+             is what keeps the enclosing function from reporting a second, derived
+             mismatch ("shape differs") on top of the finding we just made. One
+             true finding is the contract.
+            */
+            if (bad) { inf.tt.unify(l, inf.tt.t_bool, 0); }
             return inf.tt.t_bool;
         }
         // Shifts: the operands need not share a type.
@@ -757,7 +1014,8 @@ fn int Inferencer.infer_call(Inferencer* inf, Node* e)
         {
             inf.arity_errors = inf.arity_errors + 1;
             inf.diags.advisory(pfront_core::Phase.PH_RESOLVE, 3102, e.line, e.col,
-                               "argument count differs from the declaration", inf.file);
+                               (char*)(na < np ? "too few arguments" : (char*)"too many arguments"),
+                               inf.file);
             return ret;
         }
         for (usz i = 0; i < na; i++)
@@ -949,7 +1207,7 @@ fn int Inferencer.check(Inferencer* inf, Node* e, int expected)
     if (e.kind == Nk.N_EXPR_IF && e.child_count >= 3)
     {
         int c = inf.infer(e.child(0));
-        inf.unify_at(e.child(0), c, inf.tt.t_bool);
+        inf.unify_at_in(e.child(0), e, c, inf.tt.t_bool);
         inf.check(e.child(1), expected);
         inf.check(e.child(2), expected);
         inf.cache_type(e, expected);

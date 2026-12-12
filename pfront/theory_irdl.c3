@@ -1710,6 +1710,25 @@ fn int PgenCompiler.build_from_clauses(PgenCompiler* c, Node* owner)
         Node* pat = cl.child(0);
         if (pat != null && pat.kind == Nk.N_PAT_LITERAL && pat.child_count > 0
             && pat.children[0] != null && pat.children[0].kind == Nk.N_EXPR_STRING) { return -1; }
+        /*
+         A GUARDED clause (`| n, n > 0 -> …`) matches only when the guard
+         holds, which the key/arity protocol cannot express: the tree sees the
+         bare pattern, decides an earlier row "always succeeds", and reports the
+         remaining clauses W4040 "can never match". For
+
+             | n, n > 0 -> 1
+             | n, n < 0 -> -1
+             | _        -> 0
+
+         that condemned two perfectly reachable clauses. Same decision as the
+         string-literal case above: refuse the tree. No tree means no redundancy
+         verdict, which is the honest answer -- the tree cannot know.
+         */
+        for (usz j = 1; j < cl.child_count; j++)
+        {
+            Node* g = cl.children[j];
+            if (g != null && g.kind == Nk.N_GUARD) { return -1; }
+        }
     }
     PgMatrix* m = (PgMatrix*)malloc(PgMatrix::size);
     if (m == null) { return -1; }

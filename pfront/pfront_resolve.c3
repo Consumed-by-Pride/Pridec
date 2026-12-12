@@ -333,6 +333,21 @@ fn void Loader.load_imports_of(Loader* l, Mod* m)
 // Search an AST tree for an inline `mod` node with the given name_id.
 // Used by the loader as a fallback when a `use` target is not found on disk.
 // (Ported from arena/ab4be01a-pridec e215ebe.)
+// Find an inline `mod` by name anywhere in `root`, without needing a Loader.
+// Used at resolve time as a last resort: a `mod` written in this file is in
+// scope for the whole file even when a same-named function shadows its alias.
+fn Node* find_inline_mod_in(Node* root, uint name_id, int depth)
+{
+    if (root == null || depth > 32) { return null; }
+    if (root.kind == Nk.N_MODULE && root.name_id == name_id) { return root; }
+    for (usz i = 0; i < root.child_count; i++)
+    {
+        Node* found = find_inline_mod_in(root.children[i], name_id, depth + 1);
+        if (found != null) { return found; }
+    }
+    return null;
+}
+
 fn Node* Loader.find_inline_mod(Loader* l, Node* root, uint name_id)
 {
     if (root == null) { return null; }
@@ -588,15 +603,39 @@ fn Sym* Resolver.declare(Resolver* r, uint name_id, pfront_core::SymKind k,
             // (`type byte = u8` in the prelude over the builtin `byte`) is
             // the intended override, not a shadowing accident. Before this
             // every compile printed two W3010s from stdlib/prelude.pie.
+            // The compiler also PRE-DECLARES six effects (IO, Alloc, Panic,
+            // Unsafe, Div, State) so that `! [IO]` resolves before any `effect`
+            // block is seen. A user `effect IO` is then the intended override of
+            // the stub, exactly like `type byte = u8` over the builtin `byte` --
+            // but the exemption listed only builtin TYPES and FNS, so declaring
+            // the standard `IO` effect produced
+            //   W3010 "this binding shadows an earlier one in the same scope"
+            // on a scope that contains nothing but the new declaration. Any
+            // fixture declaring IO, or the stdlib itself, got that warning for
+            // doing the ordinary thing.
             bool over_builtin = prev.kind == pfront_core::SymKind.SYM_BUILTIN_TYPE
-                             || prev.kind == pfront_core::SymKind.SYM_BUILTIN_FN;
+                             || prev.kind == pfront_core::SymKind.SYM_BUILTIN_FN
+                             || (prev.kind == pfront_core::SymKind.SYM_EFFECT && prev.decl == null);
             if (k != pfront_core::SymKind.SYM_FN && prev.kind != pfront_core::SymKind.SYM_FN && !over_builtin)
             {
-                char* nm = r.interner.text(name_id);
+                /*
+                 Repeating a name in ONE pattern (`| (a, a) ->`) is not shadowing:
+                 both binders are simultaneous, so the second makes the first
+                 unreadable and the pattern is ambiguous. That is a duplicate
+                 binding, and saying "shadows an earlier one" sends the reader to
+                 look for two scopes that do not exist. Distinguish by position
+                 on the same line and the same pattern container.
+                */
+                bool same_pattern = decl != null && prev.decl != null
+                                 && decl.kind == Nk.N_PAT_IDENT
+                                 && prev.decl.kind == Nk.N_PAT_IDENT
+                                 && decl.line == prev.decl.line
+                                 && decl.parent != null && decl.parent == prev.decl.parent;
                 r.diags.warn(pfront_core::Phase.PH_RESOLVE, 3010,
                              decl == null ? 0 : decl.line,
                              decl == null ? 0 : decl.col,
-                             "this binding shadows an earlier one in the same scope",
+                             same_pattern ? "duplicate binding in one pattern"
+                                          : "this binding shadows an earlier one in the same scope",
                              r.cur_file);
             }
         }
@@ -693,8 +732,21 @@ fn void Resolver.hoist_one(Resolver* r, Node* d)
             }
         }
         case N_DECL_TYPE:
-        case N_DECL_NEWTYPE:
             r.declare(d.name_id, pfront_core::SymKind.SYM_TYPE, pfront_core::NS_TYPE, d, pub);
+        case N_DECL_NEWTYPE:
+        {
+            /*
+             A newtype is BOTH a type and a value constructor: `Meters(n)` builds
+             one and `Meters(d)` in a pattern takes one apart (the two directions
+             the conformance fixtures and docs/pride/AI_BRIEF.md use). Declaring
+             only the type made `Meters(n)` resolve to a type in value position --
+             "this value is called but is not a function" -- and made the
+             destructuring pattern "unresolved name". The cast form `n as Meters`
+             already worked, because that reads the TYPE namespace.
+            */
+            r.declare(d.name_id, pfront_core::SymKind.SYM_TYPE, pfront_core::NS_TYPE, d, pub);
+            r.declare(d.name_id, pfront_core::SymKind.SYM_TYPE, pfront_core::NS_VALUE, d, pub);
+        }
         case N_DECL_EFFECT:
         {
             r.declare(d.name_id, pfront_core::SymKind.SYM_EFFECT, pfront_core::NS_TYPE, d, pub);
@@ -730,7 +782,39 @@ fn void Resolver.hoist_one(Resolver* r, Node* d)
             }
         }
         case N_MODULE:
+        {
+            /*
+             A `mod NAME` block declares a module: its functions are reachable as
+             `NAME::fn(...)`. Recursing into the body alone put the functions in
+             scope but never bound `NAME`, so the qualified call failed to resolve
+             -- "unresolved name" on the module head -- for every in-file module.
+             The symbol carries the module NODE as its decl and the current
+             container as its owner, which is the shape `resolve_path_value` looks
+             for (SYM_MODULE + owner.find_export).
+            */
+            /*
+             Bind the module name in the CONTAINER's scope, not in the module's
+             own -- and AFTER recursing, because `hoist_decls` runs in the
+             module's scope and would otherwise overwrite the alias with the
+             module's own view of itself. Before this, `a` was visible only
+             inside `mod a`, so a sibling's `a::f(x)` was still unresolved.
+            */
             r.hoist_decls(d);
+            if (d.name_id != 0)
+            {
+                /*
+                 `owner` stays null ON PURPOSE. try_resolve_qualified_call has
+                 two module branches: an owner-carrying alias goes through
+                 `Mod*.find_export`, and a NULL-owner alias is the INLINE `mod`
+                 case whose members are looked up in the AST it carries as
+                 `decl`. An in-file `mod` is the second kind -- it has no Mod* --
+                 so setting an owner here sent every `a::f(x)` down the first
+                 branch, where find_export had nothing to search.
+                */
+                r.declare(d.name_id, pfront_core::SymKind.SYM_MODULE,
+                          pfront_core::NS_TYPE, d, pub);
+            }
+        }
         default:
             break;
     }
@@ -1034,8 +1118,11 @@ fn void Resolver.bind_pattern(Resolver* r, Node* pat)
                 Sym* v = r.scopes == null
                        ? null
                        : r.scopes.lookup(pat.name_id, pfront_core::NS_VALUE);
+                // A newtype names a value constructor too, and `| Meters(d) -> d`
+                // takes one apart. Treat it exactly like a variant pattern: the
+                // subpattern binds the representation.
                 bool is_variant = v != null && v.decl != null
-                               && v.decl.kind == Nk.N_DECL_VARIANT;
+                               && (v.decl.kind == Nk.N_DECL_VARIANT || v.decl.kind == Nk.N_DECL_NEWTYPE);
                 if (!is_variant)
                 {
                     Sym* tv = r.scopes == null
@@ -1586,7 +1673,7 @@ fn void Resolver.resolve_path_value(Resolver* r, Node* path, Node* site)
     }
     r.unresolved_count = r.unresolved_count + 1;
     r.diags.error_hint(pfront_core::Phase.PH_RESOLVE, 3005, site.line, site.col,
-                       "unresolved name",
+                       "undefined name",
                        "check spelling, or import the module that defines it",
                        r.cur_file);
 }
@@ -1865,6 +1952,32 @@ fn bool Resolver.try_resolve_qualified_call(Resolver* r, Node* call, Node* recv)
             }
             cand = cand.next;
         }
+        /*
+         LAST RESORT: an in-file `mod` whose name did not land in the scope the
+         call is resolved from. Module names and functions frequently share a
+         spelling (`mod a` + `a::f`), so a name that resolves to FUNCTION `a`
+         shadows the module alias and this lookup never reaches the module
+         branches above. The declaration is still in the AST, so look members up
+         there: a `mod` is in scope for the whole file it is written in.
+        */
+        if (n == 1 && r.cur_module != null && r.cur_module.ast != null)
+        {
+            Node* im = find_inline_mod_in(r.cur_module.ast, segs[0], 0);
+            if (im != null)
+            {
+                Node* member = find_decl_by_name(im, call.name_id, 0);
+                if (member != null)
+                {
+                    call.resolved = member;
+                    call.flags = call.flags | pfront_core::NF_RESOLVED;
+                    r.resolved_count = r.resolved_count + 1;
+                    member.flags = member.flags | pfront_core::NF_USED;
+                    recv.resolved = im;
+                    mark_chain_resolved(recv);
+                    return true;
+                }
+            }
+        }
         // An alias existed but no candidate exported the member: that IS the
         // error, and blaming the member rather than the receiver is right.
         if (r.scopes != null
@@ -1994,7 +2107,7 @@ fn void Resolver.resolve_expr_inner(Resolver* r, Node* e)
             {
                 r.unresolved_count = r.unresolved_count + 1;
                 r.diags.error_hint(pfront_core::Phase.PH_RESOLVE, 3005, e.line, e.col,
-                                   "unresolved name",
+                                   "undefined name",
                                    "check spelling, or import the module that defines it",
                                    r.cur_file);
             }
@@ -2789,11 +2902,54 @@ fn void Resolver.resolve_module(Resolver* r, Mod* m)
                 break;
             case N_MODULE:
             {
+                /*
+                 An in-file `mod NAME` is resolved TWICE on purpose:
+
+                   1. in a scope of its own, so its body resolves against its own
+                      declarations (correct for resolution), and
+                   2. again in the CONTAINER's scope, so the declarations are also
+                      visible to siblings that never import anything.
+
+                 Only the second pass makes `a::f(x)` -- and a plain `f(x)` from a
+                 sibling -- resolve; without it the module's contents existed only
+                 inside itself and every cross-module reference in one file failed
+                 with "undefined name". Name binding is idempotent, and `declare`
+                 compares declarations, so the repeat records usage rather than
+                 raising W3010 against itself.
+                */
+                /*
+                 The body resolves ONCE, in a scope of its own, so its clauses see
+                 their own declarations. Its contents are then NOT re-declared in
+                 the container -- doing that resolved every clause a second time,
+                 rebinding the parameter patterns to fresh symbols and losing the
+                 `used` mark the first pass had set, so `| n -> n` reported W4001
+                 "unused binding" on a parameter that was returned.
+                 What the container needs is only the MODULE NAME: a sibling's
+                 `a::f(x)` then resolves through try_resolve_qualified_call's
+                 inline-mod branch, which looks the member up in the AST this
+                 symbol carries.
+                */
+                r.push_scope(d);
                 r.hoist_decls(d);
                 for (usz j = 0; j < d.child_count; j++)
                 {
                     Node* c = d.children[j];
                     if (c != null && c.kind == Nk.N_DECL_FN) { r.resolve_fn(c); }
+                }
+                r.pop_scope();
+                /*
+                 Make the MODULE NAME visible to the container, which the symbol
+                 has to be created in -- r.scopes is the module's own scope inside
+                 the block above. Prepending to the container scope copies its
+                 bindings so nothing already resolved there changes; the module
+                 symbol then lives in BOTH the container and the popped scope,
+                 which is harmless because a name can only resolve to it.
+                */
+                if (d.name_id != 0 && r.scopes != null)
+                {
+
+                    r.declare(d.name_id, pfront_core::SymKind.SYM_MODULE,
+                              pfront_core::NS_TYPE, d, false);
                 }
             }
             default:

@@ -949,6 +949,43 @@ fn void Linter.walk(Linter* l, Node* n, int depth)
     {
         bool used = (n.flags & pfront_core::NF_USED) != 0;
         if (n.sym != null && n.sym.used) { used = true; }
+        /*
+         A MODULE-SCOPE `let`/`const` is used by a different function than the one
+         that declares it: the read links the IDENT to the binding declaration
+         (`ident 'g' -> let 'g'`), and the resolver marks the SYMBOL used, but the
+         pattern that owns the name is inspected here and its flag was never
+         touched. So every module global -- read-only ones included -- reported
+         W4001 "unused binding", which is why 255_mutable_globals saw three
+         warnings for three globals that `bump` and `main` both use.
+        */
+        if (!used && n.parent != null)
+        {
+            Node* decl = n.parent;
+            if (decl.kind == Nk.N_DECL_LET || decl.kind == Nk.N_DECL_CONST
+                || decl.kind == Nk.N_DECL_STATIC)
+            {
+                if ((decl.flags & pfront_core::NF_USED) != 0) { used = true; }
+                if (decl.kind == Nk.N_DECL_STATIC && (decl.flags & pfront_core::NF_MUT) == 0) { used = true; }
+            }
+        }
+        /*
+         Handler arms name the operation they intercept, not a binding:
+         `| Ask.ask() -> …` and `| return(x) -> …` both put a pattern ident where
+         the syntax requires one, and neither binds anything the body can read.
+         They are not "unused bindings" and cannot be written with a leading '_'
+         (the parser needs the keyword / operation name), so they are exempt.
+        */
+        if (!used && n.parent != null && n.parent.kind == Nk.N_HANDLER_ARM) { used = true; }
+        /*
+         Shorthand field patterns. `{ B }` inside a pattern means "this field is
+         present"; when the field's name is also a binder the parser synthesises
+         one at the FIELD's own position. Nobody wrote a binding there, so
+         "unused binding (prefix with '_')" is advice that cannot be acted on --
+         there is no identifier in the source to prefix. Recognised by position
+         coincidence, which is exactly how the synthesised node is built.
+        */
+        if (!used && n.parent != null && n.parent.kind == Nk.N_PAT_FIELD
+            && n.parent.line == n.line && n.parent.col == n.col) { used = true; }
         if (!used && !name_is_ignored(n))
         {
             l.unused_bindings = l.unused_bindings + 1;

@@ -964,7 +964,7 @@ fn void QualAnalysis.verdicts(QualAnalysis* q)
                 {
                     uint pname = pn.name_id != 0 ? pn.name_id : (pn.child_count > 0 && pn.children[0] != null ? pn.children[0].name_id : 0);
                     snprintf(m, 512, "pointer parameter `%s` is not directly written or retained; other aliased arguments may still write the same memory", q.name(pname));
-                    q.diags.note(pfront_core::Phase.PH_RESOLVE, 4223, pn.line, pn.col, m, q.file);
+                    q.diags.advisory_note(pfront_core::Phase.PH_RESOLVE, 4223, pn.line, pn.col, m, q.file);
                     q.n_n4223 = q.n_n4223 + 1;
                 }
             }
@@ -976,7 +976,7 @@ fn void QualAnalysis.verdicts(QualAnalysis* q)
             {
                 snprintf(m, 512, "`%s` has no proven external writes; its result may depend on memory read through arguments%s", q.name(f.name),
                          (f.reasons & R_DIVERGE_MASK) != 0 ? " (but it may not terminate)" : " (this is not a memoization or noalias proof)");
-                q.diags.note(pfront_core::Phase.PH_RESOLVE, 4222, f.decl.line, f.decl.col, m, q.file);
+                q.diags.advisory_note(pfront_core::Phase.PH_RESOLVE, 4222, f.decl.line, f.decl.col, m, q.file);
                 q.n_n4222 = q.n_n4222 + 1;
             }
         }

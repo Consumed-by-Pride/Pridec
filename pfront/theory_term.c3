@@ -438,6 +438,7 @@ const int OP_KEY_BASE = 512;
 const int LIT_KEY_BASE  = 600;
 const int VAR_KEY_BASE  = 740;
 const int CALL_KEY_BASE = 880;
+const int RCD_KEY_BASE  = 1040;
 const int KEY_BAND      = 140;
 
 fn int top_key(Node* n)
@@ -486,6 +487,32 @@ fn int top_key(Node* n)
     if (n.kind == Nk.N_PAT_VARIANT && n.name_id != 0)
     {
         return VAR_KEY_BASE + (int)(n.name_id % (uint)KEY_BAND);
+    }
+    /*
+     A STRUCT/record pattern is keyed by the FIELD it names, for the fourth
+     time the same reasoning applies. `{ some: v }` and `{ none: n }` are both
+     N_PAT_STRUCT with name_id 0, so the kind key made them one constructor and
+     the decision tree decided the second could never match -- W4040 on an
+     exhaustiveness-COMPLETE union match that the fixture
+     tests/conformance requires to be clean:
+
+         | { some: v } -> v
+         | { none: n } -> n
+
+     The field name is what distinguishes the arms. A struct pattern that
+     binds no field at all (bare `{}`) keeps the kind key and stays
+     conservative.
+    */
+    if (n.kind == Nk.N_PAT_STRUCT && n.child_count > 0)
+    {
+        for (usz i = 0; i < n.child_count; i++)
+        {
+            Node* f = n.children[i];
+            if (f != null && f.kind == Nk.N_PAT_FIELD && f.name_id != 0)
+            {
+                return RCD_KEY_BASE + (int)(f.name_id % (uint)KEY_BAND);
+            }
+        }
     }
     /*
      A CALL is keyed by its callee, for the third time the same reasoning

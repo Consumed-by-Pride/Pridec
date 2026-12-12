@@ -285,8 +285,13 @@ fn Sort GradualChecker.sort_of(GradualChecker* g, Node* e, int depth)
                 return Sort.SORT_CALLABLE;
             }
             if (d.kind == Nk.N_DECL_EFFECT_OP) { return Sort.SORT_EFFECT; }
+            // A newtype is a type AND a value constructor (`Meters(n)`), exactly
+            // like a struct literal `P { .. }`, so calling it is fine. It was
+            // missing from this list, so the gradual checker fell through to
+            // "this value is called but is not a function" (W4060) on every
+            // newtype construction -- a warning about correct code.
             if (d.kind == Nk.N_DECL_STRUCT || d.kind == Nk.N_DECL_ENUM
-             || d.kind == Nk.N_DECL_UNION) { return Sort.SORT_TYPE; }
+             || d.kind == Nk.N_DECL_UNION || d.kind == Nk.N_DECL_NEWTYPE) { return Sort.SORT_TYPE; }
             if (d.kind == Nk.N_DECL_VARIANT) { return Sort.SORT_AGGREGATE; }
             if (d.type_ann != null) { return sort_of_type(d.type_ann, 0); }
             return Sort.SORT_UNKNOWN;

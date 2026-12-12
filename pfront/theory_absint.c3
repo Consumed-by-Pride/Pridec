@@ -708,6 +708,21 @@ fn void AbstractInterpreter.destroy(AbstractInterpreter* ai)
 // The interval may straddle zero while the sign domain still excludes it.
 fn bool AbstractInterpreter.divisor_known_nonzero(AbstractInterpreter* ai, Node* d)
 {
+    /*
+     Look through a CAST before asking whether the divisor is known nonzero.
+
+     This used to require N_EXPR_IDENT, so `a / (b as f64)` was not recognised
+     even when the branch had already established `b != 0`: the facts were about
+     `b`, the divisor node was the cast, and the two never met. The result was a
+     W4130 "divisor may be zero" on the guard-protected branch of
+
+         if b == 0i64 then 0.0 else (a as f64) / (b as f64)
+
+     while the identical `a / b` (no cast) was correctly silent. A cast does not
+     change the value, so the fact transfers; keep unwrapping through nested
+     casts, then consult the same sign state as before.
+    */
+    while (d != null && d.kind == Nk.N_EXPR_CAST && d.child_count > 0) { d = d.child(0); }
     if (d == null || d.kind != Nk.N_EXPR_IDENT || d.resolved == null) { return false; }
     int vi = ai.state.find(d.resolved);
     if (vi < 0) { return false; }
@@ -1223,6 +1238,112 @@ fn void AbstractInterpreter.transfer(AbstractInterpreter* ai, Node* s, int depth
     }
 }
 
+// Which clause of `fn` is this? -1 when it cannot be determined.
+fn int AbstractInterpreter.clause_index_of(AbstractInterpreter* ai, Node* fn_decl, Node* clause)
+{
+    if (fn_decl == null || clause == null) { return -1; }
+    int idx = 0;
+    for (usz i = 0; i < fn_decl.child_count; i++)
+    {
+        Node* c = fn_decl.children[i];
+        if (c == null || c.kind != Nk.N_CLAUSE) { continue; }
+        if (c == clause) { return idx; }
+        idx = idx + 1;
+    }
+    return -1;
+}
+
+// Walk a pattern alongside a value expression, recording the binders that an
+// earlier clause has already pinned to a literal different from `NONE`.
+fn void AbstractInterpreter.exclude_pattern(AbstractInterpreter* ai, Node* pat, Node* val,
+                                            long except_value, bool has_except)
+{
+    if (pat == null || val == null) { return; }
+    // A literal in PATTERN position is an N_PAT_LITERAL wrapping the value; a
+    // bare N_EXPR_INT appears when the pattern is already resolved.
+    if (pat.kind == Nk.N_PAT_LITERAL && pat.child_count > 0)
+    {
+        pat = pat.children[0];
+        if (pat == null) { return; }
+    }
+    if (pat.kind == Nk.N_EXPR_INT)
+    {
+        long v = (long)pat.p.ival;
+        if (has_except && v == except_value) { return; }
+        // The earlier clause takes every OTHER value at this position, so this
+        // clause can only run when the argument is exactly `v`.
+        // In clause position the "value" is the binder PATTERN itself, already
+        // linked to the declaration the body will read.
+        Node* target = val.kind == Nk.N_EXPR_IDENT ? val : (val.kind == Nk.N_PAT_IDENT ? val : null);
+        if (target != null)
+        {
+            /*
+             Key the fact on the ANCHOR the body's identifiers resolve to. A clause
+             binder pattern is not itself the anchor: the body's `ident 'b'` links
+             to `pat-ident 'b'` directly, while `target.resolved` is empty for a
+             pattern. Using the pattern node as the key is what makes the body's
+             read of `b` see the interval the earlier clause established.
+            */
+            /*
+             The earlier clause MATCHED when the argument was `v`, so this clause
+             (which is reached only if the earlier one did not) sees `val != v`.
+             Recording `val == v` would be exactly backwards and would then prove
+             the divisor ZERO -- turning the true "may be zero" into a false
+             "is always zero". Only the exclusion is sound here.
+            */
+            Node* anchor = target.resolved != null ? target.resolved : target;
+            int vi = ai.state.declare(anchor, target.name_id);
+            if (vi >= 0)
+            {
+                Sign sg = ai.state.vars[vi].sign;
+                if (v == 0)
+                {
+                    if (sg == Sign.SIGN_TOP || sg == Sign.SIGN_NONZERO) { ai.state.vars[vi].sign = Sign.SIGN_NONZERO; }
+                    else if (sg == Sign.SIGN_NONNEG) { ai.state.vars[vi].sign = Sign.SIGN_POS; }
+                    else if (sg == Sign.SIGN_NONPOS) { ai.state.vars[vi].sign = Sign.SIGN_NEG; }
+                }
+                else if (sg == Sign.SIGN_ZERO) { ai.state.reachable = false; }
+                ai.narrowings = ai.narrowings + 1;
+            }
+        }
+        return;
+    }
+    if (pat.kind == Nk.N_PAT_TUPLE && val.kind == Nk.N_PAT_TUPLE
+        && pat.child_count == val.child_count)
+    {
+        // The argument list of a clause is stored as a PATTERN tuple, not a value
+        // tuple, so pair the two positionally through the pattern nodes.
+        for (usz i = 0; i < pat.child_count; i++) { ai.exclude_pattern(pat.children[i], val.children[i], 0, false); }
+        return;
+    }
+    // A wildcard / binder accepts anything, so it excludes nothing.
+}
+
+// Clause ORDER is a branch condition. `| (_, 0) -> … | (a, b) -> a / b` means
+// the second body runs only when b != 0 -- the first would have taken it. This
+// records what the clauses before `clause` rule out, so the division lint does
+// not report a zero divisor on the arm written to intercept exactly that case.
+fn void AbstractInterpreter.exclude_earlier_literals(AbstractInterpreter* ai, Node* fn_decl,
+                                                    Node* clause, int clause_index)
+{
+    if (clause_index <= 0 || clause == null) { return; }
+    Node* here = clause.child(0);
+    if (here == null) { return; }
+    int idx = 0;
+    for (usz i = 0; i < fn_decl.child_count; i++)
+    {
+        Node* c = fn_decl.children[i];
+        if (c == null || c.kind != Nk.N_CLAUSE) { continue; }
+        if (idx >= clause_index) { break; }
+        Node* before = c.child(0);
+        if (before != null)
+        {
+            ai.exclude_pattern(before, here, 0, false);
+        }
+        idx = idx + 1;
+    }
+}
+
 fn void AbstractInterpreter.run(AbstractInterpreter* ai, Node* root)
 {
     if (root == null) { return; }
@@ -1239,9 +1360,49 @@ fn void AbstractInterpreter.run(AbstractInterpreter* ai, Node* root)
                 if (c == null) { continue; }
                 if (c.kind == Nk.N_CLAUSE)
                 {
+                    /*
+                     A clause guard is a FACT on the clause body, exactly like an
+                     `if` condition on its then-branch -- and the interpreter
+                     already records those. It was transferring only the body, so
+                     the guard of
+
+                         | (x, y), y != 0 -> x / y
+
+                     never reached `assume` and the division was reported W4130
+                     "divisor may be zero on some path": a false positive on code
+                     that had just discharged that very obligation. The identical
+                     `if y != 0 then x / y else 0` was correctly silent, which is
+                     what identified the missing assume rather than a missing
+                     analysis. Assumed BEFORE the body, and only when the guard is
+                     unguarded-false-free of effects -- `assume` reads one
+                     expression and records a sign/interval fact.
+                    */
+                    /*
+                     CLAUSE ORDER IS A FACT. `| (_, 0) -> fail | (a, b) -> a / b`
+                     has already ruled out b == 0 for the second body: if b were
+                     zero the first clause would have matched. Not modelling that
+                     reported W4130 "divisor may be zero" on the very pattern that
+                     exists to intercept the zero case -- the shape used throughout
+                     the fixtures, and the reason 147_effect_result warned on a
+                     function whose whole job is a safe division.
+
+                     Recorded the same way `!=` is: a literal subpattern fixes the
+                     binder's interval, and a literal RANGE fixpoint (`0` / `1` /
+                     `_`) is unbounded, so only exact literals narrow.
+                    */
+                    // BEFORE the body: the facts the earlier clauses establish are
+                    // a precondition of this one, not a conclusion drawn after it.
+                    ai.exclude_earlier_literals(d, c, ai.clause_index_of(d, c));
                     for (usz j = 1; j < c.child_count; j++)
                     {
-                        ai.transfer(c.children[j], 0);
+                        Node* part = c.children[j];
+                        if (part == null) { continue; }
+                        if (part.kind == Nk.N_GUARD && part.child_count > 0)
+                        {
+                            ai.assume(part.child(0), true, 0);
+                            continue;
+                        }
+                        ai.transfer(part, 0);
                     }
                 }
                 else if (c.kind == Nk.N_BLOCK) { ai.transfer(c, 0); }

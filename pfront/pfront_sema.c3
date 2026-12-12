@@ -726,6 +726,26 @@ fn bool wildcard_useful(PatMatrix* m, Node* enum_decl, int depth, UsefulnessResu
         return wildcard_useful(d, null, depth + 1, res);
     }
 
+    // bool has exactly two constructors, and both are CtorKind.CTOR_BOOL.
+    // This used to fall through to the "unknown/infinite signature" tail below,
+    // which assumes there is always a value outside the listed set -- true for
+    // ints and strings, false for bool. So `match b { true -> 1, false -> 0 }`
+    // was reported W4012 "match is non-exhaustive" even though it names every
+    // value the type has. Both arms present means the signature is complete and
+    // there is nothing left to witness.
+    if (enum_decl == null && nc > 0 && ctors[0].kind == CtorKind.CTOR_BOOL)
+    {
+        bool t = false; bool f = false;
+        for (usz k = 0; k < nc; k++)
+        {
+            if (ctors[k].kind == CtorKind.CTOR_BOOL) { if (ctors[k].value != 0) { t = true; } else { f = true; } }
+        }
+        if (t && f) { return false; }   // complete: no missing case
+        // Only one arm: the other is the witness.
+        res.found_witness = false;       // a bool witness has no name_id to print
+        return true;
+    }
+
     // Complete signature test: for an enum we know the full constructor set.
     if (enum_decl != null)
     {
@@ -847,24 +867,10 @@ fn Node* enum_from_enclosing_signature(Node* binder)
 
 fn Node* resolve_enum_for(Node* scrut)
 {
-    if (scrut == null) { return null; }
-    if (scrut.resolved != null)
-    {
-        Node* d = scrut.resolved;
-        if (d.kind == Nk.N_DECL_ENUM) { return d; }
-        if (d.type_ann != null && d.type_ann.resolved != null
-            && d.type_ann.resolved.kind == Nk.N_DECL_ENUM) { return d.type_ann.resolved; }
-        // A binder annotated with an enum type.
-        if (d.kind == Nk.N_PAT_IDENT && d.type_ann != null)
-        {
-            Node* t = enum_from_type(d.type_ann);
-            if (t != null) { return t; }
-        }
-        // Clause binders carry no annotation; consult the fn signature.
-        Node* viaSig = enum_from_enclosing_signature(d);
-        if (viaSig != null) { return viaSig; }
-    }
-    return null;
+    // Single implementation, shared with the PGL certificate layer -- see
+    // pfront_core.enum_of_scrutinee. Keeping two copies is what let a fixed
+    // `let`-bound scrutinee still warn from the other layer.
+    return pfront_core::enum_of_scrutinee(scrut);
 }
 
 fn void PatternAnalysis.check_match(PatternAnalysis* a, Node* m)
