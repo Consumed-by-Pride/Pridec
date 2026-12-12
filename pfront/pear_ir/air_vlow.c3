@@ -337,6 +337,39 @@ fn Val Ll.prd(Ll* l, AirPrd* p)
             v.op = t; v.ty = et; return v;
         }
         case APRD_GEP: return l.gep(p);
+        case APRD_OFFSETOF:
+        {
+            // `offsetof(T, f)` (AIR 3.1). The writer has always printed this
+            // producer and the emitter now builds one, but the LLVM consumer
+            // did not handle it, so a module using it was rejected with
+            // "producer is not part of the low profile: offsetof".
+            //
+            // Same gep-null idiom as SIZEOF above, plus the field index: in LLVM
+            // `getelementptr T, ptr null, i32 0, i32 <slot>` is the ADDRESS of
+            // the field in a null object, which is its offset from the start of
+            // the struct -- a constant the optimiser folds. The field's SLOT
+            // comes from the declared field order (the same table gep uses), and
+            // an unknown field is an error, not a silent 0.
+            if (p.ty == null || !ty_low(p.ty, 0)) { l.err("offsetof of a non-low type", null); return v; }
+            if (p.ty.tag != ATYP_NOMINAL) { l.err("offsetof of a type that is not a struct", null); return v; }
+            AirDecl* dd = l.find_data(p.ty.name);
+            long slot = -1;
+            if (dd != null && dd.ctor_count == 1)
+            {
+                for (usz i = 0; i < dd.ctors[0].field_count; i++)
+                {
+                    if (dd.ctors[0].fields[i].name != null && p.name != null && air_text::streq(dd.ctors[0].fields[i].name, p.name)) { slot = (long)i; break; }
+                }
+            }
+            if (slot < 0) { l.err("offsetof of a field that is not declared", p.name); return v; }
+            char* t1 = l.fresh(); char* t2 = l.fresh();
+            Sb* o = l.out();
+            o.put("  "); o.put(t1); o.put(" = getelementptr "); l.ty(o, p.ty); o.put(", ptr null, i32 0, i32 ");
+            o.int_(slot); o.putc('\n');
+            o.put("  "); o.put(t2); o.put(" = ptrtoint ptr "); o.put(t1);
+            o.put(air_util::g_ptr_bits == 32 ? " to i32\n" : " to i64\n");
+            v.op = t2; v.ty = l.m.t_usz; return v;
+        }
         case APRD_TUPLE: case APRD_RECORD: case APRD_ARRAY: return l.aggregate(p);
         case APRD_SIZEOF:
         {

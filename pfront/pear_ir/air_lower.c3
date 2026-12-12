@@ -3725,7 +3725,22 @@ fn AirCmd* AirLower.control_expr(AirLower* lr, Node* n, AirCns* k)
         case Nk.N_EXPR_OFFSETOF:
         {
             lr.total_prd++;
-            return lr.cut(air_ir::air_mk_sizeof(lr.arena, lr.mod.t_usz), k);
+            // `offsetof(T, f)` used to be cut as `sizeof(usz)` -- the SIZE OF A
+            // WORD, not the field's offset. That is a silent wrong answer, not a
+            // refusal: the module verified (sizeof(usz) is well formed) and
+            // computed 8 for every offsetof. Emit the real producer; if the type
+            // or field cannot be named, refuse rather than invent a number.
+            AirPrd* op = air_ir::air_new_AirPrd(lr.arena);
+            if (op == null) { return lr.cut(air_ir::air_mk_sizeof(lr.arena, lr.mod.t_usz), k); }
+            op.tag = APRD_OFFSETOF;
+            op.ty = air_types::air_ty(lr.mod, n.type_ann, lr.it);
+            op.name = node_text(n, lr.it);
+            if (op.ty == null || op.name == null)
+            {
+                lr.note_bad(lr.dup("offsetof whose type or field cannot be named at this point in lowering"));
+                return lr.cut(air_ir::air_mk_sizeof(lr.arena, lr.mod.t_usz), k);
+            }
+            return lr.cut(op, k);
         }
         default:
         {

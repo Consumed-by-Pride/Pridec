@@ -71,3 +71,10 @@ tmp/
 examples/tokei/main.c
 examples/tokei/main.low.air
 *.low.air
+
+# prog/ emissions are byproducts of tests/air3/low_corpus.sh, which writes to
+# tmp/low-corpus. Anything checked in here goes stale the moment the lowering
+# changes (fe01_for_each.air still carried the pre-fix `jump %ret()`), and no
+# gate reads it -- tests/air3/run.sh reads good/, bad/, bad_verify/ only.
+tests/air3/prog/**/*.air
+tests/air3/prog/*.air

@@ -3692,6 +3692,39 @@ fn Vx Low.expr(Low* lw, Node* n, AirTyp* want)
             if (t == null) { return lw.unit(); }
             return lw.sizeof_(t);
         }
+        case Nk.N_EXPR_OFFSETOF:
+        {
+            // `offsetof(T, field)` -- AIR carries APRD_OFFSETOF since 3.1 and the
+            // writer prints it, but NOTHING produced one, so the construct fell
+            // through to the default arm and refused with "not lowered yet
+            // (expression): offsetof".
+            //
+            // The parser does NOT put the type or the field in children:
+            //   n.type_ann = the parsed type;  n.name_id / n.p.sptr = the field
+            // (see parse offset_of). Reading children here silently missed both
+            // and made the case reject valid input.
+            AirTyp* t = lw.ty(n.type_ann);
+            if (t == null) { lw.unsup(n, "offsetof without a type"); return lw.unit(); }
+            char* f = lw.text(n);
+            if (f == null) { lw.err(n, "offsetof without a field name", null); return lw.unit(); }
+            long idx = -1;
+            if (lw.field_ty(t, f, &idx) == null || idx < 0)
+            {
+                lw.err(n, "offsetof of a field that is not declared", f);
+                return lw.unit();   // refuse: a bad offset would be a silent 0
+            }
+            AirPrd* op = air_ir::air_new_AirPrd(lw.a);
+            if (op == null) { return lw.unit(); }
+            op.tag = APRD_OFFSETOF; op.ty = t; op.name = f;
+            // NOT lw.let_(op, ...): let_ assigns p.ty = <the RESULT type>, which
+            // would overwrite the struct type the writer prints as offsetof's
+            // first argument and emit `offsetof(usz, y)`. Push the binding
+            // directly, like sizeof_ does, so op.ty stays the struct.
+            Ins* oi = lw.push(I_LET);
+            if (oi == null) { return lw.unit(); }
+            oi.name = lw.fresh("_off"); oi.a = op;
+            return lw.vref(oi.name, lw.m.t_usz);
+        }
         case Nk.N_EXPR_SYSCALL:
         {
             if (n.child_count == 0 || n.child_count > 7) { lw.err(n, "syscall needs 1 to 7 operands", null); return lw.unit(); }
