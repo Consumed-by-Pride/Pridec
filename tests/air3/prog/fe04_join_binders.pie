@@ -1,0 +1,61 @@
+-- EXIT: 15
+-- Pin for the JOIN-BINDER convention (J1) at statement-continuation sites.
+--
+-- The verifier counted this as a convention rather than a violation, so no gate
+-- ever failed on it and it grew quietly: across the 95-module benchmark corpus
+-- the producer emitted 15,650 `%kN` covariables that nothing bound -- cuts to a
+-- continuation that is not in scope. `tests/exec/01_hello.air` alone carried
+-- them, which is why the number looked like background noise instead of a bug.
+--
+-- The mechanism: seq_cmds lowers a fall-through statement against a fresh
+-- continuation `after` (`<stmt | %kN>`) so the following statements become the
+-- continuation's body, then sequences those statements AFTER the command as
+-- `next`. It minted %kN and never bound it. The fix wraps each such statement in
+-- `mu~ %kN.`, so the join names a binder -- AIR.md §12 step 2 ("explicit joins:
+-- lower %kN to mu %kN. binders").
+--
+-- This fixture is deliberately a chain of statement-position blocks: if the
+-- binder wrapper is dropped, every `unit` cut inside them goes back to naming a
+-- free covariable. Nothing here checks the AIR text (no gate does); the file is
+-- a shape that exercises the site, and `airtool verify` on its emission reports
+-- J1 without failing. It lives here so the shape cannot disappear silently.
+--
+-- Exit 15 = all four arms agreed.
+
+fn step : i64 -> i64
+  | n ->
+      let mut a : i64 = n
+      -- a bare block in statement position: the exact site
+      do
+        let b : i64 = a + 1
+        let c : i64 = b * 2
+        a = c
+      let mut d : i64 = a
+      do
+        let e : i64 = d - 1
+        d = e
+      a + d
+
+fn guarded : i64 -> i64
+  | n ->
+      let mut s : i64 = 0
+      let mut i : i64 = 0
+      while i < n
+        do
+          let t : i64 = i + 1
+          s = s + t
+        i = i + 1
+      s
+
+fn main : () -> i64
+  | () ->
+      let mut f : i64 = 0
+      if step(2) == 9
+        f = f + 1
+      if step(0) == 0
+        f = f + 2
+      if guarded(4) == 10
+        f = f + 4
+      if guarded(0) == 0
+        f = f + 8
+      f

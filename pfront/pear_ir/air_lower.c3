@@ -1598,8 +1598,20 @@ fn AirCmd* AirLower.stmts(AirLower* lr, Node* container, char* k, bool tail_is_k
                 // next — is emitted into that block by the backend. (Passing the
                 // container's own `k` made the statement jump out of the block,
                 // and is_terminal_cmd() then let seq_cmds() drop `cur`.)
+                // …and BIND it. Minting `after` and cutting the statement into
+                // it (`<…|%kN>`) left %kN free: nothing in the emitted module
+                // ever evaluated that cut's body, because the body was not
+                // inside the cut -- it was sequenced AFTER the whole command as
+                // `next`. So a block like `let v = …; let w = …; p = …` emitted
+                // `<unit | %k16>` in a comu chain with no `mu %k16.` anywhere,
+                // i.e. a cut to a continuation that is not in scope (convention
+                // J1, which the verifier counts rather than fails). Wrapping the
+                // statement in `mu~ %kN.` makes the join a real binder whose body
+                // is the continuation, which is the same shape the `defer` case
+                // above already uses, and it is what AIR.md §12 step 2 asks for.
                 char* after = lr.fresh_k();
-                sc = lr.cmd(s, after);
+                lr.mutilde++;
+                sc = air_ir::air_mk_mutilde(lr.arena, after, lr.cmd(s, after));
             }
             if (sc_consumes_cur)
             {
