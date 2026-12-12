@@ -2689,9 +2689,48 @@ fn AirCmd* AirLower.method_generic(AirLower* lr, Node* recv, char* mname, Node**
     return out;
 }
 
+// mod_const_ref — if `n` is a module-qualified reference to a CONSTANT
+// (`os.linux.PROT_READ`), name that constant directly instead of emitting a
+// field chain.
+//
+// This is AIR.md §12 step 3 ("resolve module-path roots"). The resolver already
+// links the whole chain: `try_resolve_module_chain` sets `e.resolved` to the
+// const's declaration and `e.sym` to its export. Lowering ignored that and
+// walked the chain as field accesses on its FIRST SEGMENT, which is a module
+// name and therefore not a value -- producing `<os | field linux #0 · field
+// PROT_READ #0 · …>`, a chain rooted at an unbound variable `os`. The verifier
+// counts that as N1 (module-path root) rather than failing it, so it showed up
+// as ~385 per module and made every emitted module depend on a convention that
+// a consumer has to re-implement. The const is a real `def` in `module os.linux`,
+// so a call to it is the honest encoding; unknown paths fall through untouched.
+fn char* AirLower.mod_const_ref(AirLower* lr, Node* n)
+{
+    if (n == null || n.kind != Nk.N_EXPR_FIELD) return null;
+    Node* d = n.resolved;
+    if (d == null) return null;
+    if (d.kind != Nk.N_DECL_CONST && d.kind != Nk.N_DECL_STATIC) return null;
+    // Only a chain whose root is NOT a local value is a module path; a real
+    // field access on a struct value must keep its field semantics.
+    if (n.child_count < 1 || n.children[0] == null) return null;
+    Node* base = n.children[0];
+    char* bt = node_text(base, lr.it);
+    if (bt != null && lr.scope.lookup_var(bt) != null) return null;
+    char* nm = node_text(d, lr.it);
+    return nm != null ? lr.dup(nm) : null;
+}
+
 fn AirCmd* AirLower.field_acc(AirLower* lr, Node* n, AirCns* k)
 {
     if (n.child_count < 1) return lr.cut(lr.mod.p_unit, k);
+    char* cref = lr.mod_const_ref(n);
+    if (cref != null)
+    {
+        air_audit::mark_tree(n);
+        lr.total_prd++;
+        AirPrd*[1] no_args; no_args[0] = null;
+        AirCns* call_k = air_ir::air_mk_call(lr.arena, &no_args[0], 0, k);
+        return lr.cut(air_ir::air_mk_var(lr.arena, cref), call_k);
+    }
     char* f = node_text(n, lr.it);
     if (f == null) f = (char*)"f";
     lr.total_cns++;

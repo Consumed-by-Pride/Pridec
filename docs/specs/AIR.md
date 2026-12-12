@@ -385,6 +385,12 @@ verifier ratchet and a differential on the exec suites):
    cannot see the binder; and at some sites the `mu~` body still does not enclose the continuation that uses
    `%kN`. Step 2 is started, not finished.
 3. *Resolve module-path roots* in lowering to the constant they name (kills N1).
+   **Started.** The resolver already links a qualified const reference (`e.resolved` is the const's declaration);
+   lowering ignored it and walked the chain as field accesses on its first segment, which is a *module* name, so
+   `os.linux.PROT_READ` emitted `<os | field linux · field PROT_READ>` rooted at an unbound `os`. A qualified
+   const now lowers to a call to the `def` the const declares. Measured: N1 36,624 -> 35,484 over the corpus.
+   The bulk of the remainder is not this pattern — it is genuine field chains on administrative variables the
+   lowering fails to bind, plus module paths that name a fn rather than a const.
 4. *Fix the lowering defects of §11* (syscall operands, dropped statements, unbound binders).
 5. *Types:* carry resolved types instead of `infer`.
 
