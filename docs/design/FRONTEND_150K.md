@@ -128,8 +128,10 @@ other superseded audits) already shamed the stubs once.
    (air_c) and every translator below the `.air` emission were DELETED by the
    campaign boundary decision; the rebuilt backend inherits this item's ideas
    (structured emission, two-level string dispatch, nested initialisers) when
-   it exists. The delegate works a frontend feature instead (round 16:
-   method-call lowering, a.md).
+   it exists. The delegate worked a frontend feature instead (round 16:
+   method-call lowering). That delegate package (`a.md`) was deleted once its
+   work landed: its premise had gone stale, and the round-16 ledger row below
+   supersedes it.
 
 ## Session hygiene (this sandbox resets often)
 
