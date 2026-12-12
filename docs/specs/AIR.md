@@ -377,6 +377,13 @@ verifier ratchet and a differential on the exec suites):
 
 1. *Writer-side `seq` normalisation:* print `seq`/`let`/`comu` so a binder encloses exactly what it scopes (kills §5.2).
 2. *Explicit joins:* lower `%kN` to `mu %kN. …` binders at the join point (kills J1) — the largest single change.
+   **Started.** `seq_cmds` used to mint a join continuation `after`, cut the statement into it, and then sequence
+   the following statements *after* the whole command as `next` — so the cut's body was never inside the cut and
+   `%kN` named a continuation that was not in scope. Each such statement is now wrapped in `mu~ %kN.`. Measured
+   over the 95-module benchmark corpus this took J1 from 15,650 to 3,009 with V1–V4 unmoved at zero. The
+   remainder is mostly `%kN` on branch arms, which the *reader* turns into command-level `mu` where the verifier
+   cannot see the binder; and at some sites the `mu~` body still does not enclose the continuation that uses
+   `%kN`. Step 2 is started, not finished.
 3. *Resolve module-path roots* in lowering to the constant they name (kills N1).
 4. *Fix the lowering defects of §11* (syscall operands, dropped statements, unbound binders).
 5. *Types:* carry resolved types instead of `infer`.

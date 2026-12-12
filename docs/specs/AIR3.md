@@ -1,5 +1,20 @@
 # AIR 3.0 — the low profile (what PEAR 2 consumes)
 
+> **Version note.** The profile keeps the name **AIR 3.0** because that is when it was introduced, and the
+> reader tests the MAJOR version only (`ver_major >= 3` is what makes `alloca`/`load`/`gep`/`store`/`global`
+> legal; the minor number is used for the 2.x spellings like `to continuation`). The writer currently stamps
+> `AIR_TEXT_MINOR = 1`, so a file on disk reads `air 3.1 low …`. That minor number is not a second profile:
+> nothing in the reader branches on the low profile's minor version, and every example below parses unchanged
+> whether the header says 3.0 or 3.1. If a future change ever *does* make the low profile's minor version
+> meaningful, this note is where the two numbers must be reconciled.
+>
+> The profile is marked by the **`low` keyword** (`air 3.0 low M "src";`), not by the major version. The reader
+> used to infer it from `ver_major == 3` as well, which mislabelled the emitter's own non-low output — every
+> 3.x module without the keyword was verified as low-profile, and a hand-written `air 3.0` header on that same
+> text produced 16 bogus V5 "codata in the low profile" violations. Forms that the profile enables
+> (`alloca`/`load`/`gep`/`store`/`global`) still test `ver_major >= 3` per form; deciding which RULES to apply
+> is the keyword's job alone.
+
 AIR 3.0 is AIR 2.x restricted to a **low profile** and extended with explicit memory, so that a consumer can
 translate it to LLVM IR (or any SSA/CFG machine IR) *one form at a time, with no type inference and no
 evaluation*. It is the level of LLVM's `.ll`: typed values, explicit `alloca`/`load`/`store`/`gep`, basic-block

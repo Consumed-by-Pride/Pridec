@@ -1,5 +1,5 @@
 // ERROR: several constructors
-air 3.0 Main "v.pie";
+air 3.0 low Main "v.pie";
 
 data E {
   ctor A() : nominal E;

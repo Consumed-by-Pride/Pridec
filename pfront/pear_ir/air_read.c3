@@ -1420,7 +1420,20 @@ fn bool read_text(char* text, usz len, char* path, AirArena* a, AirModule* m, bo
     {
         if (!m.init(a, mname == null ? "" : mname, msrc)) { r.fail("module init failed"); }
         m.decl_count = 0;    // the file lists every decl, including the libc declares
-        m.low = low_kw || (r.ver_major == 3);
+        // The `low` keyword, and only the keyword, marks the low profile.
+        //
+        // This used to read `low_kw || (r.ver_major == 3)`, inferring the low
+        // profile from the MAJOR version alone. That mislabels the emitter's own
+        // output: air_write stamps `air 3.1` for a non-low module and `air 3.1
+        // low` for a low one, so every 3.x module without the keyword was taken
+        // for a low-profile module -- and air_verify's low-only rules then fired
+        // on it. A hand-written `air 3.0` header on the very same text produced
+        // 16 bogus V5 "codata in the low profile" violations. The ver_minor gate
+        // that re-enables alloca/load/gep/store/global is separate (it tests
+        // ver_major >= 3 at each of those forms); marking the profile is not the
+        // same decision as enabling those forms, and conflating them made a
+        // header the writer never produces the only correct one.
+        m.low = low_kw;
     }
     while (!r.failed && r.kind != T_EOF)
     {
