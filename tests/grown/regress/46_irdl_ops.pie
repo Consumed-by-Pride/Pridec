@@ -1,0 +1,29 @@
+-- EXIT: 11
+-- IRDL dialects lower at the op site and run: user-registered rules
+-- (`irdl D.op [args] ↦ body`) rewrite every `D.op(...)` call by substituting
+-- the arguments into the template, to a FIXPOINT -- a rule body may itself
+-- call opcodes of another dialect (HiD.wrap lowers to LowD.id which lowers
+-- to plain code). MathD.twice(20) -> 40, MathD.sq(3) -> 9, wrap(41) -> 42.
+--
+-- (twice(20) + sq(3)) - twice(20) + wrap(0) + 1 = 9 + 1 + 1 = 11 pins
+-- that each op site lowers independently (no shared-substitution leak
+-- between sites) and that a two-dialect chain lands on plain code.
+
+dialect MathD
+  opcode twice : i64
+  opcode sq    : i64
+
+dialect LowD
+  opcode id : i64
+
+dialect HiD
+  opcode wrap : i64
+
+irdl
+  MathD.twice [a] ↦ a + a
+  MathD.sq    [a] ↦ a * a
+  HiD.wrap [a] ↦ LowD.id(a + 1i64)
+  LowD.id  [a] ↦ a
+
+fn main : () -> i64
+  | () -> MathD.twice(20i64) + MathD.sq(3i64) - MathD.twice(20i64) + HiD.wrap(0i64) + 1i64

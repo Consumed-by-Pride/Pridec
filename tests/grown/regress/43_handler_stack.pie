@@ -1,0 +1,33 @@
+-- EXIT: 7
+-- §11.7 handler stacks: a perform issued FROM INSIDE a handler arm must
+-- reach an OUTER handler installed further up the dynamic extent.
+--
+-- mixed(3) performs A, its arm performs B; B is not handled in mixed (its
+-- row honestly lists it: `! [A, B]`) so the perform escapes to main's B
+-- handler: resume(6 * 2 + 1 = 7). The continuation runs back through the
+-- A arm and mixed returns 7.
+--
+-- Row discipline (pinned): the perform inside the arm belongs to the
+-- enclosing function's row. Omitting B from the row compiles with W4180
+-- (broken written-row promise) and the perform then hits the defined
+-- unhandled-perform trap (SIGILL) -- the trap is fail-closed, not UB, but
+-- the honest row is the only shape that computes. This file pins the
+-- honest-row behaviour; the W4180+trap shape is pinned by
+-- tests/pfront/88_handlers.pie's warnings contract.
+
+effect A
+  op a : i64 -> i64
+effect B
+  op b : i64 -> i64
+
+fn mixed : i64 -> i64 ! [A, B]
+  | n ->
+    handle
+      perform A.a(n)
+    | A.a v k -> perform B.b(v * 2i64)
+
+fn main : () -> i64
+  | () ->
+    handle
+      mixed(3i64)
+    | B.b v k -> resume(v + 1i64)

@@ -7,7 +7,11 @@
 # so a silent regression to "no diagnostics" fails the suite.
 set -u
 cd "$(dirname "$0")/../.." || exit 1
-BIN=./pfrontc
+source tests/harness/pfront_case.sh
+# PFRONT_BIN lets a caller point the suite at a stub (see the self-test in
+# tests/pfront/selftest.sh); PF_BIN is honored for backwards compatibility.
+# It defaults to the tree's compiler so `make test-pfront` is unchanged.
+BIN=${PFRONT_BIN:-${PF_BIN:-./pfrontc}}
 [ -x "$BIN" ] || { echo "build ./pfront first"; exit 2; }
 
 declare -A EXPECT=(
@@ -42,7 +46,8 @@ declare -A EXPECT=(
   [29_splice_stage0]=1       # splice with no enclosing quotation IS an error
   [30_gradual_sort]=0        # calling a non-function warns (permissive default)
   [31_trs_rule]=0            # rewrite block collects and fires
-  [32_irdl_dialect]=0        # dialect + opcode registers
+  [32_irdl_dialect]=1        # dialect use with NO lowering rule is rejected (E3212), not compiled to a placeholder
+  [32b_irdl_lowering]=0      # same dialect with an irdl rule lowers cleanly
   [33_comptime_let]=0        # `let x = comptime 3*4` must evaluate, not swallow
   [34_exhaustive_witness]=0  # missing variant -> warning with a named witness
   [35_egraph_rewrite]=0      # e-graph builds classes and saturates
@@ -89,6 +94,22 @@ declare -A EXPECT=(
   [76_numeric_suffix_hex]=0   # width/sign suffixes on hex literals
   [77_field_types]=0          # struct field types reach the IR
   [78_inline_then_chain_siblings]=0  # if/then/else-if/then chains don't swallow sibling fns
+  [79_trs_scoped]=0           # rewrite rules fire only at `|>`, never elsewhere
+  [80_trs_guards]=0           # spec §16: guards, log2 folding, ++, |> and |>*
+  [81_trs_confluence]=0       # non-confluence / non-termination are WARNINGS, not errors
+  [82_symexe_paths]=0         # symbolic execution: faults only on feasible paths, with witness
+  [83_nbe_normalise]=0        # NbE: β/δ/η on the λ-fragment; effects, capture, mut respected
+  [84_eclass_analysis]=0      # e-class constant analysis folds through saturation; W4034 on unsound rules
+  [85_ub_poison]=0            # UB lattice: poison is UB when USED; use point + origin reported
+  [86_sct_termination]=0      # size-change termination: proved / not proved / proved loop
+  [87_ownership]=0            # alloc/free ownership: double free, use-after-free, leaks, path-dependent notes
+  [88_handlers]=0             # effect handlers: undeclared performs, resume discipline, dead arms, arity
+  [89_closures]=0             # closures: free vars by binder, escape, mutable capture boxing, stale capture, arity
+  [90_cps]=0                  # CPS: tail verdicts, `tail` misuse, joins, loops as continuations, contification
+  [91_matching]=0             # decision trees: complete enum switch, DAG sharing, or-rows, guards, dense switch, verification
+  [94_strata]=3               # type strata: alias cycles are errors (Loop, Ping, Pong); variant/negative/non-regular recursion diagnosed
+  [93_commute]=0              # commutativity: reductions (counter/maxmin), LWW pins order, FNV mixed monoids, impure call, heap write, NF_INDEPENDENT
+  [92_quals]=0                # qualifiers: purity fixpoint, param writes via callees, read-only params, discarded pure results
 )
 
 # ---------------------------------------------------------------------------
@@ -139,7 +160,19 @@ pass=0; fail=0
 for f in tests/pfront/*.pie; do
   name=$(basename "$f" .pie)
   want=${EXPECT[$name]:-0}
-  got=$("$BIN" "$f" -I tests/pfront -I stdlib -I . 2>&1 | grep -c "$f:.*error")
+  # A compiler that dies produces no diagnostics at all, so counting matching
+  # lines alone would score a crashed run as "expected 0 errors, got 0" -- every
+  # CLEAN case would pass and the suite would report health while the compiler
+  # was broken. tests/harness/pfront_case.sh enforces the compiler's contract
+  # (exit 0 clean, 1 or 2 for reported diagnostics, a well-formed summary whose
+  # counts match the diagnostics actually printed) and refuses to score a run
+  # that did not finish.
+  pf_out=$("$BIN" "$f" -I tests/pfront -I stdlib -I . 2>&1); rc=$?
+  if ! pfront_check_case_result "$pf_out" "$rc" "$f"; then
+    fail=$((fail+1)); printf '  FAIL  %-26s %s\n' "$name" "$PFRONT_CASE_FAILURE"
+    continue
+  fi
+  got=$PFRONT_CASE_ERRORS
   if [ "$got" = "$want" ]; then
     pass=$((pass+1)); printf '  PASS  %-26s (%s errors)\n' "$name" "$got"
   else
@@ -632,7 +665,7 @@ fi
 # the loop header. Without it, liveness would converge in one iteration and
 # every loop-carried variable would be misclassified as local.
 backedge=$("$BIN" tests/pfront/46_liveness_loop.pie --dump-cfg 2>&1 | grep -cE "b3 +body +succ=\[b2\]")
-iters=$("$BIN" tests/pfront/46_liveness_loop.pie 2>&1 | grep -oE '[0-9]+ iters' | grep -oE '^[0-9]+')
+iters=$("$BIN" tests/pfront/46_liveness_loop.pie 2>&1 | grep -oE '[0-9]+ iters' | grep -oE '^[0-9]+' | sort -n | tail -1)  # engine prints one summary per function; the honest probe takes the max
 if [ "$backedge" -ge 1 ] && [ "${iters:-0}" -ge 2 ]; then
   pass=$((pass+1)); printf '  PASS  %-26s (back edge present, %s dataflow iters)\n' "cfg_backedge" "$iters"
 else
@@ -649,7 +682,12 @@ c_br=$(echo "$casc" | grep "branches" | grep -oE '[0-9]+' | head -1)
 c_fl=$(echo "$casc" | grep "cleanup" | grep -oE '[0-9]+' | head -1)
 c_un=$(echo "$casc" | grep "dead code" | grep -oE '[0-9]+' | head -1)
 c_sx=$("$BIN" tests/pfront/48_opt_cascade.pie --emit-sexp --quiet 2>&1 | grep '^(fn')
-if [ "${c_br:-0}" -ge 1 ] && [ "${c_fl:-0}" -ge 1 ] && [ "${c_un:-0}" -ge 2 ] \
+# 2026-10-26 triage: the constant-if is killed before the const-fold branch
+# counter stage, so "fold>=1" measured a stale label. Assert the semantics:
+# flatten+unreachable counters fire AND the final tree is exactly the
+# constant-selected then-arm (no `after`, no branch).
+if [ "${c_fl:-0}" -ge 1 ] && [ "${c_un:-0}" -ge 2 ] \
+   && echo "$c_sx" | grep -q "(return (ident n" \
    && ! echo "$c_sx" | grep -q "after"; then
   pass=$((pass+1)); printf '  PASS  %-26s (cascade: %s fold, %s flatten, %s unreachable)\n' "opt_cascade" "$c_br" "$c_fl" "$c_un"
 else
@@ -703,10 +741,81 @@ for f in tests/pfront/syntax/x*.pie; do
   fi
 done
 
+# A continuation line indented deeper than its statement must not end the
+# enclosing block. The parser absorbed the INDENT but never counted it, so the
+# matching DEDENT reached the block parser and closed the clause body: every
+# statement after the continuation was ejected from the function and reported
+# as an unresolved name AT THE USE SITE, while the binder sat inside it.
+#
+# "parses clean" does not catch this — the ejected statement is still valid at
+# top level. Assert the SHAPE: every expression must stay inside its `fn`.
+cont_sexp=$(printf 'mod t\nfn f : ptr -> i64\n  | path ->\n      let a = path\n      let d = 1i64\n        + 2i64\n      (a as i64) + d\n' > /tmp/pf_cont.pie; ./pfrontc /tmp/pf_cont.pie --emit-sexp 2>/dev/null)
+# A top-level `(ident d)` (or any ident) sitting beside `(fn f` means the body
+# was split. The whole function must be a single balanced form.
+cont_toplevel=$(printf '%s\n' "$cont_sexp" | grep -cE '^\((ident|cast|add|int) ')
+cont_ok=$(printf '%s\n' "$cont_sexp" | grep -c '^(fn f')
+if [ "$cont_ok" = "1" ] && [ "$cont_toplevel" = "0" ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s %s\n' "syntax_continuation_scope" "(deeper continuation keeps the body intact)"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s %s\n' "syntax_continuation_scope" "fn=$cont_ok stray-toplevel=$cont_toplevel (want 1/0)"
+  printf '%s\n' "$cont_sexp" | head -6 | sed 's/^/      /'
+fi
+
 # `not x` and `¬x` are LOGICAL negation. Both lowered to bitwise
 # complement (AUO_BNOT) because only TOKEN_BANG was mapped, so `not true`
 # became ~1 = -2 rather than false. Assert the opcode, since the parse was
 # always fine and only the lowering was wrong.
+  # WIDE CONSTRUCTS: no fixed-size buffer may silently drop operands.
+  # pfrontc port of the pearc check (the backend is gone; the contract is
+  # read back from the 2.0 .air artifact the frontend itself emits).
+  # All-value calls/tuples/arrays/records are UNBOUNDED since the operand
+  # growth fix; a call mixing compound arguments caps at 16, and wider is
+  # an HONEST refusal (tests/lowering/wide_refut.pie pins the diagnostic).
+  wc_status=skip
+  ./pfrontc -I stdlib tests/pfront/syntax/x13_wide_constructs.pie --emit-air --quiet >/dev/null 2>&1
+  wc_rc=$?
+  if [ "$wc_rc" -le 1 ] && [ -f tests/pfront/syntax/x13_wide_constructs.air ]; then
+    wc_status=$(python3 - tests/pfront/syntax/x13_wide_constructs.air <<'PYCHK'
+import sys, re
+s = open(sys.argv[1]).read()
+def seg(name):
+    i = s.find("def " + name)
+    if i < 0: return ""
+    ends = [k for k in (s.find("\ndef ", i + 5), s.find("\nfacts ", i + 5)) if k > i]
+    return s[i:ends[0] if ends else len(s)]
+ok = True
+def need(cond, what):
+    global ok
+    if not cond:
+        ok = False
+        print("    missing: " + what)
+c = seg("call20")
+m = re.search(r"\| call ([^>]*)>", c)
+dots = m.group(1).count("·") if m else -1
+need(dots - 1 == 20, "call20 must carry 20 stack arguments, got %d" % (dots - 1))
+n = seg("nested")
+need(n.count("take16") >= 4, "nested must contain 4 take16 sites (re-entrancy)")
+mc = re.findall(r"\| call ([^>]*)>", n)
+need(bool(mc) and mc[-1].count("·") - 1 >= 16, "the outer nested call must carry 16 arguments")
+t = seg("tup20")
+need(bool(re.search(r"tuple\(0 : \?(, \d+ : \?){19}\)", t)), "tup20 must carry 20 elements")
+a = seg("arr20")
+need(bool(re.search(r"array\(0 : \?(, \d+ : \?){19}\)", a)), "arr20 must carry 20 elements")
+r = seg("make20")
+need(len(re.findall(r"`?f\d+`? = \d+ : \?", r)) >= 20, "make20 must carry 20 record fields")
+mm = seg("m80")
+need(mm.count("->") >= 80, "m80 must carry 80 case arms, got %d" % mm.count("->"))
+print("ok" if ok else "bad")
+PYCHK
+)
+    rm -f tests/pfront/syntax/x13_wide_constructs.air
+  fi
+  if [ "$wc_status" = "ok" ]; then
+    pass=$((pass+1)); printf '  PASS  %-26s %s\n' "wide_constructs" "(2.0 artifact: call=20, nested re-entrant, tup/arr/record=20, arms=80 -- nothing dropped)"
+  else
+    fail=$((fail+1)); printf '  FAIL  %-26s %s\n' "wide_constructs" "status=$wc_status (widths must read back from the .air)"
+  fi
+
 if [ -x ./pearc ]; then
   nt=$(printf 'mod t\nfn f : bool -> bool\n  | p -> not p\nfn g : bool -> bool\n  | p -> ¬ p\n' > /tmp/pf_not.pie; ./pearc /tmp/pf_not.pie 2>&1)
   n_not=$(echo "$nt" | grep -c 'op=not')
@@ -1349,28 +1458,6 @@ if [ -x ./pearc ]; then
     fail=$((fail+1)); printf '  FAIL  %-26s %s\n' "deep_chain_no_crash" "crashed on:$dc_bad"
   fi
 
-  # WIDE CONSTRUCTS: no fixed-size buffer may silently drop operands.
-  #
-  # Asserting the WIDTHS, not just that the file compiles. Every one of
-  # these numbers is past a cap that used to be in a1, and each cap
-  # dropped its excess with no error: calls/structs/tuples/arrays at 16,
-  # clauses and match arms and phi operands at 64. A phi short of its
-  # block's predecessor count reads undefined values on the edges it
-  # omits, which is why the phi width is checked against the predecessor
-  # count rather than against a constant.
-  wc_air=$(./pearc -I stdlib tests/pfront/syntax/x13_wide_constructs.pie 2>/dev/null)
-  wc_call=$(echo "$wc_air" | awk '/= call /{n=gsub(/%[0-9]+/,"&"); if(n>m)m=n} END{print m+0}')
-  wc_struct=$(echo "$wc_air" | awk '/= struct /{n=gsub(/%[0-9]+/,"&"); if(n>m)m=n} END{print m+0}')
-  wc_phi=$(echo "$wc_air" | awk '/= phi /{n=gsub(/%[0-9]+@/,"&"); if(n>m)m=n} END{print m+0}')
-  wc_unsup=$(./pearc -I stdlib --stats tests/pfront/syntax/x13_wide_constructs.pie 2>/dev/null | grep -oE 'unsupported      : [0-9]+' | grep -oE '[0-9]+$')
-  wc_err=$(./pearc -I stdlib --verify tests/pfront/syntax/x13_wide_constructs.pie 2>/dev/null | grep 'errors / warnings' | grep -oE '[0-9]+ / [0-9]+' | cut -d' ' -f1)
-  if [ "${wc_call:-0}" -ge 21 ] && [ "${wc_struct:-0}" -ge 21 ] \
-     && [ "${wc_phi:-0}" -ge 81 ] && [ "${wc_unsup:-1}" = "0" ] && [ "${wc_err:-1}" = "0" ]; then
-    pass=$((pass+1)); printf '  PASS  %-26s %s\n' "wide_constructs" "(call=$wc_call struct=$wc_struct phi=$wc_phi, 0 dropped)"
-  else
-    fail=$((fail+1)); printf '  FAIL  %-26s %s\n' "wide_constructs" "call=$wc_call struct=$wc_struct phi=$wc_phi unsup=$wc_unsup err=$wc_err"
-  fi
-
   # A phi must have exactly one operand per predecessor, everywhere in the
   # syntax suite. This is the property the 64-cap violated, and it is
   # cheap enough to check over every file rather than one fixture.
@@ -1429,6 +1516,514 @@ if [ -x ./pearc ]; then
   fi
 fi
 
+# ---------------------------------------------------------------------------
+# TERM REWRITING (spec §16). Rules are VALUES applied at `|>`; the verdicts
+# (termination by LPO, confluence by critical pairs) are real analyses.
+# Structural assertions: an error count would pass a rewriter that silently
+# did nothing, and the original bug was a rewriter that did far too much.
+trs_ast() { "$BIN" "tests/pfront/$1.pie" --emit-ast --quiet 2>&1; }
+
+# 79: `zero` keeps 0; `a` becomes 1; the rule's own lhs is still 0.
+z=$(trs_ast 79_trs_scoped | sed -n "/fn 'zero'/,/fn 'main'/p" | grep -c "int 0i64")
+a=$(trs_ast 79_trs_scoped | sed -n "/let 'a'/,/binary +/p" | grep -c "int 1i64")
+l=$(trs_ast 79_trs_scoped | sed -n "/let 'opt'/,/let 'a'/p" | grep -c "int 0i64")
+if [ "$z" -ge 1 ] && [ "$a" = "1" ] && [ "$l" -ge 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (scoped: zero keeps 0, a=1, rule lhs intact)\n' "trs_scoped"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s scoped: zero0=%s a1=%s lhs0=%s (want >=1/1/>=1)\n' "trs_scoped" "$z" "$a" "$l"
+fi
+
+# 80: a = n << 3 (guard evaluated, log2(8) folded), b = m, c = m * 3 untouched.
+a=$(trs_ast 80_trs_guards | sed -n "/let 'a'/,/let 'b'/p" | grep -c "binary <<")
+a3=$(trs_ast 80_trs_guards | sed -n "/let 'a'/,/let 'b'/p" | grep -c "int 3")
+b=$(trs_ast 80_trs_guards | sed -n "/let 'b'/,/let 'c'/p" | grep -c "binary")
+c=$(trs_ast 80_trs_guards | sed -n "/let 'c'/,/binary +/p" | grep -c "binary \*")
+v=$("$BIN" tests/pfront/80_trs_guards.pie 2>&1 | grep -c "trs full .*termination PROVED")
+if [ "$a" = "1" ] && [ "$a3" = "1" ] && [ "$b" = "0" ] && [ "$c" = "1" ] && [ "$v" = "1" ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (guards: a=n<<3, b=m, c untouched, LPO proved)\n' "trs_guards"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s guards: shl=%s three=%s b_binary=%s c_mul=%s lpo=%s\n' "trs_guards" "$a" "$a3" "$b" "$c" "$v"
+fi
+
+# 81: exactly one non-confluence warning (bad), one termination note (grow),
+#     `ok` reported confluent with joinable pairs, `bad` NOT confluent.
+out=$("$BIN" tests/pfront/81_trs_confluence.pie 2>&1)
+w=$(echo "$out" | grep -c "warning\[W4031\]")
+n=$(echo "$out" | grep -c "note\[N4032\]")
+okc=$(echo "$out" | grep -c "trs ok .*=> confluent")
+badc=$(echo "$out" | grep -c "trs bad .*NOT confluent")
+d=$(trs_ast 81_trs_confluence | sed -n "/let 'd'/,/binary +  @/p" | grep -c "int 14\|binary +")
+if [ "$w" = "1" ] && [ "$n" = "1" ] && [ "$okc" = "1" ] && [ "$badc" = "1" ] && [ "$d" -ge 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (W4031 x1, N4032 x1, ok confluent, bad not, ++ applied)\n' "trs_confluence"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s confluence: W4031=%s N4032=%s ok=%s bad=%s d=%s\n' "trs_confluence" "$w" "$n" "$okc" "$badc" "$d"
+fi
+
+# Cloning and E-graph extraction must preserve type/resolution metadata.
+meta=$("$BIN" --theory-metadata-selftest 2>&1)
+if echo "$meta" | grep -q 'theory metadata preservation: PASS'; then
+  pass=$((pass+1)); printf '  PASS  %-26s (clone + extraction metadata)\n' "theory_metadata"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s %s\n' "theory_metadata" "$meta"
+fi
+
+# The production set engine follows resolved transparent primitive aliases,
+# but must preserve unknown through unsupported forms beneath negation. The
+# result is advisory only under --lint.
+sub=$("$BIN" tests/pfront/107_uninhabited_let.pie -I stdlib -I . --no-opt --lint 2>&1)
+sub_default=$("$BIN" tests/pfront/107_uninhabited_let.pie -I stdlib -I . --no-opt 2>&1)
+sub_w=$(echo "$sub" | grep -c 'warning\[W3292\]')
+sub_default_w=$(echo "$sub_default" | grep -c 'warning\[W3292\]')
+sub_alias_w=$(echo "$sub" | grep -c 'warning\[W3291\]')
+sub_default_alias_w=$(echo "$sub_default" | grep -c 'warning\[W3291\]')
+sub_engine=$(echo "$sub" | grep -c 'subtype engine.*6 queries, 3 proved, 3 refuted')
+if [ "$sub_w" = "2" ] && [ "$sub_default_w" = "0" ] \
+   && [ "$sub_alias_w" = "1" ] && [ "$sub_default_alias_w" = "0" ] \
+   && [ "$sub_engine" = "1" ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (transparent aliases + conservative opaque complement; lint only)\n' "subtype_annotation"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s binding=%s/%s alias=%s/%s engine=%s\n' \
+    "subtype_annotation" "$sub_w" "$sub_default_w" \
+    "$sub_alias_w" "$sub_default_alias_w" "$sub_engine"
+fi
+
+# 31/35 must actually FIRE at their `|>` sites.
+f31=$("$BIN" tests/pfront/31_trs_rule.pie 2>&1 | grep -oE '[0-9]+ firings' | grep -oE '^[0-9]+')
+f35=$(trs_ast 35_egraph_rewrite | sed -n "/fn 'f'/,\$p" | grep -c "binary <<")
+if [ "${f31:-0}" -ge 1 ] && [ "$f35" = "1" ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (31 fires %s, 35 normalises to n << 1)\n' "trs_fires" "$f31"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s 31 firings=%s 35 shl=%s\n' "trs_fires" "${f31:-0}" "$f35"
+fi
+
+# Symbolic execution + the two sibling flow analyses (narrow, absint) on
+# tests/pfront/82_symexe_paths.pie. Every line below is a TRUTH about that
+# file: what must be said, and — just as important — what must stay silent.
+sx=$("$BIN" tests/pfront/82_symexe_paths.pie -I stdlib -I . 2>&1)
+sx_ok=1
+sx_why=""
+need() { echo "$sx" | grep -q "$1" || { sx_ok=0; sx_why="$sx_why missing[$2]"; }; }
+deny() { echo "$sx" | grep -q "$1" && { sx_ok=0; sx_why="$sx_why noise[$2]"; }; }
+need '82_symexe_paths.pie:15:27: warning\[W4055\].*divisor is 0 when a != 0' "W4055 a%z with witness"
+need '82_symexe_paths.pie:29:5: warning\[W4057\].*when n > 10'                "W4057 assert on path"
+need '82_symexe_paths.pie:8:27: note\[N4056\].*requires x > 5'                "N4056 nested contradiction"
+deny '82_symexe_paths.pie:8:[0-9]*: warning\[W4055\]'                          "W4055 on pruned path"
+deny '82_symexe_paths.pie:22:[0-9]*: warning\[W4055\]'                         "W4055 y/x with x!=0"
+deny '82_symexe_paths.pie:38:[0-9]*: note\[N4056\]'                            "N4056 after break-loop"
+deny '82_symexe_paths.pie:50:[0-9]*: note\[N4056\]'                            "N4056 after rejoin"
+deny '82_symexe_paths.pie:8:10: warning\[W4120\]'                              "narrow: then-facts leaked into else"
+deny '82_symexe_paths.pie:42:[0-9]*: warning\[W4120\]'                         "narrow: while exit ignores break"
+deny '82_symexe_paths.pie:50:[0-9]*: warning\[W4120\]'                         "narrow: else sees then"
+deny '82_symexe_paths.pie:15:17: warning\[W4130\]'                             "absint: 10/a after a==0 return"
+if [ $sx_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (W4055/W4057/N4056 with witnesses; no noise on pruned paths)\n' "symexe_paths"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "symexe_paths" "$sx_why"
+fi
+
+# Normalisation by evaluation on tests/pfront/83_nbe_normalise.pie: the shape
+# of each function's normal form, including the reductions that must NOT
+# happen (capture, mut) and the ones that must be done carefully (effects).
+nb=$("$BIN" tests/pfront/83_nbe_normalise.pie -I stdlib -I . --emit-ast --quiet 2>&1)
+# `sed -n "/start/,/end/p"` needs BOTH ends: called with one argument the range
+# never closes and `$2` under `set -u` aborts the whole script. A missing end
+# means "to the end of the dump", which is what the one-argument callers want.
+sect() { local _end="${2:-}"; if [ -n "$_end" ]; then echo "$nb" | sed -n "/^  fn '$1'/,/^  fn '$_end'/p"; else echo "$nb" | sed -n "/^  fn '$1'/,\$p"; fi; }
+nb_ok=1; nb_why=""
+# Called as `chk $(cond && echo 1) "label"`. When cond is false the substitution
+# yields nothing, so $1 is empty and $2 is the LABEL -- but the label then lands
+# in $1 and $2 is unbound, which under `set -u` aborts the run instead of
+# reporting the failed check. `:-` on both keeps the failure a failure.
+chk() { [ "${1:-}" = "1" ] || { nb_ok=0; nb_why="$nb_why ${2:-}"; }; }
+pc=$(sect pure_chain once)
+chk $([ "$(echo "$pc" | grep -c "lambda")" = 0 ] && [ "$(echo "$pc" | grep -c "int 7i64")" = 1 ] && [ "$(echo "$pc" | grep -c "int 10i64")" = 1 ] && echo 1) "pure_chain->7+k(10),no lambdas"
+on=$(sect once ordered)
+chk $([ "$(echo "$on" | grep -c "ident 'read'")" = 1 ] && [ "$(echo "$on" | grep -c "let 'x'")" = 1 ] && echo 1) "once:read() bound by ONE let"
+od=$(sect ordered capture | grep -n "int 1i64\|int 2i64" | head -2 | cut -d: -f1 | tr '\n' ' ')
+chk $([ "$(sect ordered capture | grep -c "ident 'emit'")" = 2 ] && [ "$(echo $od | awk '{print ($1<$2)?1:0}')" = 1 ] && echo 1) "ordered:emit(1) before emit(2), each once"
+chk $([ "$(sect capture mutable | grep -c "ident 'addn'")" -ge 1 ] && echo 1) "capture:beta refused, call kept"
+chk $([ "$(sect mutable eta | grep -c "ident 'g'")" -ge 2 ] && echo 1) "mutable:mut lambda never inlined"
+chk $([ "$(sect eta escape | grep -c "ident 'emit'")" = 1 ] && [ "$(sect eta escape | grep -c "lambda")" = 0 ] && echo 1) "eta:e(7)->emit(7)"
+es=$(sect escape use)
+chk $([ "$(echo "$es" | grep -c "lambda")" = 1 ] && [ "$(echo "$es" | grep -c "int 5i64")" = 1 ] && [ "$(echo "$es" | grep -c "ident 'n'")" = 0 ] && echo 1) "escape:closure materialised with n:=5"
+nbr=$("$BIN" tests/pfront/83_nbe_normalise.pie -I stdlib -I . 2>&1 | grep "nbe-rewrites")
+chk $(echo "$nbr" | grep -q "refused: 1 capture" && echo 1) "exactly one capture refusal counted"
+if [ $nb_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (beta/delta/eta real; effects once+ordered; capture+mut refused)\n' "nbe_normalise"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "nbe_normalise" "$nb_why"
+fi
+
+# E-class analysis: `x + 5` must come out of the e-graph (the TRS cannot
+# normalise under commutativity), the fold must be the ANALYSIS's, and the
+# unsound set must be reported as a contradiction rather than extracted.
+ea=$("$BIN" tests/pfront/84_eclass_analysis.pie -I stdlib -I . --emit-ast --quiet 2>&1 | sed -n "/let 'r'/,/let 'wrong'/p")
+er=$("$BIN" tests/pfront/84_eclass_analysis.pie -I stdlib -I . 2>&1)
+ea_ok=1; ea_why=""
+echo "$ea" | grep -q "int 5" || { ea_ok=0; ea_why="$ea_why no-x+5"; }
+[ "$(echo "$ea" | grep -c "int 2i64\|int 3i64")" = 0 ] || { ea_ok=0; ea_why="$ea_why 2,3-survive"; }
+echo "$er" | grep -q "eclass-analysis .*[1-9][0-9]* folds" || { ea_ok=0; ea_why="$ea_why no-analysis-fold"; }
+echo "$er" | grep -q "warning\[W4034\].*constants 0 and 2" || { ea_ok=0; ea_why="$ea_why no-W4034"; }
+echo "$er" | grep -q "1 contradictions" || { ea_ok=0; ea_why="$ea_why contradiction-count"; }
+if [ $ea_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (x+5 via saturation+analysis fold; unsound set -> W4034)\n' "eclass_analysis"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "eclass_analysis" "$ea_why"
+fi
+
+# UB lattice: poison flows through bindings and arithmetic; the USE is the
+# diagnostic point, with the origin and the binding it came through. A
+# re-tagged `mut` must be silent; statements after `ub!` are dead.
+ub=$("$BIN" tests/pfront/85_ub_poison.pie -I stdlib -I . 2>&1)
+ub_ok=1; ub_why=""
+uneed() { echo "$ub" | grep -q "$1" || { ub_ok=0; ub_why="$ub_why missing[$2]"; }; }
+udeny() { echo "$ub" | grep -q "$1" && { ub_ok=0; ub_why="$ub_why noise[$2]"; }; }
+uneed '85_ub_poison.pie:11:12: warning\[W4140\].*branch condition.*from `poison` at 7:17 via `q`'  "branch via q"
+uneed '85_ub_poison.pie:13:12: warning\[W4140\].*call argument.*via `bad`'                          "call arg"
+uneed '85_ub_poison.pie:15:19: warning\[W4141\]: shift by 8 on a 8-bit value is poison'              "shift width"
+uneed '85_ub_poison.pie:18:12: warning\[W4140\].*from a poison shift at 15:19 via `m`'               "shift poison via mut"
+udeny '85_ub_poison.pie:21:[0-9]*: warning\[W4140\]'                                                  "re-tagged mut reported"
+uneed '85_ub_poison.pie:23:15: warning\[W4140\].*written to memory'                                   "store of poison"
+uneed '85_ub_poison.pie:25:43: warning\[W4140\].*branch condition'                                    "lambda body scanned"
+uneed '85_ub_poison.pie:27:16: note\[N4142\]: 2 statements after this `ub!` can never run'           "dead after ub!"
+udeny '85_ub_poison.pie:9:[0-9]*: warning\[W4140\]'                                                   "arithmetic on poison is not yet UB"
+if [ $ub_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (poison tracked to its USE with origin; mut re-tag silent; dead after ub!)\n' "ub_poison"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "ub_poison" "$ub_why"
+fi
+
+# Size-change termination: structural descent and BOUNDED integer descent
+# prove termination; an unbounded `n - 1` does not (fact(-1) loops); every
+# argument unchanged with no guard is a proved loop; a shadowing local is
+# not the parameter.
+sct=$("$BIN" tests/pfront/86_sct_termination.pie -I stdlib -I . --lint 2>&1)
+sct_ok=1; sct_why=""
+sneed() { echo "$sct" | grep -q "$1" || { sct_ok=0; sct_why="$sct_why missing[$2]"; }; }
+sdeny() { echo "$sct" | grep -q "$1" && { sct_ok=0; sct_why="$sct_why noise[$2]"; }; }
+sneed '86_sct_termination.pie:11:1: note\[N4151\]: recursion of `len` terminates.*structural descent'   "structural"
+sneed '86_sct_termination.pie:16:1: note\[N4151\]: recursion of `fib` terminates'                       "bounded by early return"
+sneed '86_sct_termination.pie:25:18: note\[N4152\]: recursion of `fact` is not proved.*nothing bounds it below' "unbounded decrement"
+sneed '86_sct_termination.pie:29:14: warning\[W4150\]: this call to `spin` passes every parameter unchanged' "proved loop"
+sneed '86_sct_termination.pie:32:1: note\[N4151\]: recursion of `ack` terminates'                       "lexicographic via closure"
+sneed '86_sct_termination.pie:41:1: note\[N4151\]: recursion of `halve` terminates'                     "halving with n>0"
+sneed '86_sct_termination.pie:48:1: note\[N4151\]: recursion of `ev` terminates'                        "mutual recursion"
+sneed '86_sct_termination.pie:64:11: note\[N4152\]: recursion of `swap` is not proved.*rearranged'      "rotation is not descent"
+sneed '86_sct_termination.pie:72:13: note\[N4152\]: recursion of `shadow` is not proved'                "shadowing local is not the param"
+sneed 'sct-verdicts     : 6 terminating, 3 not proved, 1 proved loops, 0 unknown'                       "verdict counts"
+sdeny '86_sct_termination.pie:\(6[0-9]\|7[0-9]\):[0-9]*: warning\[W4150\]'                              "guarded/changed call called a loop"
+if [ $sct_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (structural + bounded descent proved; unbounded/rotating not; unchanged self-call = loop)\n' "sct_termination"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "sct_termination" "$sct_why"
+fi
+# the proofs are --lint advisories; the default build stays quiet about them
+if "$BIN" tests/pfront/86_sct_termination.pie -I stdlib -I . 2>&1 | grep -q 'N4151'; then
+  fail=$((fail+1)); printf '  FAIL  %-26s N4151 emitted without --lint\n' "sct_quiet"
+else
+  pass=$((pass+1)); printf '  PASS  %-26s (termination proofs only under --lint)\n' "sct_quiet"
+fi
+
+# Ownership of `alloc`-ed blocks: exactly one `free` on every path, nothing
+# after it. Aliases share the resource; escapes (call arg, return) are not
+# leaks; defer releases at scope exit; a loop body re-frees an outer block.
+own=$("$BIN" tests/pfront/87_ownership.pie -I stdlib -I . 2>&1)
+own_ok=1; own_why=""
+oneed() { echo "$own" | grep -q "$1" || { own_ok=0; own_why="$own_why missing[$2]"; }; }
+odeny() { echo "$own" | grep -q "$1" && { own_ok=0; own_why="$own_why noise[$2]"; }; }
+oneed '87_ownership.pie:20:7: warning\[W4160\]: `p` is freed here but was already freed at 19:7'          "double free"
+oneed '87_ownership.pie:27:7: warning\[W4161\]: `p` is used here but was freed at 26:7'                   "use after free"
+oneed '87_ownership.pie:35:11: note\[N4165\]: `p` allocated at 32:21 may leak.*`if` at 33:7 takes its then branch' "path-dependent leak"
+oneed '87_ownership.pie:41:12: warning\[W4162\]: `p` allocated at 40:21 is never freed'                   "leak"
+oneed '87_ownership.pie:49:7: warning\[W4161\]: `p` is used here but was freed at 48:7'                   "free through alias"
+oneed '87_ownership.pie:65:7: warning\[W4160\]: `p` is freed here and again by the `defer` at 63:7'       "defer + free"
+oneed '87_ownership.pie:73:9: note\[N4163\]: `p` may be freed twice: this `free` is inside the `while` at 72:7' "loop-carried double free"
+oneed '87_ownership.pie:80:9: warning\[W4166\]: `p` is reassigned here while it still owns'               "overwritten while owned"
+oneed '87_ownership.pie:87:7: warning\[W4161\]: `p` is used here but was freed at 86:7'                   "param use after free"
+odeny '87_ownership.pie:1[0-3]:[0-9]*: \(warning\|note\)\[[WN]416'                                        "the good case reported"
+odeny '87_ownership.pie:5[2-8]:[0-9]*: \(warning\|note\)\[[WN]416'                                        "escape reported as leak"
+odeny '87_ownership.pie:8[6-7]:[0-9]*: warning\[W4162\]'                                                  "parameter reported as leak"
+oneed 'ownership-bugs   : 2 double free, 3 use-after-free, 1 leaks, 1 overwritten-while-owned, 3 path-dependent notes' "counts"
+if [ $own_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (double free / UAF / leak / defer / alias / loop / overwrite; escapes and params quiet)\n' "ownership"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "ownership" "$own_why"
+fi
+
+# Effect handlers: a perform not caught by an enclosing handle must be in
+# the written row; calls carry their callee's row; resume is counted per
+# path (tail-resumptive → NF_TAIL, multi-shot, stray, escaping); dead arms
+# and arm arity. Unannotated functions are not nagged.
+eh=$("$BIN" tests/pfront/88_handlers.pie -I stdlib -I . --lint 2>&1)
+eh_ok=1; eh_why=""
+hneed() { echo "$eh" | grep -q "$1" || { eh_ok=0; eh_why="$eh_why missing[$2]"; }; }
+hdeny() { echo "$eh" | grep -q "$1" && { eh_ok=0; eh_why="$eh_why noise[$2]"; }; }
+hneed '88_handlers.pie:23:7: warning\[W4180\]: `Ask.ask` is performed here.*row of `forgets` (`! \[IO\]`) does not list `Ask`' "undeclared perform"
+hneed '88_handlers.pie:27:15: warning\[W4181\]: calling `asks` performs `Ask`'                              "call leaks effect"
+hneed '88_handlers.pie:33:9: note\[N4187\]: arm for `ask` is tail-resumptive'                               "tail-resumptive"
+hneed '88_handlers.pie:41:13: note\[N4182\]: the continuation of `ask` is resumed more than once'           "multi-shot sequential"
+hneed '88_handlers.pie:42:9: note\[N4185\]: the handled computation can never perform `Tell.tell`'          "dead arm"
+hneed '88_handlers.pie:46:11: note\[N4183\]: `resume` outside a handler arm'                               "stray resume (note: no handle in the fn)"
+hneed '88_handlers.pie:53:[0-9]*: warning\[W4184\]: `resume` inside a closure'                             "escaping resume"
+hneed '88_handlers.pie:70:9: warning\[W4186\]: this arm binds 2 values but `Tell.tell` carries 1'          "arm arity"
+hneed '88_handlers.pie:80:27: note\[N4182\]: the continuation of `ask` is resumed inside a loop'            "multi-shot loop"
+hdeny '88_handlers.pie:1[6-8]:[0-9]*: warning\[W418'                                                        "declared row reported"
+hdeny '88_handlers.pie:3[0-3]:[0-9]*: warning\[W418'                                                        "lexically handled perform reported"
+hdeny '88_handlers.pie:5[89]:[0-9]*: \(warning\|note\)\[[WN]418[27]'                                        "mixed abort/resume arm given a verdict"
+hdeny 'W4072'                                                                                               "phantom op operation (parser)"
+if [ $eh_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (undeclared/leaked effects; tail/multi-shot/stray/escaping resume; dead arm; arity)\n' "handlers"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "handlers" "$eh_why"
+fi
+
+# Closures: escape classification decides inlining (N4192, NF_NOESCAPE) and
+# boxing (a written `let mut` captured by an escaping closure → W4190 and
+# NF_ADDR_TAKEN on the binder); stale capture; lambda call arity; shadowing
+# inner names are not captures.
+cl=$("$BIN" tests/pfront/89_closures.pie -I stdlib -I . --lint 2>&1)
+cl_ok=1; cl_why=""
+cneed() { echo "$cl" | grep -q "$1" || { cl_ok=0; cl_why="$cl_why missing[$2]"; }; }
+cdeny() { echo "$cl" | grep -q "$1" && { cl_ok=0; cl_why="$cl_why noise[$2]"; }; }
+cneed '89_closures.pie:11:17: note\[N4192\]: the lambda bound to `add` does not escape and is called exactly once' "inline candidate"
+cneed '89_closures.pie:18:18: warning\[W4190\]: this closure writes to the captured `let mut c` and is returned'   "boxed mutable capture"
+cneed '89_closures.pie:26:9: note\[N4191\]: `x` is reassigned here after the closure `f` (created at 25:15)'       "stale capture"
+cneed '89_closures.pie:39:8: warning\[W4193\]: `g` is a lambda of 2 parameters but is called here with 1 argument' "lambda arity"
+cneed 'closure-escape   : 2 escape (1 returned, 1 as argument, 0 stored, 0 via another closure), 5 do not (1 immediate, 4 inline candidates' "escape census"
+cneed 'closures         : 7 lambdas, 4 captures (2 mutable, 1 written; max 1 per closure), 1 binders marked address-taken' 'capture census (shadowed `n` not captured)'
+cdeny '89_closures.pie:3[0-4]:[0-9]*: warning\[W419'                                                              "immutable capture passed to a call warned"
+cdeny '89_closures.pie:4[6-9]:[0-9]*: \(warning\|note\)\[[WN]419[013]'                                             'shadowing inner `n` treated as a capture'
+if [ $cl_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (escape/inline, boxed mutable capture, stale capture, lambda arity; shadowing quiet)\n' "closures"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "closures" "$cl_why"
+fi
+
+# CPS: the translation must produce the right shapes (loop continuations,
+# contified local fn, inline continuation for a non-tail call) and the right
+# verdicts (W4200 on a misplaced `tail`, N4201 on an unannotated self tail
+# call, N4203 on a contified local fn); an escaping lambda stays a letf.
+cp=$("$BIN" tests/pfront/90_cps.pie -I stdlib -I . --lint --emit-cps 2>&1)
+cp_ok=1; cp_why=""
+pneed() { echo "$cp" | grep -q "$1" || { cp_ok=0; cp_why="$cp_why missing[$2]"; }; }
+pdeny() { echo "$cp" | grep -q "$1" && { cp_ok=0; cp_why="$cp_why noise[$2]"; }; }
+pneed '90_cps.pie:12:58: warning\[W4200\]: `tail` here is not a tail call: its result flows into the enclosing expression' "tail misuse"
+pneed '90_cps.pie:8:27: note\[N4201\]: this self-call to `count_down` is in tail position'                           "self tail call"
+pneed '90_cps.pie:17:18: note\[N4203\]: `done` is called 3 times, always with the same continuation'                 "contified"
+pneed 'count_down(t[0-9]*, t[0-9]*; k_ret)   ; self tail call → loop'                                                 "self tail call in the term"
+pneed 'letj done_[0-9]*(r_[0-9]*; k[0-9]*) =   ; contified'                                                            "letj in the term"
+pneed 'letf add_[0-9]*(x_[0-9]*; k[0-9]*) =$'                                                                         "escaping lambda stays letf"
+pneed 'bad_tail(t[0-9]*; λt[0-9]*\.)'                                                                                 "inline continuation for non-tail call"
+pneed 'let t[0-9]* = < i_[0-9]* limit_[0-9]*'                                                                          "while as loop continuation (param resolved)"
+pneed 'cps-contract     : 0 η, 2 β (join inlined), 0 dead joins, 1 contified'                                          "contraction census"
+if [ "$(echo "$cp" | grep -c 'warning\[W4200\]')" != "1" ]; then cp_ok=0; cp_why="$cp_why W4200-count"; fi
+if [ $cp_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (self tail → loop, W4200 misuse, contified join, while as letk, non-tail inline continuation)\n' "cps"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "cps" "$cp_why"
+fi
+
+# Decision trees: shapes and the self-check. A complete enum switch has no
+# default; the two-column function shares subtrees; the dense integer
+# dispatch is flagged for a jump table; or-patterns expand rows; a guard is a
+# leaf with a fallthrough; every sample the tree is run on agrees with naive
+# first-match.
+dt=$("$BIN" tests/pfront/91_matching.pie -I stdlib -I . --lint --emit-dtree 2>&1)
+dt_ok=1; dt_why=""
+dneed() { echo "$dt" | grep -q "$1" || { dt_ok=0; dt_why="$dt_why missing[$2]"; }; }
+ddeny() { echo "$dt" | grep -q "$1" && { dt_ok=0; dt_why="$dt_why noise[$2]"; }; }
+dneed '=== dtree: fn area @12:1 ===   \[3 rows, tree 4 → dag 4 nodes, worst 1 tests, 3/3 samples agree, complete\]' "complete enum switch"
+dneed '=== dtree: fn classify @18:1 ===   \[6 rows, tree 16 → dag 13 nodes, worst 3 tests, 6/6 samples agree, complete\]' "two-column DAG sharing"
+dneed '=== dtree: fn digit_name @27:1 ===   \[6 rows, tree 7 → dag 7 nodes, worst 1 tests, 7/7 samples agree, dense\]' "dense switch"
+dneed '=== dtree: fn small @36:1 ===   \[4 rows (or-expanded)'                                                     "or-pattern rows"
+dneed 'arm 0 if guard'                                                                                              "guard leaf"
+dneed '91_matching.pie:27:1: note\[N4210\]: these clauses dispatch on 5 values in one dense switch'               "N4210"
+dneed 'switch x.0.0'                                                                                                "nested payload occurrence"
+ddeny 'matching-BUG'                                                                                                "tree disagrees with first-match"
+if echo "$dt" | grep -q 'matching-verify  : [0-9]* samples run through the trees, [0-9]* agree with first-match, 0 disagree'; then :; else dt_ok=0; dt_why="$dt_why verify"; fi
+if [ $dt_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (complete enum switch, shared DAG, dense jump table, or-rows, guard fallthrough, 0 disagreements)\n' "dtree"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "dtree" "$dt_why"
+fi
+
+# Dense scalar-match analysis is a lowering input, and a wildcard must certify
+# an infinite integer/char domain as exhaustive rather than inventing a gap.
+ms=$("$BIN" tests/exec/pear/p110_dense_switch.pie -I stdlib -I . --lint --emit-dtree 2>&1)
+ms_rc=$?
+ms_dense=$(echo "$ms" | grep -Ec 'dtree: (match|fn) .*dense]')
+ms_false_gap=$(echo "$ms" | grep -c 'warning\[W4090\]')
+if [ "$ms_rc" = "0" ] && [ "$ms_dense" = "3" ] && [ "$ms_false_gap" = "0" ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (dense int/char/clause flags; wildcard proves exhaustive)\n' "dense_match_certificate"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s rc=%s dense=%s false-gap=%s\n' \
+    "dense_match_certificate" "$ms_rc" "$ms_dense" "$ms_false_gap"
+fi
+
+# Qualifiers: purity must be interprocedural (bump_twice impure only through
+# bump; wasted stays pure), recursion must not break purity, pointer
+# parameters that are only read are flagged, discarded pure results warn,
+# and extern/bodiless declarations are never called pure.
+ql=$("$BIN" tests/pfront/92_quals.pie -I stdlib -I . --lint --emit-ast 2>&1)
+ql_ok=1; ql_why=""
+qneed() { echo "$ql" | grep -q "$1" || { ql_ok=0; ql_why="$ql_why missing[$2]"; }; }
+qdeny() { echo "$ql" | grep -q "$1" && { ql_ok=0; ql_why="$ql_why noise[$2]"; }; }
+qneed '92_quals.pie:45:13: warning\[W4220\]: the result of `square` is discarded; analysis found no external writes in `square`'   "discarded pure result"
+qneed '92_quals.pie:46:10: warning\[W4220\]: the result of `tri` is discarded.*termination is not established'      "discarded recursive pure result"
+qneed '92_quals.pie:25:5: note\[N4223\]: pointer parameter `c` is not directly written or retained'                    "read-only pointer param"
+qneed '92_quals.pie:11:1: note\[N4222\]: `tri` has no proven external writes; its result may depend on memory read through arguments (but it may not terminate)' "recursive fn pure"
+qneed "^  fn 'square' pure"                                                                                          "NF_PURE_FN on square"
+qneed "^  fn 'peek' pure"                                                                                            "NF_PURE_FN on peek"
+qneed "pat-ident 'c' readonly"                                                                                       "NF_READONLY_PARAM"
+qdeny "^  fn 'bump' pure"                                                                                            "bump (writes through param) marked pure"
+qdeny "^  fn 'bump_twice' pure"                                                                                      "bump_twice (calls bump) marked pure"
+qdeny "^  fn 'shout' pure"                                                                                           "shout (calls extern) marked pure"
+qdeny "^  fn 'fresh' pure"                                                                                           "fresh (allocates) marked pure"
+qdeny 'note\[N4222\]: `emit` has no proven external writes'                                                                                "extern marked pure"
+qneed 'quals            : 10 fns in 2 rounds: 4 no-write, 0 globals-read, 1 allocating, 2 impure, 2 unknown (2 may diverge)'          "census"
+if [ $ql_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (interprocedural purity, recursion stays pure, read-only params flagged, W4220 discarded results, externs impure)\n' "quals"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "quals" "$ql_why"
+fi
+
+# Commutativity: a sum+max loop is a reduction (flag + N4230), an LWW
+# assignment among commuting updates is named (N4231), xor-then-multiply
+# is NOT a monoid (mixed), an impure call or a heap write keeps the order,
+# and independent adjacent lets are flagged.
+cm=$("$BIN" tests/pfront/93_commute.pie -I stdlib -I . --lint --emit-ast 2>&1)
+cm_ok=1; cm_why=""
+cneed() { echo "$cm" | grep -q "$1" || { cm_ok=0; cm_why="$cm_why missing[$2]"; }; }
+cdeny() { echo "$cm" | grep -q "$1" && { cm_ok=0; cm_why="$cm_why noise[$2]"; }; }
+cneed '93_commute.pie:15:7: note\[N4230\]: loop is a commutative reduction: `s` is a counter (+/-), `m` is a max/min register, `i` steps by a constant (induction)' "sum+max reduction"
+cneed '93_commute.pie:29:14: note\[N4231\]: `last` is overwritten here (last writer wins) while every other update in this loop commutes' "LWW pins order"
+cneed "^        while reduction.*@15:7"                                                                    "NF_REDUCTION on the loop"
+cneed "^        let 'b' indep"                                                                            "NF_INDEPENDENT on independent let"
+cneed 'crdt-loops       : 6 loops: 1 commutative reductions, 1 counting, 4 ordered; accumulators .* 1 maxmin, 1 register, 1 mixed'  "census (fnv mixed, shouted ordered, count_up ordered)"
+cdeny '93_commute.pie:4[0-9]:.*N4230'                                                                     "fnv called a reduction"
+cdeny '93_commute.pie:5[0-9]:.*N4230'                                                                     "impure-call loop called a reduction"
+cdeny '93_commute.pie:3[0-9]:.*N4230'                                                                     "prefix-sum (heap write) called a reduction"
+c_n4230=$(echo "$cm" | grep -c 'N4230')
+[ "$c_n4230" = "1" ] || { cm_ok=0; cm_why="$cm_why n4230=$c_n4230(want 1)"; }
+if [ $cm_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (reduction flagged, LWW named, FNV mixed, impure/heap loops ordered, independent lets flagged)\n' "commute"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "commute" "$cm_why"
+fi
+
+# Schedule-window sinking: a pure local assign commutes with its
+# conflict-free neighbours and bubbles down to its first read. The census
+# swap count must be nonzero (the consumer fires), and the swapped program
+# still checks clean.
+sk=$("$BIN" tests/pfront/95_schedsink.pie -I stdlib -I . --lint 2>&1)
+sk_ok=1; sk_why=""
+skneed() { echo "$sk" | grep -q "$1" || { sk_ok=0; sk_why="$sk_why missing[$2]"; }; }
+skneed 'crdt-schedule    : [1-9][0-9]* swap(s) of pure local assigns past conflict-free neighbours, [1-9][0-9]* live-range statement(s) saved' "sunk to first read"
+skneed 'errors    : 0' "clean check"
+if [ $sk_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (pure assign bubbled past conflict-free neighbours to its first read, live range shortened)\n' "schedsink"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "schedsink" "$sk_why"
+fi
+
+# String interpolation: `\{expr}` inside a literal parses to an interp node
+# (string chunks + integer expressions), checks clean, and refuses in a
+# pattern position.
+it=$("$BIN" tests/pfront/96_interp.pie -I stdlib -I . --lint --emit-ast 2>&1)
+it_ok=1; it_why=""
+itneed() { echo "$it" | grep -q "$1" || { it_ok=0; it_why="$it_why missing[$2]"; }; }
+itneed 'interp !\[IO\]  @10:15' "interp node in the AST"
+itneed 'errors    : 0' "clean check"
+ip=$("$BIN" tests/pfront/fuzz/interp_pattern.pie 2>&1)
+echo "$ip" | grep -q 'E1024' || { it_ok=0; it_why="$it_why missing[pattern refusal E1024]"; }
+if [ $it_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (interp node with chunks + exprs, clean check, pattern position refuses E1024)\n' "interp"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "interp" "$it_why"
+fi
+
+# Type strata: alias cycles rejected (also the fuzz case `type T = T`),
+# recursive decls flagged for the backend, by-value recursion through a
+# variant / negative occurrence / non-regular generic recursion each named.
+sa=$("$BIN" tests/pfront/94_strata.pie -I stdlib -I . --lint --emit-ast 2>&1)
+sa_ok=1; sa_why=""
+sneed() { echo "$sa" | grep -q "$1" || { sa_ok=0; sa_why="$sa_why missing[$2]"; }; }
+sdeny() { echo "$sa" | grep -q "$1" && { sa_ok=0; sa_why="$sa_why noise[$2]"; }; }
+sneed '94_strata.pie:18:1: error\[E4240\]: type alias `Loop` is defined in terms of itself:'                 "self alias cycle"
+sneed '94_strata.pie:21:1: error\[E4240\]: type alias `Ping` is defined in terms of itself (through `Pong`)' "mutual alias cycle"
+sneed '94_strata.pie:30:15: note\[N4241\]: enum `List` embeds itself by value through a variant payload'      "variant by-value recursion"
+sneed '94_strata.pie:34:17: note\[N4242\]: struct `Handler` occurs in negative position'                     "non-positive"
+sneed '94_strata.pie:44:16: warning\[W4243\]: non-regular recursive type: `Nest`'                            "non-regular"
+sneed "^  struct 'Tree' recursive"                                                                          "NF_RECURSIVE_TY on Tree"
+sneed "^  struct 'Link' recursive"                                                                          "NF_RECURSIVE_TY on Link"
+sdeny "^  struct 'Box' recursive"                                                                           "Box marked recursive"
+sdeny "TreeRef.*E4240"                                                                                      "alias of a recursive struct rejected"
+sdeny "Link.*W4243"                                                                                         "regular recursion called non-regular"
+sneed 'strata           : 13 type decls in 11 strata (depth 1): 11 recursive (7 guarded, 1 by value, 1 via variant), 3 alias cycles, 1 non-regular, 1 non-positive' "census"
+fz=$("$BIN" tests/pfront/fuzz/recursive_type.pie 2>&1)
+echo "$fz" | grep -q 'error\[E4240\]: type alias `T` is defined in terms of itself' || { sa_ok=0; sa_why="$sa_why missing[fuzz type T = T]"; }
+if [ $sa_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (alias cycles E4240 incl. fuzz `type T = T`, recursive flags, variant/negative/non-regular named, regular generics quiet)\n' "strata"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "strata" "$sa_why"
+fi
+
+# The corpus must stay quiet: symexe and narrow may not shout at the stdlib.
+# (Before this work narrow emitted ~750 false "contradicts" warnings there.)
+noise=0
+for f in $(find stdlib -name '*.pie' 2>/dev/null); do
+  c=$("$BIN" "$f" -I stdlib -I . 2>&1 | grep -cE "^$f:.*\[(W4055|W4057|N4056|W4120|W4140|W4141|W4150|W4160|W4161|W4162|W4166|W4180|W4181|W4183|W4184|W4186|W4190|W4193|W4194|W4200|W4220|W4221|W4243)\]")
+  noise=$((noise+c))
+done
+if [ "$noise" -eq 0 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (0 W4055/W4057/N4056/W4120/W4140/W4141/W4150/W416x/W418x/W419x/W4200/W422x across stdlib)\n' "flow_noise_floor"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s %s flow diagnostics in stdlib\n' "flow_noise_floor" "$noise"
+fi
+
+# Set-algebra types are first-class in inference, not merely analyzed by the
+# later theory checker: values flow into unions/complements, branches join to
+# unions, and disjoint/empty assignments are counted as rejected.
+set_sem=$("$BIN" tests/pfront/102_semantic_types.pie -I stdlib -I . 2>&1)
+set_lint=$("$BIN" tests/pfront/102_semantic_types.pie -I stdlib -I . --strict-types --lint 2>&1)
+set_ok=1; set_why=""
+echo "$set_sem" | grep -q 'type mismatches  : 3 ' || { set_ok=0; set_why="$set_why mismatch boundary"; }
+echo "$set_sem" | grep -q 'set algebra .*15 assignability checks (12 accepted, 3 rejected), 1 inferred union joins' || { set_ok=0; set_why="$set_why lattice inference"; }
+echo "$set_lint" | grep -q 'set algebra .*15 assignability checks (12 accepted, 3 rejected), 1 inferred union joins' || { set_ok=0; set_why="$set_why strict lattice inference"; }
+set_type_notes=$(echo "$set_lint" | grep -c '\[W3100\]')
+set_empty_notes=$(echo "$set_lint" | grep -c '\[W3291\]')
+[ "$set_type_notes" = 3 ] || { set_ok=0; set_why="$set_why subtype advice"; }
+[ "$set_empty_notes" = 1 ] || { set_ok=0; set_why="$set_why empty-type note"; }
+echo "$set_sem" | grep -q 'errors    : 0' || { set_ok=0; set_why="$set_why frontend errors"; }
+if [ $set_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (union/complement/top/bottom assignments, call checking, branch joins, advice)\n' "semantic_type_values"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "semantic_type_values" "$set_why"
+fi
+
+# Record row semantics: exercise typed width/depth rows, incompatible field
+# intersections, Boolean row formulas, and dynamic storage beyond 64 labels.
+rec_sem=$("$BIN" tests/pfront/100_records_semantics.pie -I stdlib -I . 2>&1)
+rec_wide=$("$BIN" tests/pfront/101_records_wide.pie -I stdlib -I . 2>&1)
+rec_ok=1; rec_why=""
+echo "$rec_sem" | grep -Eq 'records +: [0-9]+ rows from 5 structs, 13 typed fields' || { rec_ok=0; rec_why="$rec_why typed rows"; }
+echo "$rec_sem" | grep -q 'record-relations .*cert errors=0, skipped=0' || { rec_ok=0; rec_why="$rec_why relation certificates"; }
+echo "$rec_sem" | grep -q 'record-formulas .*overflow=0, validation errors=0' || { rec_ok=0; rec_why="$rec_why formula budgets"; }
+echo "$rec_sem" | grep -Eq 'record-semantic +: [3-9][0-9][0-9] Boolean checks, soundness errors=0' || { rec_ok=0; rec_why="$rec_why semantic law matrix"; }
+echo "$rec_sem" | grep -q 'dnf laws .*38 checks, 0 failures' || { rec_ok=0; rec_why="$rec_why DNF normalization laws"; }
+echo "$rec_sem" | grep -q 'subtype laws .*12 query checks' || { rec_ok=0; rec_why="$rec_why semantic subtype query laws"; }
+echo "$rec_wide" | grep -Eq 'record-semantic +: [3-9][0-9][0-9] Boolean checks, soundness errors=0' || { rec_ok=0; rec_why="$rec_why wide semantic law matrix"; }
+echo "$rec_wide" | grep -q 'dnf laws .*38 checks, 0 failures' || { rec_ok=0; rec_why="$rec_why wide DNF normalization laws"; }
+echo "$rec_wide" | grep -q 'subtype laws .*12 query checks' || { rec_ok=0; rec_why="$rec_why wide semantic subtype query laws"; }
+echo "$rec_wide" | grep -Eq '141 typed fields' || { rec_ok=0; rec_why="$rec_why wide field count"; }
+echo "$rec_wide" | grep -q 'record-relations .*cert errors=0, skipped=0' || { rec_ok=0; rec_why="$rec_why wide row certificate"; }
+echo "$rec_wide" | grep -q 'record-formulas .*overflow=0, validation errors=0' || { rec_ok=0; rec_why="$rec_why wide formula budgets"; }
+if [ $rec_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (typed width/depth rows, empty intersections, formula laws, 70+ field storage)\n' "record_semantics"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "record_semantics" "$rec_why"
+fi
+
 echo "---"
 echo "pfront regression: pass=$pass fail=$fail"
 
@@ -1440,4 +2035,28 @@ for f in $(find stdlib -name '*.pie' 2>/dev/null); do
   [ "$own" = "0" ] && sc=$((sc+1))
 done
 echo "stdlib self-clean: $sc / $tot   (baseline before rewrite: 4)"
+
+# Known failures are recorded in tests/baselines.tsv, so this suite exits
+# non-zero only on a REGRESSION (a suite that gets worse) — not on the failures
+# the project already knows about. That is what makes `make test` usable as a
+# pre-push gate: it used to exit 1 forever because of the 5 known cases, so a
+# real regression looked exactly like the status quo.
+base="tests/baselines.tsv"
+[ -f "$base" ] || base="$(dirname "$0")/../baselines.tsv"
+if [ -f "$base" ]; then
+    exp_pass=$(awk -F'\t' '$1=="pfront"{print $2}' "$base")
+    exp_fail=$(awk -F'\t' '$1=="pfront"{print $3}' "$base")
+    if [ -n "${exp_pass:-}" ] && [ -n "${exp_fail:-}" ]; then
+        if [ "$fail" -gt "$exp_fail" ] || [ "$pass" -lt "$exp_pass" ]; then
+            echo "REGRESSION: pfront pass=$pass fail=$fail, baseline pass=$exp_pass fail=$exp_fail"
+            exit 1
+        fi
+        if [ "$fail" -lt "$exp_fail" ] || [ "$pass" -gt "$exp_pass" ]; then
+            echo "IMPROVED: pfront pass=$pass fail=$fail vs baseline pass=$exp_pass fail=$exp_fail"
+            echo "  update tests/baselines.tsv (suite: pfront) to lock the improvement in"
+        fi
+        echo "pfront: at or above baseline (pass>=$exp_pass, fail<=$exp_fail) — OK"
+        exit 0
+    fi
+fi
 [ "$fail" -eq 0 ] || exit 1

@@ -1,0 +1,56 @@
+-- EXPECT: 354\n
+
+-- Post-test loops and string iteration, both previously refused by the
+-- lowerer. First do-while: 0+1 five times -> 5. Second runs once (100+10),
+-- the layout if adds 5 -> 115. String for: 'A'+'B' = 131. Break leaves the
+-- third loop at i=3 with +100 banked. 120 + 131 + 103 = 354.
+fn print_i64_nl : i64 -> () ! [IO, Alloc]
+  | n ->
+      let buf : *u8 = alloc [u8; 25]
+      let mut pos : i64 = 0
+      let mut x : i64 = n
+      if x == 0
+        buf[pos] = 48u8
+        pos = pos + 1
+      else
+        let tmp : *u8 = alloc [u8; 21]
+        let mut tlen : i64 = 0
+        while x > 0
+          tmp[tlen] = (x % 10 + 48) as u8
+          x = x / 10
+          tlen = tlen + 1
+        let mut k : i64 = tlen - 1
+        while k >= 0
+          buf[pos] = tmp[k]
+          pos = pos + 1
+          k = k - 1
+        free tmp
+      syscall(1, 1, buf as i64, pos)
+      free buf
+fn main : () -> () ! [IO, Alloc]
+  | () ->
+      let mut i : i64 = 0
+      do
+        i = i + 1
+      while i < 5
+      let mut j : i64 = 100
+      do
+        j = j + 10
+        if j == 110
+          j = j + 5
+        else
+          ()
+      while j < 105
+      let mut acc : i64 = i + j
+      for c in "AB"
+        acc = acc + (c as i64)
+      let mut b : i64 = 0
+      do
+        b = b + 1
+        if b == 3
+          acc = acc + 100
+          break
+        else
+          ()
+      while b < 99
+      print_i64_nl(acc + b)

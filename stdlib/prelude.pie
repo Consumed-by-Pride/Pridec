@@ -36,13 +36,58 @@ type rune = i32
 fn abs : i64 -> i64 | n -> if n < 0i64 { 0i64 - n } else { n }
 fn signum : i64 -> i64 | n -> if n > 0i64 { 1i64 } else if n < 0i64 { -1i64 } else { 0i64 }
 
--- §7  BITWISE HELPERS (u64)
-fn popcount : u64 -> i64 | _ -> 0i64   -- TODO: wire to builtin when available
-fn ctlz : u64 -> i64 | _ -> 0i64
-fn cttz : u64 -> i64 | _ -> 0i64
-fn bswap : u64 -> u64 | x -> x         -- TODO: wire to builtin
+-- §7  BITWISE HELPERS (u64) — real implementations, no builtins needed.
+-- popcount is the SWAR divide-and-conquer; the zero counters walk the word;
+-- bswap picks the eight bytes apart. `bits.pie` carries the wider set
+-- (rotates, saturating arithmetic, gcd/isqrt/ipow) for opt-in use.
+fn popcount : u64 -> i64
+  | x ->
+      let mut v : u64 = x
+      v = v - ((v >> 1) & 0x5555555555555555u64)
+      v = (v & 0x3333333333333333u64) + ((v >> 2) & 0x3333333333333333u64)
+      v = (v + (v >> 4)) & 0x0f0f0f0f0f0f0f0fu64
+      ((v * 0x0101010101010101u64) >> 56) as i64
 
--- §8  DEBUG / PANIC STUBS
-fn todo : () -> () | () -> ()           -- TODO: ub when UB reporting is wired
-fn unreachable : () -> () | () -> ()
-fn assert : bool -> () | c -> if c { () } else { () }
+fn ctlz : u64 -> i64
+  | x ->
+      let mut n : i64 = 64
+      if x != 0u64
+        -- the loop counts bit LENGTH; leading zeros are width minus length
+        n = 0
+        let mut v : u64 = x
+        while v != 0u64
+          v = v >> 1
+          n = n + 1
+        n = 64i64 - n
+      else
+        ()
+      n
+
+fn cttz : u64 -> i64
+  | x ->
+      let mut n : i64 = 64
+      if x != 0u64
+        n = 0
+        let mut v : u64 = x
+        while (v & 1u64) == 0u64
+          v = v >> 1
+          n = n + 1
+      else
+        ()
+      n
+
+fn bswap : u64 -> u64
+  | x ->
+      ((x & 0x00000000000000ffu64) << 56)
+      | ((x & 0x000000000000ff00u64) << 40)
+      | ((x & 0x00000000ff000000u64) << 24)
+      | ((x & 0x000000ff00000000u64) << 8)
+      | ((x & 0x0000ff0000000000u64) >> 8)
+      | ((x & 0x00ff000000000000u64) >> 24)
+      | ((x & 0xff00000000000000u64) >> 40)
+      | ((x & 0xff00000000000000u64) >> 56)
+
+-- §8  DEBUG / PANIC — the UB construct is wired, so these trap for real.
+fn todo : () -> () | () -> unsafe { ub! "todo() reached" }
+fn unreachable : () -> () | () -> unsafe { ub! "unreachable() reached" }
+fn assert : bool -> () | c -> if c { () } else { unsafe { ub! "assertion failed" } }

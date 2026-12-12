@@ -1,0 +1,24 @@
+-- EXIT: 42
+-- §11.7 effect-row polymorphism on the C line: an open row `! [..e]`
+-- (NF_OPEN_ROW, tail row variable) makes `apply` usable under any handler
+-- without its row constraining the caller. Combined with a higher-order
+-- fn-typed parameter (`fn(i64) -> i64`), a top-level fn passed as a value,
+-- a two-parameter clause with a parenthesised tuple pattern, and a lexical
+-- handle around the call.
+--
+-- The handler never fires (apply performs nothing) -- the point is that
+-- row-polymorphic code lowers and runs in a handled context. 41 + 1 = 42.
+
+effect A
+  op a : i64 -> i64
+
+fn apply : (fn(i64) -> i64, i64) -> i64 ! [..e]
+  | (f, x) -> f(x)
+
+fn inc : i64 -> i64
+  | v -> v + 1i64
+
+fn main : () -> i64
+  | () ->
+    handle apply(inc, 41i64)
+      | A.a v k -> resume(v + 1i64)

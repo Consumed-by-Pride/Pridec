@@ -1,0 +1,27 @@
+-- EXIT: 112
+-- §11.7 multi-shot resumption on the C line. The arm resumes the SAME
+-- continuation twice: the second resume re-runs the continuation after the
+-- fiber completed (n + 10 = 11, then n + 100 = 101; arm returns 11 + 101).
+--
+-- Pinned semantics: the value of `handle M { ... }` is the HANDLER ARM's
+-- final value; a body completion is delivered as the value of the `resume`
+-- that ran it. (The other classical choice -- body completion wins -- would
+-- give 11 here. This is the delimited-control reading the fiber runtime
+-- implements; pinned so it cannot drift silently.)
+--
+-- The perform/resume machinery is the __pride_fiber_* runtime shipped in
+-- crt.o (asm stack switching, no pthreads needed at link time).
+
+effect Ask
+  op ask : i64 -> i64
+
+fn body : i64 -> i64 ! [Ask]
+  | n -> n + perform Ask.ask(n)
+
+fn main : () -> i64
+  | () ->
+      handle body(1i64)
+        | Ask.ask(k) ->
+            let a = resume(k * 10i64)
+            let b = resume(k * 100i64)
+            a + b

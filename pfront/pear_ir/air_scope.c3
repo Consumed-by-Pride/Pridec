@@ -8,10 +8,10 @@ import air_ir;
 extern fn void* memset(void* dst, int v, usz n);
 extern fn int   snprintf(char* buf, usz n, char* fmt, ...);
 
-const usz AIR_SCOPE_LOCALS = 256;
-const usz AIR_SCOPE_SCRATCH = 128;
-const int AIR_SCOPE_DEPTH = 128;
-const int AIR_SCOPE_LABELS = 64;
+const usz AIR_SCOPE_LOCALS = 2048;
+const usz AIR_SCOPE_SCRATCH = 256;
+const int AIR_SCOPE_DEPTH = 256;
+const int AIR_SCOPE_LABELS = 256;
 
 struct AirLocal {
     char* source_name; char* air_name; bool is_covar; int depth; PNode* decl;
@@ -25,7 +25,7 @@ struct AirScope {
     AirLocal[AIR_SCOPE_LOCALS] locals; usz local_count;
     int[AIR_SCOPE_DEPTH] depth_marks; int depth_mark_count;
     AirLoopLabel[AIR_SCOPE_LABELS] loops; int loop_count;
-    char*[64] rets; int ret_count;
+    char*[256] rets; int ret_count;
     char[AIR_SCOPE_SCRATCH] scratch;
 }
 
@@ -57,7 +57,7 @@ fn void AirScope.leave(AirScope* s) {
 // than the outer one.
 fn char* AirScope.push_ret(AirScope* s, char* nm) {
     char* bound = s.bind_covar(nm, null);
-    if (s.ret_count < 64) { s.rets[s.ret_count] = bound; s.ret_count++; }
+    if (s.ret_count < 256) { s.rets[s.ret_count] = bound; s.ret_count++; }
     return bound;
 }
 fn void AirScope.pop_ret(AirScope* s) {
@@ -96,6 +96,37 @@ fn char* AirScope.bind(AirScope* s, char* src_nm, bool is_covar, PNode* decl) {
     s.local_count++; return nm;
 }
 fn char* AirScope.bind_var(AirScope* s, char* nm, PNode* decl) { return s.bind(nm, false, decl); }
+
+// bind_as — bind with DISTINCT lookup key and AIR name. `src_nm` is what call
+// sites look up (the source identifier); `air_nm` is the identifier emitted in
+// the IR. bind() derives the AIR name from shadow counts, which is right for
+// variables but wrong for a hoisted nested function whose definition must be
+// mangled (inner$1) while every call site in the body still says `inner`:
+// passing the mangled string to bind() would also use it as the lookup key, so
+// the calls would miss and silently resolve to whatever global shared the name.
+fn char* AirScope.bind_as(AirScope* s, char* src_nm, char* air_nm, PNode* decl) {
+    if (s.local_count >= AIR_SCOPE_LOCALS) return (char*)"_err";
+    char* key = (src_nm == null || src_nm[0] == 0) ? (char*)"_" : src_nm;
+    char* air = (air_nm == null || air_nm[0] == 0) ? (char*)"_err" : air_nm;
+    AirLocal* loc_ = &s.locals[s.local_count];
+    loc_.source_name = s.arena.dup(key, (usz)air_cstrlen(key));
+    loc_.air_name = s.arena.dup(air, (usz)air_cstrlen(air));
+    loc_.is_covar = false;
+    loc_.depth = s.depth;
+    loc_.decl = decl;
+    s.local_count++;
+    return loc_.air_name;
+}
+
+// air_name_used — is this AIR name already taken by a live binding? A hoisted
+// function must not share an AIR name with a local variable of the same name.
+fn bool AirScope.air_name_used(AirScope* s, char* nm) {
+    if (nm == null) return false;
+    for (usz i = 0; i < s.local_count; i++) {
+        if (streq(s.locals[i].air_name, nm)) return true;
+    }
+    return false;
+}
 fn char* AirScope.bind_covar(AirScope* s, char* nm, PNode* decl) { return s.bind(nm, true, decl); }
 
 fn char* AirScope.lookup(AirScope* s, char* src_nm, bool is_covar) {
@@ -108,6 +139,36 @@ fn char* AirScope.lookup(AirScope* s, char* src_nm, bool is_covar) {
     }
     return null;
 }
+// Look up a local by the AST declaration node it was bound from. Used by the
+// pre-binding pass in AirLower.stmts: the declaration is bound before the block
+// tail is lowered, and the later `let` statement must reuse that binding rather
+// than create a second one.
+// decl_for -- the AST declaration a bound source name came from, or null.
+// The inverse direction of lookup_decl(): callers that hold a name (for example
+// an index base like `a` in `a[i]`) use this to reach the declaration's type
+// annotation. A covar name is not a variable, so only variable bindings answer.
+fn PNode* AirScope.decl_for(AirScope* s, char* src_nm) {
+    if (src_nm == null) return null;
+    long i = (long)s.local_count - 1;
+    while (i >= 0) {
+        AirLocal* loc_ = &s.locals[(usz)i];
+        if (!loc_.is_covar && streq(loc_.source_name, src_nm)) return loc_.decl;
+        i--;
+    }
+    return null;
+}
+
+fn char* AirScope.lookup_decl(AirScope* s, PNode* decl) {
+    if (decl == null) return null;
+    long i = (long)s.local_count - 1;
+    while (i >= 0) {
+        AirLocal* loc_ = &s.locals[(usz)i];
+        if (loc_.decl == decl) return loc_.air_name;
+        i--;
+    }
+    return null;
+}
+
 fn char* AirScope.lookup_var(AirScope* s, char* nm) { return s.lookup(nm, false); }
 fn char* AirScope.lookup_covar(AirScope* s, char* nm) { return s.lookup(nm, true); }
 

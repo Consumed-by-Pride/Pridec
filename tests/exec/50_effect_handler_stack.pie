@@ -1,0 +1,43 @@
+-- EXPECT: 42\n
+-- §11.7 handler stacks + CPS-as-handler: a perform lexically inside the handle
+-- body dispatches DIRECTLY to the arm through the compile-time handler stack
+-- (no per-operation global cell load, no on-flag check). Cross-function
+-- performs keep the cell path, inert handlers are elided, and theory_cps
+-- stamps NF_HND_* flags that the lowerer cross-checks (disagreements counted).
+-- Runtime result pins the semantics: perform 41, tail-resume delivers it.
+effect Ask
+  ask : i64 -> i64
+
+
+fn print_i64_nl : i64 -> () ! [IO, Alloc]
+  | n ->
+      let buf : *u8 = alloc [u8; 25]
+      let mut pos : i64 = 0
+      let mut x : i64 = n
+      if x == 0
+        buf[pos] = 48u8
+        pos = pos + 1
+      else
+        let tmp : *u8 = alloc [u8; 21]
+        let mut tlen : i64 = 0
+        while x > 0
+          tmp[tlen] = (x % 10 + 48) as u8
+          x = x / 10
+          tlen = tlen + 1
+        let mut k : i64 = tlen - 1
+        while k >= 0
+          buf[pos] = tmp[k]
+          pos = pos + 1
+          k = k - 1
+        free tmp
+      buf[pos] = 10u8
+      syscall(1, 1, buf as i64, pos + 1)
+      free buf
+
+
+fn main : () -> () ! [IO, Alloc]
+  | () ->
+      let v : i64 = handle Ask.ask(41)
+        | Ask.ask n k -> k n
+      print_i64_nl(v + 1)
+      syscall(231, 0)

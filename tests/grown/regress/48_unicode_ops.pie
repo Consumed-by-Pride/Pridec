@@ -1,0 +1,14 @@
+-- EXIT: 11
+-- The unicode spellings of the comparison operators and of not are
+-- first-class (spec §24 lists them as equal to the ASCII forms): the parser
+-- wired their precedence from the start, but Low.binop_for was built from
+-- the ASCII set alone, so `a ≠ b` parsed, type-checked, and then died in
+-- the lowerer as "not lowered yet". ¬ was the same for Low.unary (bool
+-- not vs bitwise not is decided on the operand type, exactly like !).
+fn main : () -> i64
+  | () ->
+      let a = 3i64 ≠ 4i64
+      let b = 4i64 ≥ 4i64
+      let c = 3i64 ≤ 2i64
+      let d = ¬(c)
+      (a as i64) * 1 + (b as i64) * 2 + (c as i64) * 4 + (d as i64) * 8

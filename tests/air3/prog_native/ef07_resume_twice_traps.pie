@@ -1,0 +1,15 @@
+-- EXIT: 5
+-- §11.7 multi-shot resumption (d9a13b4): a LATER resume of the same
+-- continuation replays the handled computation with the new answer planted at
+-- the captured perform site -- (k 1) runs body with ask=1 -> 2; resuming k
+-- again replays with ask=2 -> 3; (k 1) + (k 2) = 5.  The compiler pins this
+-- with note N4182 (multi-shot).  Only a continuation captured BEHIND an
+-- earlier answered request stays one-shot and traps.
+effect Ask
+  ask : i64 -> i64
+fn body : () -> i64 ! [Ask]
+  | () -> Ask.ask(1) + 1
+fn main : () -> i64
+  | () ->
+      handle body()
+        | Ask.ask n k -> (k 1) + (k 2)

@@ -1,0 +1,12 @@
+-- B05: `for row in m` over a 2D array iterates the wrong rows
+-- Corrected repro (the earlier m[i]-indexing suspicion was an oracle error:
+-- 307 & 255 == 51 made a CORRECT program look broken; explicit m[i] indexing
+-- is fine). Iterating with for-in and summing all elements gives 10, not 21
+-- (rows 2+ appear to re-read row 0/1 bytes). exit 245 = -11 & 255.
+fn main : () -> i64
+  | () ->
+      let m : [[i64; 2]; 3] = [[1i64, 2i64], [3i64, 4i64], [5i64, 6i64]]
+      let mut s : i64 = 0i64
+      for row in m
+        s = s + row[0] + row[1]
+      s - 21i64

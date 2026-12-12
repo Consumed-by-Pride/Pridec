@@ -1,0 +1,33 @@
+file	errors	warnings	exit_code	status
+01_comptime_generic_specialization.pie	0	1	1	front-end error-free; native behavior unverified
+02_algebraic_effects_state_logger.pie	0	0	0	front-end error-free; native behavior unverified
+03_hose_prompt_dynamic_wind.pie	0	0	0	front-end error-free; native behavior unverified
+04_stdlib_collections_crypto.pie	0	17	1	front-end error-free; native behavior unverified
+05_modal_stage_checker.pie	0	1	1	front-end error-free; native behavior unverified
+algebraic_async_io.pie	0	0	0	front-end error-free; native behavior unverified
+allocator.pie	0	2	1	front-end error-free; native behavior unverified
+checks_demo.pie	0	0	0	front-end error-free; native behavior unverified
+effect_demo.pie	0	3	1	front-end error-free (3 shadowing warnings, exit 1); native behavior unverified
+fib.pie	0	0	0	front-end error-free; native behavior unverified
+generics_demo.pie	0	0	0	front-end error-free; native behavior unverified
+hose_async_showcase.pie	0	2	1	front-end error-free; native behavior unverified
+hybrid_scoped_effects_showcase.pie	0	21	1	front-end error-free; native behavior unverified
+integration.pie	0	1	1	front-end error-free; native behavior unverified
+irdl_showcase.pie	0	0	0	front-end error-free; native behavior unverified
+json.pie	0	0	0	front-end error-free; native behavior unverified
+member_demo.pie	0	0	0	front-end error-free; native behavior unverified
+micro_c.pie	0	0	0	front-end error-free; native behavior unverified
+mlcee_contextual_effects_showcase.pie	0	3	1	front-end error-free; native behavior unverified
+operator_demo.pie	0	1	1	front-end error-free; native behavior unverified
+pgen_demo.pie	0	6	1	front-end error-free (6 shadowing warnings, exit 1); native behavior unverified
+resolve_demo.pie	0	1	1	front-end error-free; native behavior unverified
+rewrite_demo.pie	0	0	0	front-end error-free; native behavior unverified
+rfc_number.pie	0	0	0	front-end error-free; native behavior unverified
+showcase.pie	0	11	1	front-end error-free (shadowing/style warnings, exit 1); native behavior unverified
+sigils.pie	0	5	1	front-end error-free; native behavior unverified
+ssi_demo.pie	0	0	0	front-end error-free; native behavior unverified
+tensor_demo.pie	0	7	1	front-end error-free; native behavior unverified
+time_calendar_showcase.pie	0	0	0	front-end error-free; native behavior unverified
+typecheck_demo.pie	0	0	0	front-end error-free; native behavior unverified
+union_intersection_showcase.pie	0	0	0	front-end error-free; native behavior unverified
+vec_math_showcase.pie	0	2	1	front-end error-free; native behavior unverified

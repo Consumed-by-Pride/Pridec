@@ -1,0 +1,93 @@
+-- EXPECT: 10
+
+-- Capability lifts: shapes the lowerer used to refuse outright now lower.
+-- 10-operation handler (was 8), 20 defer statements (was 16). The runtime
+-- result pins semantics: each op adds 1, ten ops = 10, defers are echo-only.
+effect E10
+  op1 : i64 -> i64
+  op2 : i64 -> i64
+  op3 : i64 -> i64
+  op4 : i64 -> i64
+  op5 : i64 -> i64
+  op6 : i64 -> i64
+  op7 : i64 -> i64
+  op8 : i64 -> i64
+  op9 : i64 -> i64
+  op10 : i64 -> i64
+
+fn echo : i64 -> i64
+  | x -> x
+
+fn bump : i64 -> i64
+  | x -> x + 1
+
+fn wide : i64 -> i64 ! [E10]
+  | n ->
+      let a : i64 = E10.op1(n)
+      let b : i64 = E10.op2(a)
+      let c : i64 = E10.op3(b)
+      let d : i64 = E10.op4(c)
+      let e : i64 = E10.op5(d)
+      let f : i64 = E10.op6(e)
+      let g : i64 = E10.op7(f)
+      let h : i64 = E10.op8(g)
+      let i : i64 = E10.op9(h)
+      E10.op10(i)
+
+fn print_i64_nl : i64 -> () ! [IO, Alloc]
+  | n ->
+      let buf : *u8 = alloc [u8; 25]
+      let mut pos : i64 = 0
+      let mut x : i64 = n
+      if x == 0
+        buf[pos] = 48u8
+        pos = pos + 1
+      else
+        let tmp : *u8 = alloc [u8; 21]
+        let mut tlen : i64 = 0
+        while x > 0
+          tmp[tlen] = (x % 10 + 48) as u8
+          x = x / 10
+          tlen = tlen + 1
+        let mut k : i64 = tlen - 1
+        while k >= 0
+          buf[pos] = tmp[k]
+          pos = pos + 1
+          k = k - 1
+        free tmp
+      syscall(1, 1, buf as i64, pos)
+      free buf
+fn main : () -> () ! [IO, Alloc]
+  | () ->
+      defer echo(1)
+      defer echo(2)
+      defer echo(3)
+      defer echo(4)
+      defer echo(5)
+      defer echo(6)
+      defer echo(7)
+      defer echo(8)
+      defer echo(9)
+      defer echo(10)
+      defer echo(11)
+      defer echo(12)
+      defer echo(13)
+      defer echo(14)
+      defer echo(15)
+      defer echo(16)
+      defer echo(17)
+      defer echo(18)
+      defer echo(19)
+      defer echo(20)
+      let r : i64 = handle wide(0)
+        | E10.op1 n k -> k (n + 1)
+        | E10.op2 n k -> k (n + 1)
+        | E10.op3 n k -> k (n + 1)
+        | E10.op4 n k -> k (n + 1)
+        | E10.op5 n k -> k (n + 1)
+        | E10.op6 n k -> k (n + 1)
+        | E10.op7 n k -> k (n + 1)
+        | E10.op8 n k -> k (n + 1)
+        | E10.op9 n k -> k (n + 1)
+        | E10.op10 n k -> k (n + 1)
+      print_i64_nl(r)

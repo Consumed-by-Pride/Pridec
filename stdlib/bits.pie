@@ -1,0 +1,187 @@
+mod bits
+
+-- stdlib/bits.pie — bit-level primitives written in Pride itself.
+--
+-- Every function here is pure integer code: no builtins, no libc calls, no
+-- inline asm, so the module compiles and runs on every backend the frontend
+-- supports and the self-clean gate exercises it end to end. Word width is
+-- fixed at 64; narrow types are the caller's coercion.
+
+-- §1  POPCOUNT / PARITY (SWAR divide-and-conquer)
+fn popcount : u64 -> i64
+  | x ->
+      let mut v : u64 = x
+      v = v - ((v >> 1) & 0x5555555555555555u64)
+      v = (v & 0x3333333333333333u64) + ((v >> 2) & 0x3333333333333333u64)
+      v = (v + (v >> 4)) & 0x0f0f0f0f0f0f0f0fu64
+      ((v * 0x0101010101010101u64) >> 56) as i64
+
+fn parity : u64 -> bool
+  | x -> (popcount(x) & 1i64) == 1i64
+
+-- §2  LEADING / TRAILING ZEROS (0 counts as the full width)
+fn ctlz : u64 -> i64
+  | x ->
+      let mut n : i64 = 64
+      if x != 0u64
+        -- the loop counts bit LENGTH; leading zeros are width minus length
+        n = 0
+        let mut v : u64 = x
+        while v != 0u64
+          v = v >> 1
+          n = n + 1
+        n = 64i64 - n
+      else
+        ()
+      n
+
+fn cttz : u64 -> i64
+  | x ->
+      let mut n : i64 = 64
+      if x != 0u64
+        n = 0
+        let mut v : u64 = x
+        while (v & 1u64) == 0u64
+          v = v >> 1
+          n = n + 1
+      else
+        ()
+      n
+
+-- §3  BYTE SWAP / ROTATES (rotates are defined for every shift count)
+fn bswap : u64 -> u64
+  | x ->
+      ((x & 0x00000000000000ffu64) << 56)
+      | ((x & 0x000000000000ff00u64) << 40)
+      | ((x & 0x00000000ff000000u64) << 24)
+      | ((x & 0x000000ff00000000u64) << 8)
+      | ((x & 0x0000ff0000000000u64) >> 8)
+      | ((x & 0x00ff000000000000u64) >> 24)
+      | ((x & 0xff00000000000000u64) >> 40)
+      | ((x & 0xff00000000000000u64) >> 56)
+
+fn rotl : (u64, i64) -> u64
+  | (x, r) ->
+      let mut s : i64 = r
+      if s < 0i64
+        s = 0i64
+      else
+        ()
+      s = s & 63i64
+      if s == 0i64
+        x
+      else
+        (x << s) | (x >> (64i64 - s))
+
+fn rotr : (u64, i64) -> u64
+  | (x, r) -> rotl(x, 64i64 - (r & 63i64))
+
+-- §4  SATURATING ARITHMETIC (i64, two's-complement overflow detection)
+fn sat_add : (i64, i64) -> i64
+  | (a, b) ->
+      let mut r : i64 = a + b
+      if ((a ^ r) & (b ^ r)) < 0i64
+        if a < 0i64
+          r = -9223372036854775807i64 - 1i64
+        else
+          r = 9223372036854775807i64
+      else
+        ()
+      r
+
+fn sat_sub : (i64, i64) -> i64
+  | (a, b) ->
+      let mut r : i64 = a - b
+      if ((a ^ b) & (a ^ r)) < 0i64
+        if a < 0i64
+          r = -9223372036854775807i64 - 1i64
+        else
+          r = 9223372036854775807i64
+      else
+        ()
+      r
+
+-- §5  NUMBER THEORY HELPERS
+fn gcd : (i64, i64) -> i64
+  | (a, b) ->
+      let mut x : i64 = a
+      let mut y : i64 = b
+      if x < 0i64
+        x = -x
+      else
+        ()
+      if y < 0i64
+        y = -y
+      else
+        ()
+      while y != 0i64
+        let t : i64 = x % y
+        x = y
+        y = t
+      x
+
+fn lcm : (i64, i64) -> i64
+  | (a, b) ->
+      let g : i64 = gcd(a, b)
+      if g == 0i64
+        0i64
+      else
+        let mut q : i64 = (a / g) * b
+        if q < 0i64
+          q = -q
+        else
+        ()
+        q
+
+-- floor(log2(x)) for x > 0; 0 for x == 0
+fn ilog2 : u64 -> i64
+  | x -> 63i64 - ctlz(x)
+
+-- integer square root by Newton iteration; negatives clamp to 0
+fn isqrt : i64 -> i64
+  | n ->
+      let mut m : i64 = n
+      if m < 0i64
+        m = 0i64
+      else
+        ()
+      let mut x : i64 = m
+      let mut y : i64 = (x + 1i64) / 2i64
+      while y < x
+        x = y
+        y = (x + m / x) / 2i64
+      x
+
+-- exponentiation by squaring; 0^0 is 1 by convention
+fn ipow : (i64, i64) -> i64
+  | (b, e) ->
+      let mut acc : i64 = 1i64
+      let mut base : i64 = b
+      let mut exp : i64 = e
+      if exp < 0i64
+        exp = 0i64
+      else
+        ()
+      while exp > 0i64
+        if (exp & 1i64) == 1i64
+          acc = acc * base
+        else
+          ()
+        base = base * base
+        exp = exp >> 1
+      acc
+
+-- decimal digit count; negatives count the sign too
+fn digit_count : i64 -> i64
+  | n ->
+      let mut c : i64 = 1i64
+      let mut v : i64 = n
+      if v < 0i64
+        c = 2i64
+        v = -v
+      else
+        ()
+      while v >= 10i64
+        v = v / 10i64
+        c = c + 1i64
+      c

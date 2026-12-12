@@ -1,0 +1,199 @@
+-- EXIT: 0
+-- make_any_computer_nerd_go_crazy_tiny.pie -- the 939-line monster, distilled. Exit status = failed checks.
+-- Run: ./pfrontc examples/pride/make_any_computer_nerd_go_crazy_tiny.pie --emit-air-low
+--[ block comment, --[ nestable ]-- ]--
+--- Doc comment. Computation is a cut.
+
+fn print_i64_nl : i64 -> () ! [IO, Alloc]
+  | n ->
+      let buf : *u8 = alloc [u8; 25]
+      let mut pos : i64 = 0
+      let mut x : i64 = n
+      if x == 0
+        buf[pos] = 48u8
+        pos = pos + 1
+      else
+        let tmp : *u8 = alloc [u8; 21]
+        let mut tlen : i64 = 0
+        while x > 0
+          tmp[tlen] = (x % 10 + 48) as u8
+          x = x / 10
+          tlen = tlen + 1
+        let mut k : i64 = tlen - 1
+        while k >= 0
+          buf[pos] = tmp[k]
+          pos = pos + 1
+          k = k - 1
+        free tmp
+      buf[pos] = 10u8
+      syscall(1, 1, buf as i64, pos + 1)
+      free buf
+
+fn report : (i64, i64, *u8, i64) -> i64
+  | (got, want, label, n) ->
+      if n > 0
+        syscall(1, 1, label as i64, n)
+      print_i64_nl(got)
+      if got != want then 1 else 0
+
+-- 01 deep handlers: an arm performs, the OUTER handler answers (fx03)
+effect E
+  op : i64 -> i64
+fn deep_body : () -> i64 ! [E]
+  | () -> E.op(1)
+fn deep_inner : () -> i64 ! [E]
+  | () ->
+      handle deep_body()
+        | E.op x k ->
+            let y : i64 = E.op(x + 1)
+            k (y + 2)
+fn demo_deep : () -> i64
+  | () ->
+      handle deep_inner()
+        | E.op x k -> k (x * 12)
+
+-- 02 IRDL dialect: guarded rules + variadic splice (exec48)
+fn add : (i64, i64) -> i64 | (a, b) -> a + b
+fn sub : (i64, i64) -> i64 | (a, b) -> a - b
+fn sum3 : (i64, i64, i64) -> i64 | (a, b, c) -> a + b + c
+fn identity : i64 -> i64 | a -> a
+dialect G
+  opcode pick
+  opcode fold
+irdl
+  G.pick [a : i64, b : i64], b > 0 ↦ add(a, b)
+  G.pick [a : i64, b : i64], b < 0 ↦ sub(a, b)
+  G.pick [a : i64, 0] ↦ identity(a)
+  G.fold [a : i64, ..rest] ↦ sum3(a, rest)
+fn demo_irdl : i64 -> i64 | x -> G.pick(40, 2) + G.pick(10, -5) + G.pick(x, 0) + G.fold(1, 2, 3)
+-- 03 staged code: quote it, splice it, eval it (msp01)
+fn demo_msp : () -> i64
+  | () ->
+      let q = quote (3i64 + 4i64)
+      let r = quote (splice q + 1i64)
+      eval r
+
+-- 04 term rewriting as data, applied with |> (rewrite_demo)
+fn peephole : (i64, i64) -> i64
+  | (n, m) ->
+      let opt : Rewrite = rewrite
+        | x + 0 ↦ x
+        | x - x ↦ 0
+        | x * 8 ↦ x << 3
+      ((n + 0) |> opt) + ((n * 8) |> opt) + ((m - m) |> opt)
+fn demo_rewrite : () -> i64 | () -> peephole(40, 1)
+-- 05 ranked arrays: [2x3] @ [3x2] (tn01)
+fn demo_tensor : () -> i64
+  | () ->
+      let a : Tensor<i64; 2, 3> = [| [| 1, 2, 3 |], [| 4, 5, 6 |] |]
+      let b : Tensor<i64; 3, 2> = [| [| 7, 8 |], [| 9, 10 |], [| 11, 12 |] |]
+      let c = a @ b
+      c[1][1] - c[0][0]
+
+-- 06 escaping closures: a captured value and a captured mut cell (cl01)
+fn make_adder : i64 -> fn(i64) -> i64
+  | n -> fn (x: i64) -> i64 { x + n }
+fn make_counter : i64 -> fn(i64) -> i64
+  | start ->
+      let mut c : i64 = start
+      fn (d: i64) -> i64 { c = c + d; c }
+fn demo_closure : () -> i64
+  | () ->
+      let add5 = make_adder(5)
+      let ctr = make_counter(10)
+      ctr(1)
+      ctr(2)
+      add5(1) + ctr(3)
+-- 07 six type parameters (gn01)
+type Six<A, B, C, D, E, F> = struct
+  a : A
+  b : B
+  c : C
+  d : D
+  e : E
+  f : F
+fn pick<A, B, C, D, E, F> : (Six<A, B, C, D, E, F>, A, B, C, D, E, F) -> F | (s, a, b, c, d, e, f) -> s.f
+fn demo_six : () -> i64
+  | () ->
+      let s : Six<i64, i64, i64, u8, bool, i64> = Six { a: 1, b: 2, c: 3, d: 4u8, e: true, f: 6 }
+      pick(s, 1, 2, 3, 4u8, true, 6) + s.a + s.b + s.c + s.d as i64 + (if s.e then 1 else 0)
+
+-- 08 interface + impl + bounded generic (if01)
+interface Shape
+  fn area : Self -> i64
+struct Sq { s: i64; }
+struct Rect { w: i64; h: i64; }
+impl Shape for Sq
+  fn area : Self -> i64 | q -> q.s * q.s
+impl Shape for Rect
+  fn area : Rect -> i64 | r -> r.w * r.h
+fn twice<T: Shape> : (T, T) -> i64 | (a, b) -> a.area() + b.area()
+fn demo_if : () -> i64
+  | () ->
+      let q = Sq { s: 3 }
+      let r = Rect { w: 2, h: 5 }
+      twice(q, q) + twice(r, r) + q.area()
+-- 09 hand-rolled vtable: code addresses in globals, called via a cast (dy01)
+struct VT { area: ptr; }
+struct Dyn { data: ptr; vt: *VT; }
+fn sq_area : ptr -> i64 | p -> (p as *Sq).s * (p as *Sq).s
+fn rect_area : ptr -> i64 | p -> (p as *Rect).w * (p as *Rect).h
+fn vt_area : Dyn -> i64
+  | d ->
+      let f = (d.vt.area) as fn(ptr) -> i64
+      f(d.data)
+static VQ : VT = VT { area: sq_area as ptr }
+static VR : VT = VT { area: rect_area as ptr }
+static HANDLERS : [ptr; 2] = [sq_area as ptr, rect_area as ptr]
+fn demo_vt : () -> i64
+  | () ->
+      let mut q = Sq { s: 3 }
+      let mut r = Rect { w: 2, h: 5 }
+      let a = Dyn { data: &q as ptr, vt: &VQ }
+      let b = Dyn { data: &r as ptr, vt: &VR }
+      let h = HANDLERS[1] as fn(ptr) -> i64
+      vt_area(a) + vt_area(b) + h(&r as ptr)
+
+-- 10 open-ended slices, write-through, and fn tail (sl01, sl03)
+fn slice_sum : [i64] -> i64
+  | xs ->
+      let mut s : i64 = 0
+      for x in xs
+        s = s + x
+      s
+fn bump_head : [i64] -> ()
+  | xs -> xs[0] = xs[0] + 100
+fn tail : [i64] -> [i64] | xs -> xs[1..]
+fn demo_slices : () -> i64
+  | () ->
+      let mut a : [i64; 6] = [1, 2, 3, 4, 5, 6]
+      let b = a[1..4]
+      bump_head(a[4..6])
+      let s = a[2..]
+      let r = tail(s)
+      slice_sum(b) + slice_sum(a[2..=3]) + slice_sum(s) + a[4] - 111 + r[0] + r[1]
+
+-- 11 semantic subtyping: union and intersection types (exec16)
+type IorL = i32 ∪ i64
+type SameInt = i32 ∩ i32
+fn to_int : IorL -> i64 | x -> x as i64
+fn as_i32 : SameInt -> i32 | x -> x
+fn demo_subtype : () -> i64 | () -> to_int(3i32) + (as_i32(7i32) as i64)
+
+fn main : () -> () ! [IO, Alloc]
+  | () ->
+      let mut bad : i64 = 0
+      bad = bad + report(demo_deep(), 26, "01 deep handler: ", 17)
+      bad = bad + report(demo_irdl(5), 68, "02 irdl dialect: ", 17)
+      bad = bad + report(demo_msp(), 8, "03 msp staging: ", 16)
+      bad = bad + report(demo_rewrite(), 360, "04 rewrite pipeline: ", 21)
+      bad = bad + report(demo_tensor(), 96, "05 ranked matmul: ", 18)
+      bad = bad + report(demo_closure(), 22, "06 closures: ", 13)
+      bad = bad + report(demo_six(), 17, "07 six type params: ", 20)
+      bad = bad + report(demo_if(), 47, "08 generic bound: ", 18)
+      bad = bad + report(demo_vt(), 29, "09 hand vtable: ", 16)
+      bad = bad + report(demo_slices(), 237, "10 open slices: ", 16)
+      bad = bad + report(demo_subtype(), 10, "11 union/intersect: ", 20)
+      if bad == 0
+        syscall(1, 1, "ALL CUTS LANDED\n" as i64, 16)
+      syscall(231, bad)

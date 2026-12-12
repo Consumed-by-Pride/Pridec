@@ -905,6 +905,7 @@ fn void PatternAnalysis.check_match(PatternAnalysis* a, Node* m)
     if (missing)
     {
         a.non_exhaustive = a.non_exhaustive + 1;
+        m.flags = m.flags | pfront_core::NF_MATCH_INEXHAUST;   // the certificate layer must not warn again
         if (res.found_witness && res.witness_ctor != 0)
         {
             a.witnesses = a.witnesses + 1;
@@ -912,12 +913,12 @@ fn void PatternAnalysis.check_match(PatternAnalysis* a, Node* m)
             a.diags.add(pfront_core::Severity.SEV_WARNING,
                         pfront_core::Phase.PH_RESOLVE, 4011,
                         m.line, m.col,
-                        "match is not exhaustive", w, a.file);
+                        "match is non-exhaustive", w, a.file);
         }
         else
         {
             a.diags.warn(pfront_core::Phase.PH_RESOLVE, 4012, m.line, m.col,
-                         "match may not be exhaustive", a.file);
+                         "match is non-exhaustive", a.file);
         }
     }
     else
@@ -1044,6 +1045,8 @@ struct ConstEval
     usz   div_zero;
     usz   bad_shifts;
     usz   folded_ok;
+    Node*[16] divz_seen;   // nodes already div-zero-diagnosed via a const context
+    usz       ndivz;
 }
 
 fn void ConstEval.init(ConstEval* c, pfront_core::DiagBag* d, char* file)
@@ -1056,6 +1059,23 @@ fn void ConstEval.init(ConstEval* c, pfront_core::DiagBag* d, char* file)
     c.div_zero = 0;
     c.bad_shifts = 0;
     c.folded_ok = 0;
+    c.ndivz = 0;
+}
+
+// Record that `e` was already div-zero-diagnosed by a const context, so the
+// body-position sweep (B11) does not report the same expression twice.
+fn void ConstEval.note_divz(ConstEval* c, Node* e)
+{
+    c.div_zero = c.div_zero + 1;
+    if (e == null || c.ndivz >= 16) { return; }
+    c.divz_seen[c.ndivz] = e;
+    c.ndivz = c.ndivz + 1;
+}
+
+fn bool ConstEval.divz_reported(ConstEval* c, Node* e)
+{
+    for (usz i = 0; i < c.ndivz; i++) { if (c.divz_seen[i] == e) { return true; } }
+    return false;
 }
 
 fn ConstValue ConstEval.eval(ConstEval* c, Node* e, int depth)
@@ -1136,7 +1156,11 @@ fn ConstValue ConstEval.eval(ConstEval* c, Node* e, int depth)
             if (inner.is_float) { return inner; }
             int bits = 0;
             bool sg = true;
-            if (!c.int_type_of(e.type_ann, &bits, &sg)) { return inner; }
+            // NB: an unrecognised cast target must NOT fold to the untruncated
+            // value: `(-1) as u8 != 255u8` folded TRUE (cast kept -1) and baked
+            // a wrong branch into the AIR. Leave it for the runtime cast, which
+            // truncates correctly.
+            if (!c.int_type_of(e.type_ann, &bits, &sg)) { return const_err(ConstStatus.CONST_NOT_CONST); }
             return const_int(truncate_to(inner.ival, bits, sg));
         }
         default:
@@ -1170,7 +1194,7 @@ fn ConstValue ConstEval.apply_binop(ConstEval* c, Node* e, ConstValue a, ConstVa
         }
         case TOKEN_SLASH:
         {
-            if (y == 0) { c.div_zero = c.div_zero + 1; return const_err(ConstStatus.CONST_DIV_ZERO); }
+            if (y == 0) { c.note_divz(e); return const_err(ConstStatus.CONST_DIV_ZERO); }
             // INT64_MIN / -1 overflows in two's complement.
             if (x == -9223372036854775807L - 1 && y == -1)
             {
@@ -1181,7 +1205,7 @@ fn ConstValue ConstEval.apply_binop(ConstEval* c, Node* e, ConstValue a, ConstVa
         }
         case TOKEN_PERCENT:
         {
-            if (y == 0) { c.div_zero = c.div_zero + 1; return const_err(ConstStatus.CONST_DIV_ZERO); }
+            if (y == 0) { c.note_divz(e); return const_err(ConstStatus.CONST_DIV_ZERO); }
             if (x == -9223372036854775807L - 1 && y == -1) { return const_int(0); }
             return const_int(x % y);
         }
@@ -1319,6 +1343,29 @@ fn void ConstEval.walk(ConstEval* c, Node* n, int depth)
             {
                 c.diags.error(pfront_core::Phase.PH_RESOLVE, 3033, d.line, d.col,
                               "enum discriminant is not a constant expression", c.file);
+            }
+        }
+    }
+
+    // BODY-POSITION DIVISION BY ZERO (B11). The evaluator above only runs in
+    // const contexts; `1i64 / 0i64` in a function body compiled silently and
+    // trapped SIGFPE at runtime. When a / or % has two CONSTANT operands and
+    // the divisor is 0, that is a compile-time fact no matter the context —
+    // diagnose it here. Non-constant divisors are the symexe's business
+    // (W4055), not the resolver's.
+    if (n.kind == Nk.N_EXPR_BINARY
+        && ((int)n.p.op == (int)pfront_lex::TokenType.TOKEN_SLASH
+            || (int)n.p.op == (int)pfront_lex::TokenType.TOKEN_PERCENT))
+    {
+        ConstValue a = c.eval(n.child(0), 0);
+        if (a.status == ConstStatus.CONST_OK && !a.is_float)
+        {
+            ConstValue b = c.eval(n.child(1), 0);
+            if (b.status == ConstStatus.CONST_OK && !b.is_float && b.ival == 0 && !c.divz_reported(n))
+            {
+                c.div_zero = c.div_zero + 1;
+                c.diags.error(pfront_core::Phase.PH_RESOLVE, 3034, n.child(1).line, n.child(1).col,
+                              "division by zero in constant expression", c.file);
             }
         }
     }

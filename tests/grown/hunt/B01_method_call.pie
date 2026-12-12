@@ -1,0 +1,17 @@
+-- B01: method-call syntax is not lowered (air-low)
+-- Seen in corpus 28_fn_struct_field, 30_interface_impl.
+-- `recv.method(args)` and `Type.method(inst)` both hit:
+--   air-low: error: not lowered yet (method call): method
+-- Plain `fn f : T -> R` + direct call works (h09_ufcs PASS); only the
+-- method-call forms are unimplemented.
+struct Sq
+  side : i64
+
+fn area : Sq -> i64
+  | s -> s.side * s.side
+
+fn main : () -> i64
+  | () ->
+      let q : Sq = Sq { side: 5i64 }
+      let a = q.area()
+      a - 25i64

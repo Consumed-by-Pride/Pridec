@@ -1,0 +1,16 @@
+-- EXIT: 132
+-- §11.7 one-shot discipline: only continuations captured BEHIND an answered
+-- request stay one-shot. body performs twice; the first answer (10) is planted
+-- at perform 1, and the SECOND perform's continuation k2 is captured during
+-- that replay -- behind the answered first request -- so resuming k2 twice
+-- must TRAP (132), not replay (40). The multi-shot twin is
+-- ef07_resume_twice_traps.pie (which despite its name pins the replay: exit 5;
+-- only its name is a relic of the pre-§11.7 semantics).
+effect Ask
+  ask : i64 -> i64
+fn body : () -> i64 ! [Ask]
+  | () -> Ask.ask(1) + Ask.ask(2)
+fn main : () -> i64
+  | () ->
+      handle body()
+        | Ask.ask n k -> if n == 1 then k 10 else (k 10) + (k 10)

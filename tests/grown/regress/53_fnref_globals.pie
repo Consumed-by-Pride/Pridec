@@ -1,0 +1,36 @@
+-- EXIT: 29
+-- A static whose initializer holds CODE ADDRESSES (`static VQ : VT =
+-- VT { area: sq_area as ptr }`, a hand-rolled vtable) is a valid C static
+-- initializer: a function name decays to its address, a global's address is
+-- `&name`. global_init fell through to scalar() and refused with
+-- "not a scalar constant: var", so a vtable in a static could not be
+-- emitted at all; global_init now emits fn names bare and globals as &name.
+-- Forward typedefs for EVERY struct (a pointer field needs its pointee
+-- declared even when the value-mention sort orders Dyn before VT) and
+-- empty-declarator = abstract cast spelling (`int64_t (*)[2][3]`, never
+-- the named `(int64_t (*_p)[2][3])`) are what let this whole program emit.
+struct Sq { s: i64; }
+struct Rect { w: i64; h: i64; }
+struct VT { area: ptr; }
+struct Dyn { data: ptr; vt: *VT; }
+
+fn sq_area : ptr -> i64 | p -> (p as *Sq).s * (p as *Sq).s
+fn rect_area : ptr -> i64 | p -> (p as *Rect).w * (p as *Rect).h
+
+fn vt_area : Dyn -> i64
+  | d ->
+      let f = (d.vt.area) as fn(ptr) -> i64
+      f(d.data)
+
+static VQ : VT = VT { area: sq_area as ptr }
+static VR : VT = VT { area: rect_area as ptr }
+static HANDLERS : [ptr; 2] = [sq_area as ptr, rect_area as ptr]
+
+fn main : () -> i64
+  | () ->
+      let mut q = Sq { s: 3 }
+      let mut r = Rect { w: 2, h: 5 }
+      let a = Dyn { data: &q as ptr, vt: &VQ }
+      let b = Dyn { data: &r as ptr, vt: &VR }
+      let h = HANDLERS[1] as fn(ptr) -> i64
+      vt_area(a) + vt_area(b) + h(&r as ptr)

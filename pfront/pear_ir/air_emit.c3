@@ -69,6 +69,17 @@ fn bool is_nop_cmd(AirCmd* c)
 
 // Is this a command that unconditionally transfers control (no code after
 // it is reachable)?
+// Administrative join covariables (%kN) are not terminal: the backend emits the
+// commands that follow them into the join block they name. Mirrors
+// air_lower.is_admin_join_name() so the printed AIR keeps live commands.
+fn bool is_admin_join_name_e(char* nm)
+{
+    if (nm == null) return false;
+    if (nm[0] != '%' || nm[1] != 'k') return false;
+    if (nm[2] < '0' || nm[2] > '9') return false;
+    return true;
+}
+
 fn bool is_terminal(AirCmd* c)
 {
     if (c == null) return false;
@@ -79,7 +90,10 @@ fn bool is_terminal(AirCmd* c)
             return true;
         case ACMD_CUT:
         {
-            if (c.cns != null && c.cns.tag == ACNS_COVAR) return true;
+            if (c.cns != null && c.cns.tag == ACNS_COVAR)
+            {
+                return !is_admin_join_name_e(c.cns.name);
+            }
             return false;
         }
         case ACMD_SEQ: return is_terminal(c.body);
@@ -319,6 +333,27 @@ fn void emit_typ(AirEmitter* e, AirTyp* t)
     }
 }
 
+// Preserve a character codepoint in AIR text; never silently truncate to
+// the first UTF-8 byte. The lexer accepts a Unicode scalar literal.
+fn void emit_char_literal(AirEmitter* e, long code)
+{
+    e.wr("'");
+    if (code == 10) { e.wr("\\n"); }
+    else if (code == 13) { e.wr("\\r"); }
+    else if (code == 9) { e.wr("\\t"); }
+    else if (code == 0) { e.wr("\\x00"); }
+    else if (code == 39) { e.wr("\\'"); }
+    else if (code == 92) { e.wr("\\\\"); }
+    else if (code >= 0 && code < 128) { fputc((int)code, e.out); }
+    else if (code < 2048)
+    { fputc((int)(192 | (code >> 6)), e.out); fputc((int)(128 | (code & 63)), e.out); }
+    else if (code < 65536)
+    { fputc((int)(224 | (code >> 12)), e.out); fputc((int)(128 | ((code >> 6) & 63)), e.out); fputc((int)(128 | (code & 63)), e.out); }
+    else
+    { fputc((int)(240 | (code >> 18)), e.out); fputc((int)(128 | ((code >> 12) & 63)), e.out); fputc((int)(128 | ((code >> 6) & 63)), e.out); fputc((int)(128 | (code & 63)), e.out); }
+    e.wr("'");
+}
+
 // ── Patterns ─────────────────────────────────────────────────────────────
 fn void emit_pat(AirEmitter* e, AirPat* p)
 {
@@ -342,10 +377,7 @@ fn void emit_pat(AirEmitter* e, AirPat* p)
         }
         case APAT_CHAR:
         {
-            e.wr("'");
-            char cc = p.name != null ? p.name[0] : p.ival!=0 ? (char)p.ival : '?';
-            fputc((int)cc, e.out);
-            e.wr("'");
+            emit_char_literal(e, p.ival);
             return;
         }
         case APAT_STRING:
@@ -484,7 +516,7 @@ fn void emit_prd(AirEmitter* e, AirPrd* p)
         case APRD_BOOL:  e.wr(p.bval ? "true" : "false"); return;
         case APRD_CHAR:
         {
-            e.wr("'"); fputc((int)p.cval, e.out); e.wr("'"); return;
+            emit_char_literal(e, p.ival); return;
         }
         case APRD_STRING:
         {
@@ -689,11 +721,11 @@ fn void emit_cns(AirEmitter* e, AirCns* k)
             // continuation consumer (usually a covar; sometimes another
             // composite). Print generically: walk STACKs collecting args,
             // then emit the final consumer.
-            AirPrd*[16] args; usz ac = 0;
+            AirPrd*[64] args; usz ac = 0;
             AirCns* cur = k.tail;
             while (cur != null && cur.tag == ACNS_STACK)
             {
-                if (ac < 16) { args[ac] = cur.prd; ac++; }
+                if (ac < 64) { args[ac] = cur.prd; ac++; }
                 cur = cur.tail;
             }
             e.wr("call(");
@@ -850,11 +882,11 @@ fn void emit_cns_prefix_up_to(AirEmitter* e, AirCns* c, AirCns* term)
         case ACNS_COMU: case ACNS_COVAR: return;
         case ACNS_CALL:
         {
-            AirPrd*[16] args; usz ac = 0;
+            AirPrd*[64] args; usz ac = 0;
             AirCns* cur = c.tail;
             while (cur != null && cur.tag == ACNS_STACK && cur != term)
             {
-                if (ac < 16) { args[ac] = cur.prd; ac++; }
+                if (ac < 64) { args[ac] = cur.prd; ac++; }
                 cur = cur.tail;
             }
             e.wr("call(");
@@ -949,11 +981,11 @@ fn void emit_cmd(AirEmitter* e, AirCmd* c)
                         // "let x = ..."); no wrapping <...>.
                         emit_prd(e, c.prd);
                         e.wr("(");
-                        AirPrd*[16] args; usz ac = 0;
+                        AirPrd*[64] args; usz ac = 0;
                         AirCns* cc = c.cns.tail;
                         while (cc != null && cc != term && cc.tag == ACNS_STACK)
                         {
-                            if (ac < 16) { args[ac] = cc.prd; ac++; }
+                            if (ac < 64) { args[ac] = cc.prd; ac++; }
                             cc = cc.tail;
                         }
                         for (usz i = 0; i < ac; i++)
@@ -1396,6 +1428,19 @@ fn void emit_decl(AirEmitter* e, AirDecl* d)
         }
         case ADECL_DEF:
         {
+            if (d.fact_state == air_ir::AirFactState.AFACT_AIR_CHECKED)
+            {
+                // Diagnostic projection of in-memory AIR contracts. Comments
+                // do not add an unimplemented text-to-PEAR parser contract.
+                e.wr("; air facts: checked");
+                if (d.memory_readonly) { e.wr(" memory(read)"); }
+                for (usz i = 0; i < d.param_count && i < 64; i++)
+                {
+                    if (d.params[i] != null && d.params[i].no_capture)
+                    { e.wr(" captures(none):"); e.wr(d.params[i].name); }
+                }
+                e.nl(); e.ind();
+            }
             if (d.is_extern) e.wr("extern ");
             if (d.is_pub) e.wr("pub ");
             if (d.param_count > 0) { e.wr("fn "); } else { e.wr("def "); }
@@ -1553,7 +1598,7 @@ fn void emit_decl(AirEmitter* e, AirDecl* d)
 }
 
 // ── Public entry point ─────────────────────────────────────────────────
-fn void emit_module(AirModule* mod, AirLower* lr, char* path)
+fn int emit_module(AirModule* mod, AirLower* lr, char* path)
 {
     AirEmitter e;
     e.mod = mod;
@@ -1561,6 +1606,21 @@ fn void emit_module(AirModule* mod, AirLower* lr, char* path)
     e.indent = 0;
     e.need_space = false;
     e.in_tail = false;
+    /*
+     Refuse to emit a module that overflowed its decl array. `decls` is a fixed
+     [4096]; add_decl dropped anything past it and callers ignored the false
+     return, so the artifact would be written SHORT while reporting errors=0 --
+     the same "success, truncated artifact" shape as the fmt and ENOSPC bugs.
+     This is the writer `--emit-air` uses, so the guard has to live here too and
+     not only in air_write::write_module (which serves the reader/round-trip
+     paths). Nothing reaches the cap today (2,430 decls); that is the point.
+    */
+    if (mod.decl_overflow)
+    {
+        void* se = fdopen(2, "w");
+        fprintf(se, "air-emit: module exceeded the 4096-decl cap; the .air would be missing declarations, refusing to write it\n", (char*)null);
+        return 1;
+    }
     void* std_out = get_stdout();
     if (path != null)
     {
@@ -1586,5 +1646,15 @@ fn void emit_module(AirModule* mod, AirLower* lr, char* path)
 
     e.wr("\n; end of AIR\n");
 
-    if (path != null && e.out != std_out) { fclose(e.out); }
+    /*
+     Return the write result. stdio does its last flush inside fclose, so on a
+     full disk every wr() succeeds and fclose returns EOF -- the artifact is
+     short or empty and the caller was previously told nothing. Measured: with
+     the disk full, --emit-air wrote a 0-byte .air and still reported errors=0.
+    */
+    if (path != null && e.out != std_out)
+    {
+        if (fclose(e.out) != 0) { return -1; }
+    }
+    return 0;
 }

@@ -1,0 +1,62 @@
+-- EXPECT: 62\n6\n42\n
+-- IRDL: guarded rules + variadic `..rest` operands.
+-- Rule dispatch on G.pick: (a, b>0) -> add, (a, b<0) -> sub, (a, 0) -> identity.
+-- The guards decide on LITERAL operands: a use site passing a runtime value
+-- with a literal 0 still reaches the third rule because its guard-free shape
+-- matches. G.fold splices its remaining operands into sum3 via `..rest`.
+fn add : (i64, i64) -> i64
+  | (a, b) -> a + b
+
+fn sub : (i64, i64) -> i64
+  | (a, b) -> a - b
+
+fn sum3 : (i64, i64, i64) -> i64
+  | (a, b, c) -> a + b + c
+
+fn identity : i64 -> i64
+  | a -> a
+
+dialect G
+  opcode pick
+  opcode fold
+
+irdl
+  G.pick [a : i64, b : i64], b > 0 ↦ add(a, b)
+  G.pick [a : i64, b : i64], b < 0 ↦ sub(a, b)
+  G.pick [a : i64, 0] ↦ identity(a)
+  G.fold [a : i64, ..rest] ↦ sum3(a, rest)
+
+fn use_guards : i64 -> i64
+  | x -> G.pick(40, 2) + G.pick(10, -5) + G.pick(x, 0)
+
+fn print_i64_nl : i64 -> () ! [IO, Alloc]
+  | n ->
+      let buf : *u8 = alloc [u8; 25]
+      let mut pos : i64 = 0
+      let mut x : i64 = n
+      if x == 0
+        buf[pos] = 48u8
+        pos = pos + 1
+      else
+        let tmp : *u8 = alloc [u8; 21]
+        let mut tlen : i64 = 0
+        while x > 0
+          tmp[tlen] = (x % 10 + 48) as u8
+          x = x / 10
+          tlen = tlen + 1
+        let mut k : i64 = tlen - 1
+        while k >= 0
+          buf[pos] = tmp[k]
+          pos = pos + 1
+          k = k - 1
+        free tmp
+      buf[pos] = 10u8
+      syscall(1, 1, buf as i64, pos + 1)
+      free buf
+
+fn main : () -> () ! [IO, Alloc]
+  | () ->
+      print_i64_nl(use_guards(5))
+      print_i64_nl(G.fold(1, 2, 3))
+      print_i64_nl(G.fold(0, 42, 0))
+      syscall(231, 0)

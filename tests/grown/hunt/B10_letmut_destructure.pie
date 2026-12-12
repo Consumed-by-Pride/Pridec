@@ -1,0 +1,11 @@
+-- B10: `let mut (a, b) = t` does not make the components mutable
+-- Seen in corpus 26_tuples (worked around there). The destructure itself
+-- compiles, but a later assignment to a component reports the MISLEADING
+--   air-low: error: assignment target that is not a mutable place: ident
+-- Expected: mutability propagates through the pattern, or the front end
+-- diagnoses the pattern as immutable at the let.
+fn main : () -> i64
+  | () ->
+      let mut (m, n) = (3i64, 4i64)
+      m = m + n
+      m - 7i64

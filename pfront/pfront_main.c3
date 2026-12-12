@@ -19,12 +19,19 @@ module pfront_main;
 
 import pfront_lex;
 import pfront_core;
+import pfront_defassign;
+import pfront_pureresult;
 import pfront_parse;
 import pfront_resolve;
 import pfront_ext;
 import pfront_sema;
 import pfront_flow;
+import pfront_ovf;
+import theory_subtype_engine;
 import theory_check;
+import pfront_fmt;
+import theory_irdl;
+import theory_egraph;
 import pfront_source;
 import pfront_types;
 import pfront_infer;
@@ -32,12 +39,41 @@ import pfront_narrow;
 import pfront_check;
 import pfront_dump;
 import pfront_constfold;
+import pfront_sccp;
 import air;
+import air_audit;
+import air_low;
+import air_ir;
+
+// --emit-air-pretty selects the legacy human-oriented AIR dump (diagnostic only).
+bool g_air_pretty = false;
+// --air-roundtrip: test-only differential check of the .air text format (see air.c3).
+bool g_air_roundtrip = false;
+bool g_air_low = false;
+// --emit-c: read the .low.air just written and transpile it to C (air_c).
+// The C target is a consumer of the facts, so it reads AIR, not the AST.
+bool g_low_failed = false;       // --emit-air-low: the typed AIR 3.0 low-profile lowering (air_low.c3)
+bool g_air_failed = false;       // AIR allocation/lowering failed; no usable .air was published
+// Lowering errors are counted by the lowerer, not by the DiagBag: `lw.err` prints a
+// line and bumps `lw.errors`. Without this the summary reported "errors: 0" for a
+// file the lowerer had just refused, because `rr.errors` only ever read the
+// DiagBag -- a failed lowering looked like a clean compile in the summary, and a
+// harness that reads the summary (rather than the exit code) would call it a pass.
+int g_low_errors = 0;
+bool g_air_audit = false;      // --air-audit: report source constructs the lowering never consumed
 
 extern fn void* malloc(usz size);
 extern fn void  free(void* ptr);
 extern fn int   printf(char* fmt, ...);
 extern fn int   strncmp(char* a, char* b, usz n);
+extern fn void* opendir(char* path);
+extern fn int   closedir(void* dir);
+extern fn int   remove(char* path);
+
+// Module-scoped consts are not re-exported across modules in this dialect;
+// air_roundtrip.c3 redeclares the same value for the same reason. Keep the two
+// in step with air.c3's AIR_PATH_MAX.
+const usz PF_AIR_PATH_MAX = 4096;
 
 alias Node = pfront_core::PNode;
 alias Nk   = pfront_core::NodeKind;
@@ -57,6 +93,38 @@ fn bool streq(char* a, char* b)
     if (la != lb) { return false; }
     for (usz i = 0; i < la; i++) { if (a[i] != b[i]) { return false; } }
     return true;
+}
+
+// remove_stale_artifact — delete the .air a REFUSED emit would have written.
+//
+// The artifact is only written for a program that compiled, which is right. But
+// returning early left the previous run's artifact untouched: same path, same
+// size, nothing to tell it apart. Nothing in the tree compares mtimes, so a
+// consumer opens FILE.air and reads a program that does not match the source it
+// just failed to compile.
+//
+// `suffix` is ".air" for the 2.2 artifact and ".low.air" for the 3.0 one; both
+// replace the source extension, and neither appends to it. Returns true when a
+// stale file was actually removed, so the caller can say so.
+fn bool remove_stale_artifact(char* path, char* suffix)
+{
+    // `-` means stdout: no file exists, and remove("-") must not run.
+    if (path == null || path[0] == 0) { return false; }
+    if (path[0] == '-' && path[1] == 0) { return false; }
+    char[PF_AIR_PATH_MAX] buf;
+    usz n = 0; usz dot = 0; bool has_dot = false;
+    while (path[n] != 0 && n < PF_AIR_PATH_MAX - 16)
+    {
+        if (path[n] == '.') { dot = n; has_dot = true; }
+        if (path[n] == '/') { has_dot = false; }
+        n = n + 1;
+    }
+    usz stem = has_dot ? dot : n;
+    usz sfx = slen(suffix);
+    if (stem + sfx + 1 >= PF_AIR_PATH_MAX) { return false; }
+    for (usz i = 0; i < stem; i++) { buf[i] = path[i]; }
+    for (usz i = 0; i <= sfx; i++) { buf[stem + i] = suffix[i]; }
+    return remove(&buf[0]) == 0;
 }
 
 // ── AST dump ────────────────────────────────────────────────────────────────
@@ -238,13 +306,79 @@ fn bool path_eq(char* a, char* b)
     return a[i] == 0 && b[i] == 0;
 }
 
-fn RunResult compile_one(char* path, char*[] roots, usz root_count,
+// ── Module search roots ─────────────────────────────────────────────────────
+// The loader resolves an import by trying, for each root: <root>/a/b/c.pie,
+// <root>/a/b/c/mod.pie, <root>/a/b/c and the last-segment form. Roots used to
+// be the literal strings "." and "stdlib" — relative to the PROCESS cwd — so
+// compiling a file from any directory other than the repo root could not find
+// `prelude`. That mattered more than it looks: the loader injects a synthetic
+// `use 'prelude'` into every module it reads, so a file with NO imports at all
+// reported two import errors (E2002 cannot find module / E3001 unresolved
+// import) when run from /tmp, and a binary was still produced.
+//
+// dir_of returns the directory part of a path as "<dir>", "." when there is no
+// separator (a bare filename is in the cwd), and "" when path is null.
+fn char* dir_of(char* path)
+{
+    if (path == null) { return (char*)""; }
+    long cut = -1;
+    long i = 0;
+    while (path[i] != 0) { if (path[i] == '/') { cut = i; } i++; }
+    if (cut < 0) { return (char*)"."; }
+    if (cut == 0) { return (char*)"/"; }
+    // NOTE: a static buffer would be clobbered by a second call, so copy.
+    char* out = (char*)malloc((usz)cut + 1);
+    if (out == null) { return (char*)"."; }
+    long j = 0;
+    while (j < cut) { out[j] = path[j]; j++; }
+    out[cut] = 0;
+    return out;
+}
+
+// join2 — "<a>/<b>", allocated. ""
+fn char* join2(char* a, char* b)
+{
+    if (a == null) { return (char*)""; }
+    if (b == null) { b = (char*)""; }
+    long la = 0; while (a[la] != 0) { la++; }
+    long lb = 0; while (b[lb] != 0) { lb++; }
+    bool slash = (la > 0 && a[la - 1] != '/');
+    char* out = (char*)malloc((usz)(la + lb + 2));
+    if (out == null) { return (char*)""; }
+    long j = 0;
+    while (j < la) { out[j] = a[j]; j++; }
+    if (slash) { out[j] = '/'; j++; }
+    long k = 0;
+    while (k < lb) { out[j + k] = b[k]; k++; }
+    out[j + lb] = 0;
+    return out;
+}
+
+// add_root_unique — add a root unless null/empty or already present, so the
+// search order stays predictable.
+fn void add_root_unique(pfront_resolve::Loader* ld, char** roots, usz* n, char* r)
+{
+    if (ld == null || r == null || r[0] == 0) { return; }
+    for (usz i = 0; i < *n; i++)
+    {
+        char* a = roots[i]; char* b = r;
+        usz j = 0; bool eq = true;
+        while (a[j] != 0 && b[j] != 0) { if (a[j] != b[j]) { eq = false; break; } j++; }
+        if (eq && a[j] == 0 && b[j] == 0) { return; }
+    }
+    if (*n >= 16) { return; }
+    roots[*n] = r; *n = *n + 1;
+    ld.add_root(r);
+}
+
+fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_dir,
                          bool dump_ast, bool dump_mods, bool verify, bool quiet,
                          bool rich, int context_lines, bool strict_types,
                          bool report_dead, bool strict_vis, bool run_theory,
                          bool lint, bool optimize, int opt_level,
                          bool emit_ast, bool emit_sexp, bool time_passes,
-                         bool dump_cfg, bool emit_air, bool emit_bc, bool emit_exe)
+                         bool dump_cfg, bool emit_air, bool emit_cps, bool emit_dtree,
+                         bool fmt_out)
 {
     RunResult rr;
     rr.errors = 0; rr.warnings = 0; rr.modules = 0;
@@ -273,9 +407,64 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count,
     pfront_source::SourceMap* smap =
         (pfront_source::SourceMap*)malloc(pfront_source::SourceMap::size);
     if (smap != null) { smap.init(arena); ld.attach_source_map(smap); }
+    // Search order: the roots the user asked for (or the conventional pair),
+    // then the input file's own directory, then the compiler's own prefix so a
+    // shipped `stdlib/prelude.pie` is found no matter where the process runs.
     for (usz i = 0; i < root_count; i++) { ld.add_root(roots[i]); }
+    char*[16] extra; usz extra_n = 0;
+    add_root_unique(ld, &extra[0], &extra_n, dir_of(path));
+    // The entry's PARENT directory, last of the source roots: a multi-file
+    // app laid out as `tokei/{main,model,scanner,...}.pie` names its parts
+    // `tokei.model` ... so `use tokei.model` from inside tokei/ needs the
+    // app ROOT (the parent) on the search path, not the file's own
+    // directory. examples/tokei was exactly this shape: running any part
+    // from its own directory reported "cannot find module for this import"
+    // for all five sibling imports while the app compiled fine from the
+    // parent. Low priority -- every earlier root wins a name collision.
+    {
+        char* ed = dir_of(path);
+        if (ed != null && ed[0] != 0)
+        {
+            char* pd = dir_of(ed);
+            if (pd != null && pd[0] != 0) { add_root_unique(ld, &extra[0], &extra_n, pd); }
+        }
+    }
+    if (exe_dir != null && exe_dir[0] != 0)
+    {
+        add_root_unique(ld, &extra[0], &extra_n, join2(exe_dir, "stdlib"));
+        add_root_unique(ld, &extra[0], &extra_n, join2(exe_dir, "../stdlib"));
+        add_root_unique(ld, &extra[0], &extra_n, exe_dir);
+    }
 
     pfront_core::Module* entry = ld.load_entry(path);
+
+    // --fmt: canonical source printing. Runs BEFORE resolution so the printed
+    // form keeps source sugar (generic instantiation, pgen rules, rewrite
+    // blocks) that resolution rewrites away. Only a clean parse formats --
+    // a file with errors falls through to the normal reporting path, which
+    // exits 2 with the usual diagnostics and NO formatted output.
+    if (fmt_out)
+    {
+        if (diags.error_count == 0 && entry != null && entry.ast != null)
+        {
+            pfront_fmt::Fmt fm;
+            fm.init(it);
+            fm.top(entry.ast);
+            printf("%.*s", (int)fm.len, fm.out);
+            int u = fm.unhandled;
+            fm.deinit();
+            if (u > 0)
+            {
+                printf("fmt: %d unhandled node kind(s) printed as marker comments\n", u);
+                rr.ok = false;
+                rr.errors = 1;
+                return rr;
+            }
+            rr.ok = true;
+            return rr;
+        }
+        // errors>0: fall through -- the pipeline below reports them, rc=2.
+    }
 
     pfront_resolve::Resolver* rs =
         (pfront_resolve::Resolver*)malloc(pfront_resolve::Resolver::size);
@@ -295,17 +484,24 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count,
         dump_node(entry.ast, it, 0);
     }
 
-    if (verify && entry != null && entry.ast != null)
+    // Only the AST VERIFIER is optional (`--no-verify`). Everything below —
+    // effect inference, semantics, the theory layer, lowering, emission — is
+    // mandatory and used to sit inside this guard, which made --no-verify
+    // silently skip compilation while still reporting success (audit H5).
+    if (entry != null && entry.ast != null)
     {
-        Verifier v;
-        v.init();
-        v.walk(entry.ast, null, 0);
-        if (!quiet)
+        if (verify)
         {
-            printf("=== AST verification ===\n");
-            v.report();
+            Verifier v;
+            v.init();
+            v.walk(entry.ast, null, 0);
+            if (!quiet)
+            {
+                printf("=== AST verification ===\n");
+                v.report();
+            }
+            rr.nodes = v.nodes;
         }
-        rr.nodes = v.nodes;
 
         // Effect inference, lints and exhaustiveness run over the resolved
         // tree. They need `.resolved` populated, hence their position here.
@@ -383,6 +579,13 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count,
             if (report_dead) { cg.report_dead(diags, it, path); }
         }
 
+        // ---- overflow narrowing notes (after inference: reads cached types;
+        // SEV_NOTE only — never moves the exit code) ----
+        pfront_ovf::Ovf ov;
+        ov.init(tt, diags, path);
+        ov.run(entry.ast);
+        ov.report();
+
         // ---- intra-procedural control flow ----
         pfront_flow::FlowAnalysis fa;
         fa.init(diags, it, path);
@@ -400,6 +603,8 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count,
         int  cf_folded = 0;
         int  cf_identities = 0;
         int  cf_killed = 0;
+        // (cf_folded/identities/killed declared above — kept initialized to 0;
+        //  post-sccp constfold run adds to the same totals.)
         if (optimize && entry.ast != null)
         {
             cf.init(arena, diags, it, &ce, path);
@@ -422,16 +627,89 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count,
                 tp.strict_sorts = strict_types;
                 tp.timing = time_passes;
                 tp.dump_cfg = dump_cfg;
+                tp.emit_cps = emit_cps;
+                tp.emit_dtree = emit_dtree;
                 tp.optimize = optimize;
+                if (tp.crdt != null) { tp.crdt.split_enabled = optimize; }   // the reduction split is an -O transform
                 tp.opt_level = opt_level;
                 entry.ast = tp.run(entry.ast);
             }
         }
+        // Dialect elaboration is semantics, not an optional analysis: without the
+        // theory layer a dialect use would reach AIR as an unresolved method
+        // call that compiles to a placeholder value. Run it here when the
+        // pipeline above did not.
+        if (!theory_ok && entry.ast != null)
+        {
+            theory_irdl::DialectTable* dtab =
+                (theory_irdl::DialectTable*)malloc(theory_irdl::DialectTable::size);
+            if (dtab != null)
+            {
+                dtab.init(arena, diags, it, path);
+                entry.ast = dtab.elaborate(entry.ast);
+                free((void*)dtab);
+            }
+        }
+        // ---- SCCP (sparse conditional constant propagation) — real rewrites ----
+        // Sccp is heap-allocated: its l_key/l_val/worklist arrays exceed C3's
+        // default 64 KB stack-object limit.
+        pfront_sccp::Sccp* sccp =
+            (pfront_sccp::Sccp*)malloc(pfront_sccp::Sccp::size);
+        int sccp_consts = 0;
+        int sccp_subs = 0;
+        int sccp_ifs = 0;
+        int sccp_loops = 0;
+        if (sccp != null && optimize && entry.ast != null)
+        {
+            sccp.init(arena);
+            entry.ast = sccp.run_program(entry.ast);
+            sccp_consts = (int)sccp.consts_found;
+            sccp_subs = (int)sccp.substitutions;
+            sccp_ifs = (int)sccp.ifs_folded;
+            sccp_loops = (int)sccp.loops_killed;
+            free((void*)sccp);
+        }
+        else if (sccp != null) { free((void*)sccp); }
+
+        // Run constfold again AFTER SCCP substitution to clean up identities
+        // introduced by replaced constants (e.g. (5+3)->8, x+0->x).
+        if (optimize && entry.ast != null)
+        {
+            cf.init(arena, diags, it, &ce, path);
+            cf.max_iter = 4;
+            cf.run(entry.ast);
+            cf_folded = cf_folded + cf.folded;
+            cf_identities = cf_identities + cf.identities;
+            cf_killed = cf_killed + cf.branches_killed;
+        }
+
         if (optimize && !quiet)
         {
-            printf("  const-fold (pre) : %d folded, %d identities, %d branches killed\n",
-                   (int)cf_folded, (int)cf_identities, (int)cf_killed);
+            printf("  const-fold       : %d folded, %d identities, %d branches killed\n",
+                   cf_folded, cf_identities, cf_killed);
+            printf("  sccp             : %d consts, %d substituted, %d ifs folded, %d dead loops\n",
+                   sccp_consts, sccp_subs, sccp_ifs, sccp_loops);
         }
+
+        // ---- semantic batch: definite assignment + pure-result ----
+        // Both run on the FINAL tree (post-SCCP/constfold): they must see the
+        // program that will be lowered, not a pre-rewrite approximation.
+        if (entry.ast != null && diags.error_count == 0)
+        {
+            pfront_defassign::DefAssign da;
+            da.init(arena, diags, it, path);
+            da.run(entry.ast);
+            if (!quiet) { da.report(); }
+
+            pfront_pureresult::PureResult pr;
+            pr.init(arena, diags, it, path);
+            pr.lint = lint;
+            pr.run(entry.ast);
+            if (!quiet) { pr.report(); }
+        }
+
+        // Recompute effect/capture facts after the LAST AST mutation.
+        if (theory_ok && tp != null) { tp.finalize_quals(entry.ast); }
 
         // The FINAL tree: after rewriting, partial evaluation, e-graph
         // extraction and the optimizer. This is what the middle end will
@@ -441,18 +719,143 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count,
             pfront_dump::emit_ast(entry.ast, it, path, emit_sexp);
         }
 
-        if (emit_air)
+        if (emit_air && g_air_pretty)
         {
-            // emit_air derives the .air sibling path from `path` itself.
-            air::emit_air(entry.ast, it, path);
+            // `--emit-air-pretty`: the old human-oriented, lossy dump of the entry
+            // module. A diagnostic, not a contract, so it stays unconditional.
+            int pretty_err = air::emit_air(entry.ast, it, path);
+            if (pretty_err != 0)
+            {
+                printf("air: lowering/allocation failed (%d) -- no usable .air emitted\n", pretty_err);
+                g_air_failed = true;
+            }
         }
-        if (emit_bc)
+        // Artifacts that are meant to be run or linked are written only when the
+        // program actually compiled. Reporting errors and still leaving an
+        // executable behind makes "it built, so it must be fine" wrong — and the
+        // stale binary then gets run by whatever called the compiler. Air/AST
+        // dumps below stay unconditional: they are diagnostics, and they are
+        // most useful on input that failed.
+        bool emit_ok = (diags.error_count == 0);
+        if (emit_air && !g_air_pretty)
         {
-            air::emit_bc(entry.ast, it, path, opt_level);
+            // The canonical `.air` is a contract artifact like an executable: it
+            // is written only for a program that compiled, and it covers the WHOLE
+            // program (every loaded module, load order) so a backend sees exactly
+            // what the native path used to compile.
+            if (emit_ok)
+            {
+                pfront_core::PNode*[256] air_roots;
+                usz an = 0;
+                usz amc = ld.module_total();
+                for (usz i = 0; i < amc && an < 256; i++)
+                {
+                    pfront_core::PNode* aa = ld.module_ast_at(i);
+                    if (aa != null) { air_audit::set_path(an, ld.module_path_at(i)); air_roots[an] = aa; an = an + 1; }
+                }
+                if (an == 0) { air_roots[0] = entry.ast; an = 1; }
+                int werrs = air::emit_air_program(&air_roots[0], an, it, path);
+                if (werrs != 0)
+                {
+                    if (werrs == -3) { printf("air: allocation/lowering failed -- no usable .air emitted\n"); }
+                    else { printf("air: %d writer/setup error(s) -- the .air is unusable\n", werrs); }
+                    g_air_failed = true;
+                }
+            }
+            else
+            {
+                /*
+                 Refusing to emit must also mean the OLD artifact does not
+                 survive. Before this, a failed compile left whatever .air was
+                 lying there from a previous good run -- measured: 551 KB, same
+                 size, same path, nothing to distinguish it from a fresh one. A
+                 backend or test that opens FILE.air then reads a program that
+                 does not match the source it just failed to compile.
+
+                 This is the same rule the removed --emit-exe flag follows: fail
+                 loudly, so a stale script cannot believe it built something.
+                */
+                if (remove_stale_artifact(path, (char*)".air"))
+                {
+                    printf("air: removed the stale .air left by an earlier run\n");
+                }
+                // Say WHY. A bare count leaves the reader with "2 error(s)" and no
+                // way to find them: the diagnostic lines were printed above only
+                // in verbose mode, so --quiet produced a refusal with no cause.
+                printf("air: %d error(s) -- refusing to emit a .air; first error:\n", (int)diags.error_count);
+                for (usz di = 0; di < diags.count; di++)
+                {
+                    if (diags.items[di].sev != pfront_core::Severity.SEV_ERROR) { continue; }
+                    printf("  %s:%d:%d: %s\n", path, diags.items[di].line, diags.items[di].col, diags.items[di].msg != null ? diags.items[di].msg : "(no message)");
+                    break;
+                }
+            }
         }
-        if (emit_exe)
+        if (g_air_low)
         {
-            air::emit_exe(entry.ast, it, path, opt_level);
+            if (emit_ok)
+            {
+                pfront_core::PNode*[256] low_roots;
+                usz ln = 0;
+                usz lmc = ld.module_total();
+                for (usz i = 0; i < lmc && ln < 256; i++)
+                {
+                    pfront_core::PNode* la = ld.module_ast_at(i);
+                    if (la != null) { low_roots[ln] = la; ln = ln + 1; }
+                }
+                if (ln == 0) { low_roots[0] = entry.ast; ln = 1; }
+                // FILE.pie -> FILE.low.air
+                char[4096] lowp;
+                usz pl = 0; usz dot = 0; bool has_dot = false;
+                while (path[pl] != 0 && pl < 4000) { if (path[pl] == '.') { dot = pl; has_dot = true; } if (path[pl] == '/') { has_dot = false; } pl++; }
+                usz stem = has_dot ? dot : pl;
+                for (usz i = 0; i < stem; i++) { lowp[i] = path[i]; }
+                char* suf = ".low.air";
+                for (usz i = 0; i < 9; i++) { lowp[stem + i] = suf[i]; }
+                int lerrs = air_low::emit_low_program(&low_roots[0], ln, entry.ast, it, path, &lowp[0]);
+                if (lerrs != 0)
+                {
+                    g_low_failed = true; g_low_errors = g_low_errors + (lerrs > 0 ? lerrs : 0);
+                    // The lowering refused, so whatever FILE.low.air is on disk
+                    // is from an earlier run. Remove it for the same reason as
+                    // the 2.2 path: a stale artifact reads as current.
+                    if (remove_stale_artifact(path, (char*)".low.air"))
+                    {
+                        printf("air-low: removed the stale .low.air left by an earlier run\n");
+                    }
+                }
+            }
+            else
+            {
+                // Same rule as the 2.2 path above: refusing to emit must not
+                // leave a stale FILE.low.air behind for a consumer to read as if
+                // it described the current source.
+                if (remove_stale_artifact(path, (char*)".low.air"))
+                {
+                    printf("air-low: removed the stale .low.air left by an earlier run\n");
+                }
+                printf("air-low: %d error(s) -- refusing to emit a .air; first error:\n", (int)diags.error_count);
+                for (usz di = 0; di < diags.count; di++)
+                {
+                    if (diags.items[di].sev != pfront_core::Severity.SEV_ERROR) { continue; }
+                    printf("  %s:%d:%d: %s\n", path, diags.items[di].line, diags.items[di].col, diags.items[di].msg != null ? diags.items[di].msg : "(no message)");
+                    break;
+                }
+                g_low_failed = true;
+            }
+        }
+        if (g_air_roundtrip && emit_ok)
+        {
+            pfront_core::PNode*[256] rt_roots;
+            usz rtn = 0;
+            usz rtm = ld.module_total();
+            for (usz i = 0; i < rtm && rtn < 256; i++)
+            {
+                pfront_core::PNode* ra = ld.module_ast_at(i);
+                if (ra != null) { rt_roots[rtn] = ra; rtn = rtn + 1; }
+            }
+            if (rtn == 0) { rt_roots[0] = entry.ast; rtn = 1; }
+            printf("--air-roundtrip moved to `airtool roundtrip` (it needs the AIR reader, and the\n  compiler does not link one)\n");
         }
 
         pfront_ext::Stats st;
@@ -501,10 +904,15 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count,
         if (mg != null) { free((void*)mg); }
     }
 
-    rr.errors = diags.error_count;
+    // A lowering failure is an error even though no Diag was created for it: the
+    // lowerer reports by printing and counting. Folding its count in here keeps the
+    // summary honest -- `ok`, `errors` and the exit status now agree with each other
+    // and with the lines already on stderr.
+    usz low_errs = g_low_errors > 0 ? (usz)g_low_errors : (usz)0;
+    rr.errors = diags.error_count + low_errs;
     rr.warnings = diags.warning_count;
     rr.modules = ld.module_count;
-    rr.ok = diags.error_count == 0;
+    rr.ok = (diags.error_count + low_errs) == (usz)0;
 
     if (!quiet && diags.count > 0)
     {
@@ -539,23 +947,71 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count,
     return rr;
 }
 
+// print_usage — the flag list, in one place. It used to be a blob inside the
+// "no arguments" branch, which meant `--help` printed "error: no input file",
+// and the list had drifted out of date (--emit-exe, --emit-air, -O0..-O3,
+// --subtype-selftest and friends were missing).
+fn void print_usage()
+{
+    printf("pfront — Pride front end (parse + resolve + module load + PEAR backend)\n");
+    printf("usage: pfront <file.pie> [-I dir] [options]\n");
+    printf("  input must be a file; directory module roots are supplied with -I <dir>\n");
+    printf("  -I <dir>          add a module search root (repeatable; defaults are . and stdlib)\n");
+    printf("  modules resolve by file name: use mm searches for mm.pie or mm/mm.pie\n");
+    printf("  -O0 | -O1 | -O2 | -O3   optimisation level for the middle end (default -O2)\n");
+    printf("  --no-opt          disable the optimiser (same as -O0 for the middle end)\n");
+    printf("  --emit-air        write the whole program as AIR 2.0 text next to the source (FILE.air)\n");
+    printf("  --emit-air-low    write the AIR 3.0 LOW-profile lowering (typed, reachable from main) as FILE.low.air; diagnostics instead of a file when a construct is not lowered yet\n");
+    printf("  --air-audit       with --emit-air: list source constructs the AIR lowering never consumed\n");
+    printf("  --emit-air-pretty print the entry module in the old human-oriented, lossy AIR notation\n");
+    printf("  --emit-ast        print the annotated AST with pass flags (pure, readonly, reduction, indep, ...)\n");
+    printf("  --emit-sexp       print the AST as s-expressions\n");
+    printf("  --emit-cps        print every function's CPS term after eta/beta contraction\n");
+    printf("  --emit-dtree      print the decision DAG compiled for every match / clause set\n");
+    printf("  --dump-ast        print the resolved AST\n");
+    printf("  --dump-mods       print the module graph\n");
+    printf("  --dump-cfg        print the control-flow graph of every function\n");
+    printf("  --context <n>     lines of context around each diagnostic (max 8)\n");
+    printf("  --plain           one-line diagnostics (no snippets)\n");
+    printf("  --strict-types    report type mismatches as errors\n");
+    printf("  --dead-code       warn about functions no entry point reaches\n");
+    printf("                    main/pub/extern are roots; no roots means a library (no warning)\n");
+    printf("  --strict-vis      enforce pub/private across module boundaries\n");
+    printf("  --no-theory       skip the MSP/TRS/IRDL/effects theory layer\n");
+    printf("  --no-verify       skip AST verification\n");
+    printf("  --lint            surface advisory notes (purity, reductions, read-only params, ...)\n");
+    printf("  --time-passes     report wall time per pass\n");
+    printf("  --subtype-selftest  run the semantic-subtyping spec and exit with the failure count\n");
+    printf("  --quiet           summary only\n");
+    printf("  --help            this message\n");
+    printf("  --version         print the version and exit\n");
+}
+
+fn void print_version()
+{
+    printf("pfront (Pridec) — PEAR: Pride's Engine for Abstractive Representations\n");
+    printf("front end + theory layer + AIR lowering (ends at .air; the native backends are separate programs)\n");
+}
+
 fn int main(String[] args)
 {
     if (args.len < 2)
     {
-        printf("pfront — Pride front end (parse + resolve + module load)\n");
-            printf("usage: pfront <file.pie> [-I dir] [options]\n");
-        printf("  -I <dir>       add a module search root (repeatable)\n");
-        printf("  --dump-ast     print the resolved AST\n");
-        printf("  --dump-mods    print the module graph\n");
-        printf("  --context <n>  lines of context around each diagnostic\n");
-        printf("  --plain        one-line diagnostics (no snippets)\n");
-        printf("  --strict-types report type mismatches as errors\n");
-        printf("  --dead-code    warn about functions no entry point reaches\n");
-        printf("  --strict-vis   enforce pub/private across module boundaries\n");
-        printf("  --no-theory    skip the MSP/TRS/IRDL/effects theory layer\n");
-        printf("  --quiet        summary only\n");
+        print_usage();
         return 2;
+    }
+    // `--help` used to fall through to "error: no input file": the flag loop
+    // ignores unknown arguments starting with '-', so asking for help looked
+    // like forgetting an input file. Asking for help is not an error.
+    if (streq((char*)args[1].ptr, "--help") || streq((char*)args[1].ptr, "-h"))
+    {
+        print_usage();
+        return 0;
+    }
+    if (streq((char*)args[1].ptr, "--version") || streq((char*)args[1].ptr, "-V"))
+    {
+        print_version();
+        return 0;
     }
 
     char*[16] roots;
@@ -575,10 +1031,13 @@ fn int main(String[] args)
     bool emit_ast = false;
     bool emit_sexp = false;
     bool emit_air = false;
-    bool emit_bc = false;
-    bool emit_exe = false;
+    bool fmt_out = false;
     bool time_passes = false;
+    bool subtype_selftest = false;
+    bool theory_metadata_selftest = false;
     bool dump_cfg = false;
+    bool emit_cps = false;
+    bool emit_dtree = false;
     bool optimize = true;
     int  opt_level = 2;
 
@@ -593,10 +1052,22 @@ fn int main(String[] args)
                 root_count = root_count + 1;
                 i = i + 1;
             }
+            else
+            {
+                printf("error: -I requires a module directory (maximum 16 roots)\n");
+                return 2;
+            }
         }
+        else if (streq(a, "--help") || streq(a, "-h")) { print_usage(); return 0; }
+        else if (streq(a, "--version") || streq(a, "-V")) { print_version(); return 0; }
         else if (streq(a, "--dump-ast"))  { dump_ast = true; }
         else if (streq(a, "--dump-mods")) { dump_mods = true; }
         else if (streq(a, "--quiet"))     { quiet = true; }
+        // Runs the semantic-subtyping decision procedure against its own
+        // specification (see theory_subtype_engine.c3) and exits with the
+        // number of failed cases. No input file required.
+        else if (streq(a, "--subtype-selftest")) { subtype_selftest = true; }
+        else if (streq(a, "--theory-metadata-selftest")) { theory_metadata_selftest = true; }
         else if (streq(a, "--no-verify")) { verify = false; }
         else if (streq(a, "--plain"))     { rich = false; }
         else if (streq(a, "--strict-types")) { strict_types = true; }
@@ -607,10 +1078,24 @@ fn int main(String[] args)
         else if (streq(a, "--emit-ast"))     { emit_ast = true; }
         else if (streq(a, "--emit-sexp"))    { emit_ast = true; emit_sexp = true; }
         else if (streq(a, "--emit-air"))     { emit_air = true; }
-        else if (streq(a, "--emit-bc"))      { emit_bc = true; }
-        else if (streq(a, "--emit-exe"))     { emit_exe = true; }
+        else if (streq(a, "--fmt"))          { fmt_out = true; quiet = true; }
+        else if (streq(a, "--emit-air-low")) { g_air_low = true; }
+        else if (streq(a, "--air-roundtrip")) { g_air_roundtrip = true; }
+        else if (streq(a, "--air-audit")) { g_air_audit = true; air_audit::enable(true); }
+        else if (streq(a, "--emit-air-pretty")) { emit_air = true; g_air_pretty = true; }
+        else if (streq(a, "--emit-bc") || streq(a, "--emit-exe"))
+        {
+            // The hard split: this binary ends at `.air` and links no LLVM. The
+            // old flags fail loudly instead of being ignored, so a stale script
+            // cannot believe it built something.
+            printf("error: '%s' was removed: pfrontc stops at .air (see docs/specs/AIR.md).\n", a);
+            printf("       native code: scripts/pie-exe.sh FILE.pie [-O2]   or   pear1c FILE.air --emit-exe\n");
+            return 2;
+        }
         else if (streq(a, "--time-passes"))  { time_passes = true; }
         else if (streq(a, "--dump-cfg"))     { dump_cfg = true; }
+        else if (streq(a, "--emit-cps"))     { emit_cps = true; }
+        else if (streq(a, "--emit-dtree"))   { emit_dtree = true; }
         else if (streq(a, "--no-opt"))       { optimize = false; }
         else if (streq(a, "-O0")) { opt_level = 0; optimize = false; }
         else if (streq(a, "-O1")) { opt_level = 1; }
@@ -623,16 +1108,55 @@ fn int main(String[] args)
                 char* v = (char*)args[i + 1].ptr;
                 int nctx = 0;
                 usz k = 0;
-                while (v[k] >= '0' && v[k] <= '9') { nctx = nctx * 10 + (int)(v[k] - '0'); k = k + 1; }
-                if (nctx > 8) { nctx = 8; }
+                while (v[k] >= '0' && v[k] <= '9')
+                {
+                    // Saturate while parsing, so a long decimal cannot overflow.
+                    if (nctx < 8) { nctx = nctx * 10 + (int)(v[k] - '0'); }
+                    if (nctx > 8) { nctx = 8; }
+                    k = k + 1;
+                }
+                if (k == 0 || v[k] != 0)
+                {
+                    printf("error: --context requires a non-negative integer\n");
+                    return 2;
+                }
                 context_lines = nctx;
                 i = i + 1;
             }
+            else
+            {
+                printf("error: --context requires a non-negative integer\n");
+                return 2;
+            }
         }
         else if (a[0] != '-')             { input = a; }
+        else
+        {
+            printf("error: unknown option '%s'\n", a);
+            return 2;
+        }
     }
 
+    if (subtype_selftest)
+    {
+        int fails = theory_subtype_engine::se_selftest();
+        return fails;
+    }
+    if (theory_metadata_selftest)
+    {
+        int fails = theory_egraph::metadata_selftest();
+        printf("theory metadata preservation: %s (%d failures)\n",
+               fails == 0 ? "PASS" : "FAIL", fails);
+        return fails;
+    }
     if (input == null) { printf("error: no input file\n"); return 2; }
+    void* input_dir = opendir(input);
+    if (input_dir != null)
+    {
+        (void)closedir(input_dir);
+        printf("error: input is a directory; pass a source file and use -I for module roots\n");
+        return 2;
+    }
 
     if (root_count == 0)
     {
@@ -641,25 +1165,36 @@ fn int main(String[] args)
         root_count = 2;
     }
 
-    RunResult rr = compile_one(input, roots[..], root_count,
+    // Where does this compiler live? A shipped layout is
+    // <prefix>/bin/pfrontc with <prefix>/stdlib/prelude.pie, so the prefix is
+    // both the binary's own directory and its parent. argv[0] is enough: when it
+    // is a bare name (found through PATH) the cwd is used, which is what the
+    // default roots already cover.
+    char* exe_dir = dir_of(args.len > 0 ? (char*)args[0].ptr : null);
+
+    RunResult rr = compile_one(input, roots[..], root_count, exe_dir,
                                dump_ast, dump_mods, verify, quiet,
                                rich, context_lines, strict_types, report_dead, strict_vis, run_theory,
-                               lint, optimize, opt_level, emit_ast, emit_sexp, time_passes, dump_cfg, emit_air, emit_bc, emit_exe);
+                               lint, optimize, opt_level, emit_ast, emit_sexp, time_passes, dump_cfg, emit_air, emit_cps, emit_dtree, fmt_out);
 
-    if (!quiet)
+    if (!fmt_out)
     {
-        printf("=== summary ===\n");
-        printf("  modules   : %d\n", (int)rr.modules);
-        printf("  errors    : %d\n", (int)rr.errors);
-        printf("  warnings  : %d\n", (int)rr.warnings);
-    }
-    else
-    {
-        printf("%s: errors=%d warnings=%d modules=%d\n",
-               input, (int)rr.errors, (int)rr.warnings, (int)rr.modules);
+        if (!quiet)
+        {
+            printf("=== summary ===\n");
+            printf("  modules   : %d\n", (int)rr.modules);
+            printf("  errors    : %d\n", (int)rr.errors);
+            printf("  warnings  : %d\n", (int)rr.warnings);
+        }
+        else
+        {
+            printf("%s: errors=%d warnings=%d modules=%d\n",
+                   input, (int)rr.errors, (int)rr.warnings, (int)rr.modules);
+        }
     }
 
     if (rr.errors > 0) { return 2; }
+    if (g_low_failed || g_air_failed) { return 3; }
     if (rr.warnings > 0) { return 1; }
     return 0;
 }

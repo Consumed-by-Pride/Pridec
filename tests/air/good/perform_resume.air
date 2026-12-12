@@ -1,0 +1,29 @@
+// AIR 3.1 -- λμμ̃ canonical text (the .air contract)
+// grammar: docs/specs/AIR.md; produced by air_write; do not hand-edit
+air 3.1 Main "perform.pie";
+
+effect E {
+  op `i64` : ?;
+};
+
+def f() : i64 =
+  μ̃ %ret_2.
+    match unit {
+      tuple() ->
+        handle {
+          <μ %k1.
+            perform `E.op`(1 : ?) to %k1 | %ret_2>
+        } {
+          ctor `E.op`(bind x, bind k) ->
+            <2 : ? | %resume>;
+        };
+    };
+
+def main() : i64 =
+  μ̃ %ret_2.
+    match unit {
+      tuple() ->
+        <f | call · comu _x1.
+          <(add _x1 1 : ?) | %ret_2>>;
+    };
+

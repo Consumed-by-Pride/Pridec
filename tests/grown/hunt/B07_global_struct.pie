@@ -1,0 +1,16 @@
+-- B07: aggregate global initializers are broken (one family, four symptoms)
+--   a. struct literal global  -> air_c emits `const P pear_out_x = ;`  (gcc error)
+--   b. array literal global   -> same empty-initialiser emission       (gcc error)
+--   c. enum-constructor global-> air-low "global initialiser that is not
+--      a constant: ident"
+--   d. global referencing another global (`let k2 = k * 2`) -> same, "binary"
+-- Only plain scalar-literal globals work (h31/h32 PASS for i64/bool).
+-- This file is symptom (a); B07b/B07c/B07d cover the others.
+struct P
+  x : i64
+
+let origin : P = P { x: 4i64 }
+
+fn main : () -> i64
+  | () ->
+      origin.x - 4i64

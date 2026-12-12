@@ -1,0 +1,14 @@
+// AIR 3.1 -- λμμ̃ canonical text (the .air contract)
+// grammar: docs/specs/AIR.md; produced by air_write; do not hand-edit
+air 3.1 Main "prim.pie";
+
+def main() : i64 =
+  μ̃ %ret_2.
+    match unit {
+      tuple() ->
+        syscall(39) to comu pid.
+          atomic add seq_cst(pid, 1) to comu old.
+            asm "nop"(old) to comu r.
+              <r | %ret_2>;
+    };
+

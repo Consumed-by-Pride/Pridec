@@ -1,0 +1,13 @@
+-- B07(c): enum-constructor global -- air-low "not a constant: ident"
+enum Color
+  Red
+  Green
+
+let base : Color = Red
+
+fn main : () -> i64
+  | () ->
+      if base == Green
+        1i64
+      else
+        0i64

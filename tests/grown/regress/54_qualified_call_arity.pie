@@ -1,0 +1,31 @@
+-- EXIT: 0
+-- `use pride.effects` + `effects.fiber_spawn(a, b)` must resolve as a
+-- QUALIFIED CALL. The resolver's alias path (the one an aliased `use`
+-- takes -- the module's literal name is `pride.effects`, so the
+-- literal-name lookup for `effects` misses) resolved the member but left
+-- the receiver chain's `resolved` null; air-low's qualified-call test
+-- then fell into the UFCS path, which PREPENDS the receiver as argument
+-- 0 -- "wrong number of arguments: __pride_fiber_spawn" for every
+-- fixed-arity 2-arg call, and "wrong number of arguments: assume" when
+-- the shifted 1-arg call fell into the dyn path. The alias path now
+-- marks the receiver with the module root exactly like the literal-name
+-- path does (the alias Sym's decl is an aggregate N_PROGRAM root for
+-- stdlib modules, so both root kinds are accepted).
+--
+-- tests/exec/44+45+46 were the live casualties (FRONT there since their
+-- authoring); this pin carries the minimal shape: a 2-arg extern through
+-- an alias, and ub.assume through one. The fiber call sits in a branch
+-- the program never takes -- the ARITY check happens when the call
+-- lowers, not when it runs -- because the C target's fiber runtime is
+-- not wired for a spawn in a plain main (the exec corpus drives fibers
+-- through the LLVM path).
+use pride.effects
+use pride.ub
+
+fn main : () -> i32
+  | () ->
+      ub.assume(true);
+      if 0 == 1
+        let dead : ptr = effects.fiber_spawn(null, null)
+      ub.assume(true);
+      0

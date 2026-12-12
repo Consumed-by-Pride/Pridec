@@ -12,9 +12,6 @@ C3C_LIB="${C3C_LIB:-$HOME/c3lib}"
 echo "==> rebuilding pfrontc"
 "$C3C" compile --stdlib "$C3C_LIB" \
   pfront/*.c3 pfront/pear_ir/*.c3 \
-  pfront/theory/*.c3 pfront/theory/types/*.c3 pfront/theory/meta/*.c3 \
-  pfront/theory/effects/*.c3 pfront/theory/rewrite/*.c3 \
-  pfront/theory/lower/*.c3 pfront/theory/analysis/*.c3 \
   -o pfrontc 2>&1 | tail -5
 PF=./pfrontc
 

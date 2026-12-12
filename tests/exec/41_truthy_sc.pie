@@ -1,0 +1,62 @@
+-- EXPECT: 7\n2\n3\n
+-- EXIT: 0
+-- Short-circuit over TRUTHY integer operands (round-15 producer fix).
+-- `a && b` with machine-integer operands is accepted with a type warning
+-- (conformance 11's legacy contract), so the LOW EMISSION normalises it
+-- itself: the condition side becomes `!= 0` at the branch and the rhs value
+-- is coerced to bool before it reaches the `: bool` join parameter. Before
+-- the fix the emitted module was ill-typed AIR -- an i64 flowed into a bool
+-- block parameter and verify-low refused the file. A direct truthy `if`
+-- stays an honest air-low refusal (conformance 04, known-fail) -- that is
+-- the boundary-visible contract until the front end warns properly.
+-- Pinned EMIT+VERIFY by tests/air3/low_corpus.sh; the header below is the
+-- rebuilt backend's execution contract.
+
+fn print_i64_nl : i64 -> () ! [IO, Alloc]
+  | n ->
+      let buf : *u8 = alloc [u8; 25]
+      let mut pos : i64 = 0
+      let mut x : i64 = n
+      if x == 0
+        buf[pos] = 48u8
+        pos = pos + 1
+      else
+        let tmp : *u8 = alloc [u8; 21]
+        let mut tlen : i64 = 0
+        while x > 0
+          tmp[tlen] = (x % 10 + 48) as u8
+          x = x / 10
+          tlen = tlen + 1
+        let mut k : i64 = tlen - 1
+        while k >= 0
+          buf[pos] = tmp[k]
+          pos = pos + 1
+          k = k - 1
+        free tmp
+      buf[pos] = 10u8
+      syscall(1, 1, buf as i64, pos + 1)
+      free buf
+
+fn main : () -> () ! [IO, Alloc]
+  | () ->
+      let a : i64 = 3
+      let b : i64 = 0
+      let mut r : i64 = 7
+      print_i64_nl(r)
+      let c = a && b           -- rhs falsy -> false
+      let d = b || a           -- lhs falsy -> rhs truthy (normalised) -> true
+      let mut t : i64 = 0
+      if c                     -- bool condition: the normal path
+        t = t + 1
+      if d
+        t = t + 2
+      print_i64_nl(t)
+      let e = a && a && b      -- nested: every rhs value normalised
+      let f = b || b || a      -- nested: the inner sc's rhs is truthy too
+      let mut u : i64 = 0
+      if e
+        u = u + 1
+      if f
+        u = u + 3
+      print_i64_nl(u)
+      syscall(231, 0)

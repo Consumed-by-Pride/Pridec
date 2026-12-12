@@ -1,0 +1,11 @@
+mod shapes
+
+type Point = struct
+  x : i64
+  y : i64
+
+fn norm2 : Point -> i64
+  | p -> p.x * p.x + p.y * p.y
+
+fn mk : (i64, i64) -> Point
+  | (a, b) -> Point { x: a, y: b }

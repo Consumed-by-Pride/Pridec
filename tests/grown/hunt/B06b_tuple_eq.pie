@@ -1,0 +1,10 @@
+-- B06(b): tuple == hits the same undefined-value emission as struct ==
+--   _tN = /*undef*/;   ->  gcc: expected expression before ';'
+fn main : () -> i64
+  | () ->
+      let a = (1i64, 2i64)
+      let b = (1i64, 2i64)
+      if a == b
+        0i64
+      else
+        1i64
