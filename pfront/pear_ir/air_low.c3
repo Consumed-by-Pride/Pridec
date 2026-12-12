@@ -3158,7 +3158,8 @@ fn Node* Low.impl_method(Low* lw, AirTyp* self_t, char* mname)
         {
             Node* im = root.children[i];
             if (im == null || im.kind != Nk.N_DECL_IMPL) { continue; }
-            Node*[MAXTP] itp; if (lw.typarams(im, &itp[0]) > 0) { continue; }
+            Node*[MAXTP] itp; usz n_itp = lw.typarams(im, &itp[0]);
+            if (n_itp > 0) { continue; }
             Node* tg = lw.impl_target(im); if (tg == null) { continue; }
             int se = lw.errors; int sfe = lw.fn_errors;
             AirTyp* it = lw.ty(tg);

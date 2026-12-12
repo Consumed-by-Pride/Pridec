@@ -2472,8 +2472,30 @@ fn AirCmd* AirLower.struct_lit(AirLower* lr, Node* n, AirCns* k)
 // of multi-argument application.  air_mk_call reverses the args onto a STACK
 // chain and tags the outermost as ACNS_CALL so the emitter prints (a1,...,an).
 
+// is_iface_method_decl — is `d` a method declared INSIDE an `interface`?
+// The whole-program AIR 2.x emitter has no interface dispatch of its own (the
+// low profile resolves `area(x)` to the receiver's `impl` instead). A call to
+// such a method therefore has no callee to name: `prd()` on the bare `area`
+// identifier mints a VARIABLE called `area`, which published a module whose
+// callee is unbound (verify V3: "variable is not bound in its declaration and
+// is not a top-level name: `area`"). Refuse honestly -- a note_bad is a
+// front-end refusal and a non-zero exit, not a module that looks well-formed.
+fn bool AirLower.is_iface_method_decl(AirLower* lr, Node* d)
+{
+    // Walk from the decl into its parent: `interface Shape { fn area ... }`
+    // makes the method's parent the interface node itself.
+    if (d == null || d.kind != Nk.N_DECL_FN) return false;
+    Node* p = d.parent;
+    return p != null && p.kind == Nk.N_DECL_INTERFACE;
+}
+
 fn AirCmd* AirLower.call(AirLower* lr, Node* callee, Node** args, usz ac, AirCns* k)
 {
+    if (callee != null && lr.is_iface_method_decl(callee.resolved))
+    {
+        lr.note_bad(lr.dup("a bare interface method called as a function (`area(x)`): this emitter has no interface dispatch; the low profile resolves it to the receiver's impl -- use --emit-air-low"));
+        return null;
+    }
     lr.scope.enter();
 
     // Strategy: build <callee_var | call(arg_vars; k)> and wrap each non-value
@@ -3260,14 +3282,36 @@ fn AirCmd* AirLower.for_(AirLower* lr, Node* n, AirCns* k)
 
     if (iter == null || iter.kind != Nk.N_EXPR_RANGE)
     {
+        // `for x in <array/slice/value>` -- the iteration is the identity (the
+        // value is bound to the pattern once) but the body is still a LOOP
+        // BODY: `break` and `continue` inside it resolve against the labels
+        // pushed here. This branch used to lower the body through expr_to_cns
+        // with NO loop labels pushed, so `current_break()` fell back to
+        // "%ret" and a bare `break` printed `jump %ret()` -- a V2 violation
+        // ("jump target is not an enclosing label"), and the compile-time
+        // contract emitted for a program that plainly breaks out of a loop.
         lr.scope.enter();
         char* pat_nm = null;
         if (pat != null) { pat_nm = node_text(pat, lr.it); }
         if (pat_nm == null || pat_nm[0] == 0) { pat_nm = (char*)"_"; }
+        char* brk = lr.fresh_lbl("exit");
+        char* cont = lr.fresh_lbl("loop");
+        lr.scope.push_loop(brk, cont);
         char* pat_bound = lr.scope.bind_var(pat_nm, pat);
         AirPrd* iter_prd = lr.prd_or_bind(iter);
-        AirCmd* body_cmd = body != null ? lr.expr_to_cns(body, k) : lr.cut(lr.mod.p_unit, k);
-        AirCmd* let_pat = air_ir::air_mk_let(lr.arena, pat_bound, iter_prd, body_cmd);
+        AirCmd* body_cmd = body != null ? lr.cmd(body, lr.fresh_k()) : lr.cut(lr.mod.p_unit, k);
+        // the body's own exit cut is dead once it falls through; the loop
+        // exits into k through brk, exactly like the range form.
+        AirBinder*[1] no_args_arr;
+        no_args_arr[0] = null;
+        AirCmd* exit_body = lr.cut(lr.mod.p_unit, k);
+        lr.labels++;
+        AirCmd* exit_lbl = air_ir::air_mk_label(lr.arena, brk, &no_args_arr[0], 0, exit_body);
+        lr.labels++;
+        AirCmd* cont_lbl = air_ir::air_mk_label(lr.arena, cont, &no_args_arr[0], 0, body_cmd);
+        AirCmd* inner = air_ir::air_mk_seq(lr.arena, exit_lbl, cont_lbl);
+        AirCmd* let_pat = air_ir::air_mk_let(lr.arena, pat_bound, iter_prd, inner);
+        lr.scope.pop_loop();
         lr.scope.leave();
         return let_pat;
     }
@@ -3891,6 +3935,24 @@ fn AirCmd* AirLower.handle(AirLower* lr, Node* n, AirCns* k)
             }
             if (pfront_core::is_pattern(ac.kind))
             {
+                // The FIRST pattern of an arm whose operation is not a path IS
+                // the operation name. `| return(x) -> x + 5` parses as
+                // (handler-arm (pat-ident return) (pat-ident x) body): the
+                // return arm names its operation with a pattern, not a path, so
+                // the old path-only test left op_name null -> the branch became
+                // the WILDCARD, `x` was never bound, and the body published a
+                // free variable (V3: "variable is not bound ...: `x`"). It also
+                // made the return arm match EVERY operation.
+                if (op_name == null && hpc == 0 && ac.kind == Nk.N_PAT_IDENT)
+                {
+                    char* rn = node_text(ac, lr.it);
+                    if (rn != null && rn[0] != 0 && rn[0] != '_')
+                    {
+                        op_name = lr.qual_name(ac);
+                        air_audit::mark_tree(ac);
+                        continue;
+                    }
+                }
                 AirPat* bp = lr.pat(ac);
                 if (bp != null && hpc < 8) { hp[hpc] = bp; hpc++; }
                 continue;
