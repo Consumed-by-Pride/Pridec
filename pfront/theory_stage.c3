@@ -53,6 +53,8 @@ const usz PE_MAX_TUPLE    = 16;
 const usz PE_MAX_FRAMES   = 256;
 const int PE_FUEL         = 200000;
 const int PE_MAX_DEPTH    = 256;
+const int PE_MAX_CALLS    = 64;    // nested comptime call depth
+const usz PE_MAX_ARGS     = 32;
 const int PE_MAX_UNROLL   = 64;
 
 // ── Binding time ────────────────────────────────────────────────────────────
@@ -219,6 +221,7 @@ struct PartialEvaluator
     usz  dynamic_exprs;
     int  unroll_depth;
     int  call_depth;
+    Value[PE_MAX_ARGS] arg_scratch;   // arguments of the call being folded
     bool enabled;
 }
 
@@ -292,6 +295,7 @@ fn BindingTime PartialEvaluator.binding_time(PartialEvaluator* pe, Node* e, int 
         case N_EXPR_UNARY:
             return pe.binding_time(e.child(0), depth + 1);
 
+
         case N_EXPR_IF:
         {
             // The whole conditional is static only if the condition is; a
@@ -334,6 +338,40 @@ fn BindingTime PartialEvaluator.binding_time(PartialEvaluator* pe, Node* e, int 
 }
 
 // ── Evaluation ──────────────────────────────────────────────────────────────
+/*
+ Bind a clause's parameters to already-evaluated argument values.
+
+ Only the shapes whose meaning is unambiguous as a value are folded: a single
+ binder, or a tuple of binders matched positionally against the argument list.
+ A literal or variant pattern would need real matching (and can fail), which
+ is not something the value evaluator should guess at -- returning false
+ leaves the call residualised, which is always correct.
+*/
+fn bool PartialEvaluator.bind_args(PartialEvaluator* pe, Node* pat, usz argc)
+{
+    if (pat == null) { return argc == 0; }
+    if (pat.kind == Nk.N_PAT_IDENT)
+    {
+        if (argc != 1) { return false; }
+        return pe.env.bind(pat.name_id, pe.arg_scratch[0], BindingTime.BT_STATIC);
+    }
+    if (pat.kind == Nk.N_PAT_WILDCARD) { return true; }
+    if (pat.kind == Nk.N_PAT_TUPLE)
+    {
+        if (pat.child_count != argc) { return false; }
+        for (usz i = 0; i < argc; i++)
+        {
+            Node* sub = pat.child(i);
+            if (sub == null) { return false; }
+            if (sub.kind == Nk.N_PAT_WILDCARD) { continue; }
+            if (sub.kind != Nk.N_PAT_IDENT) { return false; }
+            if (!pe.env.bind(sub.name_id, pe.arg_scratch[i], BindingTime.BT_STATIC)) { return false; }
+        }
+        return true;
+    }
+    return false;
+}
+
 fn Value PartialEvaluator.eval(PartialEvaluator* pe, Node* e, int depth)
 {
     if (e == null || depth > PE_MAX_DEPTH) { return v_error(); }
@@ -453,6 +491,91 @@ fn Value PartialEvaluator.eval(PartialEvaluator* pe, Node* e, int depth)
             Value r = pe.eval(e.child(1), depth + 1);
             if (!v_is_static(&r)) { return v_code(e); }
             return pe.apply_binop(op, l, r, e);
+        }
+
+        case N_EXPR_CALL:
+        {
+            /*
+             Calls to comptime-evaluable functions.
+
+             MSP_DESIGN §7 ("Status: DONE") promises the CTFE evaluator folds
+             "calls to single-clause comptime functions ... recursion
+             terminates via a fuel + depth guard". The evaluator had no call
+             case at all, so the promise did not hold: `comptime { f(10) }`
+             was rejected as "not computable at compile time" for every `f`,
+             which made the whole feature unusable for the one thing it is
+             for.
+
+             The conditions are deliberately narrow, because folding a call
+             that has effects or reads mutable state would change what the
+             program does:
+               * the callee resolves to a declaration with exactly one clause;
+               * it declares no effects (`! []` or none);
+               * it is not recursive, directly or through other folded calls
+                 (a depth cap plus the shared fuel budget catches the rest).
+             Arguments are evaluated first: if any argument is not a static
+             value, the call is residualised unevaluated -- a runtime call is
+             always a correct answer, just a less specific one.
+            */
+            Node* callee = e.child(0);
+            Node* fd = callee != null ? callee.resolved : null;
+            if (fd == null || fd.kind != Nk.N_DECL_FN) { return v_code(e); }
+            // An effectful callee is a runtime computation, not a value: its
+            // row is what the signature promises, and folding it away would
+            // delete the effect the caller was told about.
+            if (fd.type_ann != null)
+            {
+                for (usz i = 0; i < fd.type_ann.child_count; i++)
+                {
+                    Node* r = fd.type_ann.children[i];
+                    if (r != null && r.kind == Nk.N_TY_EFFECT_ROW && r.child_count > 0) { return v_code(e); }
+                }
+            }
+            Node* clause = null;
+            usz clauses = 0;
+            for (usz i = 0; i < fd.child_count; i++)
+            {
+                Node* c = fd.children[i];
+                if (c != null && c.kind == Nk.N_CLAUSE) { clauses = clauses + 1; clause = c; }
+            }
+            if (clauses != 1 || clause == null) { return v_code(e); }
+            if (pe.call_depth >= PE_MAX_CALLS) { return v_code(e); }
+
+            // Evaluate the arguments before touching the callee's frame.
+            usz argc = 0;
+            for (usz i = 1; i < e.child_count; i++)
+            {
+                if (argc >= PE_MAX_ARGS) { return v_code(e); }
+                Value av = pe.eval(e.children[i], depth + 1);
+                if (!v_is_static(&av)) { return v_code(e); }
+                pe.arg_scratch[argc] = av;
+                argc = argc + 1;
+            }
+
+            // Bind them to the clause's pattern. Only a plain identifier
+            // pattern or a tuple of them is folded; anything else (a literal
+            // pattern, a variant) would need matching, which is not a value
+            // computation.
+            Node* pat = clause.child(0);
+            if (pat == null) { return v_code(e); }
+            pe.env.push_frame();
+            pe.call_depth = pe.call_depth + 1;
+            bool bound = pe.bind_args(pat, argc);
+            Value result = v_unit();
+            if (bound)
+            {
+                for (usz i = 1; i < clause.child_count; i++)
+                {
+                    Node* st = clause.children[i];
+                    if (st == null || st.kind == Nk.N_GUARD) { continue; }
+                    result = pe.eval(st, depth + 1);
+                }
+            }
+            pe.call_depth = pe.call_depth - 1;
+            pe.env.pop_frame();
+            if (!bound || !v_is_static(&result)) { return v_code(e); }
+            pe.folded = pe.folded + 1;
+            return result;
         }
 
         case N_EXPR_IF:

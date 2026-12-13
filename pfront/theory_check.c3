@@ -821,6 +821,9 @@ fn Node* TheoryPipeline.run(TheoryPipeline* tp, Node* root)
      here, before any rewriting, and runs identically under --no-theory (see
      the driver). Lowered code then flows through rewriting/optimization.
     */
+    // Standalone `graph` descriptions are IR data, not dialects: census them
+    // (and check their edge endpoints) alongside registration.
+    tp.dialects.scan_graphs(root, 0);
     root = tp.dialects.elaborate(root);
     tp.effects.register_effects(root, 0);
     t0 = tp.tick("register", t0);

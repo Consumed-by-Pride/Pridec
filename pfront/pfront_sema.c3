@@ -803,6 +803,7 @@ struct PatternAnalysis
     usz   redundant_arms;
     usz   witnesses;
     usz   depth_peak;
+    Node* fn_root;      // enclosing fn of the pattern being analysed
 }
 
 fn void PatternAnalysis.init(PatternAnalysis* a, pfront_core::DiagBag* d,
@@ -816,6 +817,7 @@ fn void PatternAnalysis.init(PatternAnalysis* a, pfront_core::DiagBag* d,
     a.redundant_arms = 0;
     a.witnesses = 0;
     a.depth_peak = 0;
+    a.fn_root = null;
 }
 
 fn Node* enum_from_type(Node* ty)
@@ -873,6 +875,143 @@ fn Node* resolve_enum_for(Node* scrut)
     return pfront_core::enum_of_scrutinee(scrut);
 }
 
+/*
+ A variant pattern must bind what the variant carries.
+
+ `enum E { A(i64), B }` matched by `| A(x, y) ->` has one payload value and
+ two names for it. Nothing downstream can invent the second: the repr holds a
+ single cell, so the second binder would read whatever follows it in memory.
+ The binder count is therefore checked against the variant's declared payload
+ count, for the same reason the decl itself is checked -- a silently wrong
+ binding is worse than a refusal.
+
+ A bare variant with no payload (`| B ->`) and a wildcard catch-all (`| _ ->`)
+ carry no binders and are unaffected.
+*/
+fn void PatternAnalysis.check_variant_arity(PatternAnalysis* a, Node* pat, Node* enum_decl)
+{
+    if (pat == null || enum_decl == null) { return; }
+    if (pat.kind != Nk.N_PAT_VARIANT) { return; }
+    Node* head = pat.child(0);
+    if (head == null) { return; }
+    // The head is `A` or `E.A`: the last path segment names the variant.
+    Node* last = head;
+    if (head.kind == Nk.N_MODULE_PATH && head.child_count > 0)
+    {
+        last = head.children[head.child_count - 1];
+    }
+    uint nm = last != null ? last.name_id : 0;
+    if (nm == 0) { return; }
+    Node* variant = null;
+    for (usz i = 0; i < enum_decl.child_count; i++)
+    {
+        Node* v = enum_decl.children[i];
+        if (v != null && v.kind == Nk.N_DECL_VARIANT && v.name_id == nm) { variant = v; break; }
+    }
+    if (variant == null) { return; }
+    usz payloads = 0;
+    for (usz i = 0; i < variant.child_count; i++)
+    {
+        if (variant.children[i] != null) { payloads = payloads + 1; }
+    }
+    usz binders = pat.child_count > 0 ? pat.child_count - 1 : 0;
+    if (binders == payloads) { return; }
+    a.diags.error(pfront_core::Phase.PH_RESOLVE, 3354, pat.line, pat.col,
+                  binders > payloads
+                    ? "variant pattern has more binders than the variant has payloads (the repr holds one payload cell)"
+                    : "variant pattern has fewer binders than the variant has payloads",
+                  a.file);
+}
+
+/*
+ Audit a handler arm for writes to OUTER locals.
+
+ Handler frames do not persist outer state. An arm's body runs between
+ performs, and the write it makes to a binding declared outside the handle
+ is dropped: it cannot take part in the join's SSA (the arm's def does not
+ dominate the use after the handle), and a write through a pointer is lost
+ between performs because the runtime restores a per-perform frame. Both
+ were measured on the legacy compiler -- fx2 failed the verifier and fx2d
+ read the true heap yet never persisted -- and an assignment that compiles
+ and is silently discarded is exactly the "wrong-but-verifying" answer this
+ project refuses.
+
+ Accumulating through the resume value (`resume(x + 1)`) or through the
+ computation's own dataflow is the supported form, so that is what the
+ message says. Reads from outer locals are fine, and so are writes to
+ module-scope globals: globals are static storage, which no frame snapshot
+ can lose.
+
+ Conformance 247 pins this as the one error the file must produce.
+*/
+fn bool arm_subtree_contains(Node* root, Node* target, int depth)
+{
+    if (root == null || target == null || depth > 400) { return false; }
+    if (root == target) { return true; }
+    for (usz i = 0; i < root.child_count; i++)
+    {
+        if (arm_subtree_contains(root.children[i], target, depth + 1)) { return true; }
+    }
+    return false;
+}
+
+/*
+ Is `sym` read anywhere in `root` that is NOT inside `handle`?
+
+ That is the question the handler rule turns on. An arm that writes an outer
+ local whose only remaining uses are INSIDE the handler is self-contained:
+ the write is used by the arms that follow it, and nothing after the handle
+ can observe whether it was kept. An arm that writes an outer local which the
+ enclosing function reads AFTER the handle is the broken case -- the arm's
+ definition does not dominate that use, the join has no value to merge, and
+ the write is dropped by the runtime's per-perform frame.
+*/
+fn bool sym_used_outside(Node* root, Node* handle, Node* sym, int depth)
+{
+    if (root == null || sym == null || depth > 400) { return false; }
+    if (root == handle) { return false; }          // everything inside is irrelevant
+    if (root.kind == Nk.N_EXPR_IDENT && root.resolved == sym) { return true; }
+    for (usz i = 0; i < root.child_count; i++)
+    {
+        if (sym_used_outside(root.children[i], handle, sym, depth + 1)) { return true; }
+    }
+    return false;
+}
+
+fn void PatternAnalysis.audit_arm_assigns(PatternAnalysis* a, Node* arm, Node* handle, Node* n, int depth)
+{
+    if (n == null || depth > 400) { return; }
+    if (n.kind == Nk.N_DECL_FN || n.kind == Nk.N_EXPR_LAMBDA) { return; }
+    if (n.kind == Nk.N_STMT_ASSIGN || n.kind == Nk.N_STMT_COMPOUND_ASSIGN)
+    {
+        Node* root = n.child(0);
+        // `a.b = v` and `a[i] = v` write through a path; it is still `a` that
+        // is written, so walk to the base of the path.
+        while (root != null
+               && (root.kind == Nk.N_EXPR_FIELD || root.kind == Nk.N_EXPR_INDEX)
+               && root.child_count >= 1)
+        { root = root.children[0]; }
+        if (root != null && root.kind == Nk.N_EXPR_IDENT && root.resolved != null
+            && !arm_subtree_contains(arm, root.resolved, 0))
+        {
+            // A module-scope global is static storage: frame snapshots cannot
+            // lose writes to it, so it stays legal.
+            bool is_global = (a.fn_root != null && !arm_subtree_contains(a.fn_root, root.resolved, 0));
+            // Only a write whose value is still wanted AFTER the handle is
+            // lost. If every remaining use sits inside the handler, the arms
+            // see the write and nothing outside can tell the difference.
+            bool escapes = a.fn_root != null && sym_used_outside(a.fn_root, handle, root.resolved, 0);
+            if (!is_global && escapes)
+            {
+                a.diags.error(pfront_core::Phase.PH_RESOLVE, 3360, n.line, n.col,
+                              "effect handler arm assigns an outer local: handler frames do not persist outer state (the write is dropped between performs) -- accumulate through the resume value or the computation's dataflow",
+                              a.file);
+            }
+        }
+    }
+    for (usz i = 0; i < n.child_count; i++) { a.audit_arm_assigns(arm, handle, n.children[i], depth + 1); }
+}
+
 fn void PatternAnalysis.check_match(PatternAnalysis* a, Node* m)
 {
     if (m == null || m.child_count < 2) { return; }
@@ -905,6 +1044,14 @@ fn void PatternAnalysis.check_match(PatternAnalysis* a, Node* m)
     res.redundant_rows = 0;
     res.depth_reached = 0;
 
+    // Every arm's variant patterns must bind what their variant carries.
+    for (usz i = 1; i < m.child_count; i++)
+    {
+        Node* arm = m.children[i];
+        if (arm == null) { continue; }
+        a.check_variant_arity(arm.child(0), en);
+    }
+
     bool missing = wildcard_useful(mp, en, 0, &res);
     if (res.depth_reached > a.depth_peak) { a.depth_peak = res.depth_reached; }
 
@@ -936,8 +1083,22 @@ fn void PatternAnalysis.check_match(PatternAnalysis* a, Node* m)
 fn void PatternAnalysis.walk(PatternAnalysis* a, Node* n, int depth)
 {
     if (n == null || depth > 200) { return; }
+    Node* saved_root = a.fn_root;
+    if (n.kind == Nk.N_DECL_FN) { a.fn_root = n; }
+    if (n.kind == Nk.N_EXPR_HANDLE)
+    {
+        // Handler arms are not match arms: they are the second child onward of
+        // the handle, and the computation is the first.
+        for (usz i = 1; i < n.child_count; i++)
+        {
+            Node* arm = n.children[i];
+            if (arm == null || arm.kind != Nk.N_HANDLER_ARM) { continue; }
+            a.audit_arm_assigns(arm, n, arm, 0);
+        }
+    }
     if (n.kind == Nk.N_EXPR_MATCH) { a.check_match(n); }
     for (usz i = 0; i < n.child_count; i++) { a.walk(n.children[i], depth + 1); }
+    a.fn_root = saved_root;
 }
 
 fn void PatternAnalysis.report(PatternAnalysis* a)

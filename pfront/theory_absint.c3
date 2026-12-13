@@ -729,6 +729,25 @@ fn bool AbstractInterpreter.divisor_known_nonzero(AbstractInterpreter* ai, Node*
     return !sign_maybe_zero(ai.state.vars[vi].sign);
 }
 
+/*
+ Why an unknown divisor is silent.
+
+ The abstract interpreter can only speak about a divisor it actually knows
+ something about. `let d = 0` gives [0,0]; a guard `if d == 0 then 0 else a/d`
+ gives "not zero" on the else edge. For a divisor it never learned anything
+ about -- a plain parameter, a struct field, the result of a call -- the
+ interval is TOP, and "may be zero" is not a finding, it is a restatement of
+ "I do not know". Emitting W4130 there flags every `a % b` ever written and
+ teaches the reader to ignore the lint, which is how the real one (case 40:
+ the divisor is *proved* [0,0]) gets missed.
+
+ The same reasoning applies to `d % 2` in a primality test: a divisor that is
+ a nonzero literal cannot be zero, and requiring the guard `d != 0` before
+ every `n % 2` would be noise, not rigour. Division by a literal zero is
+ caught separately (const evaluation, tests/pfront/11_const_divzero).
+
+ So: report only when the analysis has an opinion.
+*/
 fn Interval AbstractInterpreter.eval(AbstractInterpreter* ai, Node* e, int depth)
 {
     if (e == null || depth > AI_MAX_DEPTH) { return iv_top(); }
@@ -777,6 +796,7 @@ fn Interval AbstractInterpreter.eval(AbstractInterpreter* ai, Node* e, int depth
                     bool dz = false;
                     Interval r = iv_div(a, b, &dz);
                     if (dz && ai.divisor_known_nonzero(e.child(1))) { dz = false; }
+                    if (dz && iv_is_top(&b)) { dz = false; }
                     if (dz && ai.first_report(e, 4130))
                     {
                         ai.div_by_zero = ai.div_by_zero + 1;
@@ -791,6 +811,7 @@ fn Interval AbstractInterpreter.eval(AbstractInterpreter* ai, Node* e, int depth
                     bool dz = false;
                     iv_div(a, b, &dz);
                     if (dz && ai.divisor_known_nonzero(e.child(1))) { dz = false; }
+                    if (dz && iv_is_top(&b)) { dz = false; }
                     if (dz && ai.first_report(e, 4130))
                     {
                         ai.div_by_zero = ai.div_by_zero + 1;

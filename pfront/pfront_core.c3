@@ -108,6 +108,9 @@ enum NodeKind : int
     N_DECL_NEWTYPE,
     N_DECL_EFFECT,
     N_DECL_INTERFACE,
+    N_DECL_GRAPH,       // standalone graph-IR: `graph NAME` with node/edge members
+    N_DECL_GRAPH_NODE,  // `node NAME` inside a graph
+    N_DECL_GRAPH_EDGE,  // `edge a b` inside a graph
     N_DECL_IMPL,
     N_DECL_EXTERN_FN,
     N_DECL_FIELD,       // struct/union field
@@ -186,6 +189,7 @@ enum NodeKind : int
     N_EXPR_SYSCALL,
     N_EXPR_ASM,
     N_EXPR_UNSAFE,
+    N_EXPR_WITH,        // `with r = resource` + governed body
     N_EXPR_UNCHECKED,
     N_EXPR_COMPTIME,
     N_EXPR_QUOTE,
@@ -1190,6 +1194,9 @@ fn char* kind_name(NodeKind k)
         case N_DECL_NEWTYPE:   return "newtype";
         case N_DECL_EFFECT:    return "effect";
         case N_DECL_INTERFACE: return "interface";
+        case N_DECL_GRAPH:     return "graph";
+        case N_DECL_GRAPH_NODE: return "graph-node";
+        case N_DECL_GRAPH_EDGE: return "graph-edge";
         case N_DECL_IMPL:      return "impl";
         case N_DECL_EXTERN_FN: return "extern-fn";
         case N_DECL_FIELD:     return "field";
@@ -1254,6 +1261,7 @@ fn char* kind_name(NodeKind k)
         case N_EXPR_SYSCALL:   return "syscall";
         case N_EXPR_ASM:       return "asm";
         case N_EXPR_UNSAFE:    return "unsafe";
+        case N_EXPR_WITH:      return "with";
         case N_EXPR_UNCHECKED: return "unchecked";
         case N_EXPR_COMPTIME:  return "comptime";
         case N_EXPR_QUOTE:     return "quote";

@@ -3380,6 +3380,58 @@ fn Node* Parser.parse_primary(Parser* p)
             return n;
         }
 
+        /*
+         `with` -- a resource bound for the body that follows.
+
+             with r = acquire()
+               r + 1
+
+         Two forms, both documented by the legacy front end (and by
+         ssi_ir.c3's lower_with): `with name = resource` binds the evaluated
+         resource to `name` for the governed body, and a bare
+         `with resource` evaluates it and drops the result after the body.
+         Both are expressions: the body's value is the value of the whole
+         construct, so `with` can stand anywhere an expression can.
+
+         The body is an indented block or an inline expression. It is parsed
+         with the binder in scope, which is what makes `r` resolve.
+        */
+        case TOKEN_KW_WITH:
+        {
+            p.advance();
+            Node* n = p.mk_at(Nk.N_EXPR_WITH, t);
+            // `with NAME = resource`
+            if (pfront_parse::tok_is_member_name(p.ct()) && p.peek(1).type == Tk.TOKEN_EQ)
+            {
+                Tok nm = p.advance();
+                p.advance();                       // `=`
+                Node* bind = p.mk_at(Nk.N_PAT_IDENT, nm);
+                bind.name_id = p.interner.intern(nm.start, nm.len);
+                bind.p.sptr = nm.start;
+                bind.p.slen = nm.len;
+                p.add(n, bind);
+                // The resource expression ends at the newline: parse it in
+                // signature mode so a following indented body is not
+                // mistaken for a continuation of the expression.
+                bool sv = p.in_fn_sig;
+                p.in_fn_sig = true;
+                p.add(n, p.parse_expr());
+                p.in_fn_sig = sv;
+            }
+            else
+            {
+                // Bare form: no binder, just the resource on this line.
+                p.add(n, p.mk_at(Nk.N_PAT_WILDCARD, t));
+                bool sv = p.in_fn_sig;
+                p.in_fn_sig = true;
+                p.add(n, p.parse_expr());
+                p.in_fn_sig = sv;
+            }
+            Node* body = p.parse_block_or_expr();
+            if (body != null) { p.add(n, body); }
+            return n;
+        }
+
         case TOKEN_KW_COMPTIME:
         {
             p.advance();
@@ -6359,6 +6411,7 @@ fn Node* Parser.parse_decl(Parser* p)
         case TOKEN_KW_DIALECT:   d = p.parse_dialect_decl();
         case TOKEN_KW_PGEN:      d = p.parse_pgen_decl();
         case TOKEN_KW_IRDL:      d = p.parse_irdl_decl();
+        case TOKEN_KW_GRAPH:     d = p.parse_graph_decl();
         case TOKEN_KW_LET:       d = p.parse_let();
         case TOKEN_KW_CONST:     d = p.parse_const(false);
         case TOKEN_KW_STATIC:    d = p.parse_const(true);

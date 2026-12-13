@@ -572,6 +572,106 @@ fn Node* Parser.parse_pgen_decl(Parser* p)
 const int IRDL_VARIADIC_AUX = 7;   // marks a `..rest` operand in an irdl rule
 
 // `irdl` block: lowering rules of the form `Dialect.op [a, b] ↦ action`.
+/*
+ Standalone graph-IR declarations.
+
+ `graph`, `node`, `edge` and `hyperedge` are IR keywords (reference v.md
+ §"IRDL keywords"), and the language has always accepted a top-level graph
+ description -- the legacy front end parsed it into NODE_GRAPH /
+ NODE_NODE_DECL / NODE_EDGE_DECL and the IRDL table counted it, so a file
+ that only DESCRIBES a graph (no function, no dialect) is a legal program.
+
+ This front end never had the form at all: `graph cfg` parsed as the keyword
+ `graph` in declaration position, which nothing dispatched on, so every
+ following line became an unresolved name. Nine errors for five words.
+
+ The shapes are deliberately the ones the legacy parser accepted, with one
+ addition -- pfront's reader is layout-based, so a member is either an
+ indented line or a braced entry:
+
+     graph cfg
+       node entry
+       node exit
+       edge entry exit
+
+ `edge`/`hyperedge` take endpoint NAMES rather than expressions: they refer
+ to nodes declared in the same graph, which is what makes the description a
+ graph and not three unrelated statements.
+*/
+fn Node* Parser.parse_graph_decl(Parser* p)
+{
+    Tok t = p.advance();                       // `graph`
+    Node* n = p.mk_at(Nk.N_DECL_GRAPH, t);
+    if (pfront_parse::tok_is_member_name(p.ct()) && !p.check(Tk.TOKEN_NEWLINE))
+    {
+        Tok nm = p.advance();
+        n.name_id = p.interner.intern(nm.start, nm.len);
+        n.p.sptr = nm.start;
+        n.p.slen = nm.len;
+    }
+    p.skip_newlines();
+    bool braced = p.accept(Tk.TOKEN_LBRACE);
+    bool indented = false;
+    if (!braced) { indented = p.accept(Tk.TOKEN_INDENT); }
+    p.skip_newlines();
+    while (!p.at_end())
+    {
+        if (braced && p.check(Tk.TOKEN_RBRACE)) { break; }
+        if (indented && p.check(Tk.TOKEN_DEDENT)) { break; }
+        if (!braced && !indented) { break; }
+        if (p.check(Tk.TOKEN_NEWLINE)) { p.advance(); continue; }
+        if (starts_declaration(p.ct()) && !p.check(Tk.TOKEN_KW_NODE)
+            && !p.check(Tk.TOKEN_KW_EDGE) && !p.check(Tk.TOKEN_KW_HYPEREDGE)) { break; }
+        Node* m = p.parse_graph_member();
+        if (m == null) { break; }
+        p.add(n, m);
+        if (!braced) { p.skip_newlines(); }
+        else { p.skip_layout(); }
+    }
+    if (indented) { while (p.accept(Tk.TOKEN_DEDENT)) {} }
+    if (braced) { p.expect(Tk.TOKEN_RBRACE, 1264, "expected '}' to close graph body"); }
+    return n;
+}
+
+// `node NAME` / `edge a b` / `hyperedge a b c`. An edge records the endpoint
+// names it connects; a node records its name. Both are resolved by name
+// against the enclosing graph, so a typo is a diagnostic rather than a
+// silently disconnected node.
+fn Node* Parser.parse_graph_member(Parser* p)
+{
+    Tok t = p.advance();
+    NodeKind k = t.type == Tk.TOKEN_KW_NODE ? Nk.N_DECL_GRAPH_NODE : Nk.N_DECL_GRAPH_EDGE;
+    Node* m = p.mk_at(k, t);
+    bool first = true;
+    // Endpoint names are ordinary identifiers here, including the ones the
+    // lexer keywordised (`exit`, `block`, `region`): in graph-member position
+    // they name a node, they do not start a construct.
+    while (pfront_parse::tok_is_member_name(p.ct()) && !p.check(Tk.TOKEN_NEWLINE))
+    {
+        Tok id = p.advance();
+        Node* seg = p.mk_at(Nk.N_PATH_SEG, id);
+        seg.name_id = p.interner.intern(id.start, id.len);
+        seg.p.sptr = id.start;
+        seg.p.slen = id.len;
+        m.p.aux = m.p.aux + 1;
+        if (first)
+        {
+            m.name_id = seg.name_id;
+            m.p.sptr = seg.p.sptr;
+            m.p.slen = seg.p.slen;
+            first = false;
+        }
+        p.add(m, seg);
+        // An optional `: Type` annotation, as in `node entry : Block*`.
+        if (p.accept(Tk.TOKEN_COLON)) { m.type_ann = p.parse_type(); }
+        // Endpoints are whitespace-separated (`edge entry exit`); a comma is
+        // optional, not required. Requiring one silently kept only the first
+        // endpoint and produced a one-ended edge.
+        p.accept(Tk.TOKEN_COMMA);
+    }
+    return m;
+}
+
 fn Node* Parser.parse_irdl_decl(Parser* p)
 {
     Tok t = p.advance();

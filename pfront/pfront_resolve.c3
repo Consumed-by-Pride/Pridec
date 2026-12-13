@@ -616,6 +616,16 @@ fn Sym* Resolver.declare(Resolver* r, uint name_id, pfront_core::SymKind k,
             bool over_builtin = prev.kind == pfront_core::SymKind.SYM_BUILTIN_TYPE
                              || prev.kind == pfront_core::SymKind.SYM_BUILTIN_FN
                              || (prev.kind == pfront_core::SymKind.SYM_EFFECT && prev.decl == null);
+            /*
+             A `pgen`/rewrite reaches its own type parameters through two
+             declarations of the SAME node: the block declares them for the
+             signature, then each rule's scope declares them again so the rule
+             body sees them. Neither declaration is a shadowing accident --
+             there is one `T`, written once, and the reader has no second
+             binding to look for. Any symbol re-declared from the same
+             declaration is that rewrite, not a conflict.
+            */
+            if (prev.kind == k && prev.decl != null && prev.decl == decl) { over_builtin = true; }
             if (k != pfront_core::SymKind.SYM_FN && prev.kind != pfront_core::SymKind.SYM_FN && !over_builtin)
             {
                 /*
@@ -2537,9 +2547,23 @@ fn bool is_rewrite_decl(Node* f)
 
 // Declare every identifier appearing in a rule as a metavariable, so later
 // occurrences on the right-hand side resolve to the same binder.
+/*
+ Free identifiers in a `pgen`/rewrite rule are the rule's metavariables: the
+ LHS pattern names what to match, and everything else that is not a pattern
+ binder is a metavariable the rule may use freely.
+
+ The LHS is therefore the ONE place that does not get metavariables -- its
+ names are bound by the pattern itself (bind_pattern), as ordinary binders.
+ Declaring them here first made `[x : T]` declare `x` as a metavariable and
+ then rebind it as a pattern binder, which the shadowing rule read as two
+ bindings of one name in one scope: W3010 on a rule that writes `x` once.
+ Patterns are recognised by kind, so the walk skips the LHS subtree while
+ still reaching the guard, the `where` clause and the replacement.
+*/
 fn void Resolver.bind_metavars(Resolver* r, Node* n, int depth)
 {
     if (n == null || depth > 200) { return; }
+    if (pfront_core::is_pattern(n.kind)) { return; }
     if (n.kind == Nk.N_EXPR_IDENT && n.name_id != 0)
     {
         Sym* existing = r.scopes == null
@@ -2592,8 +2616,14 @@ fn void Resolver.resolve_fn(Resolver* r, Node* f)
             Node* rule = f.children[i];
             if (rule == null || rule.kind != Nk.N_CLAUSE) { continue; }
             r.push_scope(rule);
-            r.bind_metavars(rule, 0);
-            for (usz j = 0; j < rule.child_count; j++)
+            // The LHS pattern binds its own names (bind_pattern below); every
+            // other child of the rule is where metavariables live.
+            r.bind_pattern(rule.child(0));
+            for (usz j = 1; j < rule.child_count; j++)
+            {
+                r.bind_metavars(rule.children[j], 0);
+            }
+            for (usz j = 1; j < rule.child_count; j++)
             {
                 r.resolve_expr(rule.children[j]);
             }

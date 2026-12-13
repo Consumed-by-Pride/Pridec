@@ -975,6 +975,78 @@ fn void Checker.init(Checker* ck, Arena* a, Types* t, pfront_core::DiagBag* d,
     ck.strict = false;
 }
 
+/*
+ Does a variant payload fit Pride's tagged representation?
+
+ A Pride enum value is `{ i32 tag, i64 payload }` -- exactly ONE payload cell
+ of at most 64 bits. Scalars (integers up to 64 bits, floats, bool, rune) and
+ pointers fit. Strings are fat ({ ptr, len }), arrays, slices, tuples, structs
+ and nested enums are wider than the cell, and a variant that lists two
+ payload types has two things to store in the one cell.
+
+ This is not a style rule. Without it the extra data is silently dropped:
+ `A([i64; 3])` stores a stack address in the cell and reads it back as the
+ payload, and `T(i64, i64)` loses the second field. An answer that compiles
+ and is wrong is worse than a refusal, so both are errors (E3353) with the
+ fix in the message: box it behind `*T` or a slice.
+
+ A name we cannot size here (a generic parameter, a type still being
+ resolved) is accepted: refusing `Maybe<T>` outright would make generic enums
+ unwritable, and the instantiation is checked where it is created.
+*/
+fn bool ty_name_fits_cell(Checker* ck, Node* ty)
+{
+    if (ty == null) { return true; }
+    char* t = null;
+    if (ty.name_id != 0) { t = ck.interner.text(ty.name_id); }
+    if (t == null) { return true; }             // cannot judge: stay silent
+    // Str is fat: { ptr, i64 }. Plain `str` spelling is also accepted.
+    if ((t[0] == 'S' && t[1] == 't' && t[2] == 'r' && t[3] == 0)
+        || (t[0] == 's' && t[1] == 't' && t[2] == 'r' && t[3] == 0)) { return false; }
+    // 128-bit integers exceed the 64-bit cell.
+    usz len = 0;
+    while (t[len] != 0) { len++; }
+    if (len == 4 && (t[0] == 'i' || t[0] == 'u') && t[1] == '1' && t[2] == '2' && t[3] == '8')
+    { return false; }
+    return true;
+}
+
+fn bool enum_payload_fits(Checker* ck, Node* ty, int hops)
+{
+    if (ty == null || hops > 8) { return true; }   // unknown: do not guess
+    switch (ty.kind)
+    {
+        case N_TY_NAME:
+        {
+            Node* r = ty.resolved;
+            if (r == null) { return ty_name_fits_cell(ck, ty); }
+            if (r.kind == N_DECL_TYPE || r.kind == N_DECL_NEWTYPE)
+            {
+                if (r.child_count < 1) { return false; }
+                Node* u = r.children[r.child_count - 1];
+                if (u == null || u == r) { return true; }
+                return enum_payload_fits(ck, u, hops + 1);     // one alias level
+            }
+            if (r.kind == N_DECL_STRUCT || r.kind == N_DECL_ENUM
+                || r.kind == N_DECL_UNION) { return false; }
+            return true;
+        }
+        case N_TY_PATH:
+        case N_TY_PTR:
+        case N_TY_REF:
+            return true;
+        case N_TY_ARRAY:
+        case N_TY_SLICE:
+        case N_TY_TUPLE:
+        case N_TY_STRUCT:
+        case N_TY_UNION:
+        case N_TY_FN:
+            return false;
+        default:
+            return true;
+    }
+}
+
 // Walk declarations checking everything this module knows how to check.
 fn void Checker.check_decl(Checker* ck, Node* d, int depth)
 {
@@ -1046,6 +1118,27 @@ fn void Checker.check_decl(Checker* ck, Node* d, int depth)
                     ck.errors = ck.errors + 1;
                     ck.diags.error(pfront_core::Phase.PH_RESOLVE, 3351, w.line, w.col,
                                    "duplicate variant name in this enum", ck.file);
+                }
+                // The repr truth: at most one payload, no wider than the cell.
+                {
+                    usz payloads = 0;
+                    bool too_wide = false;
+                    for (usz k = 0; k < v.child_count; k++)
+                    {
+                        Node* pay = v.children[k];
+                        if (pay == null) { continue; }
+                        payloads = payloads + 1;
+                        if (!enum_payload_fits(ck, pay, 0)) { too_wide = true; }
+                    }
+                    if (payloads > 1 || too_wide)
+                    {
+                        ck.errors = ck.errors + 1;
+                        ck.diags.error(pfront_core::Phase.PH_RESOLVE, 3353, v.line, v.col,
+                                       payloads > 1
+                                         ? "enum variant has more than one payload, but the repr holds exactly one 64-bit cell (Pride enums are { i32, i64 }) -- group them into a struct behind *T"
+                                         : "enum payload is wider than the 64-bit payload cell (Pride enums are { i32, i64 }) -- box larger values behind *T or a slice",
+                                       ck.file);
+                    }
                 }
                 // Two variants sharing an explicit discriminant collide. The
                 // comparison uses the literal EXPRESSIONS rather than p.ival:
