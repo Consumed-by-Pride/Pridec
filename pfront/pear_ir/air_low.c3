@@ -2209,6 +2209,21 @@ fn AirTyp* Low.alloc_elem(Low* lw, Node* n, Node** count)
     }
     if (pfront_core::is_type(t.kind)) { return lw.ty(t); }
     if (t.kind == Nk.N_EXPR_IDENT && t.resolved != null && t.resolved.kind == Nk.N_DECL_STRUCT) { return lw.struct_ty(t.resolved); }   // `alloc Grid`
+    // `alloc i32`: a bare builtin scalar name. The resolver binds it in the
+    // TYPE namespace, but builtins carry no declaration node, so `resolved` is
+    // null and only `sym` says what the ident is -- the struct rule above
+    // cannot see it, and it fell through to `return null` ("not lowered yet").
+    // Check FIRST, convert second: the bound symbol must be a builtin type and
+    // its name must land in the primitive table (the same table `lw.ty` uses
+    // for N_TY_NAME, so type-naming stays in one place). Anything else keeps
+    // this refusal -- handing a wrong guess to `lw.ty` would trade it for
+    // `lw.unsup("type")`, a different and less useful error.
+    if (t.kind == Nk.N_EXPR_IDENT && t.sym != null && t.sym.kind == pfront_core::SymKind.SYM_BUILTIN_TYPE)
+    {
+        char* nm = air_types::air_node_text(t, lw.it);
+        AirTyp* pr = nm != null ? air_types::air_prim_ty(lw.m, nm) : null;
+        if (pr != null && pr.tag != ATYP_STR && pr.tag != ATYP_BYTES) { return pr; }   // scalars only; `str`/`bytes` are fat and stay refused
+    }
     return null;
 }
 
