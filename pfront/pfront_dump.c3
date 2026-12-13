@@ -612,6 +612,15 @@ fn int sp_node_prec(Node* n)
 {
     if (n == null) { return 100; }
     if (n.kind == Nk.N_EXPR_BINARY) { return sp_prec(n.p.op); }
+    /*
+     A CAST is 14 (the `as` level), not 100. It has to be, because a postfix
+     operation binds tighter than `as`: `((x) as *u64)[0]` is an index of a
+     cast, while `x as *u64[0]` is a cast to an ARRAY OF POINTERS. Treating the
+     cast as primary emitted the second and the argument list then closed early
+     (E1030 in stdlib/hash.pie). The pointer case in N_TY_PTR is the mirror of
+     this and both are needed.
+    */
+    if (n.kind == Nk.N_EXPR_CAST) { return 14; }
     return 100;
 }
 
@@ -714,6 +723,25 @@ fn void sp_expr(Node* n, pfront_core::Interner* it, int min_prec, SrcOut* o)
     if (n.kind == Nk.N_STMT_ASSIGN || n.kind == Nk.N_STMT_COMPOUND_ASSIGN)
     {
         sp_assignment_as_expr(n, it, o);
+        return;
+    }
+    /*
+     Control statements in expression position: `if c then break`, and the
+     `if ... then return v` form. The parser puts the statement node where an
+     expression belongs, and sp_expr had no case, so an `if` whose arm was a
+     break printed as "(break /* unprintable */)" inside braces.
+    */
+    if (n.kind == Nk.N_STMT_BREAK)
+    {
+        o.tok("break");
+        if (n.child_count > 0) { o.tok(" "); sp_expr(n.children[0], it, 0, o); }
+        return;
+    }
+    if (n.kind == Nk.N_STMT_CONTINUE) { o.tok("continue"); return; }
+    if (n.kind == Nk.N_STMT_RETURN)
+    {
+        o.tok("return");
+        if (n.child_count > 0) { o.tok(" "); sp_expr(n.children[0], it, 0, o); }
         return;
     }
 
@@ -1417,6 +1445,25 @@ fn void sp_type(Node* n, pfront_core::Interner* it, SrcOut* o)
         sp_assignment_as_expr(n, it, o);
         return;
     }
+    /*
+     Control statements in expression position: `if c then break`, and the
+     `if ... then return v` form. The parser puts the statement node where an
+     expression belongs, and sp_expr had no case, so an `if` whose arm was a
+     break printed as "(break /* unprintable */)" inside braces.
+    */
+    if (n.kind == Nk.N_STMT_BREAK)
+    {
+        o.tok("break");
+        if (n.child_count > 0) { o.tok(" "); sp_expr(n.children[0], it, 0, o); }
+        return;
+    }
+    if (n.kind == Nk.N_STMT_CONTINUE) { o.tok("continue"); return; }
+    if (n.kind == Nk.N_STMT_RETURN)
+    {
+        o.tok("return");
+        if (n.child_count > 0) { o.tok(" "); sp_expr(n.children[0], it, 0, o); }
+        return;
+    }
 
     switch (n.kind)
     {
@@ -1441,9 +1488,25 @@ fn void sp_type(Node* n, pfront_core::Interner* it, SrcOut* o)
         }
         case N_TY_PTR:
         {
+            /*
+             `*T[n]` -- a pointer to an array -- must not print as `*T[n]` when
+             T is itself the array: `*u64[0]` reads as (pointer to u64) then an
+             index. The parser's shape here is ptr(array(T,n)), so the array is
+             printed first and the pointer marker binds to it as a whole. The
+             case that broke was `as *u64[0i64]` inside call arguments, where
+             the stray `[` closed the argument list early (E1030).
+            */
             o.tok("*");
             if ((n.flags & pfront_core::NF_MUT) != 0) { o.tok("mut "); }
-            sp_type_at(n.children[0], it, 100, o);
+            Node* inner = n.child_count > 0 ? n.children[0] : null;
+            if (inner != null && inner.kind == Nk.N_TY_ARRAY)
+            {
+                sp_type(inner, it, o);
+            }
+            else
+            {
+                sp_type_at(inner, it, 100, o);
+            }
         }
         case N_TY_REF:
         {
@@ -2425,6 +2488,11 @@ fn void sp_decl(Node* n, pfront_core::Interner* it, SrcOut* o)
                 // signature at all (`opcode oadd`). sp_decl has no field case,
                 // so it printed "unprintable declaration: field" and the
                 // interface then failed to close.
+                if (m.kind == Nk.N_DECL_FN || m.kind == Nk.N_DECL_EXTERN_FN)
+                {
+                    sp_fn_decl(m, it, o);
+                    continue;
+                }
                 if (m.kind == Nk.N_DECL_FIELD)
                 {
                     char* mn = sp_name(m, it);

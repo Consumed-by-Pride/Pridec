@@ -155,10 +155,14 @@ whole of it.
 
 Order matters. Doing these out of order produces 190k lines with 80k orphaned.
 
-### Phase 0 — Benchmark harness (~500 lines) — DO THIS FIRST
+### Phase 0 — Benchmark harness (~500 lines) — **DEFERRED BY OWNER**
+
+> **Owner decision (2026-12-13): Phase 0 starts only after Stage A (Phase 3) is
+> complete.** Do not start it early. It remains the first thing after Stage A.
+> The reasoning below still stands; it is a sequencing decision, not a reversal.
 
 `docs/pfront/REPORT.md` says *"Performance is unknown. No benchmarks have been
-run."* You are about to write ~50k lines against an unmeasured target.
+run."* — so there is no measured target while Stage A is being finished.
 
 - Wall-clock benchmark harness over the corpus (compile time per source).
 - Steady-state runtime benchmarks: `examples/tokei` is the natural candidate
