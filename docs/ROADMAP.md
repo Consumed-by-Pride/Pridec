@@ -172,19 +172,51 @@ run."* — so there is no measured target while Stage A is being finished.
 **Exit:** a committed table of numbers. No optimization work before this
 exists.
 
-### Phase 1 — `pfront_types` becomes a real type IR (~5–7k)
+### Phase 1 — `pfront_types` becomes a real type IR (~5–7k) — **IN PROGRESS**
 
 The keystone. Nothing else in Stage B works without it.
 
-- Interned types with canonical forms.
-- Inference variables on a proper union-find **in the compiler's path** —
-  the union-find currently lives in `theory_subtype_engine.c3`; it must become
-  the real one, not a parallel copy.
+- Interned types with canonical forms. **Already present** (`TypeTable.interm`,
+  hash-consed; that part of the phase was smaller than budgeted).
+- Inference variables on a proper union-find in the compiler's path.
+  **Already present** — `TypeTable.find` has path compression and level-based
+  generalisation. `theory_subtype_engine.c3`'s copy is still parallel; folding it
+  in is Phase 2's job, not this one.
 - An `Obligation` type: something the checker can be *asked* and can *answer*.
-- A query/caching layer so checking is incremental.
+  **LANDED** — `pfront_obligation.c3`, 1,275 lines.
+- A query/caching layer so checking is incremental. **LANDED** —
+  `pfront_typequery.c3`, 420 lines.
 
 **Exit:** an obligation can be created, deferred, and solved; `pfront_check`
 and `pfront_infer` are its only clients; existing gates stay green.
+**Met** — `pfront_infer` routes through it; gates green.
+
+**Landed beyond the bullets, because the bullets were not sufficient:**
+
+`pfront_typetrail.c3` (290 lines) — an undo log. Unification was destructive and
+irreversible, and a FAILED unification can still bind variables before reaching
+the element that disagrees: unifying `(*T, bool)` against `(*i64, u8)` binds
+`T := i64` and *then* fails, leaving the table holding a binding from a reported
+failure. Every union-find `link` write now goes through one function (there were
+five separate assignments), path compression included — a rollback that skips it
+leaves the table's answers depending on the order of previous queries, which is a
+nondeterministic compiler.
+
+`pfront_typediff.c3` (355 lines) — locates WHERE two types diverge, as a path
+("element 1 > pointee"), composed with the obligation's reason rather than
+competing with it.
+
+**Measured, not assumed:** `stdlib/hash.pie` reports 687 query entries and a 63%
+hit rate (1,170 annotation mappings that no longer re-walk the type structure),
+and a harness proved that a failed obligation leaves a variable free afterwards
+while a successful one commits.
+
+**What is deliberately absent:** parallelism, cross-file incrementality, a
+dependency graph between queries, and a real scheduler. rustc_query_system has
+all four and each is worth building only once the layer below is known correct.
+The exit criterion is obligations created, deferred and solved — not a
+scheduler. Building the scheduler first would be guessing at the shape of a
+workload nobody has measured.
 
 **Do not:** make this a rewrite of `pfront_types`. Extend it. Its 1,153 lines
 are the correct starting shape.
