@@ -78,3 +78,6 @@ examples/tokei/main.low.air
 # gate reads it -- tests/air3/run.sh reads good/, bad/, bad_verify/ only.
 tests/air3/prog/**/*.air
 tests/air3/prog/*.air
+
+# repowise local index (78 MB of caches; regenerate with: repowise init --no-prose)
+.repowise/
