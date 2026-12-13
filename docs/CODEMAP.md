@@ -7,13 +7,10 @@ the tree at this commit, not copied from a plan.
 the whole tree (excluding `legacy/`, which is the previous compiler, kept for
 reference at 47,187 lines).
 
-The layout of this document follows the knowledge-graph convention used by
-[Understand-Anything](https://github.com/Egonex-AI/Understand-Anything): it
-organises the codebase into **layers**, then **modules**, then the **edges**
-between them, and finally **guided tours** that trace one concrete thing from
-source text to output. That tool cannot parse `.c3` (see the note at the end
-— we checked), so the facts below were extracted from the sources and from the
-compiler's own instrumentation.
+The document is organised into **layers**, then **modules**, then the
+**edges** between them, and finally **guided tours** that trace one concrete
+thing from source text to output. Every fact below was extracted from the
+sources and from the compiler's own instrumentation.
 
 ---
 
@@ -258,27 +255,10 @@ this document is reproducible from the tree.
 
 ---
 
-## Note on tooling
+## Where these facts come from
 
-[Understand-Anything](https://github.com/Egonex-AI/Understand-Anything)
-produces exactly this shape of document — layers, modules, edges, guided
-tours — and its design (deterministic tree-sitter structure + LLM commentary)
-is a good one. It was checked against this codebase and **cannot be run on it
-directly**:
-
-- It dispatches on file extension through
-  `understand-anything-plugin/packages/core/src/languages/language-registry.ts`.
-  `getByExtension(".c3")` returns `null` — there is no `configs/c3.ts`, and a
-  config needs a compiled `tree-sitter-c3` WASM grammar.
-- That means it would index the 43 `.md`, 27 `.py`, 31 `.sh` and 14 `.tsv`
-  files in this tree (≈22,700 lines of docs and test glue) and **skip all 135
-  `.c3` files / 111,419 lines**, which is the compiler.
-
-Adding support is mechanical: one `LanguageConfig` plus a WASM grammar. The
-grammar is the work — C3 has layout-sensitive syntax (indentation-meaningful
-blocks, `|`-clause bodies), which tree-sitter handles poorly without external
-scanner support.
-
-This map was produced instead from the sources and the compiler's own
-instrumentation (`tick()` order, `--emit-ast`, the coverage gate). The numbers
-are checkable with the commands in each section.
+Every number in this document is reproducible from the tree: `wc -l` for
+sizes, a scan of `import` statements for the 447 edges, and the compiler's
+own instrumentation (`tick()` order, `--emit-ast`, the coverage gate) for the
+pass order and the tours. The commands are given in each section, and all of
+them were run at this commit.
