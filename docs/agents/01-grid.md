@@ -168,6 +168,26 @@ win, not a loss.
 R3 is deliberately last. A pure refactor of the hot file would conflict with
 literally every lane.
 
+## 4a. Rounds and numbering
+
+Units are handed out as **one self-contained `.md` file per agent**, numbered
+**globally and monotonically across rounds**:
+
+```
+docs/agents/round-01/agent-001.md … agent-005.md     this round
+docs/agents/round-02/agent-006.md …                   next round starts at 006
+```
+
+A round's files are also published to Google Drive for distribution. The number is
+a permanent ID: PR titles and review notes refer to `agent-042`, never to a lane, so
+a unit that is rerun keeps its number with a `-r2` suffix on the branch
+(`unit/agent-042-r2`) rather than getting a new one. Rejected-and-rerun must stay
+traceable, otherwise "which attempt was this?" is unanswerable three rounds later.
+
+Each file must be usable by an agent that has **no other context**: repo location,
+toolchain bootstrap, the measured premise, exact paths it owns, acceptance command,
+and the trap that names how the unit could be satisfied dishonestly.
+
 ## 4b. Cards
 
 A unit is handed out **as a card**, not as a sentence. `docs/agents/cards/_TEMPLATE.md`
