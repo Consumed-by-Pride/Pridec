@@ -1877,12 +1877,25 @@ fn void sp_pattern(Node* n, pfront_core::Interner* it, SrcOut* o)
         {
             char* nm = sp_name(n, it);
             o.tok(nm != null ? nm : "_V");
+            /*
+             Child 0 is the variant's own NAME as a module path (`A` in `A(a)`),
+             NOT a payload binder. Printing every child as a binder produced
+             `A(A, a)`, and the checker then rejected the arm with E3354
+             ("more binders than the variant has payloads") -- a real error
+             caused entirely by the printer. Payload binders start at child 1.
+            */
+            usz first = 0;
             if (n.child_count > 0)
             {
+                NodeKind k0 = n.children[0].kind;
+                if (k0 == Nk.N_MODULE_PATH || k0 == Nk.N_TY_PATH) { first = 1; }
+            }
+            if (n.child_count > first)
+            {
                 o.tok("(");
-                for (usz i = 0; i < n.child_count; i++)
+                for (usz i = first; i < n.child_count; i++)
                 {
-                    if (i > 0) { o.tok(", "); }
+                    if (i > first) { o.tok(", "); }
                     sp_pattern(n.children[i], it, o);
                 }
                 o.tok(")");
