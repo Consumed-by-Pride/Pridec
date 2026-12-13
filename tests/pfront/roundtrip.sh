@@ -32,6 +32,8 @@ trap cleanup EXIT
 pass=0
 fail=0
 skipped=0
+gate_skipped=0
+gate_files=""
 
 for f in $(find $CORPUS_DIRS -name '*.pie' 2>/dev/null | sort); do
   # Written to a FILE, not stdout. An earlier version filtered stdout with
@@ -49,10 +51,31 @@ for f in $(find $CORPUS_DIRS -name '*.pie' 2>/dev/null | sort); do
   # A source that did not compile in the first place has no meaningful
   # round trip (the tree is partial), so it is skipped rather than counted
   # against the printer. This is the "input must be valid" precondition.
-  orig=$("$BIN" "$f" -I . -I stdlib --plain --quiet 2>&1 | grep -oE 'errors=[0-9]+' | head -1 | cut -d= -f2)
+  orig_out=$("$BIN" "$f" -I . -I stdlib --plain --quiet 2>&1)
+  orig=$(printf '%s\n' "$orig_out" | grep -oE 'errors=[0-9]+' | head -1 | cut -d= -f2)
   if [ "${orig:-1}" != "0" ]; then
     rm -f "$SIDE_FILE"
     skipped=$((skipped + 1))
+    # A file skipped because the OWNERSHIP GATE refused it is counted apart
+    # from a file that never compiled. They look the same from here (non-zero
+    # exit, no printable tree) but they mean opposite things: one is a printer
+    # input that does not exist, the other is a real program the type layer now
+    # rejects on purpose. Folding the second into the first would let a gate
+    # turn a passing round-trip into a silent skip and never say so.
+    # --quiet suppresses the diagnostic lines, so the classification needs one
+    # unquiet run. It is only paid for files that did not compile (the skipped
+    # set), not for the corpus.
+    # Note the space: the rich renderer writes `error [E4160/resolve]`, the
+    # plain one writes `error[E4160]`. Matching only the second form silently
+    # classified every refused file as a plain skip.
+    # Captured, not piped: `set -o pipefail` makes the pipeline's status the
+    # rightmost non-zero one, which here is pfrontc's own 2 -- so `grep -q`
+    # matching was invisible and every refused file still counted as a skip.
+    orig_full=$("$BIN" "$f" -I . -I stdlib --plain 2>&1)
+    if printf '%s\n' "$orig_full" | grep -qE ' error ?\[E416'; then
+      gate_skipped=$((gate_skipped + 1))
+      gate_files="$gate_files $(basename "$f")"
+    fi
     continue
   fi
   out=$("$BIN" "$SIDE_FILE" -I . -I stdlib --plain --quiet 2>&1)
@@ -75,18 +98,27 @@ pct=0
 
 echo "---"
 echo "roundtrip: pass=$pass fail=$fail skipped=$skipped  (${pct}% of $total)"
+if [ "$gate_skipped" -gt 0 ]; then
+  echo "roundtrip: $gate_skipped skipped because the ownership gate REFUSED them (not a printer input):$gate_files"
+fi
+
+# The floor is compared against `pass + gate_skipped`. A gate-refused file was
+# a passing round trip before the gate existed and its SOURCE still round-trips;
+# what changed is that the compiler now refuses it before the printer is asked.
+# Counting it as gone would let one gate quietly absorb the failures of another.
+scored=$((pass + gate_skipped))
 
 floor=0
 [ -f "$FLOOR_FILE" ] && floor=$(tr -d '[:space:]' < "$FLOOR_FILE")
 
 if [ "${1:-}" = "--update" ]; then
-  printf '%s\n' "$pass" > "$FLOOR_FILE"
-  echo "roundtrip: floor updated to $pass"
+  printf '%s\n' "$scored" > "$FLOOR_FILE"
+  echo "roundtrip: floor updated to $scored"
   exit 0
 fi
 
-if [ "$pass" -lt "$floor" ]; then
-  echo "roundtrip: REGRESSION -- $pass below the recorded floor of $floor" >&2
+if [ "$scored" -lt "$floor" ]; then
+  echo "roundtrip: REGRESSION -- $scored below the recorded floor of $floor" >&2
   exit 1
 fi
 echo "roundtrip: at or above floor ($floor) -- OK"

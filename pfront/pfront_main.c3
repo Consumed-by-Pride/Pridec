@@ -35,6 +35,7 @@ import theory_egraph;
 import pfront_source;
 import pfront_types;
 import pfront_obligation;
+import theory_ownership_gate;
 import pfront_subtypebridge;
 import pfront_typequery;
 import pfront_typetrail;
@@ -382,7 +383,8 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
                          bool lint, bool optimize, int opt_level,
                          bool emit_ast, bool emit_sexp, bool time_passes,
                          bool dump_cfg, bool emit_air, bool emit_cps, bool emit_dtree,
-                         bool fmt_out, bool print_src, char* out_path)
+                         bool fmt_out, bool print_src, char* out_path,
+                         bool deny_leaks)
 {
     RunResult rr;
     rr.errors = 0; rr.warnings = 0; rr.modules = 0;
@@ -677,6 +679,13 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
                 tp.optimize = optimize;
                 if (tp.crdt != null) { tp.crdt.split_enabled = optimize; }   // the reduction split is an -O transform
                 tp.opt_level = opt_level;
+                /*
+                 The ownership gate's policy for this build. It is set here,
+                 before the pass list runs, because the gate's verdict is read
+                 in tp.report() at the end of the same run: a flag applied
+                 afterwards would be a flag that never affects anything.
+                */
+                if (tp.ogate != null) { tp.ogate.deny_leaks = deny_leaks; }
                 entry.ast = tp.run(entry.ast);
             }
         }
@@ -957,6 +966,7 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
             printf("  effect fixpoint  : %d rounds\n", eff_rounds);
             fa.report();
             if (theory_ok && tp != null) { tp.report(); }
+    
             printf("=== ast statistics ===\n");
             st.report(it);
             sug.report();
@@ -970,6 +980,33 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
         if (theory_ok && tp != null) { tp.destroy(); }
         if (tp != null) { free((void*)tp); }
         if (mg != null) { free((void*)mg); }
+    }
+
+    /*
+     The ownership gate: promote what the theory PROVED, and say what was held
+     back.
+
+     The analysis emits its findings as warnings, which is right while it is one
+     theory among many: an advisory second opinion must not fail a build. But
+     "this pointer is freed twice" is not an opinion -- it is a statement that
+     the program has no meaning -- and a compiler that knows it and returns
+     success is emitting a binary nobody can reason about.
+
+     The promotion therefore happens here, in one pass over the FINISHED bag,
+     rather than inside the analysis: the analysis stays advisory, and the gate
+     decides what advisory output meant. The summary's `errors` count is still
+     exactly the number of `error[` lines, because severity and its counters move
+     together in that one pass.
+    */
+    theory_ownership_gate::OwnershipGate og;
+    og.init();
+    og.attach(diags);
+    og.deny_leaks = deny_leaks;
+    theory_ownership_gate::GateVerdict ogv = og.promote();
+    if (!quiet && !fmt_out)
+    {
+        printf("=== ownership gate ===\n");
+        og.report(ogv);
     }
 
     // A lowering failure is an error even though no Diag was created for it: the
@@ -1043,6 +1080,7 @@ fn void print_usage()
     printf("  --context <n>     lines of context around each diagnostic (max 8)\n");
     printf("  --plain           one-line diagnostics (no snippets)\n");
     printf("  --strict-types    report type mismatches as errors\n");
+    printf("  --deny-leaks      a provable leak fails the build (exit 2), not just a warning\n");
     printf("  --dead-code       warn about functions no entry point reaches\n");
     printf("                    main/pub/extern are roots; no roots means a library (no warning)\n");
     printf("  --strict-vis      enforce pub/private across module boundaries\n");
@@ -1096,6 +1134,7 @@ fn int main(String[] args)
     bool report_dead = false;
     bool strict_vis = false;
     bool run_theory = true;
+    bool deny_leaks = false;
     bool lint = false;
     bool emit_ast = false;
     bool emit_sexp = false;
@@ -1145,6 +1184,11 @@ fn int main(String[] args)
         else if (streq(a, "--dead-code"))    { report_dead = true; }
         else if (streq(a, "--strict-vis"))   { strict_vis = true; }
         else if (streq(a, "--no-theory"))    { run_theory = false; }
+        // Freeing twice, using after free and overwriting a live owner are
+        // undefined, so the ownership theory refuses them (exit 2) without
+        // being asked. A leak is wasteful rather than undefined: it is reported
+        // either way, but only fails the build when the owner says so.
+        else if (streq(a, "--deny-leaks"))   { deny_leaks = true; }
         else if (streq(a, "--lint"))         { lint = true; }
         else if (streq(a, "--emit-ast"))     { emit_ast = true; }
         else if (streq(a, "--emit-sexp"))    { emit_ast = true; emit_sexp = true; }
@@ -1252,7 +1296,8 @@ fn int main(String[] args)
     RunResult rr = compile_one(input, roots[..], root_count, exe_dir,
                                dump_ast, dump_mods, verify, quiet,
                                rich, context_lines, strict_types, report_dead, strict_vis, run_theory,
-                               lint, optimize, opt_level, emit_ast, emit_sexp, time_passes, dump_cfg, emit_air, emit_cps, emit_dtree, fmt_out, print_src, out_path);
+                               lint, optimize, opt_level, emit_ast, emit_sexp, time_passes, dump_cfg, emit_air, emit_cps, emit_dtree, fmt_out, print_src, out_path,
+                               deny_leaks);
 
     if (!fmt_out)
     {

@@ -1,0 +1,39 @@
+-- The ownership gate: what the theory layer is allowed to REFUSE.
+--
+-- Three files, one question each. 98a is undefined (freed twice); 98b leaks
+-- (defined, wasteful); 98c is the same leak with `--deny-leaks`, so it is
+-- refused. The pairing of 98b and 98c is the whole point: the SAME source, the
+-- same finding, the same code, and opposite verdicts because the owner asked
+-- for one and not the other. A gate that rejected both would be refusing
+-- working programs; a gate that rejected neither would be advice.
+
+extern fn sink : i64 -> () ! [IO]
+
+-- 1. undefined: double free. Rejected without being asked.
+fn twice : () -> () ! [Alloc]
+  | () ->
+      let p : *u8 = alloc [u8; 8]
+      free p
+      free p
+
+-- 2. defined but wasteful: the block is never freed.
+fn leaky : () -> () ! [Alloc]
+  | () ->
+      let p : *u8 = alloc [u8; 8]
+      p[0] = 1u8
+
+-- 3. a path-dependent leak: freed on one branch only. This is a note, and notes
+--    are never promoted -- "may leak if n <= 0" is a claim about an input the
+--    gate does not have.
+fn maybe : i64 -> () ! [IO, Alloc]
+  | n ->
+      let p : *u8 = alloc [u8; 8]
+      if n > 0
+        free p
+      sink(n)
+
+fn main : () -> () ! [Alloc]
+  | () ->
+      twice()
+      leaky()
+      maybe(1)

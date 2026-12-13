@@ -73,6 +73,7 @@ import theory_nbe;
 import theory_crdt;
 import theory_ssa;
 import theory_linearity;
+import theory_ownership_gate;
 import theory_symexe;
 import theory_quals;
 import theory_session;
@@ -547,6 +548,7 @@ struct TheoryPipeline
     theory_crdt::CrdtAnalysis*      crdt;
     theory_ssa::SsaBuilder*         ssa;
     theory_linearity::LinAnalysis*  lin;
+    theory_ownership_gate::OwnershipGate* ogate;
     theory_symexe::SymState*        sym;
     theory_quals::QualAnalysis*     qual;
     theory_session::SessionCheck*   sess;
@@ -693,6 +695,7 @@ fn bool TheoryPipeline.init(TheoryPipeline* tp, Arena* a, pfront_core::DiagBag* 
     tp.crdt = (theory_crdt::CrdtAnalysis*)malloc(theory_crdt::CrdtAnalysis::size);
     tp.ssa = (theory_ssa::SsaBuilder*)malloc(theory_ssa::SsaBuilder::size);
     tp.lin = (theory_linearity::LinAnalysis*)malloc(theory_linearity::LinAnalysis::size);
+    tp.ogate = (theory_ownership_gate::OwnershipGate*)malloc(theory_ownership_gate::OwnershipGate::size);
     // sizes come from the types: a hard-coded byte count silently truncates
     // the struct the moment a pass grows (QualAnalysis was 256 bytes here).
     tp.sym = (theory_symexe::SymState*)malloc(theory_symexe::SymState::size);
@@ -711,6 +714,7 @@ fn bool TheoryPipeline.init(TheoryPipeline* tp, Arena* a, pfront_core::DiagBag* 
     if (tp.crdt != null) { tp.crdt.init(a); tp.crdt.attach(d, it, file); }
     if (tp.ssa != null) tp.ssa.init(a, null);
     if (tp.lin != null) { tp.lin.init(a); tp.lin.attach(d, it, file); }
+    if (tp.ogate != null) { tp.ogate.init(); tp.ogate.attach(d); }
     if (tp.sym != null) { tp.sym.init(a); tp.sym.attach(d, it, file); }
     if (tp.qual != null) { tp.qual.init(a); tp.qual.attach(d, it, file); }
     if (tp.sess != null) { tp.sess.init(a); tp.sess.attach(d, it, file); }
@@ -775,6 +779,7 @@ fn void TheoryPipeline.destroy(TheoryPipeline* tp)
     if (tp.crdt != null) { tp.crdt.destroy(); free((void*)tp.crdt); }
     if (tp.ssa != null) { tp.ssa.destroy(); free((void*)tp.ssa); }
     if (tp.lin != null) { tp.lin.destroy(); free((void*)tp.lin); }
+    if (tp.ogate != null) { free((void*)tp.ogate); }
     if (tp.sym != null) { tp.sym.destroy(); free((void*)tp.sym); }
     if (tp.qual != null) { tp.qual.destroy(); free((void*)tp.qual); }
     if (tp.sess != null) { tp.sess.destroy(); free((void*)tp.sess); }

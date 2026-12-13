@@ -102,7 +102,13 @@ declare -A EXPECT=(
   [84_eclass_analysis]=0      # e-class constant analysis folds through saturation; W4034 on unsound rules
   [85_ub_poison]=0            # UB lattice: poison is UB when USED; use point + origin reported
   [86_sct_termination]=0      # size-change termination: proved / not proved / proved loop
-  [87_ownership]=0            # alloc/free ownership: double free, use-after-free, leaks, path-dependent notes
+  # alloc/free ownership. The theory layer REFUSES this file now: double free,
+  # use-after-free and overwrite-while-owned are undefined, so the ownership
+  # gate promotes them to errors (W4160/61/66 -> E...). The leak (W4162) and
+  # the path-dependent notes stay warnings/notes -- a leak is wasteful, not
+  # undefined, and `--deny-leaks` is what promotes it (see 98_ownership_gate).
+  [87_ownership]=6            # 2 double free + 3 use-after-free + 1 overwrite
+  [98_ownership_gate]=1       # the double free; the leak and the note are withheld
   [88_handlers]=0             # effect handlers: undeclared performs, resume discipline, dead arms, arity
   [89_closures]=0             # closures: free vars by binder, escape, mutable capture boxing, stale capture, arity
   [90_cps]=0                  # CPS: tail verdicts, `tail` misuse, joins, loops as continuations, contification
@@ -1731,23 +1737,66 @@ own=$("$BIN" tests/pfront/87_ownership.pie -I stdlib -I . 2>&1)
 own_ok=1; own_why=""
 oneed() { echo "$own" | grep -q "$1" || { own_ok=0; own_why="$own_why missing[$2]"; }; }
 odeny() { echo "$own" | grep -q "$1" && { own_ok=0; own_why="$own_why noise[$2]"; }; }
-oneed '87_ownership.pie:20:7: warning\[W4160\]: `p` is freed here but was already freed at 19:7'          "double free"
-oneed '87_ownership.pie:27:7: warning\[W4161\]: `p` is used here but was freed at 26:7'                   "use after free"
+oneed '87_ownership.pie:20:7: error\[E4160\]: `p` is freed here but was already freed at 19:7'            "double free"
+oneed '87_ownership.pie:27:7: error\[E4161\]: `p` is used here but was freed at 26:7'                     "use after free"
 oneed '87_ownership.pie:35:11: note\[N4165\]: `p` allocated at 32:21 may leak.*`if` at 33:7 takes its then branch' "path-dependent leak"
 oneed '87_ownership.pie:41:12: warning\[W4162\]: `p` allocated at 40:21 is never freed'                   "leak"
-oneed '87_ownership.pie:49:7: warning\[W4161\]: `p` is used here but was freed at 48:7'                   "free through alias"
-oneed '87_ownership.pie:65:7: warning\[W4160\]: `p` is freed here and again by the `defer` at 63:7'       "defer + free"
+oneed '87_ownership.pie:49:7: error\[E4161\]: `p` is used here but was freed at 48:7'                     "free through alias"
+oneed '87_ownership.pie:65:7: error\[E4160\]: `p` is freed here and again by the `defer` at 63:7'         "defer + free"
 oneed '87_ownership.pie:73:9: note\[N4163\]: `p` may be freed twice: this `free` is inside the `while` at 72:7' "loop-carried double free"
-oneed '87_ownership.pie:80:9: warning\[W4166\]: `p` is reassigned here while it still owns'               "overwritten while owned"
-oneed '87_ownership.pie:87:7: warning\[W4161\]: `p` is used here but was freed at 86:7'                   "param use after free"
-odeny '87_ownership.pie:1[0-3]:[0-9]*: \(warning\|note\)\[[WN]416'                                        "the good case reported"
-odeny '87_ownership.pie:5[2-8]:[0-9]*: \(warning\|note\)\[[WN]416'                                        "escape reported as leak"
-odeny '87_ownership.pie:8[6-7]:[0-9]*: warning\[W4162\]'                                                  "parameter reported as leak"
+oneed '87_ownership.pie:80:9: error\[E4166\]: `p` is reassigned here while it still owns'                 "overwritten while owned"
+oneed '87_ownership.pie:87:7: error\[E4161\]: `p` is used here but was freed at 86:7'                     "param use after free"
+odeny '87_ownership.pie:1[0-3]:[0-9]*: \(warning\|note\|error\)\[[WNE]416'                            "the good case reported"
+odeny '87_ownership.pie:5[2-8]:[0-9]*: \(warning\|note\|error\)\[[WNE]416'                            "escape reported as leak"
+odeny '87_ownership.pie:8[6-7]:[0-9]*: \(warning\|error\)\[[WE]4162\]'                                "parameter reported as leak"
 oneed 'ownership-bugs   : 2 double free, 3 use-after-free, 1 leaks, 1 overwritten-while-owned, 3 path-dependent notes' "counts"
+# The gate is what makes those counts consequential: six findings are undefined,
+# so they are errors, exit is 2, and the leak is withheld by name because a leak
+# is defined. If this line says "clean" the gate lost its findings; if it says
+# "0 withheld" it promoted something it should not have.
+oneed 'ownership-gate   : reject (2 double free, 3 use-after-free, 0 leak, 1 overwrite; 4 withheld: 1 leaks, 3 notes, 0 outside-fn, 0 duplicate)' "gate verdict"
 if [ $own_ok = 1 ]; then
   pass=$((pass+1)); printf '  PASS  %-26s (double free / UAF / leak / defer / alias / loop / overwrite; escapes and params quiet)\n' "ownership"
 else
   fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "ownership" "$own_why"
+fi
+
+# The ownership gate's POLICY, which is the part that has to be right.
+#
+# One source, two invocations, opposite verdicts. Default: the double free is an
+# error (undefined), the leak is a warning (wasteful) and the path-dependent note
+# stays a note. `--deny-leaks`: the same leak becomes a second error. Nothing
+# else moves -- same messages, same codes, same spans -- because the gate changes
+# severity and never text.
+og_default=$("$BIN" tests/pfront/98_ownership_gate.pie -I stdlib -I . 2>&1); og_rc=$?
+og_deny=$("$BIN" tests/pfront/98_ownership_gate.pie -I stdlib -I . --deny-leaks 2>&1); og_drc=$?
+og_ok=1; og_why=""
+ogreq() { echo "$1" | grep -q "$2" || { og_ok=0; og_why="$og_why missing[$3]"; }; }
+ogdeny() { echo "$1" | grep -q "$2" && { og_ok=0; og_why="$og_why noise[$3]"; }; }
+[ "$og_rc" = 2 ] || { og_ok=0; og_why="$og_why default-exit($og_rc)"; }
+[ "$og_drc" = 2 ] || { og_ok=0; og_why="$og_why deny-exit($og_drc)"; }
+ogreq "$og_default" 'ownership-gate   : reject (1 double free, 0 use-after-free, 0 leak, 0 overwrite; 2 withheld: 1 leaks, 1 notes' "default verdict"
+ogreq "$og_deny"    'ownership-gate   : reject (1 double free, 0 use-after-free, 1 leak, 0 overwrite; 1 withheld: 0 leaks, 1 notes' "deny-leaks verdict"
+ogreq "$og_deny"    '\[deny-leaks\]' "the flag is named in the report"
+# The double free is an error in BOTH modes; the leak differs between them and
+# is the only thing that does.
+ogreq "$og_default" '98_ownership_gate.pie:17:7: error\[E4160\]'  "default double free is an error"
+ogreq "$og_deny"    '98_ownership_gate.pie:17:7: error\[E4160\]'  "deny double free is an error"
+ogreq "$og_default" '98_ownership_gate.pie:23:12: warning\[W4162\]' "default leak is a warning"
+ogreq "$og_deny"    '98_ownership_gate.pie:23:12: error\[E4162\]'   "deny leak is an error"
+# A note is never promoted, in either mode: it is a possibility, not a proof.
+ogreq "$og_default" 'note\[N4165\]' "default keeps the note"
+ogreq "$og_deny"    'note\[N4165\]' "deny keeps the note"
+ogdeny "$og_default" 'error\[E416[2-3]\]' "promoted a note or leak without being asked"
+ogdeny "$og_deny"    'error\[E416[3-5]\]' "promoted a note"
+# The summary must agree with the lines above it, in both modes: the gate moves
+# severity and the counters together, so the harness contract still holds.
+ogreq "$og_default" 'errors    : 1' "default summary errors"
+ogreq "$og_deny"    'errors    : 2' "deny summary errors"
+if [ $og_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (undefined rejects; leak needs --deny-leaks; notes never promote)\n' "ownership_gate"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "ownership_gate" "$og_why"
 fi
 
 # Effect handlers: a perform not caught by an enclosing handle must be in
