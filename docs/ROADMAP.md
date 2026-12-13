@@ -57,13 +57,13 @@ previous failure earned.
 
 | Metric | Value | Command |
 |---|---:|---|
-| Frontend `.c3` lines | **116,755** | `find pfront -name '*.c3' \| xargs wc -l \| tail -1` |
-| Modules | 136 | `ls pfront/*.c3 pfront/pear_ir/*.c3 \| wc -l` |
-| Theory layer | **45,872** (41%) | `find pfront -name 'theory_*.c3' \| xargs wc -l \| tail -1` |
+| Frontend `.c3` lines | **117,144** | `find pfront -name '*.c3' \| xargs wc -l \| tail -1` |
+| Modules | 137 | `ls pfront/*.c3 pfront/pear_ir/*.c3 \| wc -l` |
+| Theory layer | **46,178** (39%) | `find pfront -name 'theory_*.c3' \| xargs wc -l \| tail -1` |
 | AIR / pear_ir | **22,183** | `find pfront/pear_ir -name '*.c3' \| xargs wc -l \| tail -1` |
 | Stage A (lex+parse+resolve+fmt+ext) | **17,602** | `wc -l pfront/pfront_{lex,parse,resolve,fmt,ext}.c3` |
 | Optimizer passes (AIR-level) | **9,063** | see §4 |
-| Type layer (`types`+`obligation`+`query`+`trail`+`diff`+`bridge`) | **3,955** | `cat pfront/pfront_{types,obligation,typequery,typetrail,typediff,subtypebridge}.c3 \| wc -l` |
+| Type layer (`types`+`obligation`+`query`+`trail`+`diff`+`bridge`+`gate`) | **4,294** | `cat pfront/pfront_{types,obligation,typequery,typetrail,typediff,subtypebridge}.c3 pfront/theory_gate.c3 \| wc -l` |
 | Const eval (`pfront_constfold.c3`) | **983** | `wc -l pfront/pfront_constfold.c3` |
 | AST pretty-printer (`pfront_dump.c3`) | **374** | `wc -l pfront/pfront_dump.c3` |
 | Distinct diagnostic codes | **142** | `grep -rhoE "PH_[A-Z]+, *[0-9]{3,5}" pfront/*.c3 \| grep -oE "[0-9]{3,5}" \| sort -u \| wc -l` |
@@ -246,7 +246,21 @@ and the plan tops out near 170k. Owner decision required; see §7.
 **Exit:** at least three theory modules can *reject* a program (exit code 2,
 not a note), and each has a `tests/pfront` fixture that proves it.
 
-**Status: IN PROGRESS — 1 of 6 seams landed.**
+**Exit criterion: MET (2026-12-10).** Three modules refuse, one fixture each:
+
+| Module | Code | Fixture | Mechanism |
+|---|---|---|---|
+| `theory_linearity` | E4160/61/66 | `87_ownership.pie`, `98_ownership_gate.pie` | promoted by `theory_gate` |
+| `theory_symexe` | E4055/57 | `82_symexe_paths.pie`, `40_interval_divzero.pie`, `98_ownership_gate.pie` | promoted by `theory_gate` |
+| `theory_stratified` | E4240 | `94_strata.pie` (+ fuzz corpus) | emits `SEV_ERROR` directly |
+
+Two mechanisms, one contract: `theory_gate` promotes what two analyses proved by
+moving warning→error in the finished bag, and `theory_stratified` raises its own
+error. Both end at exit 2, and neither bypasses the harness rule that `errors`
+equals the number of `error[` lines. Any further module may join either class;
+what must not happen is a fourth mechanism.
+
+**Status: IN PROGRESS — 2 of 6 seams landed, exit criterion met.**
 
 *Landed: `theory_subtype_engine` → `ObligationSet.solve_subtype`.*
 `pfront/pfront_subtypebridge.c3` (352 lines) translates `TypeTable` ids into
@@ -280,9 +294,35 @@ uneliminable negation) maps to *defer*, never to *no*. Types containing a
 types, are **not translated** — one `ST_PRIM` int tag would conflate `i32` with
 `i64` and answer YES across a width the language disallows.
 
-*Remaining seams (5):* `theory_records` → field/struct-literal checking,
-`theory_linearity` → a rejection-capable escape check, `theory_effects` →
-effect-row checking in `pfront_check`, `theory_rowinfer`, `theory_stratified`.
+*Landed seam #2: `theory_linearity` + `theory_symexe` → `theory_gate`.* `pfront/theory_gate.c3`
+(301 lines) is not a checker: it reads the finished `DiagBag` and decides what a
+finding MEANS for the build. The decision is a table of classes, not a severity
+flag:
+
+- double free, use-after-free, overwrite-while-owned, division by zero on a
+  feasible path, assertion false on a feasible path → **undefined**, promoted to
+  errors, no flag.
+- a leak → provable but **defined**, so it stays a warning unless the owner
+  passes `--deny-leaks`.
+- a `may` finding (a note: frees on one branch, not the other) → never promoted,
+  in either mode. "may leak if n <= 0" is a claim about an input the gate does
+  not have.
+
+Measured on 1,142 corpus + stdlib + conformance files: **4 rejected, all of them
+fixtures written to contain the bug.** Zero false positives is what licenses the
+promotion; the class table is the one place that judgement lives, so the next
+analysis joins by naming a code rather than by inventing a standard.
+
+*Consumed, not just produced:* `pfront_obligation.c3`'s `explain()` now reads
+`o.reason` (`OB_DISJOINT`, code 3716) instead of rebuilding "X is not Y" from the
+two type names. A refuted set relation therefore reads "the set algebra separates
+`str` from `(bool ∪ char)`: they share no value", which is the fact only the third
+opinion knows. The bridge still does not reject on its own — it explains.
+
+*Remaining seams (4):* `theory_records` → field/struct-literal checking,
+`theory_linearity` → an escape check that proves (not just notes) a borrow
+outlives its scope, `theory_effects` → effect-row checking in `pfront_check`,
+`theory_rowinfer`.
 
 *Still not done from Phase 1:* `pfront_check.c3` is still not an obligation
 client, and `theory_subtype_engine`'s own parallel union-find is not yet folded

@@ -35,7 +35,7 @@ import theory_egraph;
 import pfront_source;
 import pfront_types;
 import pfront_obligation;
-import theory_ownership_gate;
+import theory_gate;
 import pfront_subtypebridge;
 import pfront_typequery;
 import pfront_typetrail;
@@ -680,12 +680,12 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
                 if (tp.crdt != null) { tp.crdt.split_enabled = optimize; }   // the reduction split is an -O transform
                 tp.opt_level = opt_level;
                 /*
-                 The ownership gate's policy for this build. It is set here,
+                 The theory gate's policy for this build. It is set here,
                  before the pass list runs, because the gate's verdict is read
                  in tp.report() at the end of the same run: a flag applied
                  afterwards would be a flag that never affects anything.
                 */
-                if (tp.ogate != null) { tp.ogate.deny_leaks = deny_leaks; }
+                if (tp.tgate != null) { tp.tgate.deny_leaks = deny_leaks; }
                 entry.ast = tp.run(entry.ast);
             }
         }
@@ -983,7 +983,7 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
     }
 
     /*
-     The ownership gate: promote what the theory PROVED, and say what was held
+     The theory gate: promote what the analyses PROVED, and say what was held
      back.
 
      The analysis emits its findings as warnings, which is right while it is one
@@ -998,15 +998,15 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
      exactly the number of `error[` lines, because severity and its counters move
      together in that one pass.
     */
-    theory_ownership_gate::OwnershipGate og;
-    og.init();
-    og.attach(diags);
-    og.deny_leaks = deny_leaks;
-    theory_ownership_gate::GateVerdict ogv = og.promote();
+    theory_gate::Gate tg;
+    tg.init();
+    tg.attach(diags);
+    tg.deny_leaks = deny_leaks;
+    theory_gate::GateVerdict tgv = tg.promote();
     if (!quiet && !fmt_out)
     {
-        printf("=== ownership gate ===\n");
-        og.report(ogv);
+        printf("=== theory gate ===\n");
+        tg.report(tgv);
     }
 
     // A lowering failure is an error even though no Diag was created for it: the

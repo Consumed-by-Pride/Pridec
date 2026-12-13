@@ -65,14 +65,15 @@ for f in $(find $CORPUS_DIRS -name '*.pie' 2>/dev/null | sort); do
     # --quiet suppresses the diagnostic lines, so the classification needs one
     # unquiet run. It is only paid for files that did not compile (the skipped
     # set), not for the corpus.
-    # Note the space: the rich renderer writes `error [E4160/resolve]`, the
-    # plain one writes `error[E4160]`. Matching only the second form silently
-    # classified every refused file as a plain skip.
-    # Captured, not piped: `set -o pipefail` makes the pipeline's status the
+    # Ask the gate, do not re-derive its class list: a code-pattern here would
+    # have to be edited every time a new theory module joins the gate, and the
+    # failure mode of forgetting is silent (the file quietly becomes a skip).
+    #
+    # Captured, not piped: `set -o pipefail` makes a pipeline's status the
     # rightmost non-zero one, which here is pfrontc's own 2 -- so `grep -q`
     # matching was invisible and every refused file still counted as a skip.
     orig_full=$("$BIN" "$f" -I . -I stdlib --plain 2>&1)
-    if printf '%s\n' "$orig_full" | grep -qE ' error ?\[E416'; then
+    if printf '%s\n' "$orig_full" | grep -q 'theory-gate      : reject'; then
       gate_skipped=$((gate_skipped + 1))
       gate_files="$gate_files $(basename "$f")"
     fi
@@ -99,7 +100,7 @@ pct=0
 echo "---"
 echo "roundtrip: pass=$pass fail=$fail skipped=$skipped  (${pct}% of $total)"
 if [ "$gate_skipped" -gt 0 ]; then
-  echo "roundtrip: $gate_skipped skipped because the ownership gate REFUSED them (not a printer input):$gate_files"
+  echo "roundtrip: $gate_skipped skipped because the theory gate REFUSED them (not a printer input):$gate_files"
 fi
 
 # The floor is compared against `pass + gate_skipped`. A gate-refused file was

@@ -55,7 +55,7 @@ declare -A EXPECT=(
   [37_dup_discriminant]=1    # two variants sharing an explicit discriminant
   [38_immutable_assign]=0    # UNTYPED: assigning to a non-mut `let` is ACCEPTED
   [39_ptr_field_write]=0     # `c.buf = v` through a pointer is LEGAL
-  [40_interval_divzero]=0    # interval analysis proves the divisor is 0 (warning)
+  [40_interval_divzero]=1    # symbolic execution proves the divisor is 0 on the path: an error
   [41_decided_branch]=0      # `x=5; if x > 100` proven always false (note)
   [42_opt_algebraic]=0       # x*1, x+0, x-x, x*0 -- all optimized away
   [43_opt_dce]=0             # code after `return` is deleted
@@ -97,7 +97,7 @@ declare -A EXPECT=(
   [79_trs_scoped]=0           # rewrite rules fire only at `|>`, never elsewhere
   [80_trs_guards]=0           # spec §16: guards, log2 folding, ++, |> and |>*
   [81_trs_confluence]=0       # non-confluence / non-termination are WARNINGS, not errors
-  [82_symexe_paths]=0         # symbolic execution: faults only on feasible paths, with witness
+  [82_symexe_paths]=2         # 82a div-by-zero + 82d assert: proved on a feasible path, so errors
   [83_nbe_normalise]=0        # NbE: β/δ/η on the λ-fragment; effects, capture, mut respected
   [84_eclass_analysis]=0      # e-class constant analysis folds through saturation; W4034 on unsound rules
   [85_ub_poison]=0            # UB lattice: poison is UB when USED; use point + origin reported
@@ -108,7 +108,7 @@ declare -A EXPECT=(
   # the path-dependent notes stay warnings/notes -- a leak is wasteful, not
   # undefined, and `--deny-leaks` is what promotes it (see 98_ownership_gate).
   [87_ownership]=6            # 2 double free + 3 use-after-free + 1 overwrite
-  [98_ownership_gate]=1       # the double free; the leak and the note are withheld
+  [98_ownership_gate]=2       # the double free and the proven div-by-zero; the leak is withheld
   [88_handlers]=0             # effect handlers: undeclared performs, resume discipline, dead arms, arity
   [89_closures]=0             # closures: free vars by binder, escape, mutable capture boxing, stale capture, arity
   [90_cps]=0                  # CPS: tail verdicts, `tail` misuse, joins, loops as continuations, contification
@@ -1610,11 +1610,11 @@ sx_ok=1
 sx_why=""
 need() { echo "$sx" | grep -q "$1" || { sx_ok=0; sx_why="$sx_why missing[$2]"; }; }
 deny() { echo "$sx" | grep -q "$1" && { sx_ok=0; sx_why="$sx_why noise[$2]"; }; }
-need '82_symexe_paths.pie:15:27: warning\[W4055\].*divisor is 0 when a != 0' "W4055 a%z with witness"
-need '82_symexe_paths.pie:29:5: warning\[W4057\].*when n > 10'                "W4057 assert on path"
+need '82_symexe_paths.pie:15:27: error\[E4055\].*divisor is 0 when a != 0' "E4055 a%z with witness"
+need '82_symexe_paths.pie:29:5: error\[E4057\].*when n > 10'                "E4057 assert on path"
 need '82_symexe_paths.pie:8:27: note\[N4056\].*requires x > 5'                "N4056 nested contradiction"
-deny '82_symexe_paths.pie:8:[0-9]*: warning\[W4055\]'                          "W4055 on pruned path"
-deny '82_symexe_paths.pie:22:[0-9]*: warning\[W4055\]'                         "W4055 y/x with x!=0"
+deny '82_symexe_paths.pie:8:[0-9]*: error\[E4055\]'                          "E4055 on pruned path"
+deny '82_symexe_paths.pie:22:[0-9]*: error\[E4055\]'                         "E4055 y/x with x!=0"
 deny '82_symexe_paths.pie:38:[0-9]*: note\[N4056\]'                            "N4056 after break-loop"
 deny '82_symexe_paths.pie:50:[0-9]*: note\[N4056\]'                            "N4056 after rejoin"
 deny '82_symexe_paths.pie:8:10: warning\[W4120\]'                              "narrow: then-facts leaked into else"
@@ -1622,7 +1622,7 @@ deny '82_symexe_paths.pie:42:[0-9]*: warning\[W4120\]'                         "
 deny '82_symexe_paths.pie:50:[0-9]*: warning\[W4120\]'                         "narrow: else sees then"
 deny '82_symexe_paths.pie:15:17: warning\[W4130\]'                             "absint: 10/a after a==0 return"
 if [ $sx_ok = 1 ]; then
-  pass=$((pass+1)); printf '  PASS  %-26s (W4055/W4057/N4056 with witnesses; no noise on pruned paths)\n' "symexe_paths"
+  pass=$((pass+1)); printf '  PASS  %-26s (E4055/E4057/N4056 with witnesses; no noise on pruned paths)\n' "symexe_paths"
 else
   fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "symexe_paths" "$sx_why"
 fi
@@ -1754,7 +1754,7 @@ oneed 'ownership-bugs   : 2 double free, 3 use-after-free, 1 leaks, 1 overwritte
 # so they are errors, exit is 2, and the leak is withheld by name because a leak
 # is defined. If this line says "clean" the gate lost its findings; if it says
 # "0 withheld" it promoted something it should not have.
-oneed 'ownership-gate   : reject (2 double free, 3 use-after-free, 0 leak, 1 overwrite; 4 withheld: 1 leaks, 3 notes, 0 outside-fn, 0 duplicate)' "gate verdict"
+oneed 'theory-gate      : reject (2 double free, 3 use-after-free, 0 leak, 1 overwrite, 0 div-zero, 0 assert-fail; 4 withheld: 1 leaks, 3 notes, 0 outside-fn, 0 duplicate)' "gate verdict"
 if [ $own_ok = 1 ]; then
   pass=$((pass+1)); printf '  PASS  %-26s (double free / UAF / leak / defer / alias / loop / overwrite; escapes and params quiet)\n' "ownership"
 else
@@ -1775,8 +1775,8 @@ ogreq() { echo "$1" | grep -q "$2" || { og_ok=0; og_why="$og_why missing[$3]"; }
 ogdeny() { echo "$1" | grep -q "$2" && { og_ok=0; og_why="$og_why noise[$3]"; }; }
 [ "$og_rc" = 2 ] || { og_ok=0; og_why="$og_why default-exit($og_rc)"; }
 [ "$og_drc" = 2 ] || { og_ok=0; og_why="$og_why deny-exit($og_drc)"; }
-ogreq "$og_default" 'ownership-gate   : reject (1 double free, 0 use-after-free, 0 leak, 0 overwrite; 2 withheld: 1 leaks, 1 notes' "default verdict"
-ogreq "$og_deny"    'ownership-gate   : reject (1 double free, 0 use-after-free, 1 leak, 0 overwrite; 1 withheld: 0 leaks, 1 notes' "deny-leaks verdict"
+ogreq "$og_default" 'theory-gate      : reject (1 double free, 0 use-after-free, 0 leak, 0 overwrite, 1 div-zero, 0 assert-fail; 2 withheld: 1 leaks, 1 notes' "default verdict"
+ogreq "$og_deny"    'theory-gate      : reject (1 double free, 0 use-after-free, 1 leak, 0 overwrite, 1 div-zero, 0 assert-fail; 1 withheld: 0 leaks, 1 notes' "deny-leaks verdict"
 ogreq "$og_deny"    '\[deny-leaks\]' "the flag is named in the report"
 # The double free is an error in BOTH modes; the leak differs between them and
 # is the only thing that does.
@@ -1791,8 +1791,13 @@ ogdeny "$og_default" 'error\[E416[2-3]\]' "promoted a note or leak without being
 ogdeny "$og_deny"    'error\[E416[3-5]\]' "promoted a note"
 # The summary must agree with the lines above it, in both modes: the gate moves
 # severity and the counters together, so the harness contract still holds.
-ogreq "$og_default" 'errors    : 1' "default summary errors"
-ogreq "$og_deny"    'errors    : 2' "deny summary errors"
+ogreq "$og_default" 'errors    : 2' "default summary errors"
+ogreq "$og_deny"    'errors    : 3' "deny summary errors"
+# Two DIFFERENT theory modules promote through the same table: the ownership
+# analysis (E4160) and symbolic execution (E4055). The second one never calls
+# the gate -- it just names a code the class table knows.
+ogreq "$og_default" '98_ownership_gate.pie:17:7: error\[E4160\]' "ownership module promoted"
+ogreq "$og_default" '98_ownership_gate.pie:50:12: error\[E4055\]' "symexe module promoted"
 if [ $og_ok = 1 ]; then
   pass=$((pass+1)); printf '  PASS  %-26s (undefined rejects; leak needs --deny-leaks; notes never promote)\n' "ownership_gate"
 else
@@ -2008,6 +2013,14 @@ sneed "^  struct 'Link' recursive"                                              
 sdeny "^  struct 'Box' recursive"                                                                           "Box marked recursive"
 sdeny "TreeRef.*E4240"                                                                                      "alias of a recursive struct rejected"
 sdeny "Link.*W4243"                                                                                         "regular recursion called non-regular"
+# E4240 is not advice: an alias cycle has no expansion, so the compiler refuses
+# the program (exit 2). This is the third theory module to reject, alongside
+# theory_linearity and theory_symexe -- the gate does not see this one, because
+# stratified emits its own Severity.SEV_ERROR directly. Two mechanisms, one
+# contract: an error is an error.
+printf '%s\n' "$sa" | grep -q 'error\[E4240\]' || { sa_ok=0; sa_why="$sa_why missing[E4240 severity]"; }
+"$BIN" tests/pfront/94_strata.pie -I stdlib -I . >/dev/null 2>&1
+[ $? -eq 2 ] || { sa_ok=0; sa_why="$sa_why strata did not exit 2"; }
 sneed 'strata           : 13 type decls in 11 strata (depth 1): 11 recursive (7 guarded, 1 by value, 1 via variant), 3 alias cycles, 1 non-regular, 1 non-positive' "census"
 fz=$("$BIN" tests/pfront/fuzz/recursive_type.pie 2>&1)
 echo "$fz" | grep -q 'error\[E4240\]: type alias `T` is defined in terms of itself' || { sa_ok=0; sa_why="$sa_why missing[fuzz type T = T]"; }

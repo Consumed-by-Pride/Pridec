@@ -37,3 +37,14 @@ fn main : () -> () ! [Alloc]
       twice()
       leaky()
       maybe(1)
+      sink(zero_div())
+
+-- 4. The same gate, reached from a DIFFERENT theory module. Symbolic execution
+--    proves the divisor is zero on the only path that arrives, and the same
+--    class table promotes it -- without the symexe pass knowing the gate
+--    exists. The gate reads the finished bag, so a new analysis joins by
+--    naming a code, not by calling into the policy.
+fn zero_div : () -> i64
+  | () ->
+      let z : i64 = 0i64
+      1i64 / z

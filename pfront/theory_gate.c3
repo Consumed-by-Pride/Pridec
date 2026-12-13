@@ -1,25 +1,27 @@
-module theory_ownership_gate;
+module theory_gate;
 
 import pfront_core;
 
 extern fn int printf(char* fmt, ...);
 
 /*
- The phase at which an ownership finding stops being advice.
+ The line between a theory finding that is ADVICE and one that is a REFUSAL.
 
- Every diagnostic in this compiler carries a phase, and the phase decides
- nothing about severity today: `DiagBag.warn` is a warning wherever it is
- called from. That is the right default -- most of the theory layer is a second
- opinion and a second opinion must not fail a build. But ownership is not an
- opinion. "This pointer is freed twice" and "this allocation is never freed"
- are statements about the executed program, and a checker that knows them and
- still emits a working binary is a checker whose knowledge has no consequence.
+ Every diagnostic in this compiler carries a phase, and the phase decides nothing
+ about severity: `DiagBag.warn` is a warning wherever it is called from. That is
+ the right default -- most of the theory layer is a second opinion, and a second
+ opinion must not fail a build. But some findings are not opinions. "This pointer
+ is freed twice" and "this divisor is zero on every path that reaches it" are
+ statements about the executed program. A compiler that has proved one of those
+ and still emits a binary has a check with no consequence.
 
- So the gate is not a severity flag on a message. It is a small census of
- REASONS, taken after the analysis has finished, and it answers one question:
- on this program, did the ownership theory actually prove something?
+ So this module is not a severity flag on a message, and it finds nothing
+ itself. It reads the finished DiagBag, after every analysis has run, and
+ answers one question per finding: does this prove the program is broken?
 
- The answer has three values, and the middle one is the whole point.
+ The answer has three values, and the middle one is the whole point: the gate
+ must be able to say "the analysis looked and found nothing" separately from
+ "the analysis had nothing to look at".
 */
 enum GateVerdict : int
 {
@@ -42,7 +44,9 @@ enum GateClass : int
     GC_DOUBLE_FREE,     // W4160: two frees of one resource, both reachable
     GC_USE_AFTER_FREE,  // W4161: a use after a free that dominates it
     GC_LEAK,            // W4162: allocated here, unreachable at scope exit
-    GC_OVERWRITE        // W4166: an owning binding overwritten while it still owns
+    GC_OVERWRITE,       // W4166: an owning binding overwritten while it still owns
+    GC_DIV_ZERO,        // W4055: the divisor is 0 on a path the solver reached
+    GC_ASSERT_FAIL      // W4057: an assertion is false on such a path
 }
 
 // One row of the census. Kept as data rather than printed inline so that the
@@ -54,6 +58,8 @@ struct GateTally
     usz use_after_free;
     usz leak;
     usz overwrite;
+    usz div_zero;
+    usz assert_fail;
 
     // Findings that were NOT promoted, by reason. A gate that silently drops
     // findings is indistinguishable from a gate that never saw them, so the
@@ -64,7 +70,7 @@ struct GateTally
     usz duplicate;       // the diagnostic bag already holds this site
 }
 
-struct OwnershipGate
+struct Gate
 {
     pfront_core::DiagBag* diags;
     GateTally tally;
@@ -72,7 +78,7 @@ struct OwnershipGate
     bool      rejected;
 }
 
-fn void OwnershipGate.init(OwnershipGate* g)
+fn void Gate.init(Gate* g)
 {
     g.diags = null;
     g.deny_leaks = false;
@@ -81,13 +87,15 @@ fn void OwnershipGate.init(OwnershipGate* g)
     g.tally.use_after_free = 0;
     g.tally.leak = 0;
     g.tally.overwrite = 0;
+    g.tally.div_zero = 0;
+    g.tally.assert_fail = 0;
     g.tally.notes_only = 0;
     g.tally.deferred_leak = 0;
     g.tally.outside_fn = 0;
     g.tally.duplicate = 0;
 }
 
-fn void OwnershipGate.attach(OwnershipGate* g, pfront_core::DiagBag* d)
+fn void Gate.attach(Gate* g, pfront_core::DiagBag* d)
 {
     g.diags = d;
 }
@@ -98,10 +106,14 @@ fn GateClass gate_class_of(int code)
 {
     switch (code)
     {
+        // The 416x block: resource ownership (theory_linearity).
         case 4160: return GateClass.GC_DOUBLE_FREE;
         case 4161: return GateClass.GC_USE_AFTER_FREE;
         case 4162: return GateClass.GC_LEAK;
         case 4166: return GateClass.GC_OVERWRITE;
+        // The 405x block: symbolic execution (theory_symexe).
+        case 4055: return GateClass.GC_DIV_ZERO;
+        case 4057: return GateClass.GC_ASSERT_FAIL;
         default:   return GateClass.GC_NONE;
     }
 }
@@ -131,12 +143,19 @@ fn bool gate_class_proves(GateClass c, bool deny_leaks)
         case GateClass.GC_DOUBLE_FREE:    return true;
         case GateClass.GC_USE_AFTER_FREE: return true;
         case GateClass.GC_OVERWRITE:      return true;
+        // A division by zero the solver reached on a feasible path is UB too,
+        // and unlike a leak it has no legitimate use.
+        case GateClass.GC_DIV_ZERO:       return true;
+        // An assertion that is false whenever control reaches it is a promise
+        // the program cannot keep. That is a bug in the program, not in the
+        // build flags, so it does not need an opt-in either.
+        case GateClass.GC_ASSERT_FAIL:    return true;
         case GateClass.GC_LEAK:           return deny_leaks;
         default:                          return false;
     }
 }
 
-fn void OwnershipGate.count(OwnershipGate* g, GateClass c)
+fn void Gate.count(Gate* g, GateClass c)
 {
     switch (c)
     {
@@ -144,22 +163,25 @@ fn void OwnershipGate.count(OwnershipGate* g, GateClass c)
         case GateClass.GC_USE_AFTER_FREE: g.tally.use_after_free = g.tally.use_after_free + 1; return;
         case GateClass.GC_LEAK:           g.tally.leak = g.tally.leak + 1; return;
         case GateClass.GC_OVERWRITE:      g.tally.overwrite = g.tally.overwrite + 1; return;
+        case GateClass.GC_DIV_ZERO:       g.tally.div_zero = g.tally.div_zero + 1; return;
+        case GateClass.GC_ASSERT_FAIL:    g.tally.assert_fail = g.tally.assert_fail + 1; return;
         default:                          return;
     }
 }
 
 // Total findings that would fail a build. This is the number the gate acts on
 // and the number a fixture asserts.
-fn usz OwnershipGate.proved(OwnershipGate* g)
+fn usz Gate.proved(Gate* g)
 {
-    return g.tally.double_free + g.tally.use_after_free + g.tally.leak + g.tally.overwrite;
+    return g.tally.double_free + g.tally.use_after_free + g.tally.leak
+         + g.tally.overwrite + g.tally.div_zero + g.tally.assert_fail;
 }
 
 // Everything seen and not promoted, whatever the reason. `deferred_leak` is
 // part of this: a leak that was withheld is still a finding the gate looked at,
 // and leaving it out would make a program with one withheld leak report as
 // "clean", which reads as "we proved there is nothing here".
-fn usz OwnershipGate.dropped(OwnershipGate* g)
+fn usz Gate.dropped(Gate* g)
 {
     return g.tally.deferred_leak + g.tally.notes_only + g.tally.outside_fn + g.tally.duplicate;
 }
@@ -181,8 +203,14 @@ fn usz OwnershipGate.dropped(OwnershipGate* g)
  Every finding that is seen and NOT promoted is counted by reason. `--deny-leaks`
  reverses exactly one of those reasons, and the report says so by name: "1 leak
  withheld" is a build that passed and could have failed.
+
+ The gate spans TWO theory modules on purpose, and it will span more. What makes
+ a finding promotable is not which pass produced it -- it is whether the finding
+ is a proof about the executed program. The class table is where that judgement
+ lives, in one place, so the next pass that joins cannot quietly invent a
+ different standard.
 */
-fn GateVerdict OwnershipGate.promote(OwnershipGate* g)
+fn GateVerdict Gate.promote(Gate* g)
 {
     if (g.diags == null) { return GateVerdict.GATE_QUIET; }
     pfront_core::DiagBag* bag = g.diags;
@@ -235,7 +263,7 @@ fn GateVerdict OwnershipGate.promote(OwnershipGate* g)
  the meaning of a rejection is defined in one place with its reasons, and so a
  test can assert the code without running a process.
 */
-fn int OwnershipGate.exit_code(OwnershipGate* g)
+fn int Gate.exit_code(Gate* g)
 {
     return g.rejected ? 2 : 0;
 }
@@ -260,12 +288,13 @@ fn char* gate_verdict_name(GateVerdict v)
  separately from the possibility notes, because those two are different
  answers: one is a flag away from rejecting, the other never will.
 */
-fn void OwnershipGate.report(OwnershipGate* g, GateVerdict v)
+fn void Gate.report(Gate* g, GateVerdict v)
 {
-    printf("  ownership-gate   : %s (%d double free, %d use-after-free, %d leak, %d overwrite; %d withheld: %d leaks, %d notes, %d outside-fn, %d duplicate)%s\n",
+    printf("  theory-gate      : %s (%d double free, %d use-after-free, %d leak, %d overwrite, %d div-zero, %d assert-fail; %d withheld: %d leaks, %d notes, %d outside-fn, %d duplicate)%s\n",
            gate_verdict_name(v),
            (int)g.tally.double_free, (int)g.tally.use_after_free,
            (int)g.tally.leak, (int)g.tally.overwrite,
+           (int)g.tally.div_zero, (int)g.tally.assert_fail,
            (int)g.dropped(), (int)g.tally.deferred_leak, (int)g.tally.notes_only,
            (int)g.tally.outside_fn, (int)g.tally.duplicate,
            g.deny_leaks ? " [deny-leaks]" : "");
