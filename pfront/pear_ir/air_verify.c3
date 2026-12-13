@@ -409,7 +409,7 @@ fn void Verify.low_cmd(Verify* v, AirCmd* c)
 }
 fn bool known_attr(char* n)
 {
-    char*[12] ok = { "section", "align", "packed", "thread_local", "naked", "noinline", "inline", "cold", "noredzone", "no_builtins", "callconv", null };
+    char*[13] ok = { "section", "align", "packed", "thread_local", "naked", "noinline", "inline", "cold", "noredzone", "no_builtins", "callconv", "posttest", null };
     for (usz i = 0; ok[i] != null; i++) { if (air_text::streq(ok[i], n)) { return true; } }
     return false;
 }
@@ -431,7 +431,13 @@ fn void Verify.low_decl(Verify* v, AirDecl* d)
         if (n == null || !known_attr(n)) { v.viol5("unknown attribute:", n); continue; }
         for (usz j = 0; j < i; j++) { if (air_text::streq(d.attr_name[j], n)) { v.viol5("attribute given twice:", n); } }
         bool s = air_text::streq(n, "section"); bool a = air_text::streq(n, "align");
-        if (s || a)
+        bool p = air_text::streq(n, "posttest");
+        if (p)
+        {
+            if (!is_def) { v.viol5("posttest applies to function definitions:", d.name); }
+            if (!d.attr_has_int[i] || d.attr_int[i] <= 0 || d.attr_str[i] != null) { v.viol5("posttest needs a positive loop count:", d.name); }
+        }
+        else if (s || a)
         {
             if (!is_def && !is_glob) { v.viol5("section/align apply to functions and globals:", n); }
             if (s && (d.attr_str[i] == null || d.attr_str[i][0] == 0)) { v.viol5("section needs a non-empty string:", d.name); }

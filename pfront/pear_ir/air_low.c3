@@ -131,6 +131,7 @@ struct Low
     LoopF[64] loops; usz nloops;
     char** names; usz nnames; usz tmpn; usz lbln;
     AirTyp* ret_ty; char* cur_fn; Node* cur_node;
+    usz posttest_count; // post-test loops seen in the function currently being lowered
     TmpB[256] tmps; usz ntmps;   // value receivers materialised into an addressable stack slot (see recv_slot)
     int errors; int fn_errors; int fns_ok; int fail_fn; Node* entry_decl;
     bool audit;   // --air-audit: mark source nodes as the live lowerer consumes them
@@ -4387,6 +4388,7 @@ fn Vx Low.while_(Low* lw, Node* n)
     bool post = (n.flags & pfront_core::NF_POSTTEST) != 0;
     if (post)
     {
+        lw.posttest_count++;
         // `do body while cond`: the body runs once before the first test.
         // Shape: entry -> body -> head(cond ? body : exit). `continue`
         // targets head (the TEST), not the body -- re-running the body
@@ -7188,6 +7190,7 @@ fn void Low.lower_fn(Low* lw, FnInfo* f)
     // value: `fn K : u64 = 7u64` becomes `def K() : u64 = ret 7`. Callers refer to
     // it by name through fn_by_name, so no special call-site handling is needed.
     if (f.is_const) { lw.lower_const(f); return; }
+    usz decl_start = lw.m.decl_count;
     lw.nlit = 0; lw.lit_final = false;
     for (int att = 0; att < 6; att++)
     {
@@ -7198,10 +7201,23 @@ fn void Low.lower_fn(Low* lw, FnInfo* f)
         lw.fail_fn = fb; lw.errors = e0;   // the discarded attempt is no failure; the lambdas / arms it created are rebuilt by the next one
         for (usz k = nfn0; k < lw.nfn; k++) { if (lw.fns[k].is_lam) { lw.fns[k].queued = false; } }
     }
+    if (lw.posttest_count > 0)
+    {
+        for (usz di = lw.m.decl_count; di > decl_start; di--)
+        {
+            AirDecl* ad = lw.m.decls[di - 1];
+            if (ad != null && ad.tag == ADECL_DEF && seq(ad.name, f.name))
+            {
+                air_ir::air_add_attr(ad, lw.dup("posttest"), null, (long)lw.posttest_count, true);
+                break;
+            }
+        }
+    }
     lw.lit_final = false;
 }
 fn void Low.lower_fn1(Low* lw, FnInfo* f)
 {
+    lw.posttest_count = 0;
     if (f.is_thk) { lw.lower_thunk(f); return; }
     if (f.is_yld) { lw.lower_yielder(f); return; }
     if (f.is_drv) { lw.lower_drive(f); return; }

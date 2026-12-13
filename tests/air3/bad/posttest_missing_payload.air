@@ -1,0 +1,4 @@
+// ERROR: expected a declaration
+air 3.0 low Main "posttest_missing_payload.pie";
+
+attr posttest : def main() : i64 = ret(0 : i64);
