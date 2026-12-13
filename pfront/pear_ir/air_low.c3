@@ -395,6 +395,11 @@ fn void Low.copy_attrs(Low* lw, AirDecl* ad, Node* src)
 }
 fn AirTyp* Low.struct_inst(Low* lw, Node* decl, AirTyp** targs, usz nt)
 {
+    // Same rule as union_ty and enum_for: this emits a `data` (+ ctor + fields)
+    // for the struct, so the declaration is consumed here. The tell that it was
+    // missing: on tests/exec/55_type_capacity.pie the audit reported exactly 60
+    // UNLOWERED structs for a file that emits exactly 60 `data S0..S59`.
+    if (lw.audit && decl != null) { air_audit::mark_tree(decl); }
     for (usz i = 0; i < lw.nst; i++)
     {
         if (lw.sts[i].decl != decl || lw.sts[i].nt != nt) { continue; }
@@ -1838,6 +1843,14 @@ fn bool Low.is_str_t(Low* lw, AirTyp* t)
 // ── untagged unions ───────────────────────────────────────────────────────
 fn AirTyp* Low.union_ty(Low* lw, Node* decl)
 {
+    /*
+     Mark BEFORE the memo check, exactly as enum_for does. This function EMITS a
+     `data` declaration for the union on first sight, so the declaration is
+     lowered by definition; without the mark the audit reports every emitted
+     union as UNLOWERED, which is an instrument that lies about the thing it
+     exists to measure.
+    */
+    if (lw.audit && decl != null) { air_audit::mark_tree(decl); }
     for (usz i = 0; i < lw.nuni; i++) { if (lw.unis[i].decl == decl) { return lw.unis[i].ty; } }
     if (lw.nuni >= 64) { lw.unsup(decl, "more than 64 union types"); return null; }
     UniI* u = &lw.unis[lw.nuni]; lw.nuni++;

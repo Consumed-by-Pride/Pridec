@@ -1762,6 +1762,20 @@ else
   fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "ownership" "$own_why"
 fi
 
+# The lowering AUDIT must not lie about what it audited.
+#
+# The audit works by having the lowerer mark each node it consumes and reporting
+# the unmarked ones. A routine that emits AIR but forgets to mark makes a
+# perfectly-lowered declaration look like a gap -- and the wrong number reads
+# like a finding rather than a bug. On 55_type_capacity.pie that produced 60
+# false notes for 60 emitted `data` decls, and it survived because one of three
+# declaration paths (enum) was already correct, so spot checks passed.
+if bash tests/pfront/audit_instrument.sh > tmp/audit-instrument.log 2>&1; then
+  pass=$((pass+1)); printf '  PASS  %-26s (emitted declarations count as lowered; dead ones still reported)\n' "audit_instrument"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s %s\n' "audit_instrument" "$(tail -1 tmp/audit-instrument.log)"
+fi
+
 # The ownership gate's POLICY, which is the part that has to be right.
 #
 # One source, two invocations, opposite verdicts. Default: the double free is an
