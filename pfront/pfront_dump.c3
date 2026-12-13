@@ -1102,11 +1102,26 @@ fn void sp_expr(Node* n, pfront_core::Interner* it, int min_prec, SrcOut* o)
         case N_EXPR_ALLOC:
         {
             o.tok("alloc ");
-            // The allocated type is the node's ANNOTATION (`alloc [i64; 1]`),
-            // not a child expression. Emitting `alloc ` with nothing after it
-            // is a syntax error the round trip reports immediately.
+            /*
+             The allocated type arrives in one of three shapes depending on how
+             it was written: an annotation (`alloc [i64; 1]`), a TYPE node
+             (`alloc [T; n]` with a resolved element), or a bare bare
+             N_EXPR_IDENT (`alloc i32`, where the name is a module-level type).
+             Only the last was unhandled, and sp_type on an expression node
+             printed "unprintable type".
+            */
             if (n.type_ann != null) { sp_type(n.type_ann, it, o); }
-            else if (n.child_count > 0) { sp_type(n.children[0], it, o); }
+            else if (n.child_count > 0)
+            {
+                Node* a = n.children[0];
+                if (pfront_core::is_type(a.kind)) { sp_type(a, it, o); }
+                else if (a.kind == Nk.N_EXPR_IDENT)
+                {
+                    char* nm = sp_name(a, it);
+                    o.tok(nm != null ? nm : "u8");
+                }
+                else { sp_expr(a, it, 0, o); }
+            }
             else { o.tok("u8"); }
         }
         case N_EXPR_FREE:    { o.tok("free ");    if (n.child_count > 0) { sp_expr(n.children[0], it, 0, o); } }
@@ -1508,7 +1523,22 @@ fn void sp_type(Node* n, pfront_core::Interner* it, SrcOut* o)
             }
             else if (nparams == 0) { }
             o.tok(") -> ");
-            if (n.child_count > 0) { sp_type(n.children[n.child_count - 1], it, o); }
+            /*
+             The result is the child AFTER the parameters, and an effect row
+             may follow it as one more child. Taking children[last] blindly
+             made the row the result and printed `fn(A, A) -> ! [r], A` in
+             parameter position, which fails at the comma.
+            */
+            usz last = n.child_count;
+            bool has_row = false;
+            while (last > 1 && n.children[last - 1].kind == Nk.N_TY_EFFECT_ROW)
+            {
+                has_row = true;
+                last = last - 1;
+            }
+            if (last > 1) { sp_type(n.children[last - 1], it, o); }
+            else { o.tok("()"); }
+            if (has_row) { o.tok(" "); sp_effect_row(n.children[n.child_count - 1], it, o); }
         }
         case N_TY_GENERIC:
         {
@@ -2332,6 +2362,55 @@ fn void sp_decl(Node* n, pfront_core::Interner* it, SrcOut* o)
         }
         case N_DECL_INTERFACE:
         {
+            /*
+             TWO constructs share this kind:
+               named + fields      -> `interface Arith { oadd; oany; }`
+               UNNAMED + clauses   -> an `irdl` rule block
+             The parser reuses N_DECL_INTERFACE for the second, so printing it
+             as an interface lost the entire IRDL block and the rules never
+             reached the output. name_id distinguishes them.
+            */
+            char* nm0 = sp_name(n, it);
+            bool is_irdl = (nm0 == null) && n.child_count > 0 && n.children[0].kind == Nk.N_CLAUSE;
+            if (is_irdl)
+            {
+                o.tok("irdl");
+                o.indent = o.indent + 1;
+                for (usz i = 0; i < n.child_count; i++)
+                {
+                    Node* rule = n.children[i];
+                    if (rule.kind != Nk.N_CLAUSE) { continue; }
+                    o.newline();
+                    o.indent_to_here();
+                    if (rule.child_count > 0)
+                    {
+                        Node* head = rule.children[0];
+                        if (head.kind == Nk.N_MODULE_PATH)
+                        {
+                            for (usz j = 0; j < head.child_count; j++)
+                            {
+                                if (j > 0) { o.tok("."); }
+                                char* seg = sp_name(head.children[j], it);
+                                o.tok(seg != null ? seg : "_");
+                            }
+                        }
+                        else { sp_pattern(head, it, o); }
+                    }
+                    for (usz j = 1; j + 1 < rule.child_count; j++)
+                    {
+                        o.tok(" ");
+                        sp_expr(rule.children[j], it, 0, o);
+                    }
+                    o.tok(" \xe2\x86\xa6 ");
+                    sp_expr(rule.children[rule.child_count - 1], it, 0, o);
+                }
+                o.indent = o.indent - 1;
+                o.newline();
+                o.indent_to_here();
+                o.newline();
+                o.indent_to_here();
+                return;
+            }
             o.tok("interface ");
             char* nm = sp_name(n, it);
             o.tok(nm != null ? nm : "_I");
@@ -2339,12 +2418,76 @@ fn void sp_decl(Node* n, pfront_core::Interner* it, SrcOut* o)
             o.indent = o.indent + 1;
             for (usz i = 0; i < n.child_count; i++)
             {
+                Node* m = n.children[i];
                 o.newline();
-                sp_decl(n.children[i], it, o);
+                o.indent_to_here();
+                // An interface member is an N_DECL_FIELD, possibly with no
+                // signature at all (`opcode oadd`). sp_decl has no field case,
+                // so it printed "unprintable declaration: field" and the
+                // interface then failed to close.
+                if (m.kind == Nk.N_DECL_FIELD)
+                {
+                    char* mn = sp_name(m, it);
+                    o.tok(mn != null ? mn : "_");
+                    Node* ty = m.type_ann;
+                    if (ty == null && m.child_count > 0) { ty = m.children[0]; }
+                    if (ty != null && pfront_core::is_type(ty.kind))
+                    {
+                        o.tok(" : ");
+                        sp_type(ty, it, o);
+                    }
+                    o.tok(";");
+                }
+                else { sp_decl(m, it, o); }
             }
             o.indent = o.indent - 1;
             o.indent_to_here();
             o.tok("}");
+            o.newline();
+        }
+        case N_DECL_GRAPH:
+        {
+            /*
+             An `irdl` block: a name (or none) and a list of lowering rules
+                 Arith.oadd [a : i32, 0] ↦ id(a)
+             Each rule is an N_CLAUSE whose head is a module path and whose
+             body is the right-hand side. This construct had NO printer case,
+             so a file using IRDL lost the whole block.
+            */
+            char* nm = sp_name(n, it);
+            o.tok("irdl");
+            if (nm != null) { o.tok(" "); o.tok(nm); }
+            o.indent = o.indent + 1;
+            for (usz i = 0; i < n.child_count; i++)
+            {
+                Node* rule = n.children[i];
+                if (rule.kind != Nk.N_CLAUSE) { continue; }
+                o.newline();
+                o.indent_to_here();
+                if (rule.child_count > 0)
+                {
+                    Node* head = rule.children[0];
+                    if (head.kind == Nk.N_MODULE_PATH)
+                    {
+                        for (usz j = 0; j < head.child_count; j++)
+                        {
+                            if (j > 0) { o.tok("."); }
+                            char* seg = sp_name(head.children[j], it);
+                            o.tok(seg != null ? seg : "_");
+                        }
+                    }
+                    else { sp_pattern(head, it, o); }
+                }
+                // The operand list, then any guard, then the body.
+                for (usz j = 1; j + 1 < rule.child_count; j++)
+                {
+                    o.tok(" ");
+                    sp_expr(rule.children[j], it, 0, o);
+                }
+                o.tok(" â¦ ");
+                sp_expr(rule.children[rule.child_count - 1], it, 0, o);
+            }
+            o.indent = o.indent - 1;
             o.newline();
         }
         case N_DECL_IMPL:
