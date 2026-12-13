@@ -1944,6 +1944,21 @@ fn void sp_pattern(Node* n, pfront_core::Interner* it, SrcOut* o)
         }
         default:
         {
+            /*
+             LITERALS reach pattern position WITHOUT an N_PAT_LITERAL wrapper.
+             `rewrite simp | 0i64 -> 1i64` stores the rule's left side as a bare
+             N_EXPR_INT, and a rule head like `[a : i32, 0]` stores that element
+             as a bare N_EXPR_INT too. The cases above only knew the WRAPPED
+             form, so these printed as "(int /* unprintable pattern */)" -- a
+             one-character edit away from a rule that cannot re-parse. An
+             integer literal is a perfectly good pattern, so print it as the
+             literal it is.
+            */
+            if (pfront_core::is_expr(n.kind))
+            {
+                sp_expr(n, it, 0, o);
+                return;
+            }
             o.tok("(");
             o.puts(pfront_core::kind_name(n.kind));
             o.tok(" /* unprintable pattern */)");
@@ -2368,6 +2383,38 @@ fn void sp_fn_decl(Node* n, pfront_core::Interner* it, SrcOut* o)
         o.tok(" -> ");
         if (n.type_ann != null) { sp_type(n.type_ann, it, o); }
         else { o.tok("()"); }
+        o.newline();
+        return;
+    }
+
+    /*
+     A `rewrite` block is ALSO an N_DECL_FN, stamped NF_SYNTHETIC by
+     parse_rewrite_decl. Its clauses are `| lhs -> rhs` rules with no
+     signature type at all, so printing it as a function produced
+         fn simp : ()
+           | (int /* unprintable pattern */) -> 1i64
+     -- a function whose parameter list is a literal, and the integer LITERAL
+     in pattern position had no pattern case either. Same discriminator as
+     `dialect`: NF_SYNTHETIC.
+    */
+    if ((n.flags & pfront_core::NF_SYNTHETIC) != 0 && n.type_ann == null)
+    {
+        o.tok("rewrite ");
+        char* rnm = sp_name(n, it);
+        o.tok(rnm != null ? rnm : "_rw");
+        o.indent = o.indent + 1;
+        for (usz i = 0; i < n.child_count; i++)
+        {
+            Node* c = n.children[i];
+            if (c.kind != Nk.N_CLAUSE || c.child_count < 2) { continue; }
+            o.newline();
+            o.indent_to_here();
+            o.tok("| ");
+            sp_pattern(c.children[0], it, o);
+            o.tok(" -> ");
+            sp_expr(c.children[c.child_count - 1], it, 0, o);
+        }
+        o.indent = o.indent - 1;
         o.newline();
         return;
     }
