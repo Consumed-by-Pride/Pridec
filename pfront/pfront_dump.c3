@@ -911,7 +911,20 @@ fn void sp_expr(Node* n, pfront_core::Interner* it, int min_prec, SrcOut* o)
                 for (usz i = 0; i < n.child_count; i++)
                 {
                     if (i > 0) { o.tok(", "); }
-                    sp_expr(n.children[i], it, 0, o);
+                    Node* el = n.children[i];
+                    sp_expr(el, it, 0, o);
+                    /*
+                     An element may carry a type ascription:
+                         Arith.oadd [a : i32, b : i32] -> add(a, b)
+                     The `: i32` lives on the element's type_ann and is part of
+                     the array literal, not of any statement around it. Dropping
+                     it lost the operand types of every IRDL rule.
+                    */
+                    if (el.type_ann != null)
+                    {
+                        o.tok(" : ");
+                        sp_type(el.type_ann, it, o);
+                    }
                 }
             }
             o.tok("]");
@@ -2095,6 +2108,21 @@ fn bool ends_with_layout_block(Node* n)
     return false;
 }
 
+// The source word for an IRDL dialect member keyword (see Node.member_kw).
+fn char* ir_kw_word(int i)
+{
+    switch (i)
+    {
+        case 1:  return "node";
+        case 2:  return "edge";
+        case 3:  return "block";
+        case 4:  return "region";
+        case 5:  return "hyperedge";
+        case 6:  return "graph";
+        default: return "opcode";
+    }
+}
+
 fn void sp_visibility(Node* n, SrcOut* o)
 {
     if ((n.flags & pfront_core::NF_PUB) != 0) { o.tok("pub "); }
@@ -2434,6 +2462,18 @@ fn void sp_decl(Node* n, pfront_core::Interner* it, SrcOut* o)
              reached the output. name_id distinguishes them.
             */
             char* nm0 = sp_name(n, it);
+            /*
+             THREE constructs share N_DECL_INTERFACE:
+               dialect NAME + fields    -> `dialect` (NF_SYNTHETIC, layout body)
+               interface NAME + fns     -> `interface` (layout body)
+               UNNAMED + clauses        -> an `irdl` rule block
+             The first two are told apart by NF_SYNTHETIC, which
+             parse_dialect_decl stamps. Both are LAYOUT blocks in this
+             language: the `{ }` form is accepted by the parser but is not how
+             any source writes them, and the printer emitted braces which then
+             failed to close (E1097).
+            */
+            bool is_dialect = (n.flags & pfront_core::NF_SYNTHETIC) != 0;
             bool is_irdl = (nm0 == null) && n.child_count > 0 && n.children[0].kind == Nk.N_CLAUSE;
             if (is_irdl)
             {
@@ -2459,9 +2499,18 @@ fn void sp_decl(Node* n, pfront_core::Interner* it, SrcOut* o)
                         }
                         else { sp_pattern(head, it, o); }
                     }
+                    /*
+                     Rule shape: PATH [operands] , guard -> body, where the
+                     comma precedes the GUARD only:
+                         Arith.oadd [a : i32, b : i32], b < 0 \xe2\x86\xa6 neg(a)
+                     child 1 is the operand array, and any further child before
+                     the body is the guard. Putting a comma after the path was
+                     wrong (`Arith.oadd, [...]`), and omitting the guard's
+                     comma was equally wrong (E1100).
+                    */
                     for (usz j = 1; j + 1 < rule.child_count; j++)
                     {
-                        o.tok(" ");
+                        o.tok(j == 1 ? " " : ", ");
                         sp_expr(rule.children[j], it, 0, o);
                     }
                     o.tok(" \xe2\x86\xa6 ");
@@ -2474,10 +2523,9 @@ fn void sp_decl(Node* n, pfront_core::Interner* it, SrcOut* o)
                 o.indent_to_here();
                 return;
             }
-            o.tok("interface ");
+            o.tok(is_dialect ? "dialect " : "interface ");
             char* nm = sp_name(n, it);
             o.tok(nm != null ? nm : "_I");
-            o.tok(" {");
             o.indent = o.indent + 1;
             for (usz i = 0; i < n.child_count; i++)
             {
@@ -2495,6 +2543,14 @@ fn void sp_decl(Node* n, pfront_core::Interner* it, SrcOut* o)
                 }
                 if (m.kind == Nk.N_DECL_FIELD)
                 {
+                    // Restore the member keyword. `opcode`/`node`/`edge`/...
+                    // are interchangeable to the parser but not to a reader,
+                    // and printing them all as bare names lost the word.
+                    if (m.member_kw >= 0)
+                    {
+                        o.tok(ir_kw_word(m.member_kw));
+                        o.tok(" ");
+                    }
                     char* mn = sp_name(m, it);
                     o.tok(mn != null ? mn : "_");
                     Node* ty = m.type_ann;
@@ -2504,13 +2560,15 @@ fn void sp_decl(Node* n, pfront_core::Interner* it, SrcOut* o)
                         o.tok(" : ");
                         sp_type(ty, it, o);
                     }
-                    o.tok(";");
+                    // A dialect member is a layout line with NO semicolon:
+                    // `opcode oadd`, not `opcode oadd;`. Only an interface
+                    // field (an fn signature line) takes one, and those go
+                    // through sp_fn_decl above, not here.
+                    if (!is_dialect) { o.tok(";"); }
                 }
                 else { sp_decl(m, it, o); }
             }
             o.indent = o.indent - 1;
-            o.indent_to_here();
-            o.tok("}");
             o.newline();
         }
         case N_DECL_GRAPH:

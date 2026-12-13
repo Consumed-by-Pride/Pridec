@@ -818,6 +818,23 @@ fn Node* Parser.parse_irdl_decl(Parser* p)
 }
 
 // dialect Name { opcode ... }
+// Ordinal of an IRDL member keyword, stored in N_DECL_FIELD.aux so the
+// printer can reproduce the word the source used.
+fn int ir_kw_index(Tk k)
+{
+    switch (k)
+    {
+        case Tk.TOKEN_KW_OPCODE:   return 0;
+        case Tk.TOKEN_KW_NODE:     return 1;
+        case Tk.TOKEN_KW_EDGE:     return 2;
+        case Tk.TOKEN_KW_BLOCK:    return 3;
+        case Tk.TOKEN_KW_REGION:   return 4;
+        case Tk.TOKEN_KW_HYPEREDGE: return 5;
+        case Tk.TOKEN_KW_GRAPH:    return 6;
+        default:                   return 0;
+    }
+}
+
 fn Node* Parser.parse_dialect_decl(Parser* p)
 {
     Tok t = p.advance();
@@ -853,6 +870,16 @@ fn Node* Parser.parse_dialect_decl(Parser* p)
         {
             Tok ok = p.advance();
             Node* op = p.mk_at(Nk.N_DECL_FIELD, ok);
+            /*
+             Which keyword introduced the member. The seven IRDL member kinds
+             are interchangeable to the parser -- `opcode x` and `node x` both
+             become an untyped N_DECL_FIELD -- but they are NOT interchangeable
+             to a reader, and discarding the keyword meant no printer could put
+             the original word back. The formatter in pfront_fmt.c3 works around
+             this by always writing "opcode ", which is lossy; a round-trip
+             printer cannot work around it, so the keyword is kept here.
+            */
+            op.member_kw = ir_kw_index(ok.type);
             if (pfront_parse::tok_is_member_name(p.ct()))
             {
                 Tok nm2 = p.advance();

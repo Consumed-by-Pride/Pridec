@@ -381,6 +381,18 @@ struct PNode
      same mistake was already here, in the front end, one pass earlier.
     */
     int      type_id;
+    /*
+     Which keyword introduced an IRDL dialect member: 0 opcode, 1 node,
+     2 edge, 3 block, 4 region, 5 hyperedge, 6 graph. -1 for every node that
+     is not a dialect member.
+
+     A dedicated field rather than `p.aux`, for exactly the reason recorded
+     under `type_id` above: aux already carries the cast kind and the numeric
+     tuple-index marker, and decision D2 forbids packing a second meaning into
+     it. The seven member kinds are interchangeable to the PARSER but not to a
+     reader, and the printer has to put back the word the source used.
+    */
+    int      member_kw;
     PNode*   resolved;     // the declaration this name refers to
     PNode*   parent;
     Symbol*  sym;          // symbol table slot, for decls and resolved idents
@@ -626,6 +638,7 @@ fn PNode* Arena.node(Arena* a, NodeKind k, int line, int col)
     n.p.slen = 0;
     n.p.op = 0;
     n.p.aux = 0;
+    n.member_kw = -1;
     n.p.width = 0;
     n.p.is_signed = true;
     return n;
