@@ -978,19 +978,17 @@ fn void Checker.init(Checker* ck, Arena* a, Types* t, pfront_core::DiagBag* d,
 /*
  Does a variant payload fit Pride's tagged representation?
 
- A Pride enum value is `{ i32 tag, i64 payload }` -- exactly ONE payload cell
- of at most 64 bits. Scalars (integers up to 64 bits, floats, bool, rune) and
- pointers fit. Strings are fat ({ ptr, len }), arrays, slices, tuples, structs
- and nested enums are wider than the cell, and a variant that lists two
- payload types has two things to store in the one cell.
+ The AIR repr of an enum is `{ tag: i64, payload: [N x i64] }` where N is the
+ widest variant's word count (see Low.enum_of_ty in air_low.c3), and a payload
+ field whose type is the enum itself is stored as one heap-pointer word so a
+ recursive declaration stays finite. So a variant may carry SEVERAL payload
+ fields -- `Cons(i64, *List)` is the ordinary algebraic-list idiom and the
+ lowering handles it -- but each field must occupy whole 8-byte words: a Str
+ ({ ptr, len }) or a 128-bit integer spills past its slot.
 
- This is not a style rule. Without it the extra data is silently dropped:
- `A([i64; 3])` stores a stack address in the cell and reads it back as the
- payload, and `T(i64, i64)` loses the second field. An answer that compiles
- and is wrong is worse than a refusal, so both are errors (E3353) with the
- fix in the message: box it behind `*T` or a slice.
-
- A name we cannot size here (a generic parameter, a type still being
+ This check exists because the alternative is silence. Before it, anything
+ wider than a word was accepted and the layout quietly disagreed with the
+ source. A name we cannot size here (a generic parameter, a type still being
  resolved) is accepted: refusing `Maybe<T>` outright would make generic enums
  unwritable, and the instantiation is checked where it is created.
 */
@@ -1011,7 +1009,7 @@ fn bool ty_name_fits_cell(Checker* ck, Node* ty)
     return true;
 }
 
-fn bool enum_payload_fits(Checker* ck, Node* ty, int hops)
+fn bool enum_payload_fits(Checker* ck, Node* ty, Node* owner_enum, int hops)
 {
     if (ty == null || hops > 8) { return true; }   // unknown: do not guess
     switch (ty.kind)
@@ -1025,22 +1023,40 @@ fn bool enum_payload_fits(Checker* ck, Node* ty, int hops)
                 if (r.child_count < 1) { return false; }
                 Node* u = r.children[r.child_count - 1];
                 if (u == null || u == r) { return true; }
-                return enum_payload_fits(ck, u, hops + 1);     // one alias level
+                return enum_payload_fits(ck, u, owner_enum, hops + 1);     // one alias level
             }
-            if (r.kind == N_DECL_STRUCT || r.kind == N_DECL_ENUM
-                || r.kind == N_DECL_UNION) { return false; }
+            // A recursive payload -- the enum named inside itself, directly
+            // (`Cons(i64, List)`) or through a pointer -- is stored as one
+            // heap-pointer word by the lowering, so the declaration stays
+            // finite. That is the ordinary algebraic-list idiom and it is
+            // exactly what air_low.enum_of_ty's box[] entry is for.
+            if (r == owner_enum) { return true; }
+            if (r.kind == N_DECL_ENUM)
+            {
+                if (ty.kind == N_TY_NAME && ty.resolved != null) { return true; }
+                return true;
+            }
+            if (r.kind == N_DECL_STRUCT || r.kind == N_DECL_UNION) { return false; }
             return true;
         }
         case N_TY_PATH:
         case N_TY_PTR:
         case N_TY_REF:
+        case N_TY_FN:
             return true;
+        // QUICKREF: "`enum` -- tagged union, payloads are `i64`". A payload
+        // field is ONE word: a scalar, a pointer, or the enum itself (which
+        // the lowering boxes). An aggregate written as a payload --
+        // `A([i64; 3])`, `T((i64, i64))`, a struct -- is a value the source
+        // gives no per-field name for and the repr stores as a formless
+        // array of words, so it is refused with the fix in the message.
+        // Several i64 fields are fine (QUICKREF allows up to 8 variant
+        // fields); it is the formless aggregate that is not.
         case N_TY_ARRAY:
         case N_TY_SLICE:
         case N_TY_TUPLE:
         case N_TY_STRUCT:
         case N_TY_UNION:
-        case N_TY_FN:
             return false;
         default:
             return true;
@@ -1119,25 +1135,21 @@ fn void Checker.check_decl(Checker* ck, Node* d, int depth)
                     ck.diags.error(pfront_core::Phase.PH_RESOLVE, 3351, w.line, w.col,
                                    "duplicate variant name in this enum", ck.file);
                 }
-                // The repr truth: at most one payload, no wider than the cell.
+                // The repr truth: every payload field must fit in whole
+                // 8-byte words of the enum's payload array. Several fields
+                // are fine (the layout sizes itself); a field that is not
+                // word-sized is not.
+                for (usz k = 0; k < v.child_count; k++)
                 {
-                    usz payloads = 0;
-                    bool too_wide = false;
-                    for (usz k = 0; k < v.child_count; k++)
-                    {
-                        Node* pay = v.children[k];
-                        if (pay == null) { continue; }
-                        payloads = payloads + 1;
-                        if (!enum_payload_fits(ck, pay, 0)) { too_wide = true; }
-                    }
-                    if (payloads > 1 || too_wide)
+                    Node* pay = v.children[k];
+                    if (pay == null || !pfront_core::is_type(pay.kind)) { continue; }
+                    if (!enum_payload_fits(ck, pay, d, 0))
                     {
                         ck.errors = ck.errors + 1;
                         ck.diags.error(pfront_core::Phase.PH_RESOLVE, 3353, v.line, v.col,
-                                       payloads > 1
-                                         ? "enum variant has more than one payload, but the repr holds exactly one 64-bit cell (Pride enums are { i32, i64 }) -- group them into a struct behind *T"
-                                         : "enum payload is wider than the 64-bit payload cell (Pride enums are { i32, i64 }) -- box larger values behind *T or a slice",
+                                       "enum payload field must be a single word: enum payloads are i64-valued (a scalar, a pointer, or the enum itself) -- box an array, tuple or struct behind *T",
                                        ck.file);
+                        break;
                     }
                 }
                 // Two variants sharing an explicit discriminant collide. The

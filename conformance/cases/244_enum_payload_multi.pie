@@ -1,4 +1,13 @@
--- EXPECT-COUNT: type-err=1
+-- EXPECT-CLEAN
+-- Several i64 payload fields are legal: the repr is { tag: i64, payload: [N x
+-- i64] } and N is sized from the widest variant, so `T(i64, i64)` gets two
+-- distinct words. QUICKREF allows up to 8 variant fields, and this is the
+-- ordinary algebraic-type idiom (`Cons(i64, *List)`). What is NOT legal is a
+-- payload that is an unnamed aggregate (`A([i64; 3])`) -- that is 243.
 enum Tup
   T(i64, i64)
   N
+
+fn take : Tup -> i64
+  | N -> 0i64
+  | T(a, b) -> a + b

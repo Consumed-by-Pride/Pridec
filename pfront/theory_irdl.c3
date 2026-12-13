@@ -118,7 +118,6 @@ struct Dialect
 */
 fn void DialectTable.scan_graphs(DialectTable* t, Node* n, int depth)
 {
-    printf("DBG scan kind=%s depth=%d\n", pfront_core::kind_name(n == null ? Nk.N_INVALID : n.kind), depth);
     if (n == null || depth > IRDL_GRAPH_MAX_DEPTH) { return; }
     if (n.kind == Nk.N_DECL_GRAPH)
     {

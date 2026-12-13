@@ -3749,6 +3749,35 @@ fn Vx Low.expr(Low* lw, Node* n, AirTyp* want)
             if (n.kind == Nk.N_EXPR_UNCHECKED) { lw.unchecked--; }
             return uv;
         }
+        /*
+         `with name = resource` ...body...
+
+         The value of the construct is the value of the body. The resource is
+         evaluated first and bound to the name as a value in the environment,
+         so the body's references to it resolve to it; there is no destructor
+         to run at the boundary because Pride has no implicit Drop (a resource
+         that must be released does so through its own effect, which the
+         body -- not the binder -- performs).
+
+         Order matters and is the whole point of the form: the resource
+         expression is lowered BEFORE the body, and the binding is pushed
+         before the body is lowered, then popped.
+        */
+        case Nk.N_EXPR_WITH:
+        {
+            if (n.child_count < 2) { lw.unsup(n, "with without a resource"); return lw.unit(); }
+            Node* bind = n.child(0);
+            usz saved_vars = lw.nvars;              // the binder is scoped to the body
+            Vx res = lw.expr(n.child(1), null);
+            if (bind != null && bind.kind == Nk.N_PAT_IDENT && bind.name_id != 0)
+            {
+                AirTyp* bt = bind.type_ann != null ? lw.ty(bind.type_ann) : res.t;
+                if (bt != null) { lw.bind_var(bind, res.p, bt, true); }
+            }
+            Vx wv = lw.expr(n.children[n.child_count - 1], want);
+            lw.nvars = saved_vars;
+            return wv;
+        }
         default:
             lw.unsup(n, "expression"); return lw.unit();
     }
