@@ -714,14 +714,24 @@ fn bool TypeTable.subtype(TypeTable* t, int a, int b, int depth)
     }
     if (na.kind == TyKind.TY_INTERSECT && t.is_empty(ra, depth + 1)) return true;
 
-    if (nb.kind == TyKind.TY_UNION)
-    {
-        for (usz i = 0; i < nb.arg_count; i++)
-        {
-            if (t.subtype(ra, nb.args[i], depth + 1)) return true;
-        }
-        return false;
-    }
+    /*
+     Set kinds are handled before scalar kinds, and the left union is tested
+     before the right one, because the two questions are not interchangeable.
+
+     `a ≤ (b|c)` asks whether `a` lies inside the union: one member suffices.
+     `(a|b) ≤ c` asks whether the union lies inside `c`: every member must.
+     When BOTH sides are unions neither rule alone is enough -- `(a|b) ≤ (c|d)`
+     needs every left member to sit inside SOME right member -- so the left
+     rule has to run first and recurse per member against the whole right side.
+
+     Ordering the right-hand split first, as this function used to, asks
+     `(bool|char) ≤ bool` for `(bool|char) ≤ (bool|char|string)`; that is
+     false, and the function returned false before the left-union rule could
+     run. So `(bool|char) ≤ (bool|char|string)` was reported as NOT a subtype
+     while the reflexively larger union was reported as one. The left rule is
+     checked first here, and each member is dispatched against `rb` itself so
+     the ordinary right-union split still applies one level down.
+    */
     if (na.kind == TyKind.TY_UNION)
     {
         for (usz i = 0; i < na.arg_count; i++)
@@ -729,6 +739,14 @@ fn bool TypeTable.subtype(TypeTable* t, int a, int b, int depth)
             if (!t.subtype(na.args[i], rb, depth + 1)) return false;
         }
         return true;
+    }
+    if (nb.kind == TyKind.TY_UNION)
+    {
+        for (usz i = 0; i < nb.arg_count; i++)
+        {
+            if (t.subtype(ra, nb.args[i], depth + 1)) return true;
+        }
+        return false;
     }
     if (nb.kind == TyKind.TY_INTERSECT)
     {
