@@ -96,6 +96,17 @@ fn char* op_text(int op)
         case TOKEN_STAR_QUESTION: return "*?";
         case TOKEN_PIPELINE:      return "|>";
         case TOKEN_PLUSPLUS:      return "++";
+        /*
+         Bitwise NOT. There was NO case for this token, so it fell through to
+         the `default: return "?"` below and `~(al - 1i64)` printed as
+         `?(al - 1i64)` -- an undefined name at re-parse, on a line that read
+         like a typo rather than a printer bug. The default arm is a silent
+         trap: any operator token added later without a case here degrades to
+         "?" instead of failing loudly. It stays, because a printer must
+         produce something, but every token in `infix_prec` and every prefix
+         operator now has an explicit case.
+        */
+        case TOKEN_TILDE:         return "~";
         default:                  return "?";
     }
 }
@@ -811,6 +822,21 @@ fn void sp_expr(Node* n, pfront_core::Interner* it, int min_prec, SrcOut* o)
         case N_EXPR_BINARY:
         {
             int p = sp_prec(n.p.op);
+            /*
+             Both operands are printed at the operator's own precedence level.
+             sp_expr_prec parenthesises a child whose precedence is STRICTLY
+             LOOSER than the level it is printed at, and (right_side only) a
+             child at the SAME level, which is what makes left-associative
+             operators come out left-leaning.
+
+             Worth stating because it is easy to over-correct here: a `+` tree
+             under `&` does NOT need parentheses, because `&` is level 9 and
+             `+` is level 12 -- `n + al - 1i64 & ~(al - 1i64)` already
+             re-parses as `(n + al - 1i64) & ~(al - 1i64)`. An earlier version
+             of this comment claimed that case was broken; it was not. The
+             operator that WAS broken on the same line was `~`, which op_text
+             had no case for (see there).
+            */
             sp_expr_prec(n.children[0], it, p, o, false);
             o.sp();
             o.tok(op_text(n.p.op));
@@ -823,6 +849,46 @@ fn void sp_expr(Node* n, pfront_core::Interner* it, int min_prec, SrcOut* o)
             o.tok("(");
             sp_call_args(n.children, n.child_count, it, o, 1);
             o.tok(")");
+        }
+        case N_EXPR_PERFORM:
+        {
+            /*
+             `perform AsyncIo.read(fd, &buf[0] as ptr, 128i64)`.
+
+             Children: child 0 is the effect path (N_MODULE_PATH), the rest are
+             the ARGUMENTS -- not a callee followed by args. There was no case
+             for this kind at all, so it printed through the fallback as
+             `perform (module-path /* unprintable */)`, losing the operation and
+             every argument.
+            */
+            o.tok("perform ");
+            if (n.child_count > 0)
+            {
+                Node* path = n.children[0];
+                if (path.kind == Nk.N_MODULE_PATH || path.kind == Nk.N_TY_PATH)
+                {
+                    for (usz j = 0; j < path.child_count; j++)
+                    {
+                        if (j > 0) { o.tok("."); }
+                        char* seg = sp_name(path.children[j], it);
+                        o.tok(seg != null ? seg : "_");
+                    }
+                }
+                else { sp_expr(path, it, 0, o); }
+            }
+            if (n.child_count > 1)
+            {
+                o.tok("(");
+                sp_call_args(n.children, n.child_count, it, o, 1);
+                o.tok(")");
+            }
+            else
+            {
+                // `perform E.op` with no operand list is legal and means the
+                // empty argument list; printing no parens at all re-parsed as
+                // a bare path expression.
+                o.tok("()");
+            }
         }
         case N_EXPR_GENERIC_CALL:
         {
@@ -1308,11 +1374,6 @@ fn void sp_expr(Node* n, pfront_core::Interner* it, int min_prec, SrcOut* o)
             o.tok(">(");
             sp_expr(n.children[1], it, 0, o);
             o.tok(")");
-        }
-        case N_EXPR_PERFORM:
-        {
-            o.tok("perform ");
-            sp_expr(n.children[0], it, 0, o);
         }
         case N_EXPR_RESUME:
         {
