@@ -1299,25 +1299,46 @@ fn void sp_expr(Node* n, pfront_core::Interner* it, int min_prec, SrcOut* o)
         }
         case N_EXPR_INTERP:
         {
-            // `"text {expr} more"`: the parts alternate literal strings and
-            // expressions. Rebuild the braces so the lexer's interpolation
-            // mode sees the same shape.
-            o.tok("\"");
+            /*
+             `"a=\{a} b\n"`: the parts alternate literal chunks and
+             expressions. TWO things were wrong here and each produced `""`:
+
+               - o.tok("\\\"") writes the two characters backslash and quote,
+                 not one quote. The opening and closing delimiters therefore
+                 emitted `\"` each, which is not a string delimiter at all.
+               - the interpolation brace in SOURCE is `\{`, not `{`. Writing a
+                 bare `{` starts a block, so `"{a}"` never re-entered the
+                 lexer's interpolation mode.
+
+             Literal chunks are already lexer-decoded (a newline is a real
+             newline in p.sptr), so they have to be re-ESCAPED on the way out.
+            */
+            o.putb('"');
             for (usz i = 0; i < n.child_count; i++)
             {
                 Node* c = n.children[i];
                 if (c.kind == Nk.N_EXPR_STRING)
                 {
-                    o.putn(c.p.sptr, c.p.slen);
+                    /*
+                     An interpolation chunk is NOT decoded the way a plain
+                     string literal is: parse_interp_rest stores the RAW token
+                     text and marks it aux = 2, precisely so lit_decode can
+                     strip the leading quote and tolerate the missing trailing
+                     one. Escaping raw text again double-escapes it -- that is
+                     where `\"a=\{a}...` came from. Both shapes appear here,
+                     so the marker decides.
+                    */
+                    if (c.p.aux == 2) { sp_string_raw(c.p.sptr, c.p.slen, o); }
+                    else { sp_string_body(c.p.sptr, c.p.slen, o); }
                 }
                 else
                 {
-                    o.tok("{");
+                    o.tok("\\{");
                     sp_expr(c, it, 0, o);
                     o.tok("}");
                 }
             }
-            o.tok("\"");
+            o.putb('"');
         }
         case N_EXPR_REF:
         {
@@ -2109,6 +2130,46 @@ fn void sp_stmt(Node* n, pfront_core::Interner* it, SrcOut* o)
 // A block's contents, brace-delimited and inline. Empty blocks print as `{}`
 // rather than `{ }` so the round trip is stable for units.
 // One arm of an `if`: a block is printed as itself, anything else is wrapped.
+// A RAW interpolation chunk: token text, quotes and escapes already in place.
+// Emitted verbatim; re-escaping it is the double-escape bug.
+fn void sp_string_raw(char* b, usz len, SrcOut* o)
+{
+    if (b == null) { return; }
+    usz i = 0;
+    usz n = len;
+    // The chunk carries its opening and/or closing quote as token text. Strip
+    // the leading one (the caller wrote the delimiter) and, when this is the
+    // final chunk, the trailing one as well; a chunk that ended at `\{` has no
+    // trailing quote to strip.
+    if (n > 0 && b[0] == '"') { i = 1; }
+    usz end = n;
+    if (end > i && b[end - 1] == '"') { end = end - 1; }
+    o.putn(b + i, end - i);
+}
+
+// The inside of a string literal, re-escaped. `p.sptr` holds DECODED bytes
+// (a newline is 0x0A, a brace is a brace), so a literal emitted straight back
+// out would break the line and re-start an interpolation.
+fn void sp_string_body(char* b, usz len, SrcOut* o)
+{
+    if (b == null) { return; }
+    for (usz i = 0; i < len; i++)
+    {
+        char c = b[i];
+        switch (c)
+        {
+            case '\n': o.tok("\\n"); break;
+            case '\t': o.tok("\\t"); break;
+            case '\r': o.tok("\\r"); break;
+            case '"':  o.tok("\\\""); break;
+            case '\\': o.tok("\\\\"); break;
+            case '{':  o.tok("\\{"); break;
+            case '}':  o.tok("\\}"); break;
+            default:   o.putb(c); break;
+        }
+    }
+}
+
 fn void sp_if_arm(Node* arm, pfront_core::Interner* it, SrcOut* o)
 {
     if (arm == null) { o.tok("{ }"); return; }
@@ -2266,17 +2327,47 @@ fn void sp_generic_params(Node* n, pfront_core::Interner* it, SrcOut* o)
     o.tok(">");
 }
 
+// The `(a: A, b: B)` part of a BRACE-STYLE declaration. Parameters are
+// N_DECL_PARAM children, and each carries its type on the parameter node or on
+// its first child (the pattern), depending on how it was written.
+fn void sp_param_list(Node* n, pfront_core::Interner* it, SrcOut* o)
+{
+    o.tok("(");
+    bool first = true;
+    for (usz i = 0; i < n.child_count; i++)
+    {
+        Node* c = n.children[i];
+        if (c.kind != Nk.N_DECL_PARAM) { continue; }
+        if (!first) { o.tok(", "); }
+        first = false;
+        char* pn = sp_name(c, it);
+        o.tok(pn != null ? pn : "_");
+        Node* pt = c.type_ann;
+        if (pt == null && c.child_count > 0) { pt = c.children[0].type_ann; }
+        if (pt != null) { o.tok(": "); sp_type(pt, it, o); }
+    }
+    o.tok(")");
+}
+
 fn void sp_fn_decl(Node* n, pfront_core::Interner* it, SrcOut* o)
 {
     sp_visibility(n, o);
     if (n.kind == Nk.N_DECL_EXTERN_FN)
     {
+        /*
+         `extern fn putchar(c: i64) -> i64` -- the BRACE spelling, with no
+         colon and no trailing semicolon. type_ann is the RESULT only and the
+         parameters are N_DECL_PARAM children, exactly like a brace-style fn;
+         printing type_ann through sp_type gave `extern fn p : fn() -> ()`,
+         which is a type expression in a declaration slot and does not parse.
+        */
         o.tok("extern fn ");
         char* nm = sp_name(n, it);
         o.tok(nm != null ? nm : "_ext");
-        o.tok(" : ");
+        sp_param_list(n, it, o);
+        o.tok(" -> ");
         if (n.type_ann != null) { sp_type(n.type_ann, it, o); }
-        o.tok(";");
+        else { o.tok("()"); }
         o.newline();
         return;
     }
@@ -2305,21 +2396,8 @@ fn void sp_fn_decl(Node* n, pfront_core::Interner* it, SrcOut* o)
     }
     if (brace_style)
     {
-        o.tok("(");
-        bool first = true;
-        for (usz i = 0; i < n.child_count; i++)
-        {
-            Node* c = n.children[i];
-            if (c.kind != Nk.N_DECL_PARAM) { continue; }
-            if (!first) { o.tok(", "); }
-            first = false;
-            char* pn = sp_name(c, it);
-            o.tok(pn != null ? pn : "_");
-            Node* pt = c.type_ann;
-            if (pt == null && c.child_count > 0) { pt = c.children[0].type_ann; }
-            if (pt != null) { o.tok(": "); sp_type(pt, it, o); }
-        }
-        o.tok(") -> ");
+        sp_param_list(n, it, o);
+        o.tok(" -> ");
         if (n.type_ann != null) { sp_type(n.type_ann, it, o); }
         else { o.tok("()"); }
     }
