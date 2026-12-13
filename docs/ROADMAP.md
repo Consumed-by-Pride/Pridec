@@ -1,0 +1,366 @@
+# Pride — roadmap
+
+**This document is the handoff.** If you are a fresh instance with no context,
+read §1–§4 before touching code. Every number here was measured, not estimated.
+Every number has the command that produces it.
+
+Last measured: `54f179b`, 2026-12-13.
+
+---
+
+## 1. The goal
+
+Pride is a systems language. The target:
+
+- **Runtime speed: at or above Rust.** The lever is not the frontend — it is
+  monomorphization, the AIR optimizer, and codegen.
+- **Compile speed: far faster than Rust** for ordinary `.pie` source. Slowdowns
+  from IRDL / PGN metaprogramming are acceptable and expected — that is the
+  programmer choosing to do more work.
+- **The programmer is treated as competent.** Errors are precise and
+  convoluted, not hand-holding. Rust's ~700 `E0xxx` codes is the right shape;
+  Pride currently emits **142** distinct codes. Exit code 1 means warnings.
+- **Nothing is hidden.** Every layer — AST, types, AIR, optimization passes —
+  is inspectable and overridable from the language.
+- **C++ with functional flavor, extreme metaprogramming, few restrictions.**
+
+The frontend is everything that emits AIR: `pfront/*.c3` and
+`pfront/pear_ir/*.c3`. The backend consumes `.air`. That boundary is settled.
+
+---
+
+## 2. Invariants — read these before writing any code
+
+These exist because the project drifted badly once. Each one is a rule that a
+previous failure earned.
+
+1. **No padding, no stubs.** A line of code must back a capability with a probe
+   and a gate run. The 2026-11-27 reality audit found stubs and shamed them;
+   they were deleted. Do not reintroduce them.
+2. **Every campaign row lands with its gates green.** Never a commit that
+   trades a gate for LoC. Baselines live in `tests/baselines.tsv`.
+3. **A theory pass that nothing consumes is decoration.** If a module cannot
+   influence a decision the compiler makes, it does not count toward
+   capability — only toward line count. Prefer wiring to writing (§5 Phase 2).
+4. **Refusals must be honest.** A construct the lowerer cannot model must
+   refuse loudly, never lower silently to something wrong. `air_low` already
+   does this; keep it.
+5. **Do not grow Stage A by widening the grammar.** Grammar growth is a design
+   decision for the owner. Stage A grows through recovery, diagnostics,
+   attributes and pretty-printing (§5 Phase 0).
+6. **The document must stay true.** If you change behaviour, change this file
+   or the doc that describes it, in the same commit.
+
+---
+
+## 3. Baseline — measured, not remembered
+
+| Metric | Value | Command |
+|---|---:|---|
+| Frontend `.c3` lines | **110,950** | `find pfront -name '*.c3' \| xargs wc -l \| tail -1` |
+| Modules | 131 | `ls pfront/*.c3 pfront/pear_ir/*.c3 \| wc -l` |
+| Theory layer | **45,872** (41%) | `find pfront -name 'theory_*.c3' \| xargs wc -l \| tail -1` |
+| AIR / pear_ir | **22,183** | `find pfront/pear_ir -name '*.c3' \| xargs wc -l \| tail -1` |
+| Stage A (lex+parse+resolve+fmt+ext) | **17,602** | `wc -l pfront/pfront_{lex,parse,resolve,fmt,ext}.c3` |
+| Optimizer passes (AIR-level) | **9,063** | see §4 |
+| Type representation (`pfront_types.c3`) | **1,153** | `wc -l pfront/pfront_types.c3` |
+| Const eval (`pfront_constfold.c3`) | **983** | `wc -l pfront/pfront_constfold.c3` |
+| AST pretty-printer (`pfront_dump.c3`) | **374** | `wc -l pfront/pfront_dump.c3` |
+| Distinct diagnostic codes | **142** | `grep -rhoE "PH_[A-Z]+, *[0-9]{3,5}" pfront/*.c3 \| grep -oE "[0-9]{3,5}" \| sort -u \| wc -l` |
+| Self-compile time | **2.4 s** | timed `c3c` build of all 131 modules |
+
+**Gates (all green at baseline):**
+
+```
+pfront 187/0 · conformance 262/0 (29 advisory skips) · stdlib 261/261
+fmt 608/0 · exec 46/0 · air 308/0 · contracts 12/0 · grown 58/58
+```
+
+Corpus sanity: **856 of 997** sources under `tests/ examples/ stdlib/` compile
+with 0 errors. The 141 that do not are almost entirely intentional negative
+fixtures. Do not "fix" them without checking `EXPECT_*` lines first.
+
+---
+
+## 4. The diagnosis — why it got messy
+
+**Five incompatible notions of "what a program is" coexist:**
+
+1. **PNode** — the untyped AST. This is what actually gets compiled.
+2. **AIR 1.0** — the λ̄μμ̃ vision (`docs/specs/AIR-1.0-vision.md`, deleted
+   2026-12-11). Aspirational; recoverable via
+   `git show dc3b8ad^:docs/specs/AIR-1.0-vision.md`.
+3. **AIR 3.1** — the implemented text format (`docs/specs/AIR.md`). This is a
+   **serialization boundary**, not an analysis site.
+4. **The theory layer** — 47 modules, **45,872 lines**, modelling types,
+   records, effects, linearity, subtyping, session types, modal TT, SSA, … in
+   47 separate worlds.
+5. **`legacy/pride1`** — the previous compiler, 47,187 lines, still in tree.
+
+Rust has one chain — `source → HIR → MIR → codegen` — and every line serves it.
+That is why 450k lines there are not messy.
+
+**The structural bug:** the theory layer operates on the *untyped* PNode and is
+**entirely advisory**. From `pfront/README.md`: *"no theory pass rejects a
+program. They report."* And measured:
+
+Measured from real `import` statements, the theory layer is a **genuine
+dependency lattice**, not a flat list:
+
+- `theory_term` is imported by ~32 modules — its `Term` type is shared.
+- `theory_bidi` builds on `theory_cmtt` + `theory_modal`;
+  `theory_eclass` on `theory_egraph`; `theory_irdlssa` on `theory_irdl`;
+  `theory_cmtt_meta` on `theory_cmtt` + `theory_setops` + `theory_hered`.
+- `theory_check.c3` imports ~45 of them and sequences the pipeline.
+
+So **the theory layer does compose with itself.** That is real structure and it
+should not be thrown away.
+
+**The actual gap is narrower and sharper:** the lattice never touches the
+*compiler's* decisions. `theory_check` runs after resolution, reads PNode,
+collects verdicts into diagnostics, and nothing feeds back into typing or
+lowering. `theory_subtype_engine.c3` computes real DNF emptiness and the answer
+becomes a diagnostic string.
+
+So the typing stayed *advisory* relative to compilation — not because the
+theory modules cannot talk to each other, but because the seam to the compiler
+does not exist. That is a much smaller missing piece than a rewrite, and it is
+why Phase 2 is mostly *plumbing* rather than new theory.
+
+**Against Rust's stage table:**
+
+| Stage | Rust | Pride | Ratio |
+|---|---:|---:|---:|
+| Stage A — lex/parse/expand | 116,838 | 17,602 | 15% |
+| MIR build (source → IR emit) | 21,572 | **22,183** | **103%** |
+| Type checking + inference | ~113,000 | 6,625 | 6% |
+| MIR optimization passes | 33,932 | 9,063 | 27% |
+| Const eval | 21,007 | 983 | 5% |
+| Trait selection / solver | 66,000 | 0 consumable | — |
+
+**AIR emission is already at parity with rustc.** That is not the problem and
+should not be rewritten. The hole is Stage B, and within Stage B it is
+concentrated almost entirely in one place:
+
+> **`pfront_types.c3` is 1,153 lines.** In rustc the equivalent data structure
+> (`rustc_type_ir`) anchors ~138,000 lines of typeck, trait selection,
+> inference and the solver.
+
+You cannot build 300k lines of Stage B on a 1.1k-line type module. That is the
+whole of it.
+
+---
+
+## 5. The plan
+
+Order matters. Doing these out of order produces 190k lines with 80k orphaned.
+
+### Phase 0 — Benchmark harness (~500 lines) — DO THIS FIRST
+
+`docs/pfront/REPORT.md` says *"Performance is unknown. No benchmarks have been
+run."* You are about to write ~50k lines against an unmeasured target.
+
+- Wall-clock benchmark harness over the corpus (compile time per source).
+- Steady-state runtime benchmarks: `examples/tokei` is the natural candidate
+  (a real multi-module program, already in tree).
+- Record in a tracked file so trends are visible across commits.
+
+**Exit:** a committed table of numbers. No optimization work before this
+exists.
+
+### Phase 1 — `pfront_types` becomes a real type IR (~5–7k)
+
+The keystone. Nothing else in Stage B works without it.
+
+- Interned types with canonical forms.
+- Inference variables on a proper union-find **in the compiler's path** —
+  the union-find currently lives in `theory_subtype_engine.c3`; it must become
+  the real one, not a parallel copy.
+- An `Obligation` type: something the checker can be *asked* and can *answer*.
+- A query/caching layer so checking is incremental.
+
+**Exit:** an obligation can be created, deferred, and solved; `pfront_check`
+and `pfront_infer` are its only clients; existing gates stay green.
+
+**Do not:** make this a rewrite of `pfront_types`. Extend it. Its 1,153 lines
+are the correct starting shape.
+
+### Phase 2 — make the theory layer consumable (~10–15k) — **the payoff phase**
+
+This is where 45,872 existing lines start earning.
+
+Wire each theory module to a real consumer. Each seam is 1–3k and converts
+5–10k of dead theory into load-bearing analysis:
+
+| Theory module | Becomes the consumer for |
+|---|---|
+| `theory_subtype_engine` | the `Obligation` solver that typeck calls |
+| `theory_records` | field access and struct-literal checking |
+| `theory_linearity` | a real escape/borrow check that can **reject** |
+| `theory_effects` | effect-row checking in `pfront_check` |
+| `theory_rowinfer` | row inference driven by the type IR |
+| `theory_stratified` | positivity/termination that rejects a bad definition |
+
+**Entry criterion:** Phase 1 landed. Note the lattice already composes
+internally (§4) — the work here is the *seam to the compiler*, which is why it
+is plumbing-heavy and could come in under budget. **This phase is not
+optional** — if the theory layer must stay advisory, Phases 1 and 2 evaporate
+and the plan tops out near 170k. Owner decision required; see §7.
+
+**Exit:** at least three theory modules can *reject* a program (exit code 2,
+not a note), and each has a `tests/pfront` fixture that proves it.
+
+### Phase 3 — Stage A beyond parity (~28–32k) — owner wants this
+
+Stage A is 17,602 lines, 15% of rustc's. But rustc's Stage A is dominated by
+things Pride does differently on purpose (`rustc_expand` 12.5k,
+`rustc_builtin_macros` 12.7k — Pride does metaprogramming at the AST level via
+IRDL/quote/splice/reify). **Do not grow Stage A by widening the grammar.**
+
+Four items are genuinely missing and each is independently verifiable:
+
+**3a. Diagnostics overhaul (~7k).** 142 codes → 400+.
+- Rich spans, labels, machine-applicable suggestions.
+- Every `Obligation` failure from Phase 1 gets a code. Do not invent codes;
+  let them fall out of the solver's failure modes.
+- `rustc_lint_defs` alone is 6,624 lines — the definitions are the work.
+
+**3b. AST pretty-printer with round-trip property (~5k).** `pfront_dump.c3`
+is 374 lines; `rustc_ast_pretty` is 5,211.
+- Emit source from PNode, not a debug dump.
+- **Property gate:** `parse(print(parse(x)))` must fingerprint-identical to
+  `parse(x)` across the whole corpus. This is a real correctness claim.
+
+**3c. Attribute system (~4–6k).** Currently ~nothing; `rustc_attr_parsing` is
+17,095. Parse `#attr(args)`, validate against a known set, lint unknown ones,
+carry them to AIR. The `#extern`/`#cc`/`#packed` cases already work ad hoc —
+make the mechanism real.
+
+**3d. Parser error recovery (~4–5k).** Today a syntax error aborts the file.
+Real recovery produces a tree anyway, so one bad line does not hide the next
+twenty — which matters enormously for a compiler whose users are expected to
+make few mistakes but complex ones.
+
+**Exit:** all four with gates; round-trip property green across the corpus;
+cases where a single syntax error previously masked others now report all.
+
+### Phase 4 — Stage B depth (~15–25k)
+
+- **Const evaluation as an interpreter (~6–10k).** Rust 21,007; Pride 983 lines
+  of folding in `pfront_constfold.c3`.
+- **Shared dataflow framework (~3–5k).** `licm`/`gvn`/`dfe`/`adce`/`cp` each
+  hand-roll liveness. A framework (Rust `rustc_mir_dataflow` = 6,952) makes
+  every pass smaller and adds capability.
+- **Real enforcement of effects/linearity on the compiled path (~8–12k).**
+  Phase 2 makes these checks exist; this makes them complete.
+
+### Phase 5 — AIR becomes an analysis site (~15–25k)
+
+Today the 9,063 lines of optimizer passes run on **PNode**, and AIR is a
+lossless text format. rustc's `rustc_mir_transform` is 33,932 lines of passes
+over MIR with a framework around it.
+
+- AIR verifier and transformation framework.
+- Migrate the optimizer onto AIR.
+- This is what makes "AIR is a better HIR" true rather than aspirational.
+
+### Running total
+
+| Phase | Lines | Cumulative |
+|---|---:|---:|
+| 0 benchmarks | 0.5k | 111.5k |
+| 1 type IR | 5–7k | ~117k |
+| 2 theory wired | 10–15k | ~130k |
+| 3 Stage A parity | 28–32k | ~160k |
+| 4 Stage B depth | 15–25k | ~180k |
+| 5 AIR framework | 15–25k | **~200k** |
+
+200k is reachable — but only if Phase 2 happens. Reaching it by padding theory
+would mean 80k of lines that still cannot influence anything.
+
+---
+
+## 6. Environment — how to actually build and test here
+
+**Toolchain** (present in this sandbox, may need refetching in a new one):
+
+```bash
+~/.cache/c3tool/c3c086      # c3c 0.8.6
+~/c3lib086                  # its stdlib
+```
+
+**Build (2.4 s):**
+
+```bash
+~/.cache/c3tool/c3c086 compile --max-stack-object-size 262144 \
+  --stdlib ~/c3lib086 pfront/*.c3 pfront/pear_ir/*.c3 -o pfrontc
+```
+
+**Test.** The `Makefile` wants c3c **v0.8.4** from a GitHub release URL that is
+**blocked** in this sandbox. Override both paths:
+
+```bash
+make test-pfront C3C=$HOME/.cache/c3tool/c3c086 C3C_LIB=$HOME/c3lib086
+```
+
+**Gotchas that cost time:**
+
+- `pfrontc`'s diagnostic output is printed even on rc=0 for warnings. Exit
+  code **1 means warnings**, not failure — do not chain invocations with `&&`.
+- `--quiet` suppresses the summary line. If you are parsing output for
+  `errors=N`, do not pass `--quiet`.
+- A `.pie` file invoked by bare relative path fails with `E2004 cannot open
+  input file`. Pass the path as the compiler expects it from the repo root, and
+  for multi-module programs add `-I <root>`.
+- `examples/tokei` is a real multi-module program: compile it with
+  `cd examples && pfrontc tokei/main.pie -I . -I <repo>/stdlib`.
+- The theory report is enormous. Grep for the line you want; never dump it.
+- Headless Chromium cannot be downloaded here (blocked host). Do not waste time
+  on browser-based verification.
+
+---
+
+## 7. Open decisions — the owner must answer these
+
+1. **May the theory layer stop being advisory?** Phase 2 requires it. Without
+   it, the plan tops out ~170k. *Recommend: yes.*
+2. **Is `legacy/pride1` (47,187 lines) dead weight to delete, or reference to
+   keep?** It is not compiled and not gated. Its presence confuses tooling
+   (it inflates every repo-wide grep and every third-party index).
+3. **Grammar growth.** Phase 3 deliberately does *not* add constructs. If new
+   constructs are wanted (an error model, `defer`, richer patterns), that is a
+   separate design track and should be specified before it is coded.
+4. **Backend boundary.** `.lair → .ll` versus rewriting LLVM in Pride stays
+   with the owner and is out of scope here.
+
+---
+
+## 8. Explicit non-goals
+
+- Rewriting `pear_ir` / AIR emission. **Already at parity with rustc.**
+- Growing Stage A by adding grammar.
+- Any line of theory that has no named consumer.
+- Deleting the theory layer. It is the crown jewels — Phase 2 makes it load
+  bearing rather than ornamental. That is the opposite of deleting it.
+
+---
+
+## 9. How to resume — first hour of a fresh instance
+
+1. `git log --oneline -10` and `git status`. Read this file top to bottom.
+2. Verify the baseline in §3 with those exact commands. If numbers disagree
+   with this file, **this file is stale — fix it in the same commit as your
+   first change.**
+3. Build (§6). Run `make test-pfront` with the override (§6). Confirm 187/0.
+4. Find which phase is furthest along: `grep -c "" pfront/pfront_types.c3` for
+   Phase 1, count `theory_*.c3` importers for Phase 2.
+5. Pick the earliest phase that is not complete. **Do not start Phase 3 before
+   Phase 1**, and never before Phase 0.
+6. Land small: one seam, one gate, one commit. Update §3 in that commit.
+
+`docs/CODEMAP.md` has the measured module map and guided tours.
+`docs/codemap.html` is the same data as an interactive page.
+`docs/specs/AIR.md` is the normative AIR format and is **not stale** — trust it.
+`docs/design/FRONTEND_150K.md` is the old campaign log. **It is stale**: its
+last 40 rows cite `see git log` instead of commits, and it has not been updated
+since 110,848 lines. Treat this roadmap as its replacement.
