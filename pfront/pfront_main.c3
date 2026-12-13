@@ -35,6 +35,7 @@ import theory_egraph;
 import pfront_source;
 import pfront_types;
 import pfront_obligation;
+import pfront_subtypebridge;
 import pfront_typequery;
 import pfront_typetrail;
 import pfront_infer;
@@ -565,6 +566,20 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
             {
                 obls.init(tt);
                 if (trail != null) { obls.trail = trail; }
+            }
+            /*
+             Attach the theory-backed second opinion. It owns a TypeStore and an
+             Engine, both large and both optional: if either allocation fails the
+             bridge reports itself unavailable and every query becomes BR_SKIP,
+             which leaves the solver exactly as it was. A missing second opinion
+             must never change an answer.
+            */
+            pfront_subtypebridge::SubtypeBridge* sbridge =
+                (pfront_subtypebridge::SubtypeBridge*)malloc(pfront_subtypebridge::SubtypeBridge::size);
+            if (sbridge != null)
+            {
+                sbridge.init(tt);
+                if (sbridge.attach() && obls != null) { obls.bridge = sbridge; }
             }
             pfront_typequery::QueryTable* tq =
                 (pfront_typequery::QueryTable*)malloc(pfront_typequery::QueryTable::size);

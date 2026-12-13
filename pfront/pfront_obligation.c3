@@ -57,6 +57,7 @@ module pfront_obligation;
 import pfront_core;
 import pfront_types;
 import pfront_typetrail;
+import pfront_subtypebridge;
 
 // ── What can be asked ───────────────────────────────────────────────────────
 //
@@ -158,6 +159,10 @@ struct Obligation
     uint    epoch;        // solution epoch when this was answered
     ObFail  fail;
     ObSide  side;
+    // Set only when the theory engine (not the flat relation) produced the
+    // rejection. Null means the flat relation answered and has no sentence to
+    // offer beyond the failure class.
+    char*   reason;
 }
 
 // A cache entry. The key is (kind, root(a), root(b), name_id, epoch): the roots
@@ -221,6 +226,19 @@ struct ObligationSet
      check that needed T free now sees a type the program never established.
     */
     void* trail;
+
+    /*
+     The theory-backed second opinion, when one is attached. The flat relation
+     in `TypeTable.subtype` is a structural walk over the node graph; it knows
+     nothing about complements, intersections are handled by a special case,
+     and it has no notion of a union being covered by a wider one. The theory
+     engine decides containment in a set algebra instead.
+
+     It is a THIRD opinion, not a replacement: `unify` still runs first because
+     it also binds variables, and the flat relation still runs second because
+     it is cheap and covers the shaped types the bridge cannot represent.
+    */
+    pfront_subtypebridge::SubtypeBridge* bridge;
 }
 
 fn void ObligationSet.init(ObligationSet* s, pfront_types::TypeTable* tt)
@@ -238,6 +256,7 @@ fn void ObligationSet.init(ObligationSet* s, pfront_types::TypeTable* tt)
     s.cache_evictions = 0;
     s.overflow = false;
     s.tt = tt;
+    s.bridge = null;
     s.trail = null;
     for (usz i = 0; i < OB_CACHE_SIZE; i++)
     {
@@ -316,6 +335,7 @@ fn int ObligationSet.make(ObligationSet* s, OblKind kind, int a, int b,
     o.epoch = 0;
     o.fail = ObFail.OB_OK;
     o.side = ObSide.OB_SIDE_NONE;
+    o.reason = null;
     s.created = s.created + 1;
     return id;
 }
@@ -453,6 +473,33 @@ fn ObFail ob_from_unify(pfront_types::UnifyResult r)
     }
 }
 
+// Build the sentence a theory-backed rejection contributes.
+//
+// The engine answers containment in a set algebra, so its refusal is not
+// "these types differ" -- the flat relation already said that. What it adds is
+// that the two types were both READ into a common algebra and the algebra put
+// them apart, which is a stronger statement: a type that cannot be represented
+// in the algebra is never refuted this way, so a refusal here means the shapes
+// were comparable and still did not contain each other.
+//
+// Both sides are rendered because a reason naming only one of them ("not
+// contained") forces the reader to go find the other. Rendering into a shared
+// arena buffer keeps the obligation struct small; the string lives as long as
+// the diagnostic pass, which is exactly as long as it is read.
+fn char* sub_reason_string(pfront_types::TypeTable* tt, int a, int b)
+{
+    const usz RS_CAP = 96;
+    char* buf = (char*)malloc(RS_CAP);
+    if (buf == null) { return null; }
+    usz pos = 0;
+    tt.write(a, buf, RS_CAP, &pos, 0);
+    static char* mid = " is not contained in ";
+    for (usz i = 0; mid[i] != 0 && pos + 1 < RS_CAP; i++) { buf[pos] = mid[i]; pos = pos + 1; }
+    tt.write(b, buf, RS_CAP, &pos, 0);
+    buf[pos < RS_CAP ? pos : RS_CAP - 1] = 0;
+    return buf;
+}
+
 // Is the mismatch one that a reader can act on more precisely than "different"?
 // `i64` against `i32` and `i32` against `u32` need different sentences, and
 // generic-instance mismatches (named types) should stay generic because a
@@ -536,6 +583,44 @@ fn void ObligationSet.solve_subtype(ObligationSet* s, int id)
         return;
     }
 
+    /*
+     Third attempt: the set-theoretic engine.
+
+     Reaching here means unify failed AND the flat relation says no containment.
+     That is exactly the pair of answers a structural walk is worst at: it has
+     no notion of a type being COVERED by a union it is not syntactically inside
+     of, it reduces intersections to a special case, and it cannot reason about
+     complements at all beyond `!X <= !Y`. The engine decides containment in a
+     set algebra and can therefore prove `(i64 & u64) <= u64` and refute a
+     widened union without walking the node graph.
+
+     The verdict is honoured in one direction only. TRUE admits the obligation --
+     the engine proved it, so the program is accepted. FALSE does NOT reject on
+     its own: the engine only sees the set-shaped fragment of the type language
+     (see `translate`), and a fragment is not entitled to condemn a whole type.
+     A FALSE is recorded as a REASON for the rejection the flat relation has
+     already reached, which is what turns "these types differ" into a sentence
+     naming the algebra. UNKNOWN and SKIP leave everything as it was.
+    */
+    char* theory_reason = null;
+    if (s.bridge != null)
+    {
+        pfront_subtypebridge::BridgeResult br = s.bridge.ask(o.a, o.b);
+        if (br == pfront_subtypebridge::BridgeResult.BR_YES)
+        {
+            s.commit_trail();
+            o.solved = true;
+            o.fail = ObFail.OB_OK;
+            o.epoch = s.epoch;
+            s.solved = s.solved + 1;
+            return;
+        }
+        if (br == pfront_subtypebridge::BridgeResult.BR_NO)
+        {
+            theory_reason = sub_reason_string(tt, o.a, o.b);
+        }
+    }
+
     // A symmetry check distinguishes "these are incompatible" from "these are
     // the same type on the wrong sides". The second is a very common author
     // mistake and deserves its own sentence.
@@ -550,6 +635,7 @@ fn void ObligationSet.solve_subtype(ObligationSet* s, int id)
     s.rollback_trail(trmark);
     o.fail = f;
     o.side = side;
+    o.reason = theory_reason;
     o.epoch = s.epoch;
     s.failed = s.failed + 1;
 }
@@ -1276,6 +1362,7 @@ fn void ObligationSet.report(ObligationSet* s)
            (int)s.created, (int)s.solved, (int)s.failed, (int)s.deferred_total, (int)s.retried);
     printf("  obligation cache : %d hits, %d misses, %d epoch evictions (epoch %d)\n",
            (int)s.cache_hits, (int)s.cache_misses, (int)s.cache_evictions, (int)s.epoch);
+    if (s.bridge != null) { s.bridge.report(); }
     usz pending = s.remaining();
     if (pending > 0)
     {

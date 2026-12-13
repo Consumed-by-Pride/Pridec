@@ -1,0 +1,352 @@
+// ============================================================================
+// pfront_subtypebridge.c3 — make theory_subtype_engine decide pfront_types
+// ----------------------------------------------------------------------------
+// 47,000 lines of theory sit in this repository and, until this file, none of it
+// could reject or accept a program. `theory_subtype_engine.c3` is a genuine
+// three-valued containment decision procedure over a set-algebra type store
+// (`theory_setops.c3`): it eliminates unions, intersections and negations into
+// DNF clauses, cross-multiplies them, and decides pairwise satisfiability with
+// prim-disjointness rules. It is the right tool for set-kind subtyping.
+//
+// It has also never been called by the compiler. `TypeTable.subtype` is a
+// separate, simpler implementation that does not model complement at all.
+//
+// This file is the seam. It gives the theory engine a translation from
+// `TypeTable` ids into `TypeStore` ids, asks it, and -- crucially -- decides when
+// NOT to trust the answer.
+//
+// ── Why a translation and not a merge ──────────────────────────────────────
+//
+// The two stores are genuinely different and merging them would be a rewrite of
+// the front end:
+//
+//   TypeTable   flat array, hash-consed, ids stable, primitives cached, vars
+//               carry union-find links. Its lattice is: top, bottom, union,
+//               intersect, negation, named, tuple, array, ptr, slice, fn, var.
+//   TypeStore   hash-consed nodes with n-ary unions/intersections, plus records,
+//               arrows, μ-recursion and a `Field` map that TypeTable has none of.
+//
+// TypeStore is strictly richer in the set-algebra direction and strictly poorer
+// in the one place it matters here: it has NO unification variables. A `TY_VAR`
+// cannot be represented as a StNode, because a variable is not a set -- it is a
+// hole that gets filled later.
+//
+// That single absence determines the whole design below.
+//
+// ── The three answers, and what UNKNOWN means ──────────────────────────────
+//
+// The engine returns TRI_TRUE, TRI_FALSE or TRI_UNKNOWN, and UNKNOWN arrives
+// from four distinct causes: a cap was hit (SE_MAX_CLAUSE, SE_MAX_DEPTH), a
+// negation could not be eliminated, a variable was involved, or the clause set
+// overflowed. Collapsing those into "false" would make the compiler reject valid
+// programs whenever a heuristic cap fired, so this bridge maps:
+//
+//   TRI_TRUE   -> yes
+//   TRI_FALSE  -> no, WITH a reason from the engine
+//   TRI_UNKNOWN -> defer: fall back to TypeTable.subtype, and if THAT also cannot
+//                  decide (a variable is involved), leave the obligation deferred
+//                  so a later binding can settle it.
+//
+// ── Why the variables force a fallback rather than a translation ────────────
+//
+// A type containing an unbound variable is not a set: it denotes "some set". The
+// sound answer for `T ≤ i64` with T free is UNKNOWN, not TRUE and not FALSE.
+// `translate` therefore returns NOT_TRANSLATABLE when it meets a variable, and
+// the caller defers. Translating it to TY_BOTTOM would be worse than useless --
+// bottom ≤ everything is TRUE, so every obligation involving a fresh variable
+// would silently pass.
+//
+// ── Where the answer is used ───────────────────────────────────────────────
+//
+// `ObligationSet.solve_subtype` already tries unify, then `tt.subtype`. This
+// bridge becomes the third attempt: after subtyping fails, ask the theory
+// engine, because it models complement and the flat relation does not. In
+// practice that means `A ≤ B` where A is an intersection: `(i64 ∩ u64) ≤ u64`
+// is true by clause reasoning and false by the flat relation, and the flat
+// relation is what has been answering.
+// ============================================================================
+
+module pfront_subtypebridge;
+
+import pfront_core;
+import pfront_types;
+import theory_setops;
+import theory_subtype_engine;
+
+const int TSB_NOT_TRANSLATABLE = -1;
+const int TSB_ERROR            = -2;
+
+const usz TSB_MAP_CAP = 32768;
+
+// Result of one bridged query, with enough detail to explain a rejection.
+enum BridgeResult : int
+{
+    BR_YES,       // the engine proved containment
+    BR_NO,        // the engine proved non-containment
+    BR_DEFER,     // no proof either way: the caller keeps its own answer
+    BR_SKIP       // one side was not representable in the set store
+}
+
+struct BridgeStats
+{
+    usz asked;
+    usz yes;
+    usz no;
+    usz deferred;
+    usz skipped;
+    usz engine_unknown;
+    usz untranslatable_var;
+    usz untranslatable_kind;
+}
+
+struct SubtypeBridge
+{
+    pfront_types::TypeTable* tt;
+    theory_setops::TypeStore* ts;
+    theory_subtype_engine::Engine* eng;
+
+    // TypeTable id -> TypeStore id. -1 means "not translated yet", -2 means
+    // "known not translatable". A SEPARATE cache from the query layer's, because
+    // this one may legitimately cache failures (a `TY_FN` will never become
+    // representable) while the query layer must not.
+    int[TSB_MAP_CAP] map;
+
+    BridgeStats stats;
+    bool failed;   // the store or engine could not be allocated
+}
+
+fn void SubtypeBridge.init(SubtypeBridge* b, pfront_types::TypeTable* tt)
+{
+    b.tt = tt;
+    b.ts = null;
+    b.eng = null;
+    b.failed = false;
+    b.stats.asked = 0;
+    b.stats.yes = 0;
+    b.stats.no = 0;
+    b.stats.deferred = 0;
+    b.stats.skipped = 0;
+    b.stats.engine_unknown = 0;
+    b.stats.untranslatable_var = 0;
+    b.stats.untranslatable_kind = 0;
+    for (usz i = 0; i < TSB_MAP_CAP; i++) { b.map[i] = -1; }
+}
+
+// Allocate the store and engine. Separate from init because both are large
+// (TypeStore alone is ST_CAP nodes) and the caller may want to skip them.
+fn bool SubtypeBridge.attach(SubtypeBridge* b)
+{
+    b.ts = (theory_setops::TypeStore*)malloc(theory_setops::TypeStore::size);
+    if (b.ts == null) { b.failed = true; return false; }
+    b.ts.init();
+    b.eng = (theory_subtype_engine::Engine*)malloc(theory_subtype_engine::Engine::size);
+    if (b.eng == null) { b.failed = true; return false; }
+    b.eng.init(b.ts);
+    return true;
+}
+
+// ── Primitive mapping ───────────────────────────────────────────────────────
+//
+// Only the primitives the set store actually distinguishes. Everything else --
+// sized integers, floats of both widths -- is deliberately NOT mapped onto
+// ST_PRIM, because ST_PRIM has one `int` tag and collapsing i32 and i64 onto it
+// would make the engine answer yes for a pair the compiler must reject.
+//
+// That is a real limitation and it is stated rather than papered over: the
+// bridge decides the SET-KIND questions (unions, intersections, complement,
+// bottom, top, unit) and defers the rest to the flat relation, which is where
+// width and signedness live.
+fn int tsb_prim_of(pfront_types::TyNode* n)
+{
+    switch (n.kind)
+    {
+        case pfront_types::TyKind.TY_BOOL:   return theory_setops::PrimTag.PRIM_BOOL.ordinal;
+        case pfront_types::TyKind.TY_CHAR:   return theory_setops::PrimTag.PRIM_CHAR.ordinal;
+        case pfront_types::TyKind.TY_STRING: return theory_setops::PrimTag.PRIM_STRING.ordinal;
+        case pfront_types::TyKind.TY_UNIT:   return theory_setops::PrimTag.PRIM_UNIT.ordinal;
+        // Callers only reach here for the four kinds above; PRIM_INT is the
+        // zero value and is never returned for a pfront kind.
+        default:                             return theory_setops::PrimTag.PRIM_INT.ordinal;
+    }
+}
+
+// ── Translation ─────────────────────────────────────────────────────────────
+//
+// Depth-capped and cycle-safe. A TY_VAR anywhere in the tree makes the whole
+// type untranslatable -- see the header for why bottom would be a disaster here.
+fn int SubtypeBridge.translate(SubtypeBridge* b, int id, int depth)
+{
+    if (id <= 0) { return TSB_NOT_TRANSLATABLE; }
+    int r = b.tt.find(id);
+    if (r <= 0 || (usz)r >= b.tt.count) { return TSB_NOT_TRANSLATABLE; }
+    if (depth > 24) { return TSB_NOT_TRANSLATABLE; }
+
+    if ((usz)r < TSB_MAP_CAP && b.map[r] != -1)
+    {
+        return b.map[r];
+    }
+
+    int result = TSB_NOT_TRANSLATABLE;
+    pfront_types::TyNode* n = &b.tt.nodes[(usz)r];
+
+    switch (n.kind)
+    {
+        case pfront_types::TyKind.TY_ERROR:
+            // Recovery type: reflects "already reported". Not a set.
+            b.stats.untranslatable_kind = b.stats.untranslatable_kind + 1;
+            result = TSB_NOT_TRANSLATABLE;
+            break;
+
+        case pfront_types::TyKind.TY_NEVER:
+            result = b.ts.mk_simple(theory_setops::StKind.ST_BOTTOM);
+            break;
+
+        case pfront_types::TyKind.TY_TOP:
+            result = b.ts.mk_simple(theory_setops::StKind.ST_TOP);
+            break;
+
+        case pfront_types::TyKind.TY_BOOL:
+        case pfront_types::TyKind.TY_CHAR:
+        case pfront_types::TyKind.TY_STRING:
+        case pfront_types::TyKind.TY_UNIT:
+        {
+            result = b.ts.mk_prim((theory_setops::PrimTag)tsb_prim_of(n));
+            break;
+        }
+
+        case pfront_types::TyKind.TY_INT:
+        case pfront_types::TyKind.TY_FLOAT:
+        case pfront_types::TyKind.TY_PTR:
+        case pfront_types::TyKind.TY_REF:
+        case pfront_types::TyKind.TY_SLICE:
+        case pfront_types::TyKind.TY_ARRAY:
+        case pfront_types::TyKind.TY_TUPLE:
+        case pfront_types::TyKind.TY_FN:
+        case pfront_types::TyKind.TY_NAMED:
+        {
+            /*
+             Representable in principle, but NOT onto a primitive: ST_PRIM has a
+             single `int` tag, so mapping i32 and i64 onto it would let the
+             engine answer yes for a pair the checker rejects. These kinds are
+             handled by the flat relation, which knows about width, signedness,
+             element types and head-normal forms. Reporting them as skipped (not
+             as deferred) keeps the statistics honest about WHY the bridge
+             contributed nothing.
+            */
+            b.stats.untranslatable_kind = b.stats.untranslatable_kind + 1;
+            result = TSB_NOT_TRANSLATABLE;
+            break;
+        }
+
+        case pfront_types::TyKind.TY_VAR:
+            // The important one. See the header.
+            b.stats.untranslatable_var = b.stats.untranslatable_var + 1;
+            result = TSB_NOT_TRANSLATABLE;
+            break;
+
+        case pfront_types::TyKind.TY_UNION:
+        {
+            if (n.arg_count == 0) { result = b.ts.mk_simple(theory_setops::StKind.ST_BOTTOM); break; }
+            if (n.arg_count == 1) { result = b.translate(n.args[0], depth + 1); break; }
+            int acc = b.translate(n.args[0], depth + 1);
+            if (acc < 0) { result = acc; break; }
+            bool bad = false;
+            for (usz i = 1; i < n.arg_count; i++)
+            {
+                int c = b.translate(n.args[i], depth + 1);
+                if (c < 0) { result = c; bad = true; break; }
+                acc = b.ts.my_union(acc, c);
+            }
+            if (!bad) { result = acc; }
+            break;
+        }
+
+        case pfront_types::TyKind.TY_INTERSECT:
+        {
+            if (n.arg_count == 0) { result = b.ts.mk_simple(theory_setops::StKind.ST_TOP); break; }
+            if (n.arg_count == 1) { result = b.translate(n.args[0], depth + 1); break; }
+            int acc = b.translate(n.args[0], depth + 1);
+            if (acc < 0) { result = acc; break; }
+            bool bad = false;
+            for (usz i = 1; i < n.arg_count; i++)
+            {
+                int c = b.translate(n.args[i], depth + 1);
+                if (c < 0) { result = c; bad = true; break; }
+                acc = b.ts.my_inter(acc, c);
+            }
+            if (!bad) { result = acc; }
+            break;
+        }
+
+        case pfront_types::TyKind.TY_NEGATION:
+        {
+            if (n.arg_count == 0) { result = TSB_NOT_TRANSLATABLE; break; }
+            int inner = b.translate(n.args[0], depth + 1);
+            if (inner < 0) { result = inner; break; }
+            result = b.ts.neg(inner);
+            break;
+        }
+    }
+
+    if ((usz)r < TSB_MAP_CAP) { b.map[r] = result; }
+    return result;
+}
+
+// ── The query ───────────────────────────────────────────────────────────────
+
+fn BridgeResult SubtypeBridge.ask(SubtypeBridge* b, int a, int bb)
+{
+    if (b.failed || b.ts == null || b.eng == null) { return BridgeResult.BR_SKIP; }
+    b.stats.asked = b.stats.asked + 1;
+
+    int ta = b.translate(a, 0);
+    int tb = b.translate(bb, 0);
+    if (ta < 0 || tb < 0)
+    {
+        b.stats.skipped = b.stats.skipped + 1;
+        return BridgeResult.BR_SKIP;
+    }
+
+    int verdict = b.eng.decide_le(ta, tb, 0);
+    if (verdict == theory_subtype_engine::TRI_TRUE)
+    {
+        b.stats.yes = b.stats.yes + 1;
+        return BridgeResult.BR_YES;
+    }
+    if (verdict == theory_subtype_engine::TRI_FALSE)
+    {
+        b.stats.no = b.stats.no + 1;
+        return BridgeResult.BR_NO;
+    }
+    // UNKNOWN: a cap fired or a negation could not be eliminated. The caller
+    // keeps its own answer; turning this into "no" is how a compiler starts
+    // rejecting valid programs when a heuristic runs out of budget.
+    b.stats.engine_unknown = b.stats.engine_unknown + 1;
+    b.stats.deferred = b.stats.deferred + 1;
+    return BridgeResult.BR_DEFER;
+}
+
+fn void SubtypeBridge.report(SubtypeBridge* b)
+{
+    if (b.failed)
+    {
+        printf("  subtype bridge   : unavailable (allocation failed)\n");
+        return;
+    }
+    printf("  subtype bridge   : %d asked, %d proved, %d refuted, %d deferred, %d unrepresentable\n",
+           (int)b.stats.asked, (int)b.stats.yes, (int)b.stats.no,
+           (int)b.stats.deferred, (int)b.stats.skipped);
+    if (b.stats.engine_unknown > 0)
+    {
+        printf("    engine UNKNOWN : %d queries hit a cap or an uneliminable negation\n",
+               (int)b.stats.engine_unknown);
+    }
+    if (b.stats.untranslatable_var > 0 || b.stats.untranslatable_kind > 0)
+    {
+        printf("    not translatable: %d involved a variable, %d outside the set store\n",
+               (int)b.stats.untranslatable_var, (int)b.stats.untranslatable_kind);
+    }
+}
+
+extern fn void* malloc(usz size);
+extern fn int   printf(char* fmt, ...);

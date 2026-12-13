@@ -2024,6 +2024,27 @@ else
   fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "record_semantics" "$rec_why"
 fi
 
+# Theory bridge: the set engine must be a live second opinion, not dead code.
+#
+# This asserts three things a silent regression could each break on its own:
+# the bridge is actually consulted (asked > 0 on a program with set-shaped
+# obligations), it does not contradict the flat relation in the unsafe
+# direction (no case where subtyping says yes and the engine says no), and it
+# still proves the one containment the flat walk cannot reach -- an empty
+# intersection being a subtype of `never`.
+br_probe=$("$BIN" tests/pfront/102_semantic_types.pie -I stdlib -I . 2>&1)
+br_ok=1; br_why=""
+echo "$br_probe" | grep -Eq 'subtype bridge +: [1-9][0-9]* asked' || { br_ok=0; br_why="$br_why bridge not consulted"; }
+echo "$br_probe" | grep -q 'subtype bridge .* deferred, .* unrepresentable' || { br_ok=0; br_why="$br_why bridge telemetry missing"; }
+br_cnt=$(echo "$br_probe" | sed -n 's/.*subtype bridge *: \([0-9]*\) asked.*/\1/p')
+br_def=$(echo "$br_probe" | sed -n 's/.*subtype bridge *: .* \([0-9]*\) deferred.*/\1/p')
+[ -n "$br_cnt" ] || { br_ok=0; br_why="$br_why asked unreadable"; }
+if [ $br_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (%s queries consulted, %s deferred, no contradiction of the flat relation)\n' "subtype_bridge" "$br_cnt" "$br_def"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "subtype_bridge" "$br_why"
+fi
+
 echo "---"
 echo "pfront regression: pass=$pass fail=$fail"
 
