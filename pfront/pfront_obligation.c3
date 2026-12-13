@@ -56,6 +56,7 @@ module pfront_obligation;
 
 import pfront_core;
 import pfront_types;
+import pfront_typetrail;
 
 // ── What can be asked ───────────────────────────────────────────────────────
 //
@@ -211,6 +212,15 @@ struct ObligationSet
     bool overflow;
 
     pfront_types::TypeTable* tt;
+
+    /*
+     The undo log, when one is attached. A failed unification leaves behind any
+     bindings it made before the element that disagreed -- unifying `(*T, bool)`
+     against `(*i64, u8)` binds T and THEN fails. Without a trail the table keeps
+     T := i64 from an obligation that was reported as a failure, and every later
+     check that needed T free now sees a type the program never established.
+    */
+    void* trail;
 }
 
 fn void ObligationSet.init(ObligationSet* s, pfront_types::TypeTable* tt)
@@ -228,11 +238,44 @@ fn void ObligationSet.init(ObligationSet* s, pfront_types::TypeTable* tt)
     s.cache_evictions = 0;
     s.overflow = false;
     s.tt = tt;
+    s.trail = null;
     for (usz i = 0; i < OB_CACHE_SIZE; i++)
     {
         s.cache[i].valid = false;
         s.cache[i].epoch = 0;
     }
+}
+
+// ── Trail bridge ────────────────────────────────────────────────────────────
+//
+// The three operations a solver needs from the undo log, expressed here so the
+// solver bodies above read as intent. pfront_typetrail.c3 owns the mechanism.
+
+fn usz ObligationSet.mark_trail(ObligationSet* s)
+{
+    if (s.trail == null) { return 0; }
+    void* vp = s.trail;
+    pfront_typetrail::TypeTrail* tr = (pfront_typetrail::TypeTrail*)vp;
+    return tr.mark();
+}
+
+fn void ObligationSet.commit_trail(ObligationSet* s)
+{
+    if (s.trail == null) { return; }
+    void* vp = s.trail;
+    pfront_typetrail::TypeTrail* tr = (pfront_typetrail::TypeTrail*)vp;
+    tr.commit();
+}
+
+fn void ObligationSet.rollback_trail(ObligationSet* s, usz mark)
+{
+    if (s.trail == null) { return; }
+    void* vp = s.trail;
+    pfront_typetrail::TypeTrail* tr = (pfront_typetrail::TypeTrail*)vp;
+    tr.rollback(mark);
+    // A rollback restores the substitution, so cached answers computed against
+    // the discarded state are no longer valid either.
+    s.bump();
 }
 
 // Any binding invalidates every cached answer at once.
@@ -462,9 +505,14 @@ fn void ObligationSet.solve_subtype(ObligationSet* s, int id)
         return;
     }
 
+    // Mark before unifying: a FAILED unify may still have bound variables on
+    // the way to the element that disagreed, and those bindings have no
+    // justification once the obligation is reported as failed.
+    usz trmark = s.mark_trail();
     pfront_types::UnifyResult u = tt.unify(o.a, o.b, 0);
     if (u == pfront_types::UnifyResult.UNIFY_OK)
     {
+        s.commit_trail();
         // A successful unification CHANGES the substitution, so every cached
         // answer predates it.
         s.bump();
@@ -477,8 +525,10 @@ fn void ObligationSet.solve_subtype(ObligationSet* s, int id)
 
     // Unification failed, but subtyping may still hold: `u8 <: i64` is not a
     // unification (they are different types) yet is a perfectly good subtype.
+    // The subtype walk can bind variables too, so the mark stays live through it.
     if (tt.subtype(o.a, o.b, 0))
     {
+        s.commit_trail();
         o.solved = true;
         o.fail = ObFail.OB_OK;
         o.epoch = s.epoch;
@@ -496,6 +546,8 @@ fn void ObligationSet.solve_subtype(ObligationSet* s, int id)
         if (tt.subtype(o.b, o.a, 0)) { side = ObSide.OB_SIDE_LEFT; }
         else { side = ObSide.OB_SIDE_RIGHT; }
     }
+    // The obligation failed: discard every binding the attempt made.
+    s.rollback_trail(trmark);
     o.fail = f;
     o.side = side;
     o.epoch = s.epoch;
@@ -512,9 +564,11 @@ fn void ObligationSet.solve_equate(ObligationSet* s, int id)
     Obligation* o = &s.obls[id];
     pfront_types::TypeTable* tt = s.tt;
     if (ob_is_undecided(tt, o.a) && ob_is_undecided(tt, o.b)) { o.deferred = true; return; }
+    usz trmark = s.mark_trail();
     pfront_types::UnifyResult u = tt.unify(o.a, o.b, 0);
     if (u == pfront_types::UnifyResult.UNIFY_OK)
     {
+        s.commit_trail();
         s.bump();
         o.solved = true;
         o.fail = ObFail.OB_OK;
@@ -522,6 +576,7 @@ fn void ObligationSet.solve_equate(ObligationSet* s, int id)
         s.solved = s.solved + 1;
         return;
     }
+    s.rollback_trail(trmark);
     ObFail f = ob_from_unify(u);
     ObSide side = ObSide.OB_SIDE_RIGHT;
     if (!ob_diagnose_numeric(tt, o.a, o.b, &f, &side)) { side = ObSide.OB_SIDE_RIGHT; }

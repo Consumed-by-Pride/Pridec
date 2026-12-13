@@ -37,7 +37,10 @@
 
 module pfront_types;
 
+
+
 import pfront_lex;
+import pfront_typetrail;
 import pfront_core;
 
 alias Tk   = pfront_lex::TokenType;
@@ -119,6 +122,15 @@ struct TypeTable
     int t_i8; int t_i16; int t_i32; int t_i64;
     int t_u8; int t_u16; int t_u32; int t_u64;
     int t_f32; int t_f64;
+
+    /*
+     The undo log, when one is attached. pfront_typetrail.c3 records the writes
+     below so a failed or speculative unification can be rewound; without it the
+     table only moves forward, which leaves a type bound by an obligation that
+     was REPORTED AS FAILED. Null means no trail is attached and nothing is
+     recorded -- the table stays usable, it just cannot be rolled back.
+    */
+    void* trail;
 
     uint next_var_id;
     int  current_level;
@@ -395,6 +407,26 @@ fn int TypeTable.fresh_var(TypeTable* t, bool numeric)
     return id;
 }
 
+// ── The single write point for `link` ───────────────────────────────────────
+//
+// Every union-find write goes through here, including path compression. There
+// were five separate `link = ` assignments before this; a trail that hooks only
+// some of them rewinds to a state the table never had, which is worse than not
+// rewinding at all.
+fn void TypeTable.set_link(TypeTable* t, int ty, int new_link)
+{
+    if (ty <= 0 || (usz)ty >= t.count) { return; }
+    int old = t.nodes[(usz)ty].link;
+    if (old == new_link) { return; }
+    if (t.trail != null)
+    {
+        void* vp0 = t.trail;
+        pfront_typetrail::TypeTrail* tr = (pfront_typetrail::TypeTrail*)vp0;
+        tr.note_link(ty, old);
+    }
+    t.nodes[(usz)ty].link = new_link;
+}
+
 // ── Union-find with path compression ────────────────────────────────────────
 fn int TypeTable.find(TypeTable* t, int id)
 {
@@ -415,7 +447,7 @@ fn int TypeTable.find(TypeTable* t, int id)
         && cur != root)
     {
         int nxt = t.nodes[cur].link;
-        t.nodes[cur].link = root;
+        t.set_link(cur, root);
         cur = nxt;
     }
     return root;
@@ -480,10 +512,28 @@ fn UnifyResult TypeTable.unify(TypeTable* t, int a, int b, int depth)
     if (na.kind == TyKind.TY_VAR && nb.kind == TyKind.TY_VAR)
     {
         // Numeric-ness is contagious; keep the lower level.
-        if (na.is_numeric) { nb.is_numeric = true; }
-        if (nb.is_numeric) { na.is_numeric = true; }
+        if (na.is_numeric)
+        {
+            if (t.trail != null && !nb.is_numeric)
+            {
+                void* vpn1 = t.trail;
+                pfront_typetrail::TypeTrail* trn1 = (pfront_typetrail::TypeTrail*)vpn1;
+                trn1.note_numeric(rb, nb.is_numeric);
+            }
+            nb.is_numeric = true;
+        }
+        if (nb.is_numeric)
+        {
+            if (t.trail != null && !na.is_numeric)
+            {
+                void* vpn2 = t.trail;
+                pfront_typetrail::TypeTrail* trn2 = (pfront_typetrail::TypeTrail*)vpn2;
+                trn2.note_numeric(ra, na.is_numeric);
+            }
+            na.is_numeric = true;
+        }
         if (na.level < nb.level) { nb.level = na.level; } else { na.level = nb.level; }
-        na.link = rb;
+        t.set_link(ra, rb);
         return UnifyResult.UNIFY_OK;
     }
 
@@ -491,14 +541,14 @@ fn UnifyResult TypeTable.unify(TypeTable* t, int a, int b, int depth)
     {
         if (t.occurs(ra, rb, 0)) { t.occurs_failures = t.occurs_failures + 1; return UnifyResult.UNIFY_OCCURS; }
         if (na.is_numeric && !t.is_numeric_type(rb)) { return UnifyResult.UNIFY_MISMATCH; }
-        na.link = rb;
+        t.set_link(ra, rb);
         return UnifyResult.UNIFY_OK;
     }
     if (nb.kind == TyKind.TY_VAR)
     {
         if (t.occurs(rb, ra, 0)) { t.occurs_failures = t.occurs_failures + 1; return UnifyResult.UNIFY_OCCURS; }
         if (nb.is_numeric && !t.is_numeric_type(ra)) { return UnifyResult.UNIFY_MISMATCH; }
-        nb.link = ra;
+        t.set_link(rb, ra);
         return UnifyResult.UNIFY_OK;
     }
 

@@ -36,6 +36,7 @@ import pfront_source;
 import pfront_types;
 import pfront_obligation;
 import pfront_typequery;
+import pfront_typetrail;
 import pfront_infer;
 import pfront_narrow;
 import pfront_check;
@@ -548,7 +549,23 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
             // the checker may later share the same queue.
             pfront_obligation::ObligationSet* obls =
                 (pfront_obligation::ObligationSet*)malloc(pfront_obligation::ObligationSet::size);
-            if (obls != null) { obls.init(tt); }
+            /*
+             Attach the undo log. Every union-find write now records its old
+             value, so a failed or speculative unification can be rewound instead
+             of leaving the table holding a binding that nothing justified.
+            */
+            pfront_typetrail::TypeTrail* trail =
+                (pfront_typetrail::TypeTrail*)malloc(pfront_typetrail::TypeTrail::size);
+            if (trail != null)
+            {
+                trail.init(tt);
+                tt.trail = trail;
+            }
+            if (obls != null)
+            {
+                obls.init(tt);
+                if (trail != null) { obls.trail = trail; }
+            }
             pfront_typequery::QueryTable* tq =
                 (pfront_typequery::QueryTable*)malloc(pfront_typequery::QueryTable::size);
             if (tq != null) { tq.init(tt); }
