@@ -144,7 +144,15 @@ c3c:
 	@$(C3C) --version >/dev/null && echo "c3c available: $(C3C)"
 
 # ── Tests ───────────────────────────────────────────────────────────────
-test: test-pfront test-conform test-fmt test-modules test-harness test-experiments test-subtype test-type-store test-air-contracts test-air test-air3 test-lowering test-bounty test-grown test-tokei
+test: test-vision test-pfront test-conform test-fmt test-modules test-harness test-experiments test-subtype test-type-store test-air-contracts test-air test-air3 test-lowering test-bounty test-grown test-tokei
+
+# The goal sentence exists in exactly one place -- the owner's words -- and is
+# quoted in the four files a new agent is told to read. This checks it is still
+# there, verbatim and correctly punctuated, because unmeasured text drifts.
+.PHONY: test-vision
+test-vision:
+	@echo "==> the goal is still the goal"
+	bash tests/vision/run.sh
 
 # Test the test infrastructure too: missing/crashing compilers must never
 # produce a false EXPECT-CLEAN pass.

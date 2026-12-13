@@ -53,6 +53,19 @@ previous failure earned.
 
 ---
 
+## 2a. The goal this plan serves
+
+Quoted from `VISION.md`, because every phase budget below is justified by it and
+a plan without the goal is just numbers:
+
+> **"The genuinely most complex language of all time which works better than any
+> other language if you could use it"**
+
+Three clauses, all binding: *expressive reach* (the theory), *demonstrably
+better* (the optimiser and the backend), *if you could use it* (the precondition
+that is currently unmet). When a phase choice is ambiguous, clause three decides —
+see `docs/dev/WHERE_PRIDE_IS.md` for the measurement that makes it binding.
+
 ## 3. Baseline — measured, not remembered
 
 | Metric | Value | Command |
