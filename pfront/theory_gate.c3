@@ -46,7 +46,8 @@ enum GateClass : int
     GC_LEAK,            // W4162: allocated here, unreachable at scope exit
     GC_OVERWRITE,       // W4166: an owning binding overwritten while it still owns
     GC_DIV_ZERO,        // W4055: the divisor is 0 on a path the solver reached
-    GC_ASSERT_FAIL      // W4057: an assertion is false on such a path
+    GC_ASSERT_FAIL,     // W4057: an assertion is false on such a path
+    GC_UNINHABITED      // W4250: a recursive type has no finite value
 }
 
 // One row of the census. Kept as data rather than printed inline so that the
@@ -60,6 +61,7 @@ struct GateTally
     usz overwrite;
     usz div_zero;
     usz assert_fail;
+    usz uninhabited;
 
     // Findings that were NOT promoted, by reason. A gate that silently drops
     // findings is indistinguishable from a gate that never saw them, so the
@@ -89,6 +91,7 @@ fn void Gate.init(Gate* g)
     g.tally.overwrite = 0;
     g.tally.div_zero = 0;
     g.tally.assert_fail = 0;
+    g.tally.uninhabited = 0;
     g.tally.notes_only = 0;
     g.tally.deferred_leak = 0;
     g.tally.outside_fn = 0;
@@ -114,6 +117,8 @@ fn GateClass gate_class_of(int code)
         // The 405x block: symbolic execution (theory_symexe).
         case 4055: return GateClass.GC_DIV_ZERO;
         case 4057: return GateClass.GC_ASSERT_FAIL;
+        // The 425x block: μ-types (theory_mu).
+        case 4250: return GateClass.GC_UNINHABITED;
         default:   return GateClass.GC_NONE;
     }
 }
@@ -150,6 +155,17 @@ fn bool gate_class_proves(GateClass c, bool deny_leaks)
         // the program cannot keep. That is a bug in the program, not in the
         // build flags, so it does not need an opt-in either.
         case GateClass.GC_ASSERT_FAIL:    return true;
+        /*
+         A recursive type with no finite value is not a wart, it is a type that
+         cannot have an inhabitant -- so every value of it, and every function
+         that constructs one, is dead code that the program believes is live.
+         `theory_mu` proves this structurally (every constructor embeds another
+         copy by value), which is the same strength of evidence as the ownership
+         proofs above, so it needs no opt-in. Numeric/safety certificates, which
+         depend on a sample of observed values, are a different matter and are
+         deliberately NOT in this table.
+        */
+        case GateClass.GC_UNINHABITED:    return true;
         case GateClass.GC_LEAK:           return deny_leaks;
         default:                          return false;
     }
@@ -165,6 +181,7 @@ fn void Gate.count(Gate* g, GateClass c)
         case GateClass.GC_OVERWRITE:      g.tally.overwrite = g.tally.overwrite + 1; return;
         case GateClass.GC_DIV_ZERO:       g.tally.div_zero = g.tally.div_zero + 1; return;
         case GateClass.GC_ASSERT_FAIL:    g.tally.assert_fail = g.tally.assert_fail + 1; return;
+        case GateClass.GC_UNINHABITED:    g.tally.uninhabited = g.tally.uninhabited + 1; return;
         default:                          return;
     }
 }
@@ -174,7 +191,8 @@ fn void Gate.count(Gate* g, GateClass c)
 fn usz Gate.proved(Gate* g)
 {
     return g.tally.double_free + g.tally.use_after_free + g.tally.leak
-         + g.tally.overwrite + g.tally.div_zero + g.tally.assert_fail;
+         + g.tally.overwrite + g.tally.div_zero + g.tally.assert_fail
+         + g.tally.uninhabited;
 }
 
 // Everything seen and not promoted, whatever the reason. `deferred_leak` is
@@ -290,11 +308,11 @@ fn char* gate_verdict_name(GateVerdict v)
 */
 fn void Gate.report(Gate* g, GateVerdict v)
 {
-    printf("  theory-gate      : %s (%d double free, %d use-after-free, %d leak, %d overwrite, %d div-zero, %d assert-fail; %d withheld: %d leaks, %d notes, %d outside-fn, %d duplicate)%s\n",
+    printf("  theory-gate      : %s (%d double free, %d use-after-free, %d leak, %d overwrite, %d div-zero, %d assert-fail, %d uninhabited; %d withheld: %d leaks, %d notes, %d outside-fn, %d duplicate)%s\n",
            gate_verdict_name(v),
            (int)g.tally.double_free, (int)g.tally.use_after_free,
            (int)g.tally.leak, (int)g.tally.overwrite,
-           (int)g.tally.div_zero, (int)g.tally.assert_fail,
+           (int)g.tally.div_zero, (int)g.tally.assert_fail, (int)g.tally.uninhabited,
            (int)g.dropped(), (int)g.tally.deferred_leak, (int)g.tally.notes_only,
            (int)g.tally.outside_fn, (int)g.tally.duplicate,
            g.deny_leaks ? " [deny-leaks]" : "");

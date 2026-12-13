@@ -48,3 +48,11 @@ fn zero_div : () -> i64
   | () ->
       let z : i64 = 0i64
       1i64 / z
+
+-- 5. A THIRD theory module joins the same table: μ-types prove this enum has no
+--    finite value (every constructor embeds another copy by value), so the type
+--    is empty and any code that builds one is dead. Structural proof, same
+--    strength as the ownership ones, so no flag.
+enum NoBase
+  | A(NoBase)
+  | B(NoBase, i64)

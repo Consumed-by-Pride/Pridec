@@ -108,7 +108,8 @@ declare -A EXPECT=(
   # the path-dependent notes stay warnings/notes -- a leak is wasteful, not
   # undefined, and `--deny-leaks` is what promotes it (see 98_ownership_gate).
   [87_ownership]=6            # 2 double free + 3 use-after-free + 1 overwrite
-  [98_ownership_gate]=2       # the double free and the proven div-by-zero; the leak is withheld
+  [98_ownership_gate]=3       # double free + proven div-by-zero + uninhabited enum; leak withheld
+  [95_mu]=1                   # enum Stream: every constructor embeds another copy by value, so it has no value
   [88_handlers]=0             # effect handlers: undeclared performs, resume discipline, dead arms, arity
   [89_closures]=0             # closures: free vars by binder, escape, mutable capture boxing, stale capture, arity
   [90_cps]=0                  # CPS: tail verdicts, `tail` misuse, joins, loops as continuations, contification
@@ -1754,7 +1755,7 @@ oneed 'ownership-bugs   : 2 double free, 3 use-after-free, 1 leaks, 1 overwritte
 # so they are errors, exit is 2, and the leak is withheld by name because a leak
 # is defined. If this line says "clean" the gate lost its findings; if it says
 # "0 withheld" it promoted something it should not have.
-oneed 'theory-gate      : reject (2 double free, 3 use-after-free, 0 leak, 1 overwrite, 0 div-zero, 0 assert-fail; 4 withheld: 1 leaks, 3 notes, 0 outside-fn, 0 duplicate)' "gate verdict"
+oneed 'theory-gate      : reject (2 double free, 3 use-after-free, 0 leak, 1 overwrite, 0 div-zero, 0 assert-fail, 0 uninhabited; 4 withheld: 1 leaks, 3 notes, 0 outside-fn, 0 duplicate)' "gate verdict"
 if [ $own_ok = 1 ]; then
   pass=$((pass+1)); printf '  PASS  %-26s (double free / UAF / leak / defer / alias / loop / overwrite; escapes and params quiet)\n' "ownership"
 else
@@ -1775,8 +1776,8 @@ ogreq() { echo "$1" | grep -q "$2" || { og_ok=0; og_why="$og_why missing[$3]"; }
 ogdeny() { echo "$1" | grep -q "$2" && { og_ok=0; og_why="$og_why noise[$3]"; }; }
 [ "$og_rc" = 2 ] || { og_ok=0; og_why="$og_why default-exit($og_rc)"; }
 [ "$og_drc" = 2 ] || { og_ok=0; og_why="$og_why deny-exit($og_drc)"; }
-ogreq "$og_default" 'theory-gate      : reject (1 double free, 0 use-after-free, 0 leak, 0 overwrite, 1 div-zero, 0 assert-fail; 2 withheld: 1 leaks, 1 notes' "default verdict"
-ogreq "$og_deny"    'theory-gate      : reject (1 double free, 0 use-after-free, 1 leak, 0 overwrite, 1 div-zero, 0 assert-fail; 1 withheld: 0 leaks, 1 notes' "deny-leaks verdict"
+ogreq "$og_default" 'theory-gate      : reject (1 double free, 0 use-after-free, 0 leak, 0 overwrite, 1 div-zero, 0 assert-fail, 1 uninhabited; 2 withheld: 1 leaks, 1 notes' "default verdict"
+ogreq "$og_deny"    'theory-gate      : reject (1 double free, 0 use-after-free, 1 leak, 0 overwrite, 1 div-zero, 0 assert-fail, 1 uninhabited; 1 withheld: 0 leaks, 1 notes' "deny-leaks verdict"
 ogreq "$og_deny"    '\[deny-leaks\]' "the flag is named in the report"
 # The double free is an error in BOTH modes; the leak differs between them and
 # is the only thing that does.
@@ -1791,13 +1792,14 @@ ogdeny "$og_default" 'error\[E416[2-3]\]' "promoted a note or leak without being
 ogdeny "$og_deny"    'error\[E416[3-5]\]' "promoted a note"
 # The summary must agree with the lines above it, in both modes: the gate moves
 # severity and the counters together, so the harness contract still holds.
-ogreq "$og_default" 'errors    : 2' "default summary errors"
-ogreq "$og_deny"    'errors    : 3' "deny summary errors"
+ogreq "$og_default" 'errors    : 3' "default summary errors"
+ogreq "$og_deny"    'errors    : 4' "deny summary errors"
 # Two DIFFERENT theory modules promote through the same table: the ownership
 # analysis (E4160) and symbolic execution (E4055). The second one never calls
 # the gate -- it just names a code the class table knows.
 ogreq "$og_default" '98_ownership_gate.pie:17:7: error\[E4160\]' "ownership module promoted"
 ogreq "$og_default" '98_ownership_gate.pie:50:12: error\[E4055\]' "symexe module promoted"
+ogreq "$og_default" '98_ownership_gate.pie:56:1: error\[E4250\]' "mu-type module promoted"
 if [ $og_ok = 1 ]; then
   pass=$((pass+1)); printf '  PASS  %-26s (undefined rejects; leak needs --deny-leaks; notes never promote)\n' "ownership_gate"
 else
