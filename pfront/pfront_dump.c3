@@ -705,6 +705,18 @@ fn void sp_expr(Node* n, pfront_core::Interner* it, int min_prec, SrcOut* o)
 {
     if (n == null) { o.tok("()"); return; }
 
+    /*
+     A clause body is an expression POSITION but the parser stores whatever it
+     parsed, which for `| (h, b) -> h.value = ...` is an assignment statement.
+     Routing statement kinds to the statement printer here keeps that shape
+     representable instead of falling into the unprintable default.
+    */
+    if (n.kind == Nk.N_STMT_ASSIGN || n.kind == Nk.N_STMT_COMPOUND_ASSIGN)
+    {
+        sp_assignment_as_expr(n, it, o);
+        return;
+    }
+
     switch (n.kind)
     {
         /*
@@ -1099,9 +1111,34 @@ fn void sp_expr(Node* n, pfront_core::Interner* it, int min_prec, SrcOut* o)
         }
         case N_EXPR_ASSIGN:
         {
+            // `h.value = ...` as a CLAUSE BODY: an assignment used as the
+            // body's value. Printed like the expression it is.
             sp_expr_prec(n.children[0], it, 1, o, false);
-            o.tok(" = ");
+            o.tok(n.p.op != 0 ? op_text(n.p.op) : " = ");
+            o.sp();
             sp_expr(n.children[1], it, 0, o);
+        }
+        case N_EXPR_INTERP:
+        {
+            // `"text {expr} more"`: the parts alternate literal strings and
+            // expressions. Rebuild the braces so the lexer's interpolation
+            // mode sees the same shape.
+            o.tok("\"");
+            for (usz i = 0; i < n.child_count; i++)
+            {
+                Node* c = n.children[i];
+                if (c.kind == Nk.N_EXPR_STRING)
+                {
+                    o.putn(c.p.sptr, c.p.slen);
+                }
+                else
+                {
+                    o.tok("{");
+                    sp_expr(c, it, 0, o);
+                    o.tok("}");
+                }
+            }
+            o.tok("\"");
         }
         case N_EXPR_REF:
         {
@@ -1231,6 +1268,17 @@ fn char* sp_atomic_name(int idx)
     }
 }
 
+// `lhs op rhs` with the operator from p.op, in expression position.
+fn void sp_assignment_as_expr(Node* n, pfront_core::Interner* it, SrcOut* o)
+{
+    if (n.child_count < 2) { o.tok("()"); return; }
+    sp_expr_prec(n.children[0], it, 1, o, false);
+    o.sp();
+    o.tok(n.p.op != 0 ? op_text(n.p.op) : "=");
+    o.sp();
+    sp_expr(n.children[1], it, 0, o);
+}
+
 fn void sp_call_args(Node** args, usz n, pfront_core::Interner* it, SrcOut* o, usz from)
 {
     bool first = true;
@@ -1289,6 +1337,18 @@ fn void sp_effect_row(Node* n, pfront_core::Interner* it, SrcOut* o)
 fn void sp_type(Node* n, pfront_core::Interner* it, SrcOut* o)
 {
     if (n == null) { o.tok("()"); return; }
+
+    /*
+     A clause body is an expression POSITION but the parser stores whatever it
+     parsed, which for `| (h, b) -> h.value = ...` is an assignment statement.
+     Routing statement kinds to the statement printer here keeps that shape
+     representable instead of falling into the unprintable default.
+    */
+    if (n.kind == Nk.N_STMT_ASSIGN || n.kind == Nk.N_STMT_COMPOUND_ASSIGN)
+    {
+        sp_assignment_as_expr(n, it, o);
+        return;
+    }
 
     switch (n.kind)
     {
@@ -2238,6 +2298,31 @@ SrcOut g_print_out;
 fn char* print_buffer()
 {
     return g_print_out.buf;
+}
+
+/*
+ Write the printed source to a FILE.
+
+ `--print-src -o out.pie` uses this instead of stdout, and the reason is a
+ measurement that went wrong once: the first version wrote to stdout, and the
+ gate that consumed it had to strip the compiler's diagnostic trailer with
+ `grep -vE '^  [a-z]'`. That pattern also matches INDENTED SOURCE (`  x : i64;`),
+ so it deleted half of every real file and the round trip appeared to pass on
+ source that had been eaten. A separate stream makes the property measure the
+ printer instead of the filter.
+*/
+extern fn void* fopen(char* path, char* mode);
+extern fn int fwrite(void* ptr, usz size, usz n, void* f);
+extern fn int fclose(void* f);
+
+fn bool print_source_to_file(Node* root, pfront_core::Interner* it, char* path)
+{
+    usz n = print_source(root, it);
+    void* f = fopen(path, "wb");
+    if (f == null) { return false; }
+    if (n > 0) { fwrite(&g_print_out.buf[0], 1, n, f); }
+    fclose(f);
+    return true;
 }
 
 fn usz print_source(Node* root, pfront_core::Interner* it)

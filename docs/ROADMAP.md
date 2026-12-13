@@ -225,11 +225,22 @@ Four items are genuinely missing and each is independently verifiable:
   let them fall out of the solver's failure modes.
 - `rustc_lint_defs` alone is 6,624 lines — the definitions are the work.
 
-**3b. AST pretty-printer with round-trip property (~5k).** `pfront_dump.c3`
-is 374 lines; `rustc_ast_pretty` is 5,211.
-- Emit source from PNode, not a debug dump.
-- **Property gate:** `parse(print(parse(x)))` must fingerprint-identical to
-  `parse(x)` across the whole corpus. This is a real correctness claim.
+**3b. AST pretty-printer with round-trip property (~5k). — IN PROGRESS**
+
+`pfront_dump.c3` was 374 lines (a debug renderer); `rustc_ast_pretty` is 5,211.
+
+**Landed:** `--print-src` emits re-parseable `.pie` from the final tree,
+`-o FILE` writes it to a separate stream. `tests/pfront/roundtrip.sh` is the
+gate, with a recorded floor in `tests/pfront/roundtrip.floor`.
+
+**Current: 570 of 742 valid sources round-trip (76%)**, floor recorded at 570.
+The 172 failures are the honest backlog; do not claim them.
+
+*Method note that cost a wasted measurement:* the first version of the gate
+filtered the printer's stdout with `grep -vE '^  [a-z]'` to drop the diagnostic
+trailer. That pattern also matches indented source, so it deleted half of every
+file and reported 625 passes on source it had eaten. **Never filter the
+printer's output; use `-o`.**
 
 **3c. Attribute system (~4–6k).** Currently ~nothing; `rustc_attr_parsing` is
 17,095. Parse `#attr(args)`, validate against a known set, lint unknown ones,

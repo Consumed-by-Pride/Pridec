@@ -378,7 +378,7 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
                          bool lint, bool optimize, int opt_level,
                          bool emit_ast, bool emit_sexp, bool time_passes,
                          bool dump_cfg, bool emit_air, bool emit_cps, bool emit_dtree,
-                         bool fmt_out, bool print_src)
+                         bool fmt_out, bool print_src, char* out_path)
 {
     RunResult rr;
     rr.errors = 0; rr.warnings = 0; rr.modules = 0;
@@ -721,11 +721,24 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
 
         if (print_src)
         {
-            usz n = pfront_dump::print_source(entry.ast, it);
-            printf("%s", pfront_dump::print_buffer());
-            if (!quiet)
+            if (out_path != null)
             {
-                printf("%% printed %d bytes of source from the final tree\n", (int)n);
+                // A file keeps the printed source out of the diagnostic
+                // stream, which is what makes the round-trip gate able to
+                // measure the printer rather than its own stdout filter.
+                if (!pfront_dump::print_source_to_file(entry.ast, it, out_path))
+                {
+                    printf("error: cannot write '%s'\n", out_path);
+                }
+            }
+            else
+            {
+                usz n = pfront_dump::print_source(entry.ast, it);
+                printf("%s", pfront_dump::print_buffer());
+                if (!quiet)
+                {
+                    printf("%% printed %d bytes of source from the final tree\n", (int)n);
+                }
             }
         }
 
@@ -975,7 +988,7 @@ fn void print_usage()
     printf("  --air-audit       with --emit-air: list source constructs the AIR lowering never consumed\n");
     printf("  --emit-air-pretty print the entry module in the old human-oriented, lossy AIR notation\n");
     printf("  --emit-ast        print the annotated AST with pass flags (pure, readonly, reduction, indep, ...)\n");
-    printf("  --print-src       re-emit the tree as .pie SOURCE (re-parseable; see pfront_srcprint)\n");
+    printf("  --print-src       re-emit the tree as .pie SOURCE (-o FILE writes it)\n");
     printf("  --emit-sexp       print the AST as s-expressions\n");
     printf("  --emit-cps        print every function's CPS term after eta/beta contraction\n");
     printf("  --emit-dtree      print the decision DAG compiled for every match / clause set\n");
@@ -1042,6 +1055,7 @@ fn int main(String[] args)
     bool emit_ast = false;
     bool emit_sexp = false;
     bool print_src = false;
+    char* out_path = null;
     bool emit_air = false;
     bool fmt_out = false;
     bool time_passes = false;
@@ -1090,6 +1104,11 @@ fn int main(String[] args)
         else if (streq(a, "--emit-ast"))     { emit_ast = true; }
         else if (streq(a, "--emit-sexp"))    { emit_ast = true; emit_sexp = true; }
         else if (streq(a, "--print-src"))    { print_src = true; quiet = true; }
+        else if (streq(a, "-o") || streq(a, "--out"))
+        {
+            if (i + 1 < args.len) { out_path = (char*)args[i + 1].ptr; i = i + 1; }
+            else { printf("error: -o requires a path\n"); return 2; }
+        }
         else if (streq(a, "--emit-air"))     { emit_air = true; }
         else if (streq(a, "--fmt"))          { fmt_out = true; quiet = true; }
         else if (streq(a, "--emit-air-low")) { g_air_low = true; }
@@ -1188,7 +1207,7 @@ fn int main(String[] args)
     RunResult rr = compile_one(input, roots[..], root_count, exe_dir,
                                dump_ast, dump_mods, verify, quiet,
                                rich, context_lines, strict_types, report_dead, strict_vis, run_theory,
-                               lint, optimize, opt_level, emit_ast, emit_sexp, time_passes, dump_cfg, emit_air, emit_cps, emit_dtree, fmt_out, print_src);
+                               lint, optimize, opt_level, emit_ast, emit_sexp, time_passes, dump_cfg, emit_air, emit_cps, emit_dtree, fmt_out, print_src, out_path);
 
     if (!fmt_out)
     {
