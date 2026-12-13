@@ -246,12 +246,13 @@ and the plan tops out near 170k. Owner decision required; see §7.
 **Exit:** at least three theory modules can *reject* a program (exit code 2,
 not a note), and each has a `tests/pfront` fixture that proves it.
 
-**Exit criterion: MET (2026-12-10).** Three modules refuse, one fixture each:
+**Exit criterion: MET (2026-12-10).** Four modules refuse, one fixture each:
 
 | Module | Code | Fixture | Mechanism |
 |---|---|---|---|
 | `theory_linearity` | E4160/61/66 | `87_ownership.pie`, `98_ownership_gate.pie` | promoted by `theory_gate` |
 | `theory_symexe` | E4055/57 | `82_symexe_paths.pie`, `40_interval_divzero.pie`, `98_ownership_gate.pie` | promoted by `theory_gate` |
+| `theory_mu` | E4250 | `95_mu.pie`, `98_ownership_gate.pie` | promoted by `theory_gate` |
 | `theory_stratified` | E4240 | `94_strata.pie` (+ fuzz corpus) | emits `SEV_ERROR` directly |
 
 Two mechanisms, one contract: `theory_gate` promotes what two analyses proved by
@@ -302,6 +303,10 @@ flag:
 - double free, use-after-free, overwrite-while-owned, division by zero on a
   feasible path, assertion false on a feasible path → **undefined**, promoted to
   errors, no flag.
+- a recursive type with no finite value (E4250) → **proof**, promoted. The
+  line the table draws is proof vs. certificate, not severity: a structural
+  claim holds for every input, while a certificate resting on sampled values or
+  on a policy choice (a leak is defined, just wasteful) needs an opt-in.
 - a leak → provable but **defined**, so it stays a warning unless the owner
   passes `--deny-leaks`.
 - a `may` finding (a note: frees on one branch, not the other) → never promoted,
