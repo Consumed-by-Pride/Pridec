@@ -1413,13 +1413,17 @@ fn Vx Low.array_to_slice(Low* lw, Vx arr, AirTyp* sl)
 }
 // trap unless 0 <= i < len (one unsigned compare); `unchecked { }` removes the
 // test, and an index the abstract interpreter PROVED in range (the
-// NF_BOUNDS_PROVEN flag it writes on the index node) removes it too: the
+// NF_BOUNDS_PROVEN flag it writes on the access node) removes it too: the
 // analysis fact has a codegen consumer, so proven-safe indexes cost nothing
 // at run time and unproven ones still get checked.
 fn void Low.bounds_n(Low* lw, Node* src, Vx i, Vx len)
 {
     if (lw.unchecked > 0 || !lw.live()) { return; }
-    if (src != null && (src.flags & pfront_core::NF_BOUNDS_PROVEN) != 0) { return; }
+    // Defense in depth: only elide for an independently checkable literal
+    // array bound, even if a future analysis accidentally sets a bad flag.
+    if (src != null && (src.flags & pfront_core::NF_BOUNDS_PROVEN) != 0 &&
+        i.p != null && i.p.tag == APRD_INT && len.p != null && len.p.tag == APRD_INT &&
+        i.p.ival >= 0 && i.p.ival < len.p.ival) { return; }
     lw.bounds(i, len);
 }
 fn void Low.bounds(Low* lw, Vx i, Vx len)
@@ -2584,8 +2588,14 @@ fn bool Low.place(Low* lw, Node* n, Pl* out)
                     bp.ptr = sl.p; bp.t = bt;
                 }
                 Vx z = lw.lit_int(0, lw.m.t_i64); Vx[2] ix; ix[0] = z; ix[1] = lw.coerce(i, lw.m.t_i64);
-                if (!(i.p != null && i.p.tag == APRD_INT && i.p.ival >= 0 && i.p.ival < bt.ival)) { lw.bounds_n(n.children[1], ix[1], lw.lit_int(bt.ival, lw.m.t_i64)); }
-                Vx g = lw.gep(bp.ptr, bp.t, &ix[0], 2, bt.args[0]);
+                // Attach the certificate to this access, not to the enclosing
+                // declaration or to an index expression that may itself index.
+                bool proven = lw.unchecked == 0 && (n.flags & pfront_core::NF_BOUNDS_PROVEN) != 0 &&
+                    bp.t != null && bp.t.tag == ATYP_ARRAY && bp.t.ival == bt.ival && ix[1].p != null && ix[1].p.tag == APRD_INT && ix[1].p.ival >= 0 && ix[1].p.ival < bt.ival;
+                lw.bounds_n(proven ? n : null, ix[1], lw.lit_int(bt.ival, lw.m.t_i64));
+                AirPrd* gp = air_ir::air_new_AirPrd(lw.a); gp.tag = APRD_GEP; gp.ty_arg = bp.t; gp.bval = proven;
+                gp.add_sub(bp.ptr); gp.add_sub(ix[0].p); gp.add_sub(ix[1].p);
+                Vx g = lw.let_(gp, lw.ptr(bt.args[0]), "_g");
                 out.ptr = g.p; out.t = bt.args[0]; return true;
             }
             AirTyp* se = lw.fat_elem(bt);
@@ -2594,7 +2604,7 @@ fn bool Low.place(Low* lw, Node* n, Pl* out)
                 Vx sv = lw.expr(n.children[0], null);
                 Vx sp = lw.field_of(sv, "ptr", 0, lw.ptr(se)); Vx sn = lw.coerce(lw.field_of(sv, "len", 1, lw.m.t_usz), lw.m.t_i64);
                 Vx ii = lw.coerce(i, lw.m.t_i64);
-                lw.bounds_n(n.children[1], ii, sn);
+                lw.bounds_n(n, ii, sn);
                 Vx[1] ix1; ix1[0] = ii;
                 Vx g = lw.gep(sp.p, se, &ix1[0], 1, se);
                 out.ptr = g.p; out.t = se; return true;

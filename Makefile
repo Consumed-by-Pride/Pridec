@@ -263,6 +263,8 @@ test-air3: $(BINARY) $(AIRTOOL)
 test-lowering: $(BINARY) $(AIRTOOL)
 	@echo "==> AIR lowering table (audit, verify)"
 	bash tests/lowering/run.sh ./$(BINARY)
+	@echo "==> bounds proof contract"
+	bash tests/air/bounds/run.sh ./$(BINARY) ./$(AIRTOOL)
 
 # Quick smoke: build + emit AIR for everything.pie kitchen sink
 air-everything: $(BINARY)

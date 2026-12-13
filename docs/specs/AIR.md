@@ -75,6 +75,8 @@ Rules:
   fixed ceiling here has at some point silently truncated a legal program. Consumers that cannot take a wide
   dispatch must reject the file, never lower a prefix of it.
 
+A low-profile `gep bounds_proven` certifies a fixed-array access with a zero `i64` first index and a literal `i64` second index in `[0, array length)`; the verifier checks this claim, and absence of the marker makes no such claim.
+
 ## 3 Lexical structure
 
 | token | form |

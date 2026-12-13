@@ -1,0 +1,6 @@
+air 3.1 low Main nil;
+
+pub def main() : i64 =
+  let p = alloca(array #3(i64)) : ptr(array #3(i64)) in
+    let g = gep bounds_proven[array #3(i64)](p, 0 : i64, 3 : i64) : ptr(i64) in
+      ret(0 : i64);
