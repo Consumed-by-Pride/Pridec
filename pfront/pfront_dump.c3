@@ -955,13 +955,18 @@ fn void sp_expr(Node* n, pfront_core::Interner* it, int min_prec, SrcOut* o)
             for (usz i = 1; i < n.child_count; i++)
             {
                 Node* arm = n.children[i];
-                if (arm.kind != Nk.N_MATCH_ARM && arm.kind != Nk.N_HANDLER_ARM) { continue; }
+                if (arm.kind != Nk.N_MATCH_ARM) { continue; }
                 o.tok(" | ");
                 if (arm.child_count > 0) { sp_pattern(arm.children[0], it, o); }
-                if (arm.child_count > 2)
+                Node* guard = null;
+                for (usz j = 1; j + 1 < arm.child_count; j++)
+                {
+                    if (arm.children[j].kind == Nk.N_GUARD) { guard = arm.children[j]; }
+                }
+                if (guard != null && guard.child_count > 0)
                 {
                     o.tok(" if ");
-                    sp_expr(arm.children[1], it, 0, o);
+                    sp_expr(guard.children[0], it, 0, o);
                 }
                 o.tok(" -> ");
                 if (arm.child_count > 0)
@@ -974,20 +979,68 @@ fn void sp_expr(Node* n, pfront_core::Interner* it, int min_prec, SrcOut* o)
         }
         case N_EXPR_HANDLE:
         {
+            /*
+             A handler arm is `| Effect.op binder... -> body`:
+               child 0     the effect path (N_MODULE_PATH)
+               children 1..n-1  binders (patterns)
+               last child  the body
+             Every binder before the body must be printed ON THE ARM, not
+             folded into it -- printing only child[0] and child[1] dropped the
+             continuation binder `k` and produced an arm that could not parse.
+            */
             o.tok("handle ");
             if (n.child_count > 0) { sp_expr(n.children[0], it, 0, o); }
-            o.tok(" {");
+            /*
+             NO BRACES. A handler's arms are a LAYOUT block:
+                 handle g(1)
+                   | Ask.ask i k -> k i
+             The brace form `handle g(1) { | ... }` is rejected -- verified by
+             compiling both spellings. This is the one construct where the
+             printer's brace-everything rule is wrong, because the parser's
+             handle path requires the indented form.
+            */
+            o.indent = o.indent + 1;
             for (usz i = 1; i < n.child_count; i++)
             {
                 Node* arm = n.children[i];
                 if (arm.kind != Nk.N_HANDLER_ARM) { continue; }
-                o.tok(" | ");
-                if (arm.child_count > 0) { sp_pattern(arm.children[0], it, o); }
+                o.newline();
+                o.indent_to_here();
+                o.tok("| ");
+                if (arm.child_count > 0)
+                {
+                    Node* head = arm.children[0];
+                    if (head.kind == Nk.N_MODULE_PATH || head.kind == Nk.N_TY_PATH)
+                    {
+                        for (usz j = 0; j < head.child_count; j++)
+                        {
+                            if (j > 0) { o.tok("."); }
+                            char* nm = sp_name(head.children[j], it);
+                            o.tok(nm != null ? nm : "_");
+                        }
+                    }
+                    else { sp_pattern(head, it, o); }
+                }
+                // Binders: every child after the head that is a pattern and
+                // not the body.
+                for (usz j = 1; j + 1 < arm.child_count; j++)
+                {
+                    Node* b = arm.children[j];
+                    if (!pfront_core::is_pattern(b.kind) && b.kind != Nk.N_MODULE_PATH) { continue; }
+                    o.tok(" ");
+                    sp_pattern(b, it, o);
+                }
                 o.tok(" -> ");
-                if (arm.child_count > 1) { sp_expr(arm.children[1], it, 0, o); }
-                o.tok(";");
+                if (arm.child_count > 1)
+                {
+                    sp_expr(arm.children[arm.child_count - 1], it, 0, o);
+                }
+                // No semicolon: a handler arm is a layout block line, not a
+                // statement, and `-> k(i); }` was emitted here by an earlier
+                // version because the MARKER was copied from the match arm.
             }
-            o.tok(" }");
+            o.indent = o.indent - 1;
+            o.newline();
         }
         case N_EXPR_LAMBDA:
         {
@@ -1625,6 +1678,30 @@ fn void sp_pattern(Node* n, pfront_core::Interner* it, SrcOut* o)
             if (nm != null) { o.tok(nm); o.tok(": "); }
             if (n.child_count > 0) { sp_pattern(n.children[0], it, o); }
         }
+        /*
+         A handler arm's left side is an EFFECT PATH, not a pattern:
+             | Ask.ask i k -> ...
+         The parser stores it as an N_MODULE_PATH child of the arm, which no
+         pattern printer case covered, so it printed "unprintable pattern"
+         and the arm became invalid source.
+        */
+        case N_MODULE_PATH:
+        case N_TY_PATH:
+        case N_TY_NAME:
+        {
+            if (n.kind == Nk.N_TY_NAME && n.child_count == 0)
+            {
+                char* nm = sp_name(n, it);
+                o.tok(nm != null ? nm : "_");
+                return;
+            }
+            for (usz i = 0; i < n.child_count; i++)
+            {
+                if (i > 0) { o.tok("."); }
+                char* nm = sp_name(n.children[i], it);
+                o.tok(nm != null ? nm : "_");
+            }
+        }
         case N_PAT_VARIANT:
         {
             char* nm = sp_name(n, it);
@@ -1796,7 +1873,16 @@ fn void sp_stmt(Node* n, pfront_core::Interner* it, SrcOut* o)
             }
             if (init != null) { sp_expr(init, it, 0, o); }
             else { o.tok("()"); }
-            o.tok(";");
+            /*
+             A layout-block value ENDS the statement; a trailing `;` after it
+             is a syntax error and, worse, the block then swallows the next
+             statement. `let r = handle g(1)` + indented arms is followed
+             directly by the next line, never by `;`.
+            */
+            if (!ends_with_layout_block(init))
+            {
+                o.tok(";");
+            }
             o.newline();
         }
         default:
@@ -1900,6 +1986,20 @@ fn void sp_fn_signature_type(Node* n, pfront_core::Interner* it, SrcOut* o)
         if (!printed_result) { sp_type(c, it, o); printed_result = true; }
     }
     if (!printed_result) { o.tok("()"); }
+}
+
+// Whether an expression's printed form ends with an indented block, in which
+// case the enclosing statement takes no trailing semicolon.
+fn bool ends_with_layout_block(Node* n)
+{
+    if (n == null) { return false; }
+    if (n.kind == Nk.N_EXPR_HANDLE) { return true; }
+    if (n.kind == Nk.N_EXPR_MATCH)
+    {
+        // A match printed with braces does NOT end a layout block.
+        return false;
+    }
+    return false;
 }
 
 fn void sp_visibility(Node* n, SrcOut* o)
@@ -2198,8 +2298,32 @@ fn void sp_decl(Node* n, pfront_core::Interner* it, SrcOut* o)
                 o.indent_to_here();
                 char* on = sp_name(op, it);
                 o.tok(on != null ? on : "_op");
-                if (op.type_ann != null) { o.tok(" : "); sp_type(op.type_ann, it, o); }
-                o.tok(";");
+                /*
+                 An effect operation's signature is its CHILDREN: the parameter
+                 type, then the result type (a unit operation such as
+                 `emit : () -> ()` has none). Reading type_ann instead emitted
+                 a bare `ask;`, and `effect Ask { ask; }` is not parseable --
+                 the effect body then swallowed the following declarations.
+                */
+                if (op.child_count > 0)
+                {
+                    o.tok(" : ");
+                    if (op.child_count == 2)
+                    {
+                        sp_type(op.children[0], it, o);
+                        o.tok(" -> ");
+                        sp_type(op.children[1], it, o);
+                    }
+                    else
+                    {
+                        o.tok("() -> ");
+                        sp_type(op.children[op.child_count - 1], it, o);
+                    }
+                }
+                // NO semicolon: an effect body is a block of `name : sig`
+                // lines, and `ask : i64 -> i64;` is rejected with E1095.
+                // Verified by compiling both spellings directly rather than
+                // guessing from the docs.
             }
             o.indent = o.indent - 1;
             if (n.child_count > 0) { o.newline(); o.indent_to_here(); }
