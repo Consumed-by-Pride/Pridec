@@ -1274,14 +1274,18 @@ fn void sp_expr(Node* n, pfront_core::Interner* it, int min_prec, SrcOut* o)
             // and so cannot be broken by the layout hazards in the header.
             o.tok("if ");
             sp_expr(n.children[0], it, 0, o);
-            o.tok(" { ");
-            sp_expr(n.children[1], it, 0, o);
-            o.tok(" }");
+            /*
+             An arm that is already an N_BLOCK brings its own braces; wrapping
+             it again gave `if n < 2 { {`, one opening too many, and the
+             enclosing function never closed. A bare expression arm still needs
+             braces added, so the block case and the expression case differ.
+            */
+            o.tok(" ");
+            sp_if_arm(n.children[1], it, o);
             if (n.child_count > 2)
             {
-                o.tok(" else { ");
-                sp_expr(n.children[2], it, 0, o);
-                o.tok(" }");
+                o.tok(" else ");
+                sp_if_arm(n.children[2], it, o);
             }
         }
         case N_EXPR_ASSIGN:
@@ -1938,7 +1942,12 @@ fn void sp_stmt(Node* n, pfront_core::Interner* it, SrcOut* o)
         {
             o.indent_to_here();
             sp_expr(n.children[0], it, 0, o);
-            o.tok(";");
+            // A statement whose expression already closes itself (a block
+            // terminator like `if c { }`) takes no `;`.
+            if (n.child_count > 0 && !ends_with_layout_block(n.children[0]))
+            {
+                o.tok(";");
+            }
             o.newline();
         }
         case N_STMT_RETURN:
@@ -2060,7 +2069,12 @@ fn void sp_stmt(Node* n, pfront_core::Interner* it, SrcOut* o)
             {
                 o.indent_to_here();
                 sp_expr(n, it, 0, o);
-                o.tok(";");
+                // Same rule as N_STMT_EXPR: `if`/`while`/`for`/`loop` ending in
+                // a block close the statement themselves. This default arm is
+                // the path a bare control expression actually takes -- an `if`
+                // in a block is NOT wrapped in N_STMT_EXPR, so fixing only that
+                // case left `if n < 2 { return n; };` with its stray semicolon.
+                if (!ends_with_layout_block(n)) { o.tok(";"); }
                 o.newline();
             }
             else if (pfront_core::is_decl(n.kind))
@@ -2081,6 +2095,16 @@ fn void sp_stmt(Node* n, pfront_core::Interner* it, SrcOut* o)
 
 // A block's contents, brace-delimited and inline. Empty blocks print as `{}`
 // rather than `{ }` so the round trip is stable for units.
+// One arm of an `if`: a block is printed as itself, anything else is wrapped.
+fn void sp_if_arm(Node* arm, pfront_core::Interner* it, SrcOut* o)
+{
+    if (arm == null) { o.tok("{ }"); return; }
+    if (arm.kind == Nk.N_BLOCK) { sp_block_inline(arm, it, o); return; }
+    o.tok("{ ");
+    sp_expr(arm, it, 0, o);
+    o.tok(" }");
+}
+
 fn void sp_block_inline(Node* block, pfront_core::Interner* it, SrcOut* o)
 {
     if (block == null) { o.tok("{}"); return; }
@@ -2161,6 +2185,18 @@ fn bool ends_with_layout_block(Node* n)
 {
     if (n == null) { return false; }
     if (n.kind == Nk.N_EXPR_HANDLE) { return true; }
+    /*
+     An `if`/`while`/`for`/`loop` whose LAST arm is a brace block ends the
+     statement by itself: `if n < 2 { return n; };` has a stray semicolon. The
+     block is not a layout block, but the statement still takes no `;` -- the
+     rule is "does the printed form already close itself".
+    */
+    if (n.kind == Nk.N_EXPR_IF || n.kind == Nk.N_EXPR_WHILE
+     || n.kind == Nk.N_EXPR_FOR || n.kind == Nk.N_EXPR_LOOP)
+    {
+        if (n.child_count == 0) { return false; }
+        return n.children[n.child_count - 1].kind == Nk.N_BLOCK;
+    }
     if (n.kind == Nk.N_EXPR_MATCH)
     {
         // A match printed with braces does NOT end a layout block.
@@ -2236,8 +2272,49 @@ fn void sp_fn_decl(Node* n, pfront_core::Interner* it, SrcOut* o)
     char* nm = sp_name(n, it);
     o.tok(nm != null ? nm : "_fn");
     sp_generic_params(n, it, o);
-    o.tok(" : ");
-    sp_fn_signature_type(n, it, o);
+    /*
+     TWO declaration spellings, and they carry the signature differently:
+       clause form   fn f : (A) -> B   | x -> ...
+                     type_ann is an N_TY_FN holding params and result
+       brace form    fn f(n: A) -> B { ... }
+                     type_ann is ONLY the result, and the parameters are
+                     N_DECL_PARAM children
+     Reading type_ann as if it were always a ty-fn dropped the parameter list
+     AND the `->` for every brace-style function: `fn fib(n: i64) -> i64`
+     printed as `fn fib : i64`, which then failed on the unbound `n`.
+    */
+    bool brace_style = false;
+    for (usz i = 0; i < n.child_count; i++)
+    {
+        Node* c = n.children[i];
+        if (c.kind == Nk.N_CLAUSE) { brace_style = false; break; }
+        if (c.kind == Nk.N_BLOCK) { brace_style = true; }
+    }
+    if (brace_style)
+    {
+        o.tok("(");
+        bool first = true;
+        for (usz i = 0; i < n.child_count; i++)
+        {
+            Node* c = n.children[i];
+            if (c.kind != Nk.N_DECL_PARAM) { continue; }
+            if (!first) { o.tok(", "); }
+            first = false;
+            char* pn = sp_name(c, it);
+            o.tok(pn != null ? pn : "_");
+            Node* pt = c.type_ann;
+            if (pt == null && c.child_count > 0) { pt = c.children[0].type_ann; }
+            if (pt != null) { o.tok(": "); sp_type(pt, it, o); }
+        }
+        o.tok(") -> ");
+        if (n.type_ann != null) { sp_type(n.type_ann, it, o); }
+        else { o.tok("()"); }
+    }
+    else
+    {
+        o.tok(" : ");
+        sp_fn_signature_type(n, it, o);
+    }
     // The effect row is a suffix of the signature: it can live on the fn node
     // itself or as the signature's last child. Print it after the result type.
     usz row_at = 0;
