@@ -237,8 +237,32 @@ Four items are genuinely missing and each is independently verifiable:
 `-o FILE` writes it to a separate stream. `tests/pfront/roundtrip.sh` is the
 gate, with a recorded floor in `tests/pfront/roundtrip.floor`.
 
-**Current: 570 of 742 valid sources round-trip (76%)**, floor recorded at 570.
-The 172 failures are the honest backlog; do not claim them.
+**Current: 709 of 741 valid sources round-trip (96%)**, floor recorded at 709.
+The 32 remaining failures are the honest backlog; do not claim them.
+
+The climb from 570 to 709 was 25 printer bugs, and they were not one kind of
+mistake. Three classes are worth naming because they generalise:
+
+1. **Constructs with no case at all.** `perform`, `alloc`'s bare-identifier type,
+   interface members, pointer-to-array types. A missing case falls through to a
+   `/* unprintable */` placeholder that is not valid source.
+2. **Two spellings, one node kind.** A function has a clause form and a brace
+   form, and `type_ann` means different things in each; `dialect`, `interface`
+   and the unnamed IRDL block are all `N_DECL_INTERFACE`; a `rewrite` block is
+   an `N_DECL_FN`. `NF_SYNTHETIC` and `name_id` are the discriminators.
+3. **The tree the printer reads is not always the tree that was parsed.** The
+   CRDT split-reduction pass splices synthesized nodes into the program in
+   place, and the printer emitted the transformation -- output naming bindings
+   that exist nowhere in the source. Everything a transform synthesizes carries
+   `NF_SYNTHETIC`; a consumer must filter it or it prints fiction.
+
+A fourth class was not a printer bug at all: **the gate was wrong about 16
+files**. `use a.b` resolves against the importing file's directory, so writing
+the round-trip output into a temp directory made every intra-project import fail
+with E2002 and counted it against the printer. The gate now writes beside the
+source. A gate that lies about what failed is worse than no gate, because it
+sends you to fix the wrong file -- this one cost two analysis passes before the
+failure list was trustworthy.
 
 *Method note that cost a wasted measurement:* the first version of the gate
 filtered the printer's stdout with `grep -vE '^  [a-z]'` to drop the diagnostic
