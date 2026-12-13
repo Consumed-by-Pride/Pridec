@@ -124,6 +124,7 @@ enum ObFail : int
     OB_NO_FIELD,         // the field does not exist on the type
     OB_FIELD_TYPE,       // the field exists but has a different type
     OB_ROW_ESCAPE,       // performing an effect the row does not declare
+    OB_DISJOINT,         // the set algebra proved the two types share no value
     OB_UNRESOLVED,       // a variable was still unbound after the final pass
     OB_DEPTH,            // recursion limit: refuse rather than hang
     OB_INTERNAL          // a solver invariant broke; always a bug, never user error
@@ -475,27 +476,32 @@ fn ObFail ob_from_unify(pfront_types::UnifyResult r)
 
 // Build the sentence a theory-backed rejection contributes.
 //
-// The engine answers containment in a set algebra, so its refusal is not
-// "these types differ" -- the flat relation already said that. What it adds is
-// that the two types were both READ into a common algebra and the algebra put
-// them apart, which is a stronger statement: a type that cannot be represented
-// in the algebra is never refuted this way, so a refusal here means the shapes
-// were comparable and still did not contain each other.
+// This must say something the generic sentence does not, because the generic
+// sentence ("`X` is not `Y`") is the one it is replacing. Repeating the two type
+// names in different words would be noise, so what this adds is the one fact
+// only the algebra knows: both types were READ into the same set model and the
+// model separated them. That is strictly stronger than "the shapes differ" --
+// a type the bridge cannot represent is never refuted this way, so a refusal
+// here means the two were comparable and still did not contain each other.
 //
-// Both sides are rendered because a reason naming only one of them ("not
-// contained") forces the reader to go find the other. Rendering into a shared
-// arena buffer keeps the obligation struct small; the string lives as long as
-// the diagnostic pass, which is exactly as long as it is read.
+// The rendering is into a heap buffer rather than the obligation struct because
+// it is produced only for obligations that actually fail and are actually
+// explained; the struct is fixed-size and lives in a 16k-element array.
 fn char* sub_reason_string(pfront_types::TypeTable* tt, int a, int b)
 {
-    const usz RS_CAP = 96;
+    const usz TSB_REASON_CAP = 192;
+    const usz RS_CAP = TSB_REASON_CAP;
     char* buf = (char*)malloc(RS_CAP);
     if (buf == null) { return null; }
     usz pos = 0;
     tt.write(a, buf, RS_CAP, &pos, 0);
-    static char* mid = " is not contained in ";
-    for (usz i = 0; mid[i] != 0 && pos + 1 < RS_CAP; i++) { buf[pos] = mid[i]; pos = pos + 1; }
+    static char* mid = " and ";
+    usz i = 0;
+    while (mid[i] != 0 && pos + 1 < RS_CAP) { buf[pos] = mid[i]; pos = pos + 1; i = i + 1; }
     tt.write(b, buf, RS_CAP, &pos, 0);
+    static char* tail = " are disjoint in the set algebra: no value is in both";
+    i = 0;
+    while (tail[i] != 0 && pos + 1 < RS_CAP) { buf[pos] = tail[i]; pos = pos + 1; i = i + 1; }
     buf[pos < RS_CAP ? pos : RS_CAP - 1] = 0;
     return buf;
 }
@@ -603,6 +609,7 @@ fn void ObligationSet.solve_subtype(ObligationSet* s, int id)
      naming the algebra. UNKNOWN and SKIP leave everything as it was.
     */
     char* theory_reason = null;
+    ObFail f = ob_from_unify(u);
     if (s.bridge != null)
     {
         pfront_subtypebridge::BridgeResult br = s.bridge.ask(o.a, o.b);
@@ -617,6 +624,14 @@ fn void ObligationSet.solve_subtype(ObligationSet* s, int id)
         }
         if (br == pfront_subtypebridge::BridgeResult.BR_NO)
         {
+            /*
+             Record WHICH refusal this was, not just that it happened. A refuted
+             set relation and a structural mismatch are different facts about a
+             program, and a reader who is told the wrong one goes looking in the
+             wrong place. The bridge only refutes types it could fully represent,
+             so this class can be trusted for the set-shaped fragment.
+            */
+            f = ObFail.OB_DISJOINT;
             theory_reason = sub_reason_string(tt, o.a, o.b);
         }
     }
@@ -624,9 +639,8 @@ fn void ObligationSet.solve_subtype(ObligationSet* s, int id)
     // A symmetry check distinguishes "these are incompatible" from "these are
     // the same type on the wrong sides". The second is a very common author
     // mistake and deserves its own sentence.
-    ObFail f = ob_from_unify(u);
     ObSide side = ObSide.OB_SIDE_NONE;
-    if (!ob_diagnose_numeric(tt, o.a, o.b, &f, &side))
+    if (f != ObFail.OB_DISJOINT && !ob_diagnose_numeric(tt, o.a, o.b, &f, &side))
     {
         if (tt.subtype(o.b, o.a, 0)) { side = ObSide.OB_SIDE_LEFT; }
         else { side = ObSide.OB_SIDE_RIGHT; }
@@ -1139,6 +1153,7 @@ fn char* ob_fail_phrase(ObFail f)
         case ObFail.OB_NO_FIELD:      return "no such field";
         case ObFail.OB_FIELD_TYPE:    return "field has a different type";
         case ObFail.OB_ROW_ESCAPE:    return "effect not declared by the row";
+        case ObFail.OB_DISJOINT:      return "the two types share no value";
         case ObFail.OB_UNRESOLVED:    return "type was never determined";
         case ObFail.OB_DEPTH:         return "type nesting too deep";
         case ObFail.OB_INTERNAL:      return "internal solver error";
@@ -1162,6 +1177,7 @@ fn int ob_fail_code(ObFail f, OblKind k)
         case ObFail.OB_NO_FIELD:      return 3705;
         case ObFail.OB_FIELD_TYPE:    return 3706;
         case ObFail.OB_ROW_ESCAPE:    return 3707;
+        case ObFail.OB_DISJOINT:      return 3716;
         case ObFail.OB_OCCURS:        return 3708;
         case ObFail.OB_ARITY:         return 3709;
         case ObFail.OB_UNRESOLVED:    return 3710;
@@ -1283,6 +1299,13 @@ fn void ObligationSet.explain(ObligationSet* s, int id, char* buf, usz cap)
         case ObFail.OB_ROW_ESCAPE:
             obl_append(buf, cap, &pos, "this call performs an effect the declared row does not list");
             return;
+        case ObFail.OB_DISJOINT:
+            obl_append(buf, cap, &pos, "the set algebra separates ");
+            obl_append(buf, cap, &pos, &ba[0]);
+            obl_append(buf, cap, &pos, " from ");
+            obl_append(buf, cap, &pos, &bb[0]);
+            obl_append(buf, cap, &pos, ": they share no value");
+            return;
         case ObFail.OB_DEPTH:
             obl_append(buf, cap, &pos, "type nesting exceeded the limit while checking ");
             obl_append(buf, cap, &pos, &ba[0]);
@@ -1293,6 +1316,21 @@ fn void ObligationSet.explain(ObligationSet* s, int id, char* buf, usz cap)
             return;
         default:
             break;
+    }
+
+    /*
+     The theory engine's sentence, when it has one.
+
+     This is checked before the generic case because it is strictly more
+     informative: it names both types AND states that they were compared inside
+     the set algebra, which is what makes the refusal a proof rather than a
+     failure to prove. Only obligations the bridge actually refuted carry it, so
+     everything else falls through to the hand-written sentences above.
+    */
+    if (o.reason != null)
+    {
+        obl_append(buf, cap, &pos, o.reason);
+        return;
     }
 
     // The general case. Which side to blame is not cosmetic: "expected bool,
