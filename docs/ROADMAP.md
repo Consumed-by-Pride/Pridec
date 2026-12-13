@@ -57,13 +57,13 @@ previous failure earned.
 
 | Metric | Value | Command |
 |---|---:|---|
-| Frontend `.c3` lines | **110,950** | `find pfront -name '*.c3' \| xargs wc -l \| tail -1` |
-| Modules | 131 | `ls pfront/*.c3 pfront/pear_ir/*.c3 \| wc -l` |
+| Frontend `.c3` lines | **116,755** | `find pfront -name '*.c3' \| xargs wc -l \| tail -1` |
+| Modules | 136 | `ls pfront/*.c3 pfront/pear_ir/*.c3 \| wc -l` |
 | Theory layer | **45,872** (41%) | `find pfront -name 'theory_*.c3' \| xargs wc -l \| tail -1` |
 | AIR / pear_ir | **22,183** | `find pfront/pear_ir -name '*.c3' \| xargs wc -l \| tail -1` |
 | Stage A (lex+parse+resolve+fmt+ext) | **17,602** | `wc -l pfront/pfront_{lex,parse,resolve,fmt,ext}.c3` |
 | Optimizer passes (AIR-level) | **9,063** | see §4 |
-| Type representation (`pfront_types.c3`) | **1,153** | `wc -l pfront/pfront_types.c3` |
+| Type layer (`types`+`obligation`+`query`+`trail`+`diff`+`bridge`) | **3,955** | `cat pfront/pfront_{types,obligation,typequery,typetrail,typediff,subtypebridge}.c3 \| wc -l` |
 | Const eval (`pfront_constfold.c3`) | **983** | `wc -l pfront/pfront_constfold.c3` |
 | AST pretty-printer (`pfront_dump.c3`) | **374** | `wc -l pfront/pfront_dump.c3` |
 | Distinct diagnostic codes | **142** | `grep -rhoE "PH_[A-Z]+, *[0-9]{3,5}" pfront/*.c3 \| grep -oE "[0-9]{3,5}" \| sort -u \| wc -l` |
@@ -245,6 +245,50 @@ and the plan tops out near 170k. Owner decision required; see §7.
 
 **Exit:** at least three theory modules can *reject* a program (exit code 2,
 not a note), and each has a `tests/pfront` fixture that proves it.
+
+**Status: IN PROGRESS — 1 of 6 seams landed.**
+
+*Landed: `theory_subtype_engine` → `ObligationSet.solve_subtype`.*
+`pfront/pfront_subtypebridge.c3` (352 lines) translates `TypeTable` ids into
+`theory_setops::TypeStore` and asks `theory_subtype_engine::Engine.decide_le`.
+It is the solver's **third** opinion — after `unify` (which also binds
+variables) and after the flat structural walk (which is cheap and covers shaped
+types the bridge refuses to represent).
+
+Measured on a 14×14 grid of set-shaped types (196 pairs, `bool`, `char`,
+`string`, `unit`, `never`, `top`, three unions, two intersections, two
+complements, a nested union):
+
+| | |
+|---|---:|
+| pairs where both agree the answer is YES | 89 |
+| pairs where both agree the answer is NO | 104 |
+| containments the flat walk **cannot prove** | 3 |
+| pairs where the flat walk says YES and the engine says NO | **0** |
+
+The capability gain is `(bool ∩ char) ≤ never`: a disjoint intersection is
+bottom, and bottom is a subtype of bottom, but the flat walk has no rule that
+`bool` and `char` are disjoint. The other two are the same type id reached by a
+different construction.
+
+*Design constraint worth keeping:* the bridge honours `TRI_TRUE` by **admitting**
+the obligation, but `TRI_FALSE` does **not** reject on its own — it only
+supplies the reason text. The engine sees a fragment of the type language, and a
+fragment is not entitled to condemn a whole type. `TRI_UNKNOWN` (cap fired,
+uneliminable negation) maps to *defer*, never to *no*. Types containing a
+`TY_VAR`, and all sized ints/floats/pointers/arrays/tuples/functions/named
+types, are **not translated** — one `ST_PRIM` int tag would conflate `i32` with
+`i64` and answer YES across a width the language disallows.
+
+*Remaining seams (5):* `theory_records` → field/struct-literal checking,
+`theory_linearity` → a rejection-capable escape check, `theory_effects` →
+effect-row checking in `pfront_check`, `theory_rowinfer`, `theory_stratified`.
+
+*Still not done from Phase 1:* `pfront_check.c3` is still not an obligation
+client, and `theory_subtype_engine`'s own parallel union-find is not yet folded
+into `TypeTable` — until it is, the bridge translates between two stores rather
+than removing one, which is the reason the third seam above cost 352 lines
+instead of the ~1k a fresh consumer would.
 
 ### Phase 3 — Stage A beyond parity (~28–32k) — owner wants this
 
