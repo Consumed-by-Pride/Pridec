@@ -19,13 +19,21 @@ Measured 2026-12-13 at `338d6e1`.
 
 | # | rung | check | state |
 |---:|---|---|---|
-| 0 | **the audit tells the truth** | `tests/pfront/audit_instrument.sh` | **done** (fixed this session) |
+| 0 | **the audit tells the truth** | `tests/pfront/audit_instrument.sh` | **done** |
+| 0.5 | **the facts are in the text** | 16 structural facts serialised into `.air`, round-tripped by `airtool` | **not started** (see `WHICH_FIRST.md`) |
 | 1 | **every program emits** | 229 corpus programs, 0 refused at `--emit-air-low` | 223 OK + 6 NOLOWER |
 | 2 | **every emission verifies** | `airtool verify-low` + `verify` + `lint`, 0 errors | 223/223 emitted verify |
 | 3 | **no silent drops** | 0 UNLOWERED on a program that emitted | 263 notes / 196 files |
 | 4 | **evaluation semantics** | every AIR construct downstream of `eval` has a *defined* meaning in `docs/specs/AIR.md` | not audited |
 | 5 | **no arithmetic drift** | AIR-level constant folding reproduces the front end's own folded constants | not measured |
 | 6 | **round trip** | `read(write(m)) == m` for the whole corpus | `airtool roundtrip` exists, not gated on corpus |
+
+Rung 0.5 exists because of a measurement: the theory layer computes 29 `NF_*`
+facts, the emitter reads 16 of them to choose shapes, and **zero of the 16 are
+written into the `.air` text**. A consumer cannot see that a loop is `posttest`,
+a call is tail, or a function is pure. Until those are in the text, "the emitter
+is perfect" means "the emitter makes choices nobody downstream can read", which
+is not the same thing. Details and the flag table: `WHICH_FIRST.md`.
 
 Rung 3 is the one that looks like the finish line and is not. A node can be
 consumed and still be consumed *wrongly*; rungs 4–6 are what catch that.
