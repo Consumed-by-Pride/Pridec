@@ -34,6 +34,7 @@ import theory_irdl;
 import theory_egraph;
 import pfront_source;
 import pfront_types;
+import pfront_obligation;
 import pfront_infer;
 import pfront_narrow;
 import pfront_check;
@@ -541,9 +542,16 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
         {
             tt.init();
             inf = (pfront_infer::Inferencer*)malloc(pfront_infer::Inferencer::size);
+            // The obligation set is the inferencer's decision log. It is a
+            // separate allocation because it is large (see OB_MAX) and because
+            // the checker may later share the same queue.
+            pfront_obligation::ObligationSet* obls =
+                (pfront_obligation::ObligationSet*)malloc(pfront_obligation::ObligationSet::size);
+            if (obls != null) { obls.init(tt); }
             if (inf != null)
             {
                 inf.init(tt, diags, it, path);
+                inf.obls = obls;
                 inf.strict = strict_types;
                 inf.run(entry.ast);
             }

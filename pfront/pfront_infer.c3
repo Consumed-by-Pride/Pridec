@@ -30,6 +30,7 @@ module pfront_infer;
 import pfront_lex;
 import pfront_core;
 import pfront_types;
+import pfront_obligation;
 
 alias Tk    = pfront_lex::TokenType;
 alias Node  = pfront_core::PNode;
@@ -47,6 +48,17 @@ struct Inferencer
 {
     Types*                     tt;
     pfront_types::TypeMapper mapper;
+    /*
+     The obligation queue. Every shape decision the inferencer makes is recorded
+     here before it is reported, so the REASON for a rejection is available to
+     the diagnostic instead of being recomputed from two type ids at print time.
+     See pfront_obligation.c3 for why this is a queue and not a boolean.
+    */
+    pfront_obligation::ObligationSet* obls;
+    usz   obligations_asked;
+    // The obligation behind the most recent mismatch, so the diagnostic can
+    // render the SPECIFIC reason rather than recomputing it from two type ids.
+    int   last_obligation;
     pfront_core::DiagBag*   diags;
     pfront_core::Interner*  interner;
     char*                   file;
@@ -55,6 +67,14 @@ struct Inferencer
     // report_mismatch's frame, because DiagBag keeps the pointer and renders it
     // after that frame is gone.
     char[TYPE_BUF]          found_buf;
+    /*
+     The composed "construct: reason" sentence. Lives HERE for exactly the
+     reason recorded on found_buf below: DiagBag keeps the char* and renders it
+     after this frame is gone, so a stack buffer renders as garbage. That bug was
+     already fixed once for found_buf and I reintroduced it verbatim in the
+     composed buffer -- the comment warning about it was three lines away.
+    */
+    char[TYPE_BUF*2]        composed_buf;
 
     int   current_ret;      // expected return type of the fn being checked
     int   depth;
@@ -75,6 +95,9 @@ fn void Inferencer.init(Inferencer* inf, Types* tt, pfront_core::DiagBag* d,
                         pfront_core::Interner* it, char* file)
 {
     inf.tt = tt;
+    inf.obls = null;
+    inf.obligations_asked = 0;
+    inf.last_obligation = pfront_obligation::OB_NO_ID;
     inf.mapper.init(tt, it);
     inf.diags = d;
     inf.interner = it;
@@ -111,6 +134,38 @@ fn void Inferencer.report_mismatch_in(Inferencer* inf, Node* at, Node* construct
                                        int expected, int found)
 {
     inf.mismatches = inf.mismatches + 1;
+
+    /*
+     Route the decision through the obligation layer. The point is not the
+     boolean -- the caller already knows the types disagree -- it is the
+     DIAGNOSIS: `i64` against `i32` is a width error with an `as` suggestion,
+     while a struct against a bool is a plain mismatch, and only the solver can
+     tell those apart. When it says the two sides are in fact compatible (a
+     variable bound later, a legal widening) there is nothing to report at all,
+     which is the premature-instantiation bug this replaces.
+    */
+    if (inf.obls != null && expected != pfront_types::NO_TYPE && found != pfront_types::NO_TYPE)
+    {
+        int oid = inf.obls.make(pfront_obligation::OblKind.OB_SUBTYPE, found, expected, at, construct);
+        inf.obligations_asked = inf.obligations_asked + 1;
+        inf.last_obligation = oid;
+        if (inf.obls.ask(oid))
+        {
+            // Compatible after all: the earlier check was too eager.
+            inf.mismatches = inf.mismatches - 1;
+            inf.suppressed = inf.suppressed + 1;
+            return;
+        }
+        if (inf.obls.obls[oid].deferred)
+        {
+            // Not decidable yet. Reporting now would be a guess, and a wrong
+            // one about half the time; the solving round at the end of the
+            // function reports it if it stays undecided.
+            inf.suppressed = inf.suppressed + 1;
+            return;
+        }
+    }
+
     if (at == null) { return; }
     char[TYPE_BUF] be;
     char[TYPE_BUF] bf;
@@ -158,9 +213,67 @@ fn void Inferencer.report_mismatch_in(Inferencer* inf, Node* at, Node* construct
         mc = mc.parent;
     }
     char* mt = inf.mismatch_text(mc);
+
+    /*
+     Prefer the obligation's sentence when it has one that names the SPECIFIC
+     disagreement. `mismatch_text` names the construct ("operands of `&&`"),
+     which is the right half of the story; the obligation names the reason, and
+     for a width or signedness difference it also carries a fix. A reader needs
+     both, so the compose is "construct: reason".
+
+     The advisory code stays 3100. These are advisories -- Pride is untyped and a
+     shape difference informs the optimizer rather than rejecting the program --
+     so this changes the text, never the severity. The 37xx codes the obligation
+     layer defines are its own vocabulary for callers that ask directly; they do
+     not retag the existing advisory stream.
+    */
+    usz pos = 0;
+    inf.composed_buf[0] = 0;
+    bool have_reason = false;
+    if (inf.obls != null && inf.last_obligation != pfront_obligation::OB_NO_ID)
+    {
+        char[256] reason;
+        usz rp = 0;
+        reason[0] = 0;
+        inf.obls.explain(inf.last_obligation, &reason[0], 256);
+        if (reason[0] != 0)
+        {
+            obl_copy(&inf.composed_buf[0], TYPE_BUF*2, &pos, mt);
+            obl_copy(&inf.composed_buf[0], TYPE_BUF*2, &pos, ": ");
+            obl_copy(&inf.composed_buf[0], TYPE_BUF*2, &pos, &reason[0]);
+            have_reason = true;
+            // The reason name is the better hint when the two sides differ in
+            // width or signedness: it already ends in the `as` suggestion.
+            pfront_core::memcpy(&inf.found_buf[0], &reason[0], 256);
+            inf.found_buf[TYPE_BUF - 1] = 0;
+        }
+    }
+    if (have_reason)
+    {
+        inf.diags.advisory_hint(pfront_core::Phase.PH_RESOLVE, 3100, at.line, at.col,
+                                &inf.composed_buf[0], &inf.found_buf[0], inf.file);
+        return;
+    }
     inf.diags.advisory_hint(pfront_core::Phase.PH_RESOLVE, 3100, at.line, at.col,
                             mt,
                             &inf.found_buf[0], inf.file);
+}
+
+// Bounded copy, the diagnostic-layer twin of obl_append. Separate because the
+// obligation module's version takes a write cursor it owns, and this one is
+// composing a message rather than a single string.
+fn void obl_copy(char* buf, usz cap, usz* pos, char* s)
+{
+    if (s == null) { return; }
+    usz i = 0;
+    while (s[i] != 0)
+    {
+        if (*pos + 1 >= cap) { buf[cap - 1] = 0; return; }
+        buf[*pos] = s[i];
+        *pos = *pos + 1;
+        i = i + 1;
+    }
+    buf[*pos] = 0;
 }
 
 // mismatch_text — name the CONSTRUCT a mismatch came from, not just "shapes
@@ -242,6 +355,7 @@ fn void Inferencer.unify_at_in(Inferencer* inf, Node* at, Node* construct, int a
         case UNIFY_OCCURS:
         {
             inf.occurs_errors = inf.occurs_errors + 1;
+            inf.record_failure(pfront_obligation::OblKind.OB_SUBTYPE, at, construct, a, b);
             if (at != null)
             {
                 inf.diags.advisory_hint(pfront_core::Phase.PH_RESOLVE, 3101, at.line, at.col,
@@ -253,8 +367,13 @@ fn void Inferencer.unify_at_in(Inferencer* inf, Node* at, Node* construct, int a
         case UNIFY_ARITY:
         {
             inf.arity_errors = inf.arity_errors + 1;
+            inf.record_failure(pfront_obligation::OblKind.OB_CALLABLE, at, construct, a, b);
             if (at != null)
             {
+                /* This is the sentence the arity case had before obligations
+                existed; the obligation adds the machine-readable diagnosis
+                (OB_ARITY) rather than replacing the hand-written text, because
+                this one names the construct, which the generic algebra cannot. */
                 inf.diags.advisory(pfront_core::Phase.PH_RESOLVE, 3102, at.line, at.col,
                                    inf.arity_text(at, a, b), inf.file);
             }
@@ -262,6 +381,26 @@ fn void Inferencer.unify_at_in(Inferencer* inf, Node* at, Node* construct, int a
         default:
             inf.report_mismatch_in(at, construct, a, b);
     }
+}
+
+// Record what was being asked, without answering it.
+//
+// The inferencer makes its decision at the call site, but the REASON has to
+// survive to the diagnostic, and the call site does not know it: it only has two
+// type ids. The obligation set is the record. This is deliberately not `ask` --
+// asking here would mean solving twice, and the first solve binds variables the
+// caller is about to bind itself.
+fn void Inferencer.record_failure(Inferencer* inf, pfront_obligation::OblKind kind,
+                                  Node* at, Node* construct, int a, int b)
+{
+    if (inf.obls == null) { return; }
+    int oid = inf.obls.make(kind, a, b, at, construct);
+    inf.obligations_asked = inf.obligations_asked + 1;
+    if (oid == pfront_obligation::OB_NO_ID) { return; }
+    // Solve for the diagnosis only. The substitution may change, which is
+    // harmless: the caller has already decided to report an error, and every
+    // cache entry from the old epoch is ignored rather than invalidated.
+    inf.obls.solve_one(oid);
 }
 
 // Check a value against an expected type. Ordinary types retain the existing
@@ -1379,6 +1518,7 @@ fn void Inferencer.report(Inferencer* inf)
     printf("  arity errors     : %d, occurs errors: %d\n",
            (int)inf.arity_errors, (int)inf.occurs_errors);
     printf("  numeric defaults : %d vars -> i64\n", (int)inf.defaulted);
+    if (inf.obls != null) { inf.obls.report(); }
     printf("  types mapped     : %d (%d unknown names)\n",
            (int)inf.mapper.mapped, (int)inf.mapper.unknown_names);
     if (inf.algebra_checks > 0 || inf.algebra_joins > 0)
