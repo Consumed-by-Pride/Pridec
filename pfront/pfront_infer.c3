@@ -32,6 +32,7 @@ import pfront_core;
 import pfront_types;
 import pfront_obligation;
 import pfront_typequery;
+import pfront_typediff;
 
 alias Tk    = pfront_lex::TokenType;
 alias Node  = pfront_core::PNode;
@@ -65,6 +66,8 @@ struct Inferencer
     */
     pfront_typequery::QueryTable* queries;
     usz   query_hits_saved;
+    usz   diff_walks;
+    usz   diff_located;
     usz   obligations_asked;
     // The obligation behind the most recent mismatch, so the diagnostic can
     // render the SPECIFIC reason rather than recomputing it from two type ids.
@@ -108,6 +111,8 @@ fn void Inferencer.init(Inferencer* inf, Types* tt, pfront_core::DiagBag* d,
     inf.obls = null;
     inf.queries = null;
     inf.query_hits_saved = 0;
+    inf.diff_walks = 0;
+    inf.diff_located = 0;
     inf.obligations_asked = 0;
     inf.last_obligation = pfront_obligation::OB_NO_ID;
     inf.mapper.init(tt, it);
@@ -260,7 +265,44 @@ fn void Inferencer.report_mismatch_in(Inferencer* inf, Node* at, Node* construct
             inf.found_buf[TYPE_BUF - 1] = 0;
         }
     }
-    if (have_reason)
+    /*
+     Locate the divergence. This runs whether or not the obligation had a reason,
+     because the two answer different questions and a reader needs both: the
+     obligation says WHY (width, signedness) and the diff says WHERE ("element 1
+     > pointee"). An earlier version made them alternatives, so a nested mismatch
+     got the reason and lost the path.
+    */
+    bool have_path = false;
+    {
+        pfront_typediff::TypeDiff td;
+        pfront_typediff::typediff(inf.tt, expected, found, &td);
+        inf.diff_walks = inf.diff_walks + 1;
+        if (td.kind != pfront_typediff::DiffKind.TD_SAME && td.path_len > 0)
+        {
+            inf.diff_located = inf.diff_located + 1;
+            char[256] ds;
+            usz dp = 0;
+            ds[0] = 0;
+            pfront_typediff::typediff_describe(&td, &ds[0], 256);
+            obl_copy(&inf.composed_buf[0], TYPE_BUF*2, &pos, "; ");
+            obl_copy(&inf.composed_buf[0], TYPE_BUF*2, &pos, &ds[0]);
+            have_path = true;
+        }
+        else if (td.kind != pfront_typediff::DiffKind.TD_SAME && !have_reason)
+        {
+            inf.diff_located = inf.diff_located + 1;
+            char[256] ds;
+            usz dp = 0;
+            ds[0] = 0;
+            pfront_typediff::typediff_describe(&td, &ds[0], 256);
+            obl_copy(&inf.composed_buf[0], TYPE_BUF*2, &pos, mt);
+            obl_copy(&inf.composed_buf[0], TYPE_BUF*2, &pos, ": ");
+            obl_copy(&inf.composed_buf[0], TYPE_BUF*2, &pos, &ds[0]);
+            have_path = true;
+        }
+    }
+
+    if (have_reason || have_path)
     {
         inf.diags.advisory_hint(pfront_core::Phase.PH_RESOLVE, 3100, at.line, at.col,
                                 &inf.composed_buf[0], &inf.found_buf[0], inf.file);
@@ -1564,6 +1606,7 @@ fn void Inferencer.report(Inferencer* inf)
     printf("  numeric defaults : %d vars -> i64\n", (int)inf.defaulted);
     if (inf.obls != null) { inf.obls.report(); }
     if (inf.queries != null) { inf.queries.report(); }
+    if (inf.diff_walks > 0) { pfront_typediff::typediff_report(inf.diff_walks, inf.diff_located); }
     printf("  types mapped     : %d (%d unknown names)\n",
            (int)inf.mapper.mapped, (int)inf.mapper.unknown_names);
     if (inf.algebra_checks > 0 || inf.algebra_joins > 0)
