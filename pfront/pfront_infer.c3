@@ -31,6 +31,7 @@ import pfront_lex;
 import pfront_core;
 import pfront_types;
 import pfront_obligation;
+import pfront_typequery;
 
 alias Tk    = pfront_lex::TokenType;
 alias Node  = pfront_core::PNode;
@@ -55,6 +56,15 @@ struct Inferencer
      See pfront_obligation.c3 for why this is a queue and not a boolean.
     */
     pfront_obligation::ObligationSet* obls;
+    /*
+     The query layer. Where `obls` records WHY a decision went one way, this
+     records the WORK: the type of a node, a mapped annotation, a signature.
+     Those are the two things a checker re-asks constantly, and the watch-based
+     invalidation in pfront_typequery.c3 is what keeps re-use sound while the
+     substitution is still moving.
+    */
+    pfront_typequery::QueryTable* queries;
+    usz   query_hits_saved;
     usz   obligations_asked;
     // The obligation behind the most recent mismatch, so the diagnostic can
     // render the SPECIFIC reason rather than recomputing it from two type ids.
@@ -96,6 +106,8 @@ fn void Inferencer.init(Inferencer* inf, Types* tt, pfront_core::DiagBag* d,
 {
     inf.tt = tt;
     inf.obls = null;
+    inf.queries = null;
+    inf.query_hits_saved = 0;
     inf.obligations_asked = 0;
     inf.last_obligation = pfront_obligation::OB_NO_ID;
     inf.mapper.init(tt, it);
@@ -342,6 +354,38 @@ fn void Inferencer.unify_at(Inferencer* inf, Node* at, int a, int b)
     inf.unify_at_in(at, at, a, b);
 }
 
+/*
+ Map an annotation node to a type, through the query cache.
+
+ TypeMapper.map is a pure function of the annotation NODE and the name table:
+ mapping `*u8` yields the same TypeId every time, and the mapper hash-conses, so
+ a repeated call is not wrong -- only wasteful. It is called fifteen times from
+ this file alone, often on the same `type_ann` (a parameter list read once per
+ call site), which makes it the single best client of the query layer.
+
+ MISSES ARE NOT CACHED. A NO_TYPE result means the node could not be mapped yet
+ (an unresolved name, a `Self`), and those become resolvable later; caching the
+ failure would turn a temporary condition into a permanent one.
+*/
+fn int Inferencer.map_type(Inferencer* inf, Node* ty)
+{
+    if (inf.queries == null || ty == null) { return inf.mapper.map(ty, 0); }
+    int hit = inf.queries.try_ty(pfront_typequery::QueryKind.QK_MAPPED_TYPE, ty,
+                                 inf.obls != null ? inf.obls.epoch : 1);
+    if (hit != pfront_types::NO_TYPE)
+    {
+        inf.query_hits_saved = inf.query_hits_saved + 1;
+        return hit;
+    }
+    int r = inf.mapper.map(ty, 0);
+    if (r != pfront_types::NO_TYPE)
+    {
+        inf.queries.store_ty(pfront_typequery::QueryKind.QK_MAPPED_TYPE, ty, r,
+                             inf.obls != null ? inf.obls.epoch : 1, 0);
+    }
+    return r;
+}
+
 // As report_mismatch_in: `construct` names what was being checked (an `if`, a
 // `&&`, a call) while `at` says where to point. Without it the condition of an
 // `if` reported the generic shape sentence instead of "if condition is not bool".
@@ -528,7 +572,7 @@ fn int Inferencer.type_of_decl(Inferencer* inf, Node* d)
             // the result annotation directly on the declaration.
             if (d.type_ann != null && d.type_ann.kind == Nk.N_TY_FN)
             {
-                result = inf.mapper.map(d.type_ann, 0);
+                result = inf.map_type(d.type_ann);
             }
             else
             {
@@ -541,17 +585,17 @@ fn int Inferencer.type_of_decl(Inferencer* inf, Node* d)
                     Node* pat = c.child(0);
                     Node* param_type = c.type_ann;
                     if (param_type == null && pat != null) { param_type = pat.type_ann; }
-                    ps[np] = param_type != null ? inf.mapper.map(param_type, 0)
+                    ps[np] = param_type != null ? inf.map_type(param_type)
                                                 : inf.tt.fresh_var(false);
                     np = np + 1;
                 }
                 if (np > 0 || d.type_ann == null)
                 {
-                    int ret = d.type_ann != null ? inf.mapper.map(d.type_ann, 0)
+                    int ret = d.type_ann != null ? inf.map_type(d.type_ann)
                                                  : inf.tt.fresh_var(false);
                     result = inf.tt.mk_fn(&ps[0], np, ret);
                 }
-                else { result = inf.mapper.map(d.type_ann, 0); }
+                else { result = inf.map_type(d.type_ann); }
             }
         }
         case N_DECL_STRUCT:
@@ -560,7 +604,7 @@ fn int Inferencer.type_of_decl(Inferencer* inf, Node* d)
         case N_DECL_NEWTYPE:
             result = inf.tt.mk_named(d, d.name_id);
         case N_DECL_TYPE:
-            result = d.type_ann != null ? inf.mapper.map(d.type_ann, 0)
+            result = d.type_ann != null ? inf.map_type(d.type_ann)
                                         : inf.tt.fresh_var(false);
         case N_DECL_VARIANT:
         {
@@ -574,7 +618,7 @@ fn int Inferencer.type_of_decl(Inferencer* inf, Node* d)
         case N_DECL_LET:
         case N_DECL_CONST:
         case N_DECL_STATIC:
-            if (d.type_ann != null) { result = inf.mapper.map(d.type_ann, 0); break; }
+            if (d.type_ann != null) { result = inf.map_type(d.type_ann); break; }
             /*
              A CLAUSE parameter has no annotation of its own: its type comes from
              the enclosing `fn : (P, i64) -> P` signature, and the resolver parks
@@ -621,11 +665,11 @@ fn int Inferencer.type_of_decl(Inferencer* inf, Node* d)
                             if (param != null && param.kind == Nk.N_TY_TUPLE
                                 && slot < (int)param.child_count)
                             {
-                                result = inf.mapper.map(param.children[slot], 0);
+                                result = inf.map_type(param.children[slot]);
                             }
                             else if (slot == 0 && param != null)
                             {
-                                result = inf.mapper.map(param, 0);
+                                result = inf.map_type(param);
                             }
                         }
                         break;
@@ -749,7 +793,7 @@ fn int Inferencer.infer_inner(Inferencer* inf, Node* e)
         case N_EXPR_CAST:
         {
             inf.infer(e.child(0));
-            if (e.type_ann != null) { return inf.mapper.map(e.type_ann, 0); }
+            if (e.type_ann != null) { return inf.map_type(e.type_ann); }
             return inf.tt.fresh_var(false);
         }
 
@@ -944,9 +988,9 @@ fn int Inferencer.infer_inner(Inferencer* inf, Node* e)
             {
                 if (e.type_ann.kind == Nk.N_TY_ARRAY && e.type_ann.child(0) != null)
                 {
-                    return inf.tt.mk_ptr(inf.mapper.map(e.type_ann.child(0), 0), true);
+                    return inf.tt.mk_ptr(inf.map_type(e.type_ann.child(0)), true);
                 }
-                return inf.mapper.map(e.type_ann, 0);
+                return inf.map_type(e.type_ann);
             }
             return inf.tt.mk_ptr(inf.tt.fresh_var(false), true);
         }
@@ -965,7 +1009,7 @@ fn int Inferencer.infer_inner(Inferencer* inf, Node* e)
         case N_EXPR_TRANSMUTE:
         {
             inf.infer(e.child(0));
-            if (e.type_ann != null) { return inf.mapper.map(e.type_ann, 0); }
+            if (e.type_ann != null) { return inf.map_type(e.type_ann); }
             return inf.tt.fresh_var(false);
         }
 
@@ -1237,7 +1281,7 @@ fn int Inferencer.infer_stmt(Inferencer* inf, Node* s)
             Node* pat = s.child(0);
             Node* annotation = s.type_ann;
             if (annotation == null && pat != null) { annotation = pat.type_ann; }
-            int declared = annotation != null ? inf.mapper.map(annotation, 0)
+            int declared = annotation != null ? inf.map_type(annotation)
                                               : pfront_types::NO_TYPE;
             int init = pfront_types::NO_TYPE;
             for (usz i = 0; i < s.child_count; i++)
@@ -1408,7 +1452,7 @@ fn void Inferencer.check_fn(Inferencer* inf, Node* f)
             if (param_type == null && pat != null) { param_type = pat.type_ann; }
             if (pat != null && param_type != null)
             {
-                inf.cache_type(pat, inf.mapper.map(param_type, 0));
+                inf.cache_type(pat, inf.map_type(param_type));
             }
         }
     }
@@ -1452,7 +1496,7 @@ fn void Inferencer.bind_pattern_type(Inferencer* inf, Node* pat, int ty)
         {
             if (pat.type_ann != null)
             {
-                int declared = inf.mapper.map(pat.type_ann, 0);
+                int declared = inf.map_type(pat.type_ann);
                 inf.check_type(pat, declared, ty);
                 inf.cache_type(pat, declared);
                 return;
@@ -1519,6 +1563,7 @@ fn void Inferencer.report(Inferencer* inf)
            (int)inf.arity_errors, (int)inf.occurs_errors);
     printf("  numeric defaults : %d vars -> i64\n", (int)inf.defaulted);
     if (inf.obls != null) { inf.obls.report(); }
+    if (inf.queries != null) { inf.queries.report(); }
     printf("  types mapped     : %d (%d unknown names)\n",
            (int)inf.mapper.mapped, (int)inf.mapper.unknown_names);
     if (inf.algebra_checks > 0 || inf.algebra_joins > 0)

@@ -35,6 +35,7 @@ import theory_egraph;
 import pfront_source;
 import pfront_types;
 import pfront_obligation;
+import pfront_typequery;
 import pfront_infer;
 import pfront_narrow;
 import pfront_check;
@@ -548,10 +549,14 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
             pfront_obligation::ObligationSet* obls =
                 (pfront_obligation::ObligationSet*)malloc(pfront_obligation::ObligationSet::size);
             if (obls != null) { obls.init(tt); }
+            pfront_typequery::QueryTable* tq =
+                (pfront_typequery::QueryTable*)malloc(pfront_typequery::QueryTable::size);
+            if (tq != null) { tq.init(tt); }
             if (inf != null)
             {
                 inf.init(tt, diags, it, path);
                 inf.obls = obls;
+                inf.queries = tq;
                 inf.strict = strict_types;
                 inf.run(entry.ast);
             }
