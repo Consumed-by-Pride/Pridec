@@ -2203,7 +2203,17 @@ fn void sp_block_inline(Node* block, pfront_core::Interner* it, SrcOut* o)
     o.newline();
     for (usz i = 0; i < block.child_count; i++)
     {
-        sp_stmt(block.children[i], it, o);
+        Node* st = block.children[i];
+        if (st == null) { continue; }
+        /*
+         Skip transform output at EVERY level, not just at the top. The CRDT
+         split-reduction rebuilds a loop into a synthetic wrapper block and
+         SPLICES IT IN PLACE inside the enclosing function body, so filtering
+         only the root's direct declarations left the whole unrolled body --
+         with its `_u2_` twins -- in the printed source.
+        */
+        if ((st.flags & pfront_core::NF_SYNTHETIC) != 0) { continue; }
+        sp_stmt(st, it, o);
     }
     o.indent = o.indent - 1;
     o.indent_to_here();
@@ -3004,6 +3014,18 @@ fn usz print_source(Node* root, pfront_core::Interner* it)
     {
         Node* d = root.children[i];
         if (d == null) { continue; }
+        /*
+         SKIP SYNTHETIC declarations. `--print-src` runs the whole pipeline,
+         and some theory passes MUTATE the tree in place: theory_crdt's
+         split-reduction transform unrolls a counted loop and inserts synthetic
+         twins (`c_u2_0`, `acc_u2_0`, a doubled while body) directly into the
+         program. Those nodes are stamped NF_SYNTHETIC precisely so a consumer
+         can tell them from source -- theory_crdt.c3:1572 says so in as many
+         words ("the transform's output is not re-analysed"). The printer read
+         the mutated tree and emitted the transformation, so the output named
+         bindings that do not exist in the source and could not compile.
+        */
+        if ((d.flags & pfront_core::NF_SYNTHETIC) != 0) { continue; }
         sp_decl(d, it, out);
     }
     return out.len;
