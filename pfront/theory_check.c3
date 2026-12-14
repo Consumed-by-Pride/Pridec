@@ -380,17 +380,17 @@ fn Sort GradualChecker.sort_of(GradualChecker* g, Node* e, int depth)
     }
 }
 
-// The precise inferencer may already have reported the callee's known
-// non-callable type as W3100. Do not emit a second, coarser W4060 for the same
-// call; the sort pass still counts the contradiction in its summary.
-fn bool GradualChecker.has_call_target_type_mismatch(GradualChecker* g, Node* callee)
+// The precise inferencer may already have reported a known call/index shape
+// mismatch as W3100. Do not emit a second, coarser W4060 for the same node; the
+// sort pass still counts the contradiction in its summary.
+fn bool GradualChecker.has_type_mismatch_at(GradualChecker* g, Node* at,
+                                           int code, char* prefix)
 {
-    if (g.diags == null || callee == null) { return false; }
-    char* prefix = (char*)"call target is not callable";
+    if (g.diags == null || at == null || prefix == null) { return false; }
     for (usz i = 0; i < g.diags.count; i++)
     {
         pfront_core::Diag* d = &g.diags.items[i];
-        if (d.code != 3100 || d.line != callee.line || d.col != callee.col || d.msg == null) { continue; }
+        if (d.code != code || d.line != at.line || d.col != at.col || d.msg == null) { continue; }
         usz j = 0;
         while (prefix[j] != 0 && d.msg[j] == prefix[j]) { j = j + 1; }
         if (prefix[j] == 0) { return true; }
@@ -418,7 +418,7 @@ fn void GradualChecker.walk(GradualChecker* g, Node* n, int depth)
                     && cs != Sort.SORT_EFFECT && cs != Sort.SORT_NEVER)
                 {
                     g.sort_errors = g.sort_errors + 1;
-                    if (!g.has_call_target_type_mismatch(callee))
+                    if (!g.has_type_mismatch_at(callee, 3100, (char*)"call target is not callable"))
                     {
                         g.report(n, "this value is called but is not a function", cs);
                     }
@@ -437,7 +437,10 @@ fn void GradualChecker.walk(GradualChecker* g, Node* n, int depth)
                  || bs == Sort.SORT_UNIT)
                 {
                     g.sort_errors = g.sort_errors + 1;
-                    g.report(n, "this value is indexed but is not a container", bs);
+                    if (!g.has_type_mismatch_at(base, 3100, (char*)"index base is not indexable"))
+                    {
+                        g.report(n, "this value is indexed but is not a container", bs);
+                    }
                 }
             }
         }

@@ -780,3 +780,20 @@ Calls through a known non-function source shape now report W3100
 fresh result type, while `--strict-types` promotes the mismatch. Function
 values and closures remain callable. The gradual sort pass suppresses its
 coarser W4060 for a call already diagnosed precisely by inference.
+
+---
+
+# Twenty-eighth finding: indexing a known non-container returned a fresh type
+
+`N_EXPR_INDEX` always returned `element_of(base)`. That helper returns a fresh
+variable for a known scalar/tuple/struct/function base, so these were accepted
+with 0 mismatches:
+
+    let x = 1i64; x[0i64]
+    let t = (1i64, 2i64); t[0i64]
+    let p = P { x: 1i64 }; p[0i64]
+
+The index arm now reports W3100 `index base is not indexable` for known
+non-container shapes while leaving unknown types permissive. Arrays, slices,
+strings and pointers retain their element types. The gradual sort pass avoids a
+duplicate W4060 when the precise W3100 already covers that base.

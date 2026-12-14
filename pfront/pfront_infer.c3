@@ -281,6 +281,11 @@ fn void Inferencer.report_mismatch_in(Inferencer* inf, Node* at, Node* construct
                             : (char*)"call result type does not match";
         }
     }
+    else if (mc != null && mc.kind == Nk.N_EXPR_INDEX
+             && mc.child_count > 0 && at == mc.children[0])
+    {
+        mt = (char*)"index base is not indexable";
+    }
 
     /*
      Prefer the obligation's sentence when it has one that names the SPECIFIC
@@ -1215,6 +1220,38 @@ fn int Inferencer.infer_inner(Inferencer* inf, Node* e)
             // Index must be integral; element type comes from the container.
             int want_idx = inf.tt.fresh_var(true);
             inf.unify_at(e.child(1), idx, want_idx);
+            /*
+             `element_of` returns a fresh variable for non-containers. That is
+             right for an unknown type variable, but it silently accepted a
+             known scalar/tuple/struct as an index base: `let x = 1i64; x[0]`
+             had 0 mismatches, and the result could adopt whatever type its
+             context wanted. Arrays, slices, strings and pointers have actual
+             element types; reject only known non-indexable shapes here.
+            */
+            int br = inf.tt.find(base);
+            TyKind bk = inf.tt.nodes[br].kind;
+            bool known_not_indexable = false;
+            switch (bk)
+            {
+                case TyKind.TY_UNIT:
+                case TyKind.TY_BOOL:
+                case TyKind.TY_INT:
+                case TyKind.TY_FLOAT:
+                case TyKind.TY_CHAR:
+                case TyKind.TY_FN:
+                case TyKind.TY_NAMED:
+                case TyKind.TY_TUPLE:
+                    known_not_indexable = true;
+                default:
+                    break;
+            }
+            if (known_not_indexable)
+            {
+                int elem = inf.tt.fresh_var(false);
+                int want_base = inf.tt.mk_slice(elem);
+                inf.report_mismatch_in(e.child(0), e, want_base, base);
+                return elem;
+            }
             /*
              `a[lo..hi]` parses as N_EXPR_INDEX whose index is an N_EXPR_RANGE,
              and the lowerer treats that as a SLICE (air_low.c3:1225). This arm

@@ -1,0 +1,41 @@
+-- Indexing is supported for arrays, slices, strings and pointers, but not for
+-- scalar, tuple, function or struct values. The old `element_of` fallback
+-- returned a fresh variable for each invalid base, hiding the misuse.
+type P = struct
+    x : i64
+
+fn bad_int : () -> i64
+  | () ->
+      let x = 1i64
+      x[0i64]
+
+fn bad_bool : () -> i64
+  | () -> true[0i64]
+
+fn bad_tuple : () -> i64
+  | () ->
+      let x = (1i64, 2i64)
+      x[0i64]
+
+fn inc : i64 -> i64
+  | x -> x + 1i64
+
+fn bad_function : () -> i64
+  | () -> inc[0i64]
+
+fn bad_struct : () -> i64
+  | () ->
+      let p = P { x: 1i64 }
+      p[0i64]
+
+fn good_array : () -> i64
+  | () -> [7i64, 8i64][0i64]
+
+fn good_slice : [i64] -> i64
+  | xs -> xs[0i64]
+
+fn good_pointer : *i64 -> i64
+  | p -> p[0i64]
+
+fn good_string : str -> u8
+  | s -> s[0i64]

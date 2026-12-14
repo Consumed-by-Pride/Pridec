@@ -2282,6 +2282,7 @@ fi
 # A fixed array decays to a slice of the same element type.
 # `a[lo..hi]` has slice type, not the element type.
 # A call target with a known non-function type must be diagnosed.
+# Indexing a known non-container must be diagnosed.
 # An enum variant constructor is not a fn, so its payload was never checked.
 # A struct pattern naming a field the struct does not declare must say so.
 # The fixed length is part of the array type: a truncated literal must warn.
@@ -2326,6 +2327,24 @@ if [ $nc_ok = 1 ]; then
   pass=$((pass+1)); printf '  PASS  %-26s (known non-callable targets diagnosed; function values stay clean)\n' "non_callable"
 else
   fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "non_callable" "$nc_why"
+fi
+
+# A known scalar/tuple/struct/function is not indexable; valid containers stay clean.
+ixb=$("$BIN" tests/pfront/139_index_base.pie -I stdlib -I . --lint 2>&1)
+ixb_ok=1; ixb_why=""
+echo "$ixb" | grep -q 'type mismatches  : 5 ' || { ixb_ok=0; ixb_why="$ixb_why index-base mismatch count wrong"; }
+ixb_w=$(echo "$ixb" | grep -c 'warning\[W3100\]: index base is not indexable' || true)
+[ "$ixb_w" = 5 ] || { ixb_ok=0; ixb_why="$ixb_why non-container bases not reported"; }
+! echo "$ixb" | grep -q 'warning\[W4060\]' || { ixb_ok=0; ixb_why="$ixb_why duplicate gradual warning"; }
+echo "$ixb" | grep -q 'errors    : 0' || { ixb_ok=0; ixb_why="$ixb_why permissive indexing rejected"; }
+ixb_strict=$("$BIN" tests/pfront/139_index_base.pie -I stdlib -I . --strict-types --lint 2>&1)
+ixb_e=$(echo "$ixb_strict" | grep -c 'error\[E3100\]: index base is not indexable' || true)
+[ "$ixb_e" = 5 ] || { ixb_ok=0; ixb_why="$ixb_why strict-types promotion failed"; }
+echo "$ixb_strict" | grep -q 'errors    : 5' || { ixb_ok=0; ixb_why="$ixb_why strict error count wrong"; }
+if [ $ixb_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (only known non-containers flagged)\n' "index_base"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "index_base" "$ixb_why"
 fi
 
 alen=$("$BIN" tests/pfront/135_array_length.pie -I stdlib -I . --lint 2>&1)
