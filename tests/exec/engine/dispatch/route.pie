@@ -1,0 +1,44 @@
+-- The dispatcher's engine: the deep end of the call chain. A scheduler tick
+-- in the entry module reaches route.pump, which reaches reduce, which
+-- reaches util -- three module boundaries below the `handle` that installed
+-- the loop. pump also PERFORMS Log and Ask from three modules away; both
+-- are discharged by the handler around that loop, which is the point: the
+-- handler does not care how deep the perform originated.
+mod engine.dispatch.route
+
+use engine.core.reduce
+use engine.core.util
+use engine.effects
+
+-- One pump of the routing engine over the state store.
+--   1. checksum the store (chain hop 2 -> 3),
+--   2. mix the salt in (chain hop 3),
+--   3. announce the mixed value through Log (performed HERE, handled at
+--      the entry module),
+--   4. ask for the slot the value should land in (Ask, answered from the
+--      store by the entry module's handler),
+--   5. write the answer back through the store and return it.
+pub fn pump : (*[i64; 8], i64) -> i64 ! [Log, Ask]
+  | (sp, salt) ->
+      let base = reduce.checksum(sp)
+      let mixed = util.mix(base, salt)
+      Log.write(mixed)
+      let slot = Ask.ask(mixed - mixed / 8i64 * 8i64)
+      let prev = store_read(sp, slot)
+      let landed = store_write(sp, slot, prev + mixed - mixed / 1000i64 * 1000i64)
+      landed
+
+-- Bounds-checked slot access. Kept local to this module so the deep chain
+-- also crosses a private (non-pub) boundary on the way down.
+fn store_read : (*[i64; 8], i64) -> i64
+  | (p, id) ->
+      if id < 0i64 || id >= 8i64 then 0i64 else (*p)[id]
+
+fn store_write : (*[i64; 8], i64, i64) -> i64
+  | (p, id, v) ->
+      if id < 0i64 || id >= 8i64 then 0i64 else write_at(p, id, v)
+
+fn write_at : (*[i64; 8], i64, i64) -> i64
+  | (p, id, v) ->
+      (*p)[id] = v
+      v
