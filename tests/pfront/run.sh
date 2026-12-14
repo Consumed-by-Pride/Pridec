@@ -2206,6 +2206,27 @@ else
   fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "width128" "$w128_why"
 fi
 
+# `never` is a SUBTYPE of everything; `unify` is symmetric. Treating `never` as
+# an equivalence let `i64 <: never` succeed, so a function declared to return
+# the empty type accepted an i64 body. The obligation solver tries unify BEFORE
+# subtype, so its wrong yes overrode the set algebra's correct no and the
+# mismatch was then suppressed: `type mismatches: 0 (1 suppressed)` against
+# `set algebra: 1 check (0 accepted, 1 rejected)`.
+nvr=$("$BIN" tests/pfront/115_never_direction.pie -I stdlib -I . 2>&1)
+nvr_ok=1; nvr_why=""
+echo "$nvr" | grep -q 'type mismatches  : 4 ' || { nvr_ok=0; nvr_why="$nvr_why concrete types into never not rejected"; }
+echo "$nvr" | grep -q 'errors    : 0' || { nvr_ok=0; nvr_why="$nvr_why frontend errors"; }
+nvr_dir=$(mktemp -d)
+printf 'fn f : () -> i64\n  | () -> panic("x")\n' > "$nvr_dir/p.pie"
+"$BIN" "$nvr_dir/p.pie" -I stdlib -I . 2>&1 | grep -q 'mismatches  : 0 ' \
+  || { nvr_ok=0; nvr_why="$nvr_why diverging body rejected"; }
+rm -rf "$nvr_dir"
+if [ $nvr_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (never <: T still holds; T <: never rejected)\n' "never_direction"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "never_direction" "$nvr_why"
+fi
+
 # Record row semantics: exercise typed width/depth rows, incompatible field
 # intersections, Boolean row formulas, and dynamic storage beyond 64 labels.
 rec_sem=$("$BIN" tests/pfront/100_records_semantics.pie -I stdlib -I . 2>&1)

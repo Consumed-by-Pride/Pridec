@@ -544,8 +544,27 @@ fn UnifyResult TypeTable.unify(TypeTable* t, int a, int b, int depth)
     // Errors absorb: never cascade a second diagnostic from a bad type.
     if (na.kind == TyKind.TY_ERROR || nb.kind == TyKind.TY_ERROR) { return UnifyResult.UNIFY_OK; }
 
-    // `never` is a subtype of everything (an expression that diverges).
-    if (na.kind == TyKind.TY_NEVER || nb.kind == TyKind.TY_NEVER) { return UnifyResult.UNIFY_OK; }
+    /*
+     `never` is a SUBTYPE of everything -- an expression that diverges may sit
+     where any type is expected. That is a one-directional fact, but this is
+     UNIFY, which is symmetric: treating `never` as an equivalence made
+     `i64 <: never` succeed, so a function declared to return the empty type
+     accepted a body that returns an i64. The obligation solver tries unify
+     before subtype, so its wrong yes overrode the algebra's correct no, and the
+     mismatch was then suppressed rather than reported.
+
+     `never` binds only to a VARIABLE (it may be what the variable is). Against
+     a concrete type it must fall through to subtype(), where `never <: T` is
+     handled on the left and `T <: never` is correctly refused.
+    */
+    if (na.kind == TyKind.TY_NEVER)
+    {
+        return nb.kind == TyKind.TY_VAR ? UnifyResult.UNIFY_OK : UnifyResult.UNIFY_MISMATCH;
+    }
+    if (nb.kind == TyKind.TY_NEVER)
+    {
+        return na.kind == TyKind.TY_VAR ? UnifyResult.UNIFY_OK : UnifyResult.UNIFY_MISMATCH;
+    }
 
     if (na.kind == TyKind.TY_VAR && nb.kind == TyKind.TY_VAR)
     {

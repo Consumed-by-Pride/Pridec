@@ -1,0 +1,35 @@
+-- `never` is a SUBTYPE of everything, which is a ONE-DIRECTIONAL fact:
+-- an expression that diverges may sit where any type is expected.
+--
+-- `unify` is symmetric, and it treated `never` as an equivalence, so
+-- `i64 <: never` succeeded. A function declared to return the empty type
+-- accepted a body that returns an i64. Nothing reported it, because the
+-- obligation solver tries unify BEFORE subtype: its wrong yes overrode the
+-- set algebra's correct no, and the mismatch was then suppressed.
+--
+-- Measured before: `type mismatches : 0 (1 suppressed in permissive mode)`
+--                  `set algebra : 1 assignability checks (0 accepted, 1 rejected)`
+-- i.e. the algebra WAS right and the answer was thrown away.
+--
+-- The valid direction must keep working: a diverging expression fits anywhere.
+fn div_returns_never : () -> never
+  | () -> panic("x")
+
+fn never_fits_anywhere : () -> i64
+  | () -> panic("x")
+
+fn unreachable_fits : () -> i64
+  | () -> unreachable
+
+-- The invalid direction must not.
+fn i64_into_never : i64 -> never
+  | x -> x
+
+fn bool_into_never : bool -> never
+  | b -> b
+
+fn unit_into_never : () -> never
+  | () -> 1
+
+fn fn_into_never : (i64 -> i64) -> never
+  | f -> f

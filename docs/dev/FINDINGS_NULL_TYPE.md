@@ -316,3 +316,81 @@ The complement-pair reasoning is still probably worth having eventually — a no
 `A ∪ ¬A → any` would let the *reports* say "this union is everything" rather than leaving the
 reader to derive it — but it is a clarity improvement, and there is no evidence it changes an
 answer, so it is not worth the risk to `mk_set` today.
+
+---
+
+# Fourth finding: `never` was an equivalence, not a bottom
+
+A real soundness bug, found by a subtyping matrix rather than by an error message.
+
+```pride
+fn f : i64 -> never
+  | x -> x
+```
+
+**Before:** `type mismatches : 0 (1 suppressed in permissive mode)`, and — at the same
+time — `set algebra : 1 assignability checks (0 accepted, 1 rejected)`.
+
+Read those two lines together. The set algebra **rejected** the program correctly. Its answer
+was then thrown away. A function declared to return the empty type accepted a body returning an
+`i64`, and reported zero mismatches.
+
+## The cause is a one-directional fact used in a symmetric place
+
+`unify` is symmetric. `never` is a *subtype* of everything — a fact about direction. The check
+was:
+
+```c
+// `never` is a subtype of everything (an expression that diverges).
+if (na.kind == TyKind.TY_NEVER || nb.kind == TyKind.TY_NEVER) { return UnifyResult.UNIFY_OK; }
+```
+
+The comment states a subtype rule; the code makes it an equivalence. `solve_subtype` tries
+`unify` **first**, so the wrong yes won before `subtype` could give the right no. The fix makes
+`never` bind only to a *variable* (it may be what the variable is); against a concrete type it
+falls through to `subtype`, where `never <: T` still holds on the left and `T <: never` is
+correctly refused.
+
+## Verified both directions
+
+| case | expected | got |
+|---|---|---|
+| `never → bool` | accept | **0 mismatches** |
+| `panic(...)` in an `i64` function | accept | **0** |
+| `unreachable` as a value | accept | **0** |
+| `i64 → never` | reject | **1** |
+| `bool → never` | reject | **1** |
+| `() → never` | reject | **1** |
+| `(i64 -> i64) → never` | reject | **1** |
+
+A 13-case subtyping matrix (`i64`, `str`, unions, intersections, `any`, `never`) is otherwise
+clean, and this was the only failure in it.
+
+## A second, latent defect found while chasing it
+
+`report_mismatch_in` tested `obls.ask(oid)` before `obls.obls[oid].deferred`. But `ask` returns
+**true** for a deferred obligation:
+
+```c
+if (o.deferred) { s.queue_deferred(id); return true; }
+```
+
+So the `deferred` branch was unreachable, and a parked obligation was reported as *"compatible
+after all"* rather than as unknown. `deferred` is 0 everywhere in today's corpus, so this is not
+observable — it is recorded as a logic error fixed in passing, not as a fix with evidence.
+
+## What the four findings of this session share
+
+Each was a value or fact that existed in one layer and was **not carried to the next**:
+
+1. a builtin type name that resolved but had no type,
+2. a flag field that was written but never read,
+3. a function identifier that was a value nothing could type,
+4. a subtype rule used where an equivalence was required.
+
+> The bug is not usually in the layer that is wrong. It is in the seam where one layer's answer
+> is discarded by the next.
+
+That is why the matrix found this one and the error messages did not: the message said
+`1 suppressed in permissive mode`, which reads like a footnote, and the algebra's rejection was
+in a different section of the report from the mismatch count.

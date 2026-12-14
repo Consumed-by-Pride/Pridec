@@ -166,18 +166,36 @@ fn void Inferencer.report_mismatch_in(Inferencer* inf, Node* at, Node* construct
         int oid = inf.obls.make(pfront_obligation::OblKind.OB_SUBTYPE, found, expected, at, construct);
         inf.obligations_asked = inf.obligations_asked + 1;
         inf.last_obligation = oid;
-        if (inf.obls.ask(oid))
+        bool compatible = inf.obls.ask(oid);
+        /*
+         DEFERRED IS CHECKED FIRST, and the previous order was unreachable.
+
+         `ask` returns TRUE for a deferred obligation -- see its `if (o.deferred)
+         { queue_deferred; return true; }` -- so testing ask() before deferred
+         caught every parked obligation in the "compatible after all" branch.
+         The deferred branch below it could never run, which is why the comment
+         promising "the solving round at the end of the function reports it if it
+         stays undecided" was describing something that never happened.
+
+         The consequence was a suppressed mismatch nobody could see, triggered by
+         an unrelated declaration: a function returning `never` makes the
+         obligation for a LATER function's mismatch undecidable, and it was then
+         recorded as compatible instead of as unknown.
+
+         A deferred obligation is UNKNOWN, not compatible. It is counted as
+         suppressed (not an error, per OWNER_ANSWERS.md answer 4: an unresolved
+         proof is information), and it must not claim the types agreed.
+        */
+        if (inf.obls.obls[oid].deferred)
         {
-            // Compatible after all: the earlier check was too eager.
             inf.mismatches = inf.mismatches - 1;
             inf.suppressed = inf.suppressed + 1;
             return;
         }
-        if (inf.obls.obls[oid].deferred)
+        if (compatible)
         {
-            // Not decidable yet. Reporting now would be a guess, and a wrong
-            // one about half the time; the solving round at the end of the
-            // function reports it if it stays undecided.
+            // Compatible after all: the earlier check was too eager.
+            inf.mismatches = inf.mismatches - 1;
             inf.suppressed = inf.suppressed + 1;
             return;
         }
