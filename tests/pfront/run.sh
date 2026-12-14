@@ -2277,7 +2277,19 @@ fi
 # N_EXPR_METHOD returned a fresh var regardless of what the method resolved to.
 # Struct construction must validate unknown and missing fields (docs:502).
 # An enum variant constructor is not a fn; its payload must still be checked.
+# A struct pattern must name fields the struct declares.
 # An enum variant constructor is not a fn, so its payload was never checked.
+# A struct pattern naming a field the struct does not declare must say so.
+spf=$("$BIN" tests/pfront/134_struct_pattern_field.pie -I stdlib -I . --lint 2>&1)
+spf_ok=1; spf_why=""
+echo "$spf" | grep -q 'no such field on this struct: q' || { spf_ok=0; spf_why="$spf_why unknown pattern field not reported"; }
+echo "$spf" | grep -q 'errors    : 0' || { spf_ok=0; spf_why="$spf_why frontend errors"; }
+if [ $spf_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (unknown struct-pattern field reported)\n' "struct_pattern_field"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "struct_pattern_field" "$spf_why"
+fi
+
 vp=$("$BIN" tests/pfront/133_variant_payload.pie -I stdlib -I . --lint 2>&1)
 vp_ok=1; vp_why=""
 echo "$vp" | grep -q 'type mismatches  : 1 ' || { vp_ok=0; vp_why="$vp_why variant payload unchecked"; }

@@ -706,3 +706,15 @@ An enum variant constructor is not a `fn`, so `infer_call` fell through to the
 A call whose callee resolved to `N_DECL_VARIANT` is now typed from the
 variant's declared payload fields; each argument is checked against its field
 type (arity mismatches also report W3102).
+
+---
+
+# Twenty-third finding: struct pattern fields never validated
+
+A struct pattern naming a field the struct does not declare was silently
+accepted; the binder became a fresh variable:
+
+    type P = struct x : i64
+    fn bad : P -> i64 | P { q: a } -> a     -- 0 diagnostics
+
+`N_PAT_STRUCT` now reports `W3104 no such field on this struct: q`.

@@ -2352,14 +2352,27 @@ fn void Inferencer.bind_pattern_type(Inferencer* inf, Node* pat, int ty)
                 int ft = inf.tt.fresh_var(false);
                 if (decl != null && fld.name_id != 0)
                 {
+                    bool found = false;
                     for (usz j = 0; j < decl.child_count; j++)
                     {
                         Node* f = decl.children[j];
                         if (f != null && f.kind == Nk.N_DECL_FIELD && f.name_id == fld.name_id)
                         {
                             ft = inf.type_of_decl(f);
+                            found = true;
                             break;
                         }
+                    }
+                    if (!found)
+                    {
+                        char[128] mb;
+                        char* fnm = inf.interner.text(fld.name_id);
+                        usz p2 = 0;
+                        mb[0] = 0;
+                        obl_copy(&mb[0], 128, &p2, "no such field on this struct: ");
+                        if (fnm != null) { obl_copy(&mb[0], 128, &p2, fnm); }
+                        inf.diags.advisory(pfront_core::Phase.PH_RESOLVE, 3104, fld.line, fld.col,
+                                           &mb[0], inf.file);
                     }
                 }
                 if (fld.child_count > 0) { inf.bind_pattern_type(fld.children[0], ft); }
