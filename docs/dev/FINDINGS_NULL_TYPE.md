@@ -550,3 +550,18 @@ to the `default:` walker, which inferred the children and returned a fresh
 variable — so the return value was inferred and then discarded. The statement
 kinds (`N_STMT_EXPR/RETURN/BREAK/CONTINUE/DEFER/ASSIGN/COMPOUND_ASSIGN`) now
 dispatch to `infer_stmt`, which is where their checking lives.
+
+---
+
+# Thirteenth finding: `perform` and `handle` had no type
+
+Both fell to the default walker and returned a fresh variable:
+
+    fn f : () -> str | () -> perform Ask.ask()      -- 0 mismatches
+    fn f : () -> str | () -> handle ... | arm       -- 0 mismatches
+
+A `perform` has the operation's declared result type (`op ask : () -> i64` →
+`i64`) — the same answer `Low.hint` computes. The resolver does not link the
+path segments of `Ask.ask`, so the effect and op are found by name from the
+root, which is the by-name matching the lowerer's `eff_path` already does.
+A `handle body | arms` has its **body's** type. Both now report.

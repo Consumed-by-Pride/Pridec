@@ -89,6 +89,7 @@ struct Inferencer
     */
     char[TYPE_BUF*2]        composed_buf;
 
+    Node* root;             // the AST root, for effect-op lookup by name
     int   current_ret;      // expected return type of the fn being checked
     int   depth;
     usz   exprs_typed;
@@ -119,6 +120,7 @@ fn void Inferencer.init(Inferencer* inf, Types* tt, pfront_core::DiagBag* d,
     inf.diags = d;
     inf.interner = it;
     inf.file = file;
+    inf.root = null;
     inf.current_ret = pfront_types::NO_TYPE;
     inf.depth = 0;
     inf.exprs_typed = 0;
@@ -893,6 +895,72 @@ fn int Inferencer.infer_inner(Inferencer* inf, Node* e)
          with 0 mismatches. Its value is a string; the parts are checked (a
          non-string part is formatted by lowering, so only infer them).
         */
+        /*
+         `perform Ask.ask(x)` had no arm: it fell to the default walker and
+         returned a fresh VARIABLE, so its type was unknown and
+         `fn f : () -> str | () -> perform Ask.ask()` was accepted with 0
+         mismatches. Its type is the operation's declared RESULT type
+         (`effect Ask | op ask : () -> i64` -> i64), as Low.hint computes it.
+         The resolver does not link the path segments, so the effect and op are
+         found by name from the root -- the same by-name matching the lowerer's
+         eff_path does.
+        */
+        case N_EXPR_PERFORM:
+        {
+            for (usz i = 1; i < e.child_count; i++) { inf.infer(e.children[i]); }
+            Node* path = e.child_count > 0 ? e.children[0] : null;
+            if (path != null && path.child_count >= 2 && inf.root != null)
+            {
+                Node* head = path.children[0];
+                Node* last = path.children[path.child_count - 1];
+                for (usz i = 0; i < inf.root.child_count; i++)
+                {
+                    Node* d = inf.root.children[i];
+                    if (d == null || d.kind != Nk.N_DECL_EFFECT) { continue; }
+                    if (head == null || d.name_id != head.name_id) { continue; }
+                    for (usz k = 0; k < d.child_count; k++)
+                    {
+                        Node* op = d.children[k];
+                        if (op == null || op.kind != Nk.N_DECL_EFFECT_OP) { continue; }
+                        if (last == null || op.name_id != last.name_id) { continue; }
+                        for (usz c = 0; c < op.child_count; c++)
+                        {
+                            Node* ch = op.children[c];
+                            if (ch != null && ch.kind == Nk.N_TY_CONSTRAINT && ch.child_count > 0)
+                            {
+                                return inf.map_type(ch.children[0]);
+                            }
+                        }
+                        return inf.tt.t_unit;
+                    }
+                }
+            }
+            return inf.tt.fresh_var(false);
+        }
+
+        /*
+         `handle body | arms` evaluates to the type of its BODY (child 0);
+         Low.hint answers exactly that. With no arm, the node fell to the
+         default walker and its value was an unconstrained variable.
+        */
+        case N_EXPR_HANDLE:
+        {
+            int body = inf.tt.t_unit;
+            if (e.child_count > 0 && e.children[0] != null) { body = inf.infer(e.children[0]); }
+            for (usz i = 1; i < e.child_count; i++)
+            {
+                Node* arm = e.children[i];
+                if (arm == null) { continue; }
+                for (usz j = 1; j < arm.child_count; j++)
+                {
+                    Node* c = arm.children[j];
+                    if (c == null || pfront_core::is_pattern(c.kind)) { continue; }
+                    inf.infer(c);
+                }
+            }
+            return body;
+        }
+
         case N_EXPR_INTERP:
         {
             for (usz i = 0; i < e.child_count; i++) { inf.infer(e.children[i]); }
@@ -1848,6 +1916,7 @@ fn void Inferencer.bind_pattern_type(Inferencer* inf, Node* pat, int ty)
 fn void Inferencer.run(Inferencer* inf, Node* root)
 {
     if (root == null) { return; }
+    inf.root = root;
     // Pass 1: give every top-level declaration a type, so mutual recursion
     // resolves without ordering constraints.
     for (usz i = 0; i < root.child_count; i++)

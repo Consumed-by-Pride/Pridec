@@ -2256,6 +2256,18 @@ fi
 # String interpolation (N_EXPR_INTERP) had no arm in infer_inner and fell to
 # the default walker: its type was a fresh variable, so `"value \{x}"` in an
 # i64-returning function was accepted (0 mismatches).
+# `perform E.op()` had no arm in infer_inner (fresh var); `handle body | arms`
+# likewise. Perform takes the op's declared result type; handle takes its body.
+pht=$("$BIN" tests/pfront/123_perform_handle_typed.pie -I stdlib -I . --lint 2>&1)
+pht_ok=1; pht_why=""
+echo "$pht" | grep -q 'type mismatches  : 2 ' || { pht_ok=0; pht_why="$pht_why perform/handle typed as wildcard"; }
+echo "$pht" | grep -q 'errors    : 0' || { pht_ok=0; pht_why="$pht_why frontend errors"; }
+if [ $pht_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (perform result type; handle body type)\n' "perform_handle_typed"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "perform_handle_typed" "$pht_why"
+fi
+
 itp=$("$BIN" tests/pfront/122_interp_typed.pie -I stdlib -I . --lint 2>&1)
 itp_ok=1; itp_why=""
 echo "$itp" | grep -q 'type mismatches  : 1 ' || { itp_ok=0; itp_why="$itp_why interpolation typed as wildcard"; }
