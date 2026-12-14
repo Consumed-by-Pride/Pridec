@@ -2150,13 +2150,16 @@ sp_lax=$("$BIN" "$strict_prom/111_strict_types_promote.pie" -I tests/pfront -I s
 sp_str=$("$BIN" "$strict_prom/111_strict_types_promote.pie" -I tests/pfront -I stdlib -I . --strict-types 2>&1)
 rm -rf "$strict_prom"
 sp_ok=1; sp_why=""
-echo "$sp_lax" | grep -q 'warning\[W3100\]: inferred shape differs' || { sp_ok=0; sp_why="$sp_why default is not an advisory"; }
+echo "$sp_lax" | grep -q 'warning\[W3100\]: call argument type does not match' || { sp_ok=0; sp_why="$sp_why default is not an advisory"; }
 echo "$sp_lax" | grep -q 'errors    : 0' || { sp_ok=0; sp_why="$sp_why default is not untyped"; }
-echo "$sp_str" | grep -q 'error\[E3100\]: inferred shape differs' || { sp_ok=0; sp_why="$sp_why --strict-types does not promote"; }
+echo "$sp_str" | grep -q 'error\[E3100\]: call argument type does not match' || { sp_ok=0; sp_why="$sp_why --strict-types does not promote"; }
 echo "$sp_str" | grep -q 'errors    : 1' || { sp_ok=0; sp_why="$sp_why promoted error not counted"; }
 # Same TEXT under both severities: the message must not degrade when promoted.
-echo "$sp_lax" | grep -q 'inferred shape differs from the annotation: i64 is not bool' || { sp_ok=0; sp_why="$sp_why default text"; }
-echo "$sp_str" | grep -q 'inferred shape differs from the annotation: i64 is not bool' || { sp_ok=0; sp_why="$sp_why text changed with severity"; }
+# The sentence is now "call argument type does not match" (it used to be the
+# generic "inferred shape differs from the annotation", because a literal
+# argument had no construct to name -- see the check_type_in comment).
+echo "$sp_lax" | grep -q 'call argument type does not match: i64 is not bool' || { sp_ok=0; sp_why="$sp_why default text"; }
+echo "$sp_str" | grep -q 'call argument type does not match: i64 is not bool' || { sp_ok=0; sp_why="$sp_why text changed with severity"; }
 if [ $sp_ok = 1 ]; then
   pass=$((pass+1)); printf '  PASS  %-26s (W3100 by default, E3100 under --strict-types, same text)\n' "strict_types_promote"
 else
@@ -2218,6 +2221,21 @@ fi
 # against that binding. `id(1)` then `id("hi")` reported 2 mismatches while each
 # was 0 alone. Valid calls at different types must all be accepted, and two
 # genuinely wrong calls must still be reported.
+# DiagBag.add stored raw char* pointers while the type checker hands it ONE pair
+# of reusable buffers (composed_buf/found_buf), so every diagnostic rendered the
+# LAST mismatch's text. The bag now owns its strings. Argument and result call
+# mismatches also used to share one sentence; they are distinct roles.
+dmd=$("$BIN" tests/pfront/117_diag_messages_distinct.pie -I stdlib -I . --lint 2>&1)
+dmd_ok=1; dmd_why=""
+echo "$dmd" | grep -q 'call argument type does not match: str is not i64' || { dmd_ok=0; dmd_why="$dmd_why arg message lost"; }
+echo "$dmd" | grep -q 'call result type does not match: i64 is not bool' || { dmd_ok=0; dmd_why="$dmd_why result message lost"; }
+echo "$dmd" | grep -q 'call result type does not match: bool is not i64' || { dmd_ok=0; dmd_why="$dmd_why later result message lost"; }
+if [ $dmd_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (each diagnostic keeps its own text; arg vs result named)\n' "diag_messages_distinct"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "diag_messages_distinct" "$dmd_why"
+fi
+
 gen=$("$BIN" tests/pfront/116_generic_instantiation.pie -I stdlib -I . 2>&1)
 gen_ok=1; gen_why=""
 echo "$gen" | grep -q 'type mismatches  : 2 ' || { gen_ok=0; gen_why="$gen_why valid instantiations rejected or wrong calls missed"; }

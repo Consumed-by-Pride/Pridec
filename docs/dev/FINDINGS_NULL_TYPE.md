@@ -436,3 +436,45 @@ Measured:
 Also worth noting from the same probe: a *non-generic* call site reports a
 mismatch twice (once at the argument, once at the call) with the same rendered
 message — pre-existing, not introduced here.
+
+---
+
+# Sixth finding: the sink held pointers into one reused buffer
+
+`DiagBag.add` stored the caller's `char*` as-is. The type checker hands it
+`&inf.composed_buf[0]` and `&inf.found_buf[0]` — **one pair of buffers on the
+Inferencer, reused for every mismatch**. Every diagnostic in the bag therefore
+pointed at the same bytes and rendered the *last* mismatch's text. Four different
+call errors printed one sentence, wrong for three of them:
+
+    before:  line 7:31  call argument type does not match: bool is not i64
+             line 7:32  call argument type does not match: bool is not i64
+             line 8:31  call argument type does not match: bool is not i64
+             line 8:32  call argument type does not match: bool is not i64
+
+The comments on those buffers already record that they live on the Inferencer
+"because DiagBag keeps the pointer and renders it after that frame is gone" — the
+*stack-frame* case was fixed; the *reuse* case was not. The bag is the sink; it
+now owns a copy of `msg` and `hint` (`DiagBag.pool_dup` into a 3 MB pool).
+
+Unblocked, a second defect became visible: a call mismatch has two roles and
+both said "call argument type does not match". An argument that does not fit
+and a call's **result** that does not fit its context are different errors.
+`check_type_in` now threads the call node as the construct (so a literal argument
+is named as an argument rather than falling back to the generic sentence), and
+`report_mismatch_in` says `call result type does not match` when `at` *is* the call.
+
+    after:   line 7:32  call argument type does not match: str is not i64
+             line 7:31  call result type does not match: i64 is not bool
+             line 8:32  call argument type does not match: the set algebra separates str from bool
+             line 8:31  call result type does not match: bool is not i64
+
+## All six findings are one shape
+
+A value present in one layer and dropped at the seam: a type name with no type,
+a flag written never read, a function value nothing could type, a subtype rule
+used as an equivalence, a type parameter shared instead of instantiated, and
+now **a message stored as a pointer into a buffer the next message overwrites**.
+
+> A struct that stores `char*` has not stored a string. It has stored a promise
+> that nobody will write there later.

@@ -153,6 +153,17 @@ fn void Inferencer.report_mismatch_in(Inferencer* inf, Node* at, Node* construct
     inf.mismatches = inf.mismatches + 1;
 
     /*
+     The field is "the obligation behind the MOST RECENT mismatch", but it was
+     only ever assigned when this call actually built an obligation. A mismatch
+     that builds none (a null expected/found, or no obligation set) then read
+     the PREVIOUS mismatch's reason from it, so two different errors printed the
+     same sentence: `takes_bool("no")` was reported as "bool is not i64" --
+     the text of the mismatch before it. Reset it per call; the composition
+     below must see only THIS mismatch's obligation.
+    */
+    inf.last_obligation = pfront_obligation::OB_NO_ID;
+
+    /*
      Route the decision through the obligation layer. The point is not the
      boolean -- the caller already knows the types disagree -- it is the
      DIAGNOSIS: `i64` against `i32` is a width error with an `as` suggestion,
@@ -248,6 +259,19 @@ fn void Inferencer.report_mismatch_in(Inferencer* inf, Node* at, Node* construct
         mc = mc.parent;
     }
     char* mt = inf.mismatch_text(mc);
+    /*
+     A call mismatch has TWO roles and they are different errors: an ARGUMENT
+     does not fit the parameter, or the RESULT does not fit its context
+     (`let x : str = f()` where f returns i64). `mismatch_text` sees only the
+     call node and called both "call argument type does not match". Argument
+     checks pass the call as `construct` while `at` stays the argument, so
+     `at != mc` is the argument case; `at == mc` is the result.
+    */
+    if (mc != null && mc.kind == Nk.N_EXPR_CALL)
+    {
+        mt = (at != mc) ? (char*)"call argument type does not match"
+                        : (char*)"call result type does not match";
+    }
 
     /*
      Prefer the obligation's sentence when it has one that names the SPECIFIC
@@ -537,13 +561,25 @@ fn void Inferencer.record_failure(Inferencer* inf, pfront_obligation::OblKind ki
 // rewrite one lattice operand into another.
 fn void Inferencer.check_type(Inferencer* inf, Node* at, int expected, int actual)
 {
+    inf.check_type_in(at, at, expected, actual);
+}
+
+// As check_type, but `construct` names the expression that produced the check:
+// a call node for an ARGUMENT check. Without it a literal argument had no
+// construct of its own and fell back to the generic sentence, while a bare
+// ident argument hopped to its parent call and got the call text -- the same
+// error described two different ways depending on what was passed. Passing
+// the call node makes every argument mismatch say "call argument".
+fn void Inferencer.check_type_in(Inferencer* inf, Node* at, Node* construct,
+                                 int expected, int actual)
+{
     int er = inf.tt.find(expected);
     int ar = inf.tt.find(actual);
     if (inf.tt.nodes[ar].kind == TyKind.TY_ERROR) { return; }
     bool algebraic = inf.tt.has_set_type(er, 0) || inf.tt.has_set_type(ar, 0);
     if (!algebraic)
     {
-        inf.unify_at(at, er, ar);
+        inf.unify_at_in(at, construct, er, ar);
         return;
     }
     inf.algebra_checks++;
@@ -562,19 +598,19 @@ fn void Inferencer.check_type(Inferencer* inf, Node* at, int expected, int actua
         if (inf.tt.is_empty(er, 0) && variable.is_numeric == false)
         {
             inf.algebra_rejects++;
-            inf.report_mismatch(at, er, ar);
+            inf.report_mismatch_in(at, construct, er, ar);
             return;
         }
         if (variable.is_numeric)
         {
             int candidate = inf.tt.numeric_member(er, 0);
             if (candidate == pfront_types::NO_TYPE) { candidate = inf.tt.t_i64; }
-            inf.unify_at(at, ar, candidate);
+            inf.unify_at_in(at, construct, ar, candidate);
             ar = inf.tt.find(ar);
         }
         else
         {
-            inf.unify_at(at, ar, er);
+            inf.unify_at_in(at, construct, ar, er);
             inf.algebra_accepts++;
             return;
         }
@@ -587,7 +623,7 @@ fn void Inferencer.check_type(Inferencer* inf, Node* at, int expected, int actua
     else
     {
         inf.algebra_rejects++;
-        inf.report_mismatch(at, er, ar);
+        inf.report_mismatch_in(at, construct, er, ar);
     }
 }
 
@@ -1282,7 +1318,7 @@ fn int Inferencer.infer_call(Inferencer* inf, Node* e)
                 {
                     for (usz i = 0; i < na; i++)
                     {
-                        inf.check_type(e.children[i + 1], tup.args[i], args[i]);
+                        inf.check_type_in(e.children[i + 1], e, tup.args[i], args[i]);
                     }
                     return ret;
                 }
@@ -1298,7 +1334,7 @@ fn int Inferencer.infer_call(Inferencer* inf, Node* e)
         }
         for (usz i = 0; i < na; i++)
         {
-            inf.check_type(e.children[i + 1], cn.args[i], args[i]);
+            inf.check_type_in(e.children[i + 1], e, cn.args[i], args[i]);
         }
         return ret;
     }

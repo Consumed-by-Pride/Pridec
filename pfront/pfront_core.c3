@@ -834,6 +834,8 @@ struct Diag
 
 const usz MAX_DIAGS = 4096;
 
+const usz DIAG_POOL = 3 * 1024 * 1024;
+
 struct DiagBag
 {
     Diag[MAX_DIAGS] items;
@@ -844,6 +846,32 @@ struct DiagBag
     bool            suppress;    // set during speculative parses
     bool            advisories;  // --lint: surface optional style advice
     usz             advisory_suppressed;
+    /*
+     OWNED COPIES of every msg/hint. `add` used to store the caller's char*
+     pointer as-is, and the type checker passes its own `composed_buf` /
+     `found_buf` -- a SINGLE pair of buffers reused for every mismatch. Every
+     diagnostic in the bag therefore pointed at the same bytes and rendered the
+     LAST mismatch's text: four different call errors printed one sentence, and
+     it was the wrong one for three of them. The bag is the sink; it must own
+     what it is given.
+    */
+    char[DIAG_POOL] pool;
+    usz             pool_used;
+}
+
+// Copy `s` into the bag's pool; returns null on a null input or a full pool
+// (caller keeps the original pointer in the overflow case -- a long message is
+// better than none).
+fn char* DiagBag.pool_dup(DiagBag* d, char* s)
+{
+    if (s == null) { return null; }
+    usz len = 0;
+    while (s[len] != 0) { len = len + 1; }
+    if (d.pool_used + len + 1 > DIAG_POOL) { return s; }
+    char* out = &d.pool[d.pool_used];
+    for (usz i = 0; i <= len; i++) { out[i] = s[i]; }
+    d.pool_used = d.pool_used + len + 1;
+    return out;
 }
 
 fn void DiagBag.init(DiagBag* d)
@@ -855,6 +883,7 @@ fn void DiagBag.init(DiagBag* d)
     d.suppress = false;
     d.advisories = false;
     d.advisory_suppressed = 0;
+    d.pool_used = 0;
 }
 
 fn void DiagBag.add(DiagBag* d, Severity sev, Phase ph, int code,
@@ -870,8 +899,8 @@ fn void DiagBag.add(DiagBag* d, Severity sev, Phase ph, int code,
     it.code = code;
     it.line = line;
     it.col = col;
-    it.msg = msg;
-    it.hint = hint;
+    it.msg = d.pool_dup(msg);
+    it.hint = d.pool_dup(hint);
     it.file = file;
     d.count = d.count + 1;
 }
