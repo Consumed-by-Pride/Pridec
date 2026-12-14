@@ -271,8 +271,15 @@ fn void Inferencer.report_mismatch_in(Inferencer* inf, Node* at, Node* construct
     */
     if (mc != null && mc.kind == Nk.N_EXPR_CALL)
     {
-        mt = (at != mc) ? (char*)"call argument type does not match"
-                        : (char*)"call result type does not match";
+        if (mc.child_count > 0 && at == mc.children[0])
+        {
+            mt = (char*)"call target is not callable";
+        }
+        else
+        {
+            mt = (at != mc) ? (char*)"call argument type does not match"
+                            : (char*)"call result type does not match";
+        }
     }
 
     /*
@@ -1931,8 +1938,55 @@ fn int Inferencer.infer_call(Inferencer* inf, Node* e)
         return ret;
     }
 
-    // Calling a named type is a constructor application.
-    if (cn.kind == TyKind.TY_NAMED) { return callee; }
+    // A name resolving to a type declaration is a constructor application.
+    // A value whose type happens to be named (a struct/enum instance) is not:
+    // `let p : Point = ...; p()` previously returned the named type and never
+    // diagnosed the call. Enum variant constructors were handled above.
+    if (cn.kind == TyKind.TY_NAMED)
+    {
+        Node* callee_node = e.children[0];
+        Node* named_decl = callee_node != null ? callee_node.resolved : null;
+        bool type_name = callee_node != null
+            && (callee_node.kind == Nk.N_EXPR_IDENT || callee_node.kind == Nk.N_EXPR_PATH)
+            && named_decl != null
+            && (named_decl.kind == Nk.N_DECL_TYPE || named_decl.kind == Nk.N_DECL_STRUCT
+                || named_decl.kind == Nk.N_DECL_UNION || named_decl.kind == Nk.N_DECL_ENUM
+                || named_decl.kind == Nk.N_DECL_NEWTYPE);
+        if (type_name) { return callee; }
+    }
+
+    // A known value shape that cannot be invoked must not fall through as an
+    // unconstrained result: `x()` for `x : i64`, `(1i64)()`, and `p()` for a
+    // struct value all previously produced no callability diagnostic. Keep
+    // unknown/set/bottom/error shapes permissive; a type variable was already
+    // solved from the call above, and functions/variant constructors returned
+    // on their own paths.
+    bool known_not_callable = false;
+    switch (cn.kind)
+    {
+        case TyKind.TY_UNIT:
+        case TyKind.TY_BOOL:
+        case TyKind.TY_INT:
+        case TyKind.TY_FLOAT:
+        case TyKind.TY_CHAR:
+        case TyKind.TY_STRING:
+        case TyKind.TY_PTR:
+        case TyKind.TY_REF:
+        case TyKind.TY_SLICE:
+        case TyKind.TY_ARRAY:
+        case TyKind.TY_TUPLE:
+            known_not_callable = true;
+        case TyKind.TY_NAMED:
+            known_not_callable = true;
+        default:
+            break;
+    }
+    if (known_not_callable)
+    {
+        int want_ret = inf.tt.fresh_var(false);
+        int want_fn = inf.tt.mk_fn(&args[0], na, want_ret);
+        inf.report_mismatch_in(e.children[0], e, want_fn, callee);
+    }
     return inf.tt.fresh_var(false);
 }
 

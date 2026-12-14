@@ -761,3 +761,22 @@ returned `element_of(base)` for every index, though, so for `a : [i64; 6]`:
 
 The range-index branch now returns a slice of the base element type. Ordinary
 `a[i]` indexing remains element-typed.
+
+---
+
+# Twenty-seventh finding: known non-function call targets returned a fresh type
+
+`infer_call` handled functions and unknown type variables, but a scalar or
+aggregate callee fell through to `fresh_var(false)`. Thus a known value could
+be called without a type mismatch:
+
+    let x : i64 = 1i64; x()       -- 0 mismatches
+    (1i64)()                      -- 0 mismatches
+    ("s")()                       -- 0 mismatches
+    let p : P = ...; p()          -- 0 mismatches
+
+Calls through a known non-function source shape now report W3100
+`call target is not callable` at the callee; permissive calls still get a
+fresh result type, while `--strict-types` promotes the mismatch. Function
+values and closures remain callable. The gradual sort pass suppresses its
+coarser W4060 for a call already diagnosed precisely by inference.

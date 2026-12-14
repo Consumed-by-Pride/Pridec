@@ -380,6 +380,24 @@ fn Sort GradualChecker.sort_of(GradualChecker* g, Node* e, int depth)
     }
 }
 
+// The precise inferencer may already have reported the callee's known
+// non-callable type as W3100. Do not emit a second, coarser W4060 for the same
+// call; the sort pass still counts the contradiction in its summary.
+fn bool GradualChecker.has_call_target_type_mismatch(GradualChecker* g, Node* callee)
+{
+    if (g.diags == null || callee == null) { return false; }
+    char* prefix = (char*)"call target is not callable";
+    for (usz i = 0; i < g.diags.count; i++)
+    {
+        pfront_core::Diag* d = &g.diags.items[i];
+        if (d.code != 3100 || d.line != callee.line || d.col != callee.col || d.msg == null) { continue; }
+        usz j = 0;
+        while (prefix[j] != 0 && d.msg[j] == prefix[j]) { j = j + 1; }
+        if (prefix[j] == 0) { return true; }
+    }
+    return false;
+}
+
 // Check for sort-level contradictions: things wrong under ANY typing.
 fn void GradualChecker.walk(GradualChecker* g, Node* n, int depth)
 {
@@ -400,7 +418,10 @@ fn void GradualChecker.walk(GradualChecker* g, Node* n, int depth)
                     && cs != Sort.SORT_EFFECT && cs != Sort.SORT_NEVER)
                 {
                     g.sort_errors = g.sort_errors + 1;
-                    g.report(n, "this value is called but is not a function", cs);
+                    if (!g.has_call_target_type_mismatch(callee))
+                    {
+                        g.report(n, "this value is called but is not a function", cs);
+                    }
                 }
             }
         }

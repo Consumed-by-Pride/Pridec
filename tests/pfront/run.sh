@@ -2281,6 +2281,7 @@ fi
 # A fixed array's length is part of its type.
 # A fixed array decays to a slice of the same element type.
 # `a[lo..hi]` has slice type, not the element type.
+# A call target with a known non-function type must be diagnosed.
 # An enum variant constructor is not a fn, so its payload was never checked.
 # A struct pattern naming a field the struct does not declare must say so.
 # The fixed length is part of the array type: a truncated literal must warn.
@@ -2307,6 +2308,24 @@ if [ $slice_ty_ok = 1 ]; then
   pass=$((pass+1)); printf '  PASS  %-26s (range-index expression has slice type)\n' "slice_index_type"
 else
   fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "slice_index_type" "$slice_ty_why"
+fi
+
+# Known non-function values must not fall through to a fresh call result.
+nc=$("$BIN" tests/pfront/138_non_callable.pie -I stdlib -I . --lint 2>&1)
+nc_ok=1; nc_why=""
+echo "$nc" | grep -q 'type mismatches  : 8 ' || { nc_ok=0; nc_why="$nc_why non-callable count wrong"; }
+nc_w=$(echo "$nc" | grep -c 'warning\[W3100\]: call target is not callable' || true)
+[ "$nc_w" = 8 ] || { nc_ok=0; nc_why="$nc_why call targets not reported precisely"; }
+! echo "$nc" | grep -q 'warning\[W4060\]' || { nc_ok=0; nc_why="$nc_why duplicate gradual warning"; }
+echo "$nc" | grep -q 'errors    : 0' || { nc_ok=0; nc_why="$nc_why permissive call rejected"; }
+nc_strict=$("$BIN" tests/pfront/138_non_callable.pie -I stdlib -I . --strict-types --lint 2>&1)
+nc_e=$(echo "$nc_strict" | grep -c 'error\[E3100\]: call target is not callable' || true)
+[ "$nc_e" = 8 ] || { nc_ok=0; nc_why="$nc_why strict-types promotion failed"; }
+echo "$nc_strict" | grep -q 'errors    : 8' || { nc_ok=0; nc_why="$nc_why strict error count wrong"; }
+if [ $nc_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (known non-callable targets diagnosed; function values stay clean)\n' "non_callable"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "non_callable" "$nc_why"
 fi
 
 alen=$("$BIN" tests/pfront/135_array_length.pie -I stdlib -I . --lint 2>&1)
