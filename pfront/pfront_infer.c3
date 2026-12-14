@@ -1609,6 +1609,17 @@ fn void Inferencer.report(Inferencer* inf)
     if (inf.diff_walks > 0) { pfront_typediff::typediff_report(inf.diff_walks, inf.diff_located); }
     printf("  types mapped     : %d (%d unknown names)\n",
            (int)inf.mapper.mapped, (int)inf.mapper.unknown_names);
+    /*
+     Name the first unmapped type, do not just count it. An unmapped name
+     becomes a fresh unification variable, which is a wildcard: it accepts any
+     assignment and supports no disjointness proof. That is how `null`,
+     i128/u128 and Rewrite/Rule/rune all became wildcards without a diagnostic.
+    */
+    if (inf.mapper.unknown_names > 0 && inf.mapper.first_unknown[0] != 0)
+    {
+        printf("  unmapped type    : '%s' has no representation -- treated as a wildcard\n",
+               &inf.mapper.first_unknown[0]);
+    }
     if (inf.algebra_checks > 0 || inf.algebra_joins > 0)
     {
         printf("  set algebra      : %d assignability checks (%d accepted, %d rejected), %d inferred union joins\n",

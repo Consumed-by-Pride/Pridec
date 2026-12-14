@@ -2114,8 +2114,15 @@ for t in null i128 u128 Rewrite Rule rune; do
     || { cov_ok=0; cov_why="$cov_why $t unresolved"; }
 done
 rm -rf "$cov_dir"
+# A counter is not a diagnostic: the report must NAME the name it could not map.
+cov_dir2=$(mktemp -d)
+printf 'type X = NotAType\n' > "$cov_dir2/unmapped.pie"
+"$BIN" "$cov_dir2/unmapped.pie" -I stdlib -I . 2>&1 \
+  | grep -q "unmapped type    : 'NotAType' has no representation" \
+  || { cov_ok=0; cov_why="$cov_why unmapped name not reported by name"; }
+rm -rf "$cov_dir2"
 if [ $cov_ok = 1 ]; then
-  pass=$((pass+1)); printf '  PASS  %-26s (every builtin type name maps; a wildcard rejects 42 and a string)\n' "builtin_type_coverage"
+  pass=$((pass+1)); printf '  PASS  %-26s (every builtin type name maps; a wildcard rejects 42 and a string; an unmapped name is named)\n' "builtin_type_coverage"
 else
   fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "builtin_type_coverage" "$cov_why"
 fi

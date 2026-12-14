@@ -1109,6 +1109,14 @@ struct TypeMapper
     pfront_core::Interner* interner;
     usz                    mapped;
     usz                    unknown_names;
+    /*
+     The first name that resolved but had no type, recorded so the summary can
+     print it. `unknown_names: 1` is a number; `unknown type name 'Rewrite' at
+     no position` is a defect. Counting without naming is how five builtin type
+     names sat unmapped and became wildcards (see FINDINGS_NULL_TYPE.md).
+     The buffer lives HERE, not on a stack frame -- DiagBag keeps the char*.
+    */
+    char[64]               first_unknown;
 }
 
 fn void TypeMapper.init(TypeMapper* m, TypeTable* tt, pfront_core::Interner* it)
@@ -1117,6 +1125,7 @@ fn void TypeMapper.init(TypeMapper* m, TypeTable* tt, pfront_core::Interner* it)
     m.interner = it;
     m.mapped = 0;
     m.unknown_names = 0;
+    m.first_unknown[0] = 0;
 }
 
 // Recognise the primitive spellings by their interned text.
@@ -1233,6 +1242,17 @@ fn int TypeMapper.map(TypeMapper* m, Node* ty, int depth)
                 if (od != null) { return m.tt.mk_named(od, ty.name_id); }
             }
             m.unknown_names = m.unknown_names + 1;
+            if (m.first_unknown[0] == 0)
+            {
+                char* u = m.interner.text(ty.name_id);
+                usz un = m.interner.text_len(ty.name_id);
+                if (u != null)
+                {
+                    usz k = 0;
+                    for (usz i = 0; i < un && k + 1 < 64; i++) { m.first_unknown[k] = u[i]; k = k + 1; }
+                    m.first_unknown[k] = 0;
+                }
+            }
             return m.tt.fresh_var(false);
         }
         case N_TY_PTR:
