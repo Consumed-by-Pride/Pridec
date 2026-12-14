@@ -1487,6 +1487,77 @@ fn int Inferencer.infer_inner(Inferencer* inf, Node* e)
 
         case N_EXPR_METHOD:
         {
+            /*
+             `q.area()` / `module.fn(x)`: resolution decides between a module
+             path, an impl method (via the checker) and UFCS. The inference arm
+             only walked the children and returned a FRESH variable, so the
+             result type was unknown and `fn f : Sq -> str | q -> q.area()`
+             (area : Self -> i64) was accepted with 0 mismatches, as was
+             `fn area : i64 -> i64 ... fn f : i64 -> str | q -> q.area()`.
+
+             A resolved receiver is `e.resolved` (the checker fills it for impl
+             methods; the resolver fills it for UFCS / qualified calls). When
+             that is a fn declaration, this is a call whose arguments are the
+             receiver followed by the written arguments -- except a TYPE
+             receiver (`Type.method(inst)`), which is disambiguation only, the
+             same rule Low uses (air_low.c3:3720-3730). Type it like a call.
+            */
+            Node* rd = e.resolved;
+            bool ty_recv = false;
+            if (e.child_count > 0 && e.children[0] != null)
+            {
+                Node* r0 = e.children[0];
+                ty_recv = r0.kind == Nk.N_EXPR_IDENT && r0.resolved != null
+                    && (r0.resolved.kind == Nk.N_DECL_STRUCT
+                     || r0.resolved.kind == Nk.N_DECL_TYPE
+                     || r0.resolved.kind == Nk.N_DECL_ENUM
+                     || r0.resolved.kind == Nk.N_DECL_UNION);
+            }
+            if (rd != null && (rd.kind == Nk.N_DECL_FN || rd.kind == Nk.N_DECL_EXTERN_FN)
+                && !(rd.parent != null && rd.parent.kind == Nk.N_DECL_INTERFACE))
+            {
+                int fty = inf.type_of_decl(rd);
+                int cr = inf.tt.find(fty);
+                if (inf.tt.nodes[cr].kind == TyKind.TY_FN)
+                {
+                    cr = inf.tt.find(inf.tt.instantiate_fn(cr, 0));
+                }
+                pfront_types::TyNode* cn = &inf.tt.nodes[cr];
+                if (cn.kind == TyKind.TY_FN)
+                {
+                    usz np = cn.arg_count > 0 ? cn.arg_count - 1 : 0;
+                    int ret = cn.arg_count > 0 ? cn.args[cn.arg_count - 1] : inf.tt.t_unit;
+                    // Argument nodes in call order: receiver (unless a type
+                    // name), then children[1..].
+                    usz narg = 0;
+                    int[pfront_types::MAX_TYPE_ARGS] av;
+                    Node*[pfront_types::MAX_TYPE_ARGS] an;
+                    if (!ty_recv && e.child_count > 0 && e.children[0] != null)
+                    {
+                        an[narg] = e.children[0];
+                        av[narg] = inf.infer(e.children[0]);
+                        narg = narg + 1;
+                    }
+                    for (usz i = 1; i < e.child_count; i++)
+                    {
+                        if (e.children[i] == null) { continue; }
+                        if (narg < pfront_types::MAX_TYPE_ARGS)
+                        {
+                            an[narg] = e.children[i];
+                            av[narg] = inf.infer(e.children[i]);
+                        }
+                        narg = narg + 1;
+                    }
+                    if (narg == np)
+                    {
+                        for (usz i = 0; i < narg; i++)
+                        {
+                            inf.check_type_in(an[i], e, cn.args[i], av[i]);
+                        }
+                    }
+                    return ret;
+                }
+            }
             for (usz i = 0; i < e.child_count; i++) { inf.infer(e.children[i]); }
             return inf.tt.fresh_var(false);
         }

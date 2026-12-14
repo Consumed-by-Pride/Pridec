@@ -2274,6 +2274,18 @@ fi
 # `for x in xs` never bound x to the iterable's element type.
 # An unsuffixed float literal must adopt its expected float type (f32), like
 # an unsuffixed int literal; an explicit 1.5f64 must still warn.
+# N_EXPR_METHOD returned a fresh var regardless of what the method resolved to.
+mth=$("$BIN" tests/pfront/131_method_typed.pie -I stdlib -I . --lint 2>&1)
+mth_ok=1; mth_why=""
+echo "$mth" | grep -q 'type mismatches  : 1 ' || { mth_ok=0; mth_why="$mth_why method result untyped"; }
+echo "$mth" | grep -q 'i64 is not str' || { mth_ok=0; mth_why="$mth_why method result type wrong"; }
+echo "$mth" | grep -q 'errors    : 0' || { mth_ok=0; mth_why="$mth_why frontend errors"; }
+if [ $mth_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (method / UFCS call takes the resolved fn result type)\n' "method_typed"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "method_typed" "$mth_why"
+fi
+
 flt=$("$BIN" tests/pfront/130_float_literal_adapts.pie -I stdlib -I . --lint 2>&1)
 flt_ok=1; flt_why=""
 echo "$flt" | grep -q 'type mismatches  : 1 ' || { flt_ok=0; flt_why="$flt_why float literal not adapting"; }

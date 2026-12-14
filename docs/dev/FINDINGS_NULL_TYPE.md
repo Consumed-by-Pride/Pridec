@@ -661,3 +661,19 @@ read off the literal text (an `f` in a `TOKEN_LIT_FLOAT` is the width suffix).
 checks each argument against its parameter type (`infer_arg_for`) so the
 literal adapts in argument position as well. An explicit `1.5f64` in an `f32`
 position still warns. `examples/tensor_demo.pie` 14 → 1.
+
+---
+
+# Twentieth finding: a method call was always a fresh variable
+
+`N_EXPR_METHOD` inferred its children and returned a fresh variable, whatever
+the method resolved to:
+
+    fn area : i64 -> i64 | x -> x
+    fn f : i64 -> str | q -> q.area()          -- 0 mismatches
+
+Resolution fills `e.resolved` for UFCS and module-qualified calls; the checker
+fills it for impl methods. When that is a function declaration, the node is a
+call whose arguments are the receiver followed by the written arguments —
+except a TYPE receiver (`Type.method(inst)`), which is disambiguation only,
+the same rule the lowerer applies. Type it like a call. Corpus 279 → 232.

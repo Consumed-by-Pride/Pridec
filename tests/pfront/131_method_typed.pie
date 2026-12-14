@@ -1,0 +1,16 @@
+-- N_EXPR_METHOD inferred all children and returned a FRESH variable, so a
+-- method / UFCS / qualified call's result type was unknown:
+--   fn area : i64 -> i64 ... fn f : i64 -> str | q -> q.area()   -- 0 mismatches
+-- The resolver fills e.resolved for UFCS and module-qualified calls and the
+-- checker fills it for impl methods. When that is a fn declaration the node is
+-- a call whose arguments are the receiver followed by the written arguments --
+-- except a TYPE receiver (`Type.method(inst)`), which is disambiguation only,
+-- the same rule the lowerer uses (air_low.c3:3720). Type it like a call.
+fn area : i64 -> i64
+  | x -> x
+
+fn ufcs_ok : i64 -> i64
+  | q -> q.area()
+
+fn ufcs_bad : i64 -> str
+  | q -> q.area()
