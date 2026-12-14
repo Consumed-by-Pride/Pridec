@@ -2284,6 +2284,7 @@ fi
 # A call target with a known non-function type must be diagnosed.
 # Indexing a known non-container must be diagnosed.
 # `for` must reject values the lowerer cannot iterate.
+# Unary arithmetic/bitwise operators must reject incompatible operands.
 # An enum variant constructor is not a fn, so its payload was never checked.
 # A struct pattern naming a field the struct does not declare must say so.
 # The fixed length is part of the array type: a truncated literal must warn.
@@ -2332,6 +2333,23 @@ fi
 
 # A known scalar/tuple/struct/function is not indexable; valid containers stay clean.
 # A for-loop accepts ranges, arrays, slices and strings, not arbitrary values.
+# Unary arithmetic / bitwise operators must reject known incompatible operands.
+uo=$("$BIN" tests/pfront/141_unary_operands.pie -I stdlib -I . --lint 2>&1)
+uo_ok=1; uo_why=""
+echo "$uo" | grep -q 'type mismatches  : 9 ' || { uo_ok=0; uo_why="$uo_why unary operand mismatch count wrong"; }
+uo_w=$(echo "$uo" | grep -c 'warning\[W3100\]: .*requires .* operand' || true)
+[ "$uo_w" = 9 ] || { uo_ok=0; uo_why="$uo_why unary operand checks missing or a valid union was rejected"; }
+echo "$uo" | grep -q 'errors    : 0' || { uo_ok=0; uo_why="$uo_why permissive unary operator rejected"; }
+uo_strict=$("$BIN" tests/pfront/141_unary_operands.pie -I stdlib -I . --strict-types --lint 2>&1)
+uo_e=$(echo "$uo_strict" | grep -c 'error\[E3100\]: .*requires .* operand' || true)
+[ "$uo_e" = 9 ] || { uo_ok=0; uo_why="$uo_why strict-types promotion failed"; }
+echo "$uo_strict" | grep -q 'errors    : 9' || { uo_ok=0; uo_why="$uo_why strict error count wrong"; }
+if [ $uo_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (numeric/bitwise operand kinds checked)\n' "unary_operands"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "unary_operands" "$uo_why"
+fi
+
 fit=$("$BIN" tests/pfront/140_for_iterable.pie -I stdlib -I . --lint 2>&1)
 fit_ok=1; fit_why=""
 echo "$fit" | grep -q 'type mismatches  : 5 ' || { fit_ok=0; fit_why="$fit_why non-iterable count wrong"; }

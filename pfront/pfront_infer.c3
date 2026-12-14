@@ -448,6 +448,17 @@ fn char* Inferencer.mismatch_text(Inferencer* inf, Node* at)
     switch (at.kind)
     {
         case N_EXPR_DEREF:   return (char*)"dereference of a non-pointer";
+        case N_EXPR_UNARY:
+        {
+            Tk op = (Tk)at.p.op;
+            if (op == Tk.TOKEN_MINUS) { return (char*)"unary minus requires a numeric operand"; }
+            if (op == Tk.TOKEN_TILDE) { return (char*)"bitwise complement requires an integer operand"; }
+            if (op == Tk.TOKEN_BANG || op == Tk.TOKEN_KW_NOT || op == Tk.TOKEN_NEGATION)
+            {
+                return (char*)"not requires a boolean or integer operand";
+            }
+            return (char*)"unary operator operand has an incompatible type";
+        }
         case N_EXPR_BINARY:
         {
             Tk op = (Tk)at.p.op;
@@ -477,6 +488,46 @@ fn char* Inferencer.mismatch_text(Inferencer* inf, Node* at)
         case N_EXPR_STRUCT_LIT: return (char*)"a field initialiser does not match the field's type";
         default:             return (char*)"inferred shape differs from the annotation";
     }
+}
+
+// Whether every value represented by a unary operand type supports the
+// operator. Union members must all fit; an intersection is a subset of each
+// member, so a known compatible constraint is sufficient (and the empty set
+// is safe). Unknown/error types stay permissive at the outer boundary, but do
+// not count as evidence that an intersection is compatible.
+fn bool Inferencer.unary_operand_fits(Inferencer* inf, Tk op, int ty, int depth,
+                                      bool allow_unknown)
+{
+    if (depth > 64) { return allow_unknown; }
+    int root = inf.tt.find(ty);
+    pfront_types::TyNode* n = &inf.tt.nodes[root];
+    if (n.kind == pfront_types::TyKind.TY_ERROR
+        || n.kind == pfront_types::TyKind.TY_VAR) { return allow_unknown; }
+    if (n.kind == pfront_types::TyKind.TY_NEVER) { return true; }
+    if (n.kind == pfront_types::TyKind.TY_INT) { return true; }
+    if (n.kind == pfront_types::TyKind.TY_FLOAT) { return op == Tk.TOKEN_MINUS; }
+    if (n.kind == pfront_types::TyKind.TY_BOOL)
+    {
+        return op != Tk.TOKEN_MINUS && op != Tk.TOKEN_TILDE;
+    }
+    if (n.kind == pfront_types::TyKind.TY_UNION)
+    {
+        for (usz i = 0; i < n.arg_count; i++)
+        {
+            if (!inf.unary_operand_fits(op, n.args[i], depth + 1, allow_unknown)) { return false; }
+        }
+        return true;
+    }
+    if (n.kind == pfront_types::TyKind.TY_INTERSECT)
+    {
+        if (inf.tt.is_empty(root, 0)) { return true; }
+        for (usz i = 0; i < n.arg_count; i++)
+        {
+            if (inf.unary_operand_fits(op, n.args[i], depth + 1, false)) { return true; }
+        }
+        return false;
+    }
+    return false;
 }
 
 fn void Inferencer.unify_at(Inferencer* inf, Node* at, int a, int b)
@@ -1125,22 +1176,48 @@ fn int Inferencer.infer_inner(Inferencer* inf, Node* e)
         {
             int operand = inf.infer(e.child(0));
             Tk op = (Tk)e.p.op;
-            if (op == Tk.TOKEN_BANG || op == Tk.TOKEN_KW_NOT)
+            if (op == Tk.TOKEN_BANG || op == Tk.TOKEN_KW_NOT || op == Tk.TOKEN_NEGATION)
             {
                 /*
-                 `!` is overloaded: logical not on bool, BITWISE not on an
-                 integer. The lowerer already dispatches on the operand type
-                 (`v.t.tag == ATYP_BOOL ? AUN_NOT : AUN_BITNOT`), but this arm
-                 said `!x` is bool and unified the operand with bool -- so
-                 `!s.lo` for a u64 field reported "bool is not u64" against
-                 the struct field and turned every bitwise mask into a bool.
-                 Return the operand's own type for an integer.
+                 `!`, `not` and `¬` are overloaded: logical not on bool,
+                 bitwise not on an integer. The lowerer dispatches on the
+                 operand type (`bool ? AUN_NOT : AUN_BITNOT`); preserve the
+                 integer type instead of coercing every operand to bool.
                 */
                 int orr = inf.tt.find(operand);
                 pfront_types::TyKind ok = inf.tt.nodes[orr].kind;
-                if (ok == TyKind.TY_INT || ok == TyKind.TY_VAR) { return operand; }
-                inf.unify_at(e, operand, inf.tt.t_bool);
-                return inf.tt.t_bool;
+                if (inf.unary_operand_fits(op, operand, 0, true))
+                {
+                    if (ok == TyKind.TY_BOOL) { return inf.tt.t_bool; }
+                    return operand;
+                }
+                // Diagnose a known invalid operand once and keep its type as
+                // the permissive result, so an enclosing return annotation
+                // does not add a second, cascading mismatch.
+                inf.check_type_in(e.child(0), e, inf.tt.t_bool, operand);
+                return operand;
+            }
+            if (op == Tk.TOKEN_MINUS)
+            {
+                int orr = inf.tt.find(operand);
+                pfront_types::TyKind ok = inf.tt.nodes[orr].kind;
+                if (ok == TyKind.TY_VAR)
+                {
+                    // Constrain an unknown operand to the numeric family so a
+                    // later bool/string binding cannot make `-x` appear valid.
+                    int numeric = inf.tt.fresh_var(true);
+                    inf.unify_at_in(e.child(0), e, numeric, operand);
+                    return operand;
+                }
+                if (inf.unary_operand_fits(op, operand, 0, true)) { return operand; }
+                inf.check_type_in(e.child(0), e, inf.tt.t_i64, operand);
+                return operand;
+            }
+            if (op == Tk.TOKEN_TILDE)
+            {
+                if (inf.unary_operand_fits(op, operand, 0, true)) { return operand; }
+                inf.check_type_in(e.child(0), e, inf.tt.t_i64, operand);
+                return operand;
             }
             return operand;
         }

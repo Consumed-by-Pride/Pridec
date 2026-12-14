@@ -811,3 +811,28 @@ returns a fresh variable for known unsupported types. Consequently:
 The lowerer only handles range syntax, arrays, slices and strings. The
 inferencer now reports W3100 `for iterable is not iterable` for other known
 shapes, leaving unknown values permissive and preserving supported iterables.
+
+---
+
+# Thirtieth finding: unary minus and bitwise complement skipped operand checks
+
+`N_EXPR_UNARY` returned its operand unchanged for `-` and `~`, so matching
+result annotations hid invalid operators:
+
+    fn f : () -> bool | () -> -true       -- 0 mismatches
+    fn f : () -> bool | () -> ~true       -- 0 mismatches
+    fn f : () -> f64  | () -> ~1.5        -- 0 mismatches
+
+Unary minus now accepts known integers/floats and constrains unbound operands
+to the numeric family; `~` accepts known integers. `!`, `not`, and `¬` share
+the bool-or-integer overload. For set-valued operands, every union member must
+support the operator; an intersection is accepted when one of its constraints
+is sufficient (or it is empty). This preserves valid numeric, integer, and
+bool/integer unions while reporting invalid unions. A known bad operand reports
+W3100 once and retains its operand type as the permissive result, avoiding a
+second mismatch from an enclosing annotation. The numeric constraint also
+resolves five spurious `i64 ∪ ?tN` mismatches in `stdlib/io.pie`,
+`stdlib/os/linux/io_uring.pie`, and `stdlib/os/linux/tls.pie` (corpus 220 → 215).
+Fixture `141_unary_operands.pie` covers nine invalid operands, strict promotion,
+and valid scalar and union alternatives; the `unary_operands` gate was verified
+to fail when the inference fix was reverted.
