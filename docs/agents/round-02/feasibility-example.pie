@@ -1,0 +1,379 @@
+-- Large-program feasibility proof: a small vector/matrix/column engine.
+-- Built ONLY from constructs verified in skel.pie.
+type Str = str
+
+struct Vec2
+  x : i64
+  y : i64
+
+struct Vec3
+  x : i64
+  y : i64
+  z : i64
+
+enum Elem
+  | I(i64)
+  | Flag(i64)
+  | Empty
+
+effect Fail
+  abort : Str -> i64
+
+fn vec2_op0 : (Vec2, Vec2) -> Vec2
+  | (a, b) -> Vec2 { x: a.x + b.x * 1i64, y: a.y + b.y * 1i64 }
+
+fn vec2_op1 : (Vec2, Vec2) -> Vec2
+  | (a, b) -> Vec2 { x: a.x + b.x * 2i64, y: a.y + b.y * 2i64 }
+
+fn vec2_op2 : (Vec2, Vec2) -> Vec2
+  | (a, b) -> Vec2 { x: a.x + b.x * 3i64, y: a.y + b.y * 3i64 }
+
+fn vec2_op3 : (Vec2, Vec2) -> Vec2
+  | (a, b) -> Vec2 { x: a.x + b.x * 4i64, y: a.y + b.y * 4i64 }
+
+fn vec2_op4 : (Vec2, Vec2) -> Vec2
+  | (a, b) -> Vec2 { x: a.x + b.x * 5i64, y: a.y + b.y * 5i64 }
+
+fn vec2_op5 : (Vec2, Vec2) -> Vec2
+  | (a, b) -> Vec2 { x: a.x + b.x * 6i64, y: a.y + b.y * 6i64 }
+
+fn vec2_op6 : (Vec2, Vec2) -> Vec2
+  | (a, b) -> Vec2 { x: a.x + b.x * 7i64, y: a.y + b.y * 7i64 }
+
+fn vec2_op7 : (Vec2, Vec2) -> Vec2
+  | (a, b) -> Vec2 { x: a.x + b.x * 8i64, y: a.y + b.y * 8i64 }
+
+fn vec2_op8 : (Vec2, Vec2) -> Vec2
+  | (a, b) -> Vec2 { x: a.x + b.x * 9i64, y: a.y + b.y * 9i64 }
+
+fn vec2_op9 : (Vec2, Vec2) -> Vec2
+  | (a, b) -> Vec2 { x: a.x + b.x * 10i64, y: a.y + b.y * 10i64 }
+
+fn vec2_op10 : (Vec2, Vec2) -> Vec2
+  | (a, b) -> Vec2 { x: a.x + b.x * 11i64, y: a.y + b.y * 11i64 }
+
+fn vec2_op11 : (Vec2, Vec2) -> Vec2
+  | (a, b) -> Vec2 { x: a.x + b.x * 12i64, y: a.y + b.y * 12i64 }
+
+fn vec2_op12 : (Vec2, Vec2) -> Vec2
+  | (a, b) -> Vec2 { x: a.x + b.x * 13i64, y: a.y + b.y * 13i64 }
+
+fn vec2_op13 : (Vec2, Vec2) -> Vec2
+  | (a, b) -> Vec2 { x: a.x + b.x * 14i64, y: a.y + b.y * 14i64 }
+
+fn vec2_op14 : (Vec2, Vec2) -> Vec2
+  | (a, b) -> Vec2 { x: a.x + b.x * 15i64, y: a.y + b.y * 15i64 }
+
+fn vec2_op15 : (Vec2, Vec2) -> Vec2
+  | (a, b) -> Vec2 { x: a.x + b.x * 16i64, y: a.y + b.y * 16i64 }
+
+fn vec2_op16 : (Vec2, Vec2) -> Vec2
+  | (a, b) -> Vec2 { x: a.x + b.x * 17i64, y: a.y + b.y * 17i64 }
+
+fn vec2_op17 : (Vec2, Vec2) -> Vec2
+  | (a, b) -> Vec2 { x: a.x + b.x * 18i64, y: a.y + b.y * 18i64 }
+
+fn vec2_op18 : (Vec2, Vec2) -> Vec2
+  | (a, b) -> Vec2 { x: a.x + b.x * 19i64, y: a.y + b.y * 19i64 }
+
+fn vec2_op19 : (Vec2, Vec2) -> Vec2
+  | (a, b) -> Vec2 { x: a.x + b.x * 20i64, y: a.y + b.y * 20i64 }
+
+fn vec3_norm0 : Vec3 -> i64
+  | v -> v.x * v.x + v.y * v.y * 1i64 + v.z * v.z
+
+fn vec3_norm1 : Vec3 -> i64
+  | v -> v.x * v.x + v.y * v.y * 2i64 + v.z * v.z
+
+fn vec3_norm2 : Vec3 -> i64
+  | v -> v.x * v.x + v.y * v.y * 3i64 + v.z * v.z
+
+fn vec3_norm3 : Vec3 -> i64
+  | v -> v.x * v.x + v.y * v.y * 4i64 + v.z * v.z
+
+fn vec3_norm4 : Vec3 -> i64
+  | v -> v.x * v.x + v.y * v.y * 5i64 + v.z * v.z
+
+fn vec3_norm5 : Vec3 -> i64
+  | v -> v.x * v.x + v.y * v.y * 6i64 + v.z * v.z
+
+fn vec3_norm6 : Vec3 -> i64
+  | v -> v.x * v.x + v.y * v.y * 7i64 + v.z * v.z
+
+fn vec3_norm7 : Vec3 -> i64
+  | v -> v.x * v.x + v.y * v.y * 8i64 + v.z * v.z
+
+fn vec3_norm8 : Vec3 -> i64
+  | v -> v.x * v.x + v.y * v.y * 9i64 + v.z * v.z
+
+fn vec3_norm9 : Vec3 -> i64
+  | v -> v.x * v.x + v.y * v.y * 10i64 + v.z * v.z
+
+fn vec3_norm10 : Vec3 -> i64
+  | v -> v.x * v.x + v.y * v.y * 11i64 + v.z * v.z
+
+fn vec3_norm11 : Vec3 -> i64
+  | v -> v.x * v.x + v.y * v.y * 12i64 + v.z * v.z
+
+fn vec3_norm12 : Vec3 -> i64
+  | v -> v.x * v.x + v.y * v.y * 13i64 + v.z * v.z
+
+fn vec3_norm13 : Vec3 -> i64
+  | v -> v.x * v.x + v.y * v.y * 14i64 + v.z * v.z
+
+fn vec3_norm14 : Vec3 -> i64
+  | v -> v.x * v.x + v.y * v.y * 15i64 + v.z * v.z
+
+fn vec3_norm15 : Vec3 -> i64
+  | v -> v.x * v.x + v.y * v.y * 16i64 + v.z * v.z
+
+fn vec3_norm16 : Vec3 -> i64
+  | v -> v.x * v.x + v.y * v.y * 17i64 + v.z * v.z
+
+fn vec3_norm17 : Vec3 -> i64
+  | v -> v.x * v.x + v.y * v.y * 18i64 + v.z * v.z
+
+fn vec3_norm18 : Vec3 -> i64
+  | v -> v.x * v.x + v.y * v.y * 19i64 + v.z * v.z
+
+fn vec3_norm19 : Vec3 -> i64
+  | v -> v.x * v.x + v.y * v.y * 20i64 + v.z * v.z
+
+fn elem_class0 : Elem -> i64
+  | e ->
+      match e
+        | I(n) -> n + 0i64
+        | Flag(b) -> b
+        | Empty -> 0i64
+
+fn elem_class1 : Elem -> i64
+  | e ->
+      match e
+        | I(n) -> n + 1i64
+        | Flag(b) -> b
+        | Empty -> 0i64
+
+fn elem_class2 : Elem -> i64
+  | e ->
+      match e
+        | I(n) -> n + 2i64
+        | Flag(b) -> b
+        | Empty -> 0i64
+
+fn elem_class3 : Elem -> i64
+  | e ->
+      match e
+        | I(n) -> n + 3i64
+        | Flag(b) -> b
+        | Empty -> 0i64
+
+fn elem_class4 : Elem -> i64
+  | e ->
+      match e
+        | I(n) -> n + 4i64
+        | Flag(b) -> b
+        | Empty -> 0i64
+
+fn elem_class5 : Elem -> i64
+  | e ->
+      match e
+        | I(n) -> n + 5i64
+        | Flag(b) -> b
+        | Empty -> 0i64
+
+fn elem_class6 : Elem -> i64
+  | e ->
+      match e
+        | I(n) -> n + 6i64
+        | Flag(b) -> b
+        | Empty -> 0i64
+
+fn elem_class7 : Elem -> i64
+  | e ->
+      match e
+        | I(n) -> n + 7i64
+        | Flag(b) -> b
+        | Empty -> 0i64
+
+fn elem_class8 : Elem -> i64
+  | e ->
+      match e
+        | I(n) -> n + 8i64
+        | Flag(b) -> b
+        | Empty -> 0i64
+
+fn elem_class9 : Elem -> i64
+  | e ->
+      match e
+        | I(n) -> n + 9i64
+        | Flag(b) -> b
+        | Empty -> 0i64
+
+fn elem_class10 : Elem -> i64
+  | e ->
+      match e
+        | I(n) -> n + 10i64
+        | Flag(b) -> b
+        | Empty -> 0i64
+
+fn elem_class11 : Elem -> i64
+  | e ->
+      match e
+        | I(n) -> n + 11i64
+        | Flag(b) -> b
+        | Empty -> 0i64
+
+fn elem_class12 : Elem -> i64
+  | e ->
+      match e
+        | I(n) -> n + 12i64
+        | Flag(b) -> b
+        | Empty -> 0i64
+
+fn elem_class13 : Elem -> i64
+  | e ->
+      match e
+        | I(n) -> n + 13i64
+        | Flag(b) -> b
+        | Empty -> 0i64
+
+fn elem_class14 : Elem -> i64
+  | e ->
+      match e
+        | I(n) -> n + 14i64
+        | Flag(b) -> b
+        | Empty -> 0i64
+
+fn elem_class15 : Elem -> i64
+  | e ->
+      match e
+        | I(n) -> n + 15i64
+        | Flag(b) -> b
+        | Empty -> 0i64
+
+fn elem_class16 : Elem -> i64
+  | e ->
+      match e
+        | I(n) -> n + 16i64
+        | Flag(b) -> b
+        | Empty -> 0i64
+
+fn elem_class17 : Elem -> i64
+  | e ->
+      match e
+        | I(n) -> n + 17i64
+        | Flag(b) -> b
+        | Empty -> 0i64
+
+fn elem_class18 : Elem -> i64
+  | e ->
+      match e
+        | I(n) -> n + 18i64
+        | Flag(b) -> b
+        | Empty -> 0i64
+
+fn elem_class19 : Elem -> i64
+  | e ->
+      match e
+        | I(n) -> n + 19i64
+        | Flag(b) -> b
+        | Empty -> 0i64
+
+fn fold_vec2 : (Vec2, i64) -> Vec2
+  | (acc, k) ->
+      let mut r = acc
+      for i in 0i64..k do
+        r = vec2_op0(r, acc)
+      r
+
+fn sum_squares : i64 -> i64
+  | n ->
+      let mut s = 0i64
+      for i in 0i64..n do
+        s = s + i * i
+      s
+
+fn countdown_sum : i64 -> i64
+  | n ->
+      let mut k = n
+      let mut s = 0i64
+      do
+        s = s + k
+        k = k - 1i64
+      while k > 0i64
+      s
+
+fn bump_all : *i64 -> i64
+  | p ->
+      *p = *p + 1i64
+      *p
+
+fn main : () -> i64
+  | () ->
+      let mut counter = 0i64
+      let mut v = Vec2 { x: 1i64, y: 2i64 }
+      v = vec2_op0(v, Vec2 { x: 0i64, y: 1i64 })
+      v = vec2_op1(v, Vec2 { x: 1i64, y: 2i64 })
+      v = vec2_op2(v, Vec2 { x: 2i64, y: 3i64 })
+      v = vec2_op3(v, Vec2 { x: 3i64, y: 4i64 })
+      v = vec2_op4(v, Vec2 { x: 4i64, y: 5i64 })
+      v = vec2_op5(v, Vec2 { x: 5i64, y: 6i64 })
+      v = vec2_op6(v, Vec2 { x: 6i64, y: 7i64 })
+      v = vec2_op7(v, Vec2 { x: 7i64, y: 8i64 })
+      v = vec2_op8(v, Vec2 { x: 8i64, y: 9i64 })
+      v = vec2_op9(v, Vec2 { x: 9i64, y: 10i64 })
+      v = vec2_op10(v, Vec2 { x: 10i64, y: 11i64 })
+      v = vec2_op11(v, Vec2 { x: 11i64, y: 12i64 })
+      v = vec2_op12(v, Vec2 { x: 12i64, y: 13i64 })
+      v = vec2_op13(v, Vec2 { x: 13i64, y: 14i64 })
+      v = vec2_op14(v, Vec2 { x: 14i64, y: 15i64 })
+      v = vec2_op15(v, Vec2 { x: 15i64, y: 16i64 })
+      v = vec2_op16(v, Vec2 { x: 16i64, y: 17i64 })
+      v = vec2_op17(v, Vec2 { x: 17i64, y: 18i64 })
+      v = vec2_op18(v, Vec2 { x: 18i64, y: 19i64 })
+      v = vec2_op19(v, Vec2 { x: 19i64, y: 20i64 })
+      counter = counter + vec3_norm0(Vec3 { x: 1i64, y: 2i64, z: 3i64 })
+      counter = counter + vec3_norm1(Vec3 { x: 1i64, y: 2i64, z: 3i64 })
+      counter = counter + vec3_norm2(Vec3 { x: 1i64, y: 2i64, z: 3i64 })
+      counter = counter + vec3_norm3(Vec3 { x: 1i64, y: 2i64, z: 3i64 })
+      counter = counter + vec3_norm4(Vec3 { x: 1i64, y: 2i64, z: 3i64 })
+      counter = counter + vec3_norm5(Vec3 { x: 1i64, y: 2i64, z: 3i64 })
+      counter = counter + vec3_norm6(Vec3 { x: 1i64, y: 2i64, z: 3i64 })
+      counter = counter + vec3_norm7(Vec3 { x: 1i64, y: 2i64, z: 3i64 })
+      counter = counter + vec3_norm8(Vec3 { x: 1i64, y: 2i64, z: 3i64 })
+      counter = counter + vec3_norm9(Vec3 { x: 1i64, y: 2i64, z: 3i64 })
+      counter = counter + vec3_norm10(Vec3 { x: 1i64, y: 2i64, z: 3i64 })
+      counter = counter + vec3_norm11(Vec3 { x: 1i64, y: 2i64, z: 3i64 })
+      counter = counter + vec3_norm12(Vec3 { x: 1i64, y: 2i64, z: 3i64 })
+      counter = counter + vec3_norm13(Vec3 { x: 1i64, y: 2i64, z: 3i64 })
+      counter = counter + vec3_norm14(Vec3 { x: 1i64, y: 2i64, z: 3i64 })
+      counter = counter + vec3_norm15(Vec3 { x: 1i64, y: 2i64, z: 3i64 })
+      counter = counter + vec3_norm16(Vec3 { x: 1i64, y: 2i64, z: 3i64 })
+      counter = counter + vec3_norm17(Vec3 { x: 1i64, y: 2i64, z: 3i64 })
+      counter = counter + vec3_norm18(Vec3 { x: 1i64, y: 2i64, z: 3i64 })
+      counter = counter + vec3_norm19(Vec3 { x: 1i64, y: 2i64, z: 3i64 })
+      counter = counter + elem_class0(Elem.I(0i64))
+      counter = counter + elem_class1(Elem.I(1i64))
+      counter = counter + elem_class2(Elem.I(2i64))
+      counter = counter + elem_class3(Elem.I(3i64))
+      counter = counter + elem_class4(Elem.I(4i64))
+      counter = counter + elem_class5(Elem.I(5i64))
+      counter = counter + elem_class6(Elem.I(6i64))
+      counter = counter + elem_class7(Elem.I(7i64))
+      counter = counter + elem_class8(Elem.I(8i64))
+      counter = counter + elem_class9(Elem.I(9i64))
+      counter = counter + elem_class10(Elem.I(10i64))
+      counter = counter + elem_class11(Elem.I(11i64))
+      counter = counter + elem_class12(Elem.I(12i64))
+      counter = counter + elem_class13(Elem.I(13i64))
+      counter = counter + elem_class14(Elem.I(14i64))
+      counter = counter + elem_class15(Elem.I(15i64))
+      counter = counter + elem_class16(Elem.I(16i64))
+      counter = counter + elem_class17(Elem.I(17i64))
+      counter = counter + elem_class18(Elem.I(18i64))
+      counter = counter + elem_class19(Elem.I(19i64))
+      let f = fold_vec2(v, 3i64)
+      let s = sum_squares(10i64)
+      let d = countdown_sum(5i64)
+      let b = bump_all(&counter)
+      f.x + f.y + s + d + b
