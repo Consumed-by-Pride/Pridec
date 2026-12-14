@@ -961,6 +961,21 @@ fn int Inferencer.infer_inner(Inferencer* inf, Node* e)
             return body;
         }
 
+        /*
+         `~Tree expr` (N_EXPR_QUOTE) had no arm: it fell to the default walker
+         and returned a fresh variable, so a quotation was an unconstrained
+         value. Low.hint types it as the delayed computation `fn () -> T`, and
+         Low.lam_sig agrees: "`quote e` is the delayed computation
+         `fn () -> T { e }`". Type it the same way here -- the child's type is
+         the result.
+        */
+        case N_EXPR_QUOTE:
+        {
+            int inner = inf.tt.t_unit;
+            if (e.child_count > 0 && e.children[0] != null) { inner = inf.infer(e.children[0]); }
+            return inf.tt.mk_fn(null, 0, inner);
+        }
+
         case N_EXPR_INTERP:
         {
             for (usz i = 0; i < e.child_count; i++) { inf.infer(e.children[i]); }

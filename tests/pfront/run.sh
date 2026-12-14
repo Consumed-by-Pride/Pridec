@@ -2258,6 +2258,19 @@ fi
 # i64-returning function was accepted (0 mismatches).
 # `perform E.op()` had no arm in infer_inner (fresh var); `handle body | arms`
 # likewise. Perform takes the op's declared result type; handle takes its body.
+# `~Tree expr` (N_EXPR_QUOTE) had no arm in infer_inner (fresh var), so a
+# quotation was unconstrained. Low.hint types it `fn () -> T`.
+qtt=$("$BIN" tests/pfront/124_quote_typed.pie -I stdlib -I . --lint 2>&1)
+qtt_ok=1; qtt_why=""
+echo "$qtt" | grep -q 'type mismatches  : 1 ' || { qtt_ok=0; qtt_why="$qtt_why quote typed as wildcard"; }
+echo "$qtt" | grep -q '() -> i64 is not i64' || { qtt_ok=0; qtt_why="$qtt_why quote type wrong"; }
+echo "$qtt" | grep -q 'errors    : 0' || { qtt_ok=0; qtt_why="$qtt_why frontend errors"; }
+if [ $qtt_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (quotation is a delayed computation fn () -> T)\n' "quote_typed"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "quote_typed" "$qtt_why"
+fi
+
 pht=$("$BIN" tests/pfront/123_perform_handle_typed.pie -I stdlib -I . --lint 2>&1)
 pht_ok=1; pht_why=""
 echo "$pht" | grep -q 'type mismatches  : 2 ' || { pht_ok=0; pht_why="$pht_why perform/handle typed as wildcard"; }
