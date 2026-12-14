@@ -270,3 +270,49 @@ Three findings in a row had the same shape:
 
 Each was found by asking "what would have to be true for this to work?" rather than by reading
 the error message. The error messages were, in all three cases, pointing at the wrong thing.
+
+---
+
+# Two false alarms, recorded so they are not re-investigated
+
+The method that found the three real defects produced two wrong answers. They are written down
+because a session that only records its successes teaches the next one the wrong lesson.
+
+## 1. "`A ∩ ¬A` is not normalised" — the fix was a no-op
+
+I added a complement-pair rule to `mk_set` and claimed it fixed an unsound union. It did not.
+
+**Measured properly:** a 24-case matrix (`6 set shapes × 4 source types`) compared with the rule
+enabled and disabled was **byte-identical**. The rule never changed an answer. It also could not
+have: `mk_negation` already normalises `¬¬A → A`, and `subtype` already handles a negation on
+the right via `disjoint`. The change was reverted rather than shipped with an unverified claim.
+
+**Why the first measurement lied.** I flipped the flag with an inline `if (false && …)` and
+re-ran *one* probe. For the union case the answer was `1 accepted` both before and after, and I
+read the "before" value from memory instead of re-measuring it. The rule I broke was already in
+my notes: *measure before claiming.* A single probe with a remembered baseline is not a
+measurement.
+
+## 2. "`any ∩ i64` skips the algebra" — that is the correct answer
+
+`bool ∩ bool` and `any ∩ i64` produce **no set-algebra check at all**, which looked like a
+missing analysis. It is `mk_set` doing its job:
+
+- `bool ∩ bool` deduplicates to `bool`, which is not a set type.
+- `any ∩ i64` drops the identity member and returns `i64`.
+
+`check_type` only runs the algebra when `has_set_type` is true, so a type that is *already*
+collapsed needs no check. Reporting "0 assignability checks" there is correct, not absent.
+
+## What both had in common
+
+Neither came from the error messages. Both came from a plausible story about the code, checked
+against **one** data point. The real findings all survived a second, differently-shaped
+measurement — a second file, a reverted build, or a matrix. The rule that actually holds:
+
+> Re-measure the baseline. Do not remember it.
+
+The complement-pair reasoning is still probably worth having eventually — a normalised
+`A ∪ ¬A → any` would let the *reports* say "this union is everything" rather than leaving the
+reader to derive it — but it is a clarity improvement, and there is no evidence it changes an
+answer, so it is not worth the risk to `mk_set` today.
