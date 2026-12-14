@@ -118,6 +118,7 @@ declare -A EXPECT=(
   [93_commute]=0              # commutativity: reductions (counter/maxmin), LWW pins order, FNV mixed monoids, impure call, heap write, NF_INDEPENDENT
   [92_quals]=0                # qualifiers: purity fixpoint, param writes via callees, read-only params, discarded pure results
   [142_self_binding_type]=1    # one unbound `self` expression; two type mismatches are advisory
+  [143_with_binding_type]=1    # one out-of-scope with-binder reference; three type mismatches are advisory
 )
 
 # ---------------------------------------------------------------------------
@@ -2287,6 +2288,7 @@ fi
 # `for` must reject values the lowerer cannot iterate.
 # Unary arithmetic/bitwise operators must reject incompatible operands.
 # `self` expressions must resolve to their pattern binder and inherit its type.
+# `with` expressions bind resource values in the body and return the body's type.
 # An enum variant constructor is not a fn, so its payload was never checked.
 # A struct pattern naming a field the struct does not declare must say so.
 # The fixed length is part of the array type: a truncated literal must warn.
@@ -2370,6 +2372,29 @@ if [ $sb_ok = 1 ]; then
   pass=$((pass+1)); printf '  PASS  %-26s (self references resolve to binder types)\n' "self_binding_type"
 else
   fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "self_binding_type" "$sb_why"
+fi
+
+# `with` checks its resource/binder/body types, scopes the binder to the body,
+# and pushes an expected result type into the body's final expression.
+wb=$("$BIN" tests/pfront/143_with_binding_type.pie -I stdlib -I . --lint 2>&1)
+wb_ok=1; wb_why=""
+echo "$wb" | grep -q 'type mismatches  : 3 ' || { wb_ok=0; wb_why="$wb_why with body type mismatch count wrong"; }
+wb_w=$(echo "$wb" | grep -c 'warning\[W3100\]: inferred shape differs from the annotation' || true)
+[ "$wb_w" = 3 ] || { wb_ok=0; wb_why="$wb_why with resource/binder/body type flow wrong"; }
+wb_u=$(echo "$wb" | grep -c 'error\[E3005\]: undefined name' || true)
+[ "$wb_u" = 1 ] || { wb_ok=0; wb_why="$wb_why with-binder escaped its body"; }
+echo "$wb" | grep -q 'errors    : 1' || { wb_ok=0; wb_why="$wb_why permissive diagnostics count wrong"; }
+! echo "$wb" | grep -q 'warning\[W4001\]' || { wb_ok=0; wb_why="$wb_why with binders or outer resource marked unused"; }
+# The SSA theory pass is name-based and treats intentional same-name shadowing
+# as a duplicate definition; disable theory for the strict type-severity check.
+wb_strict=$("$BIN" tests/pfront/143_with_binding_type.pie -I stdlib -I . --strict-types --lint --no-theory 2>&1)
+wb_e=$(echo "$wb_strict" | grep -c 'error\[E3100\]: inferred shape differs from the annotation' || true)
+[ "$wb_e" = 3 ] || { wb_ok=0; wb_why="$wb_why strict-types promotion failed"; }
+echo "$wb_strict" | grep -q 'errors    : 4' || { wb_ok=0; wb_why="$wb_why strict error count wrong"; }
+if [ $wb_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (with resource scope and result types checked)\n' "with_binding_type"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "with_binding_type" "$wb_why"
 fi
 
 fit=$("$BIN" tests/pfront/140_for_iterable.pie -I stdlib -I . --lint 2>&1)

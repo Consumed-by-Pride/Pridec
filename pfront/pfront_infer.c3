@@ -1679,6 +1679,24 @@ fn int Inferencer.infer_inner(Inferencer* inf, Node* e)
             return inf.tt.t_bool;
         }
 
+        case N_EXPR_WITH:
+        {
+            // The resource is evaluated before its binder enters scope; then
+            // the pattern receives the resource type and the body's type is
+            // the type of the whole `with` expression.
+            int resource = e.child_count > 1 && e.children[1] != null
+                ? inf.infer(e.children[1]) : inf.tt.t_unit;
+            if (e.child_count > 0 && e.children[0] != null)
+            {
+                inf.bind_pattern_type(e.children[0], resource);
+            }
+            if (e.child_count > 2 && e.children[e.child_count - 1] != null)
+            {
+                return inf.infer(e.children[e.child_count - 1]);
+            }
+            return inf.tt.t_unit;
+        }
+
         case N_EXPR_UNSAFE:
         case N_EXPR_UNCHECKED:
         case N_EXPR_COMPTIME:
@@ -2419,6 +2437,54 @@ fn int Inferencer.check(Inferencer* inf, Node* e, int expected)
             inf.cache_type(e, expected);
             return expected;
         }
+    }
+    if (e.kind == Nk.N_BLOCK && e.child_count > 0)
+    {
+        // A function clause commonly wraps its result expression in a block.
+        // Forward context only when that result is `with`; leave ordinary
+        // statement/block checking unchanged.
+        Node* last = e.children[e.child_count - 1];
+        if (last != null && last.kind == Nk.N_EXPR_WITH)
+        {
+            for (usz i = 0; i + 1 < e.child_count; i++)
+            {
+                if (e.children[i] != null) { inf.infer_stmt(e.children[i]); }
+            }
+            inf.check(last, expected);
+            inf.cache_type(e, expected);
+            return expected;
+        }
+    }
+    if (e.kind == Nk.N_EXPR_WITH && e.child_count >= 2)
+    {
+        int resource = inf.infer(e.children[1]);
+        if (e.children[0] != null) { inf.bind_pattern_type(e.children[0], resource); }
+        Node* body = e.child_count > 2 ? e.children[e.child_count - 1] : null;
+        if (body != null && body.kind == Nk.N_BLOCK)
+        {
+            // Preserve the expected result type only across this with-body;
+            // changing every block's checking behavior would affect unrelated
+            // function bodies and statement blocks.
+            if (body.child_count == 0)
+            {
+                inf.check_type_in(body, e, expected, inf.tt.t_unit);
+                inf.cache_type(body, inf.tt.t_unit);
+            }
+            else
+            {
+                for (usz i = 0; i + 1 < body.child_count; i++)
+                {
+                    if (body.children[i] != null) { inf.infer_stmt(body.children[i]); }
+                }
+                Node* last = body.children[body.child_count - 1];
+                if (last != null) { inf.check(last, expected); }
+                inf.cache_type(body, expected);
+            }
+        }
+        else if (body != null) { inf.check(body, expected); }
+        else { inf.check_type_in(e, e, expected, inf.tt.t_unit); }
+        inf.cache_type(e, expected);
+        return expected;
     }
     if (e.kind == Nk.N_EXPR_IF && e.child_count >= 3)
     {

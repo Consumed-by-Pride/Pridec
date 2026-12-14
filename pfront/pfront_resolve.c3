@@ -2339,6 +2339,17 @@ fn void Resolver.resolve_expr_inner(Resolver* r, Node* e)
             r.handler_depth = r.handler_depth - 1;
         }
 
+        case N_EXPR_WITH:
+        {
+            // The resource is evaluated in the outer scope; only after it has
+            // resolved do we introduce the with-binder for the governed body.
+            if (e.child_count > 1 && e.children[1] != null) { r.resolve_expr(e.children[1]); }
+            r.push_scope(e);
+            if (e.child_count > 0 && e.children[0] != null) { r.bind_pattern(e.children[0]); }
+            if (e.child_count > 2 && e.children[2] != null) { r.resolve_expr(e.children[2]); }
+            r.pop_scope();
+        }
+
         case N_EXPR_LAMBDA:
         {
             r.push_scope(e);
