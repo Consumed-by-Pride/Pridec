@@ -527,7 +527,12 @@ fn AirTyp* Low.ty(Low* lw, Node* t)
             if (r != null && (r.kind == Nk.N_DECL_STRUCT)) { return lw.struct_ty(r); }
             if (r != null && r.kind == Nk.N_DECL_UNION) { return lw.union_ty(r); }
             if (r != null && r.kind == Nk.N_DECL_ENUM) { Enm* en = lw.enum_for(r); return en == null ? null : en.ty; }
-            if (r != null && r.kind == Nk.N_DECL_TYPE && r.type_ann != null && r.type_ann != t) { return lw.ty(r.type_ann); }
+            // A newtype has a distinct source-level identity, but its low-profile
+            // runtime representation is its single declared underlying type.
+            // Resolve it here just like a transparent alias: N_DECL_NEWTYPE is a
+            // separate declaration kind, so the alias arm above cannot match it.
+            if (r != null && (r.kind == Nk.N_DECL_TYPE || r.kind == Nk.N_DECL_NEWTYPE)
+                && r.type_ann != null && r.type_ann != t) { return lw.ty(r.type_ann); }
             lw.unsup(t, nm != null ? nm : "type"); return null;
         }
         case Nk.N_TY_PTR:
@@ -2506,7 +2511,8 @@ fn Node* Low.resolve_tpath(Low* lw, Node* t)
     for (usz i = 0; i < root.child_count; i++)
     {
         Node* d = root.children[i]; if (d == null) { continue; }
-        if (d.kind != Nk.N_DECL_STRUCT && d.kind != Nk.N_DECL_UNION && d.kind != Nk.N_DECL_ENUM && d.kind != Nk.N_DECL_TYPE) { continue; }
+        if (d.kind != Nk.N_DECL_STRUCT && d.kind != Nk.N_DECL_UNION && d.kind != Nk.N_DECL_ENUM
+            && d.kind != Nk.N_DECL_TYPE && d.kind != Nk.N_DECL_NEWTYPE) { continue; }
         char* dn = lw.dname(d); if (dn != null && seq(dn, ln)) { return d; }
     }
     return null;
@@ -2891,7 +2897,8 @@ fn Node* Low.type_in_root(Low* lw, Node* root, char* nm)
     {
         Node* c = root.children[i];
         if (c == null) { continue; }
-        if (c.kind != Nk.N_DECL_STRUCT && c.kind != Nk.N_DECL_UNION && c.kind != Nk.N_DECL_ENUM && c.kind != Nk.N_DECL_TYPE) { continue; }
+        if (c.kind != Nk.N_DECL_STRUCT && c.kind != Nk.N_DECL_UNION && c.kind != Nk.N_DECL_ENUM
+            && c.kind != Nk.N_DECL_TYPE && c.kind != Nk.N_DECL_NEWTYPE) { continue; }
         char* cn = lw.text(c);
         if (cn != null && seq(cn, nm)) { return c; }
     }
