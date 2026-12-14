@@ -2279,9 +2279,23 @@ fi
 # An enum variant constructor is not a fn; its payload must still be checked.
 # A struct pattern must name fields the struct declares.
 # A fixed array's length is part of its type.
+# A fixed array decays to a slice of the same element type.
 # An enum variant constructor is not a fn, so its payload was never checked.
 # A struct pattern naming a field the struct does not declare must say so.
 # The fixed length is part of the array type: a truncated literal must warn.
+# A fixed array decays to a slice of the same element type (CO_ARRAY_TO_SLICE).
+a2s=$("$BIN" tests/pfront/136_array_to_slice.pie -I stdlib -I . --lint 2>&1)
+a2s_ok=1; a2s_why=""
+echo "$a2s" | grep -q 'type mismatches  : 1 ' || { a2s_ok=0; a2s_why="$a2s_why array-to-slice count wrong"; }
+echo "$a2s" | grep -q 'is not i64' || { a2s_ok=0; a2s_why="$a2s_why element mismatch not reported"; }
+! echo "$a2s" | grep -q 'is not \[i64\]' || { a2s_ok=0; a2s_why="$a2s_why valid array-to-slice rejected"; }
+echo "$a2s" | grep -q 'errors    : 0' || { a2s_ok=0; a2s_why="$a2s_why frontend errors"; }
+if [ $a2s_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (array decays to slice; literal elements checked)\n' "array_to_slice"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "array_to_slice" "$a2s_why"
+fi
+
 alen=$("$BIN" tests/pfront/135_array_length.pie -I stdlib -I . --lint 2>&1)
 alen_ok=1; alen_why=""
 echo "$alen" | grep -q 'type mismatches  : 3 ' || { alen_ok=0; alen_why="$alen_why array length unchecked"; }

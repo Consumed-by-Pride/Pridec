@@ -904,6 +904,17 @@ fn bool TypeTable.subtype(TypeTable* t, int a, int b, int depth)
         if (nb.arg_count != 1) { return false; }
         return t.disjoint(ra, nb.args[0], depth + 1);
     }
+    /*
+     A fixed array decays to a slice of the same element type
+     (CoercionRules CO_ARRAY_TO_SLICE, pfront_check.c3:215). Without this,
+     `g([1i64, 2i64])` for `g : [i64] -> i64` and every
+     `let arr : [i64; 4] = ...; sum(arr)` warned "[i64; 4] is not [i64]".
+    */
+    if (na.kind == TyKind.TY_ARRAY && nb.kind == TyKind.TY_SLICE)
+    {
+        return na.arg_count == 1 && nb.arg_count == 1
+            && t.subtype(na.args[0], nb.args[0], depth + 1);
+    }
     if (na.kind != nb.kind) { return false; }
 
     switch (na.kind)

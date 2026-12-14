@@ -731,3 +731,18 @@ cached the literal at the expected type without comparing lengths:
 
 Call arguments were fine only because `unify` compares `length`. The array
 branch now reports `[i64; 2] is not [i64; 3]` (repeat form `[v; n]` included).
+
+---
+
+# Twenty-fifth finding: array-to-slice decay missing from subtype
+
+`CoercionRules.classify` carries `CO_ARRAY_TO_SLICE` (pfront_check.c3:215) and
+the slice conformance case (254_slice_basics) passes an array where a slice is
+wanted, but `TypeTable.subtype` had no `[T; N] <: [T]` rule:
+
+    sum(arr)            -- arr : [i64; 4], sum : [i64] -> i64 -> "[i64; 4] is not [i64]"
+    sum([9, 1])         -- "[(i64 ∪ i64); 2] is not [i64]"
+
+Added the subtype rule; `infer_arg_for` now checks a literal array against
+`[T]`/`[T; N]` so its elements adopt T (which also makes `[i64; 2] is not
+[i64; 3]` report the exact length mismatch).

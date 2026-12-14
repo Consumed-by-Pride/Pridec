@@ -2089,6 +2089,21 @@ fn int Inferencer.infer_arg_for(Inferencer* inf, Node* e, int expected)
 {
     if (e == null) { return inf.tt.t_error; }
     if (expected == pfront_types::NO_TYPE) { return inf.infer(e); }
+    /*
+     A literal array passed where `[T]` or `[T; N]` is wanted has its elements
+     checked against T, so `sum([9, 1])` for `sum : [i64] -> i64` no longer
+     infers the elements as `{integer}` and then reports
+     "[(i64 ∪ i64); 2] is not [i64]".
+    */
+    if (e.kind == Nk.N_EXPR_ARRAY)
+    {
+        int er0 = inf.tt.find(expected);
+        TyKind k0 = inf.tt.nodes[er0].kind;
+        if ((k0 == TyKind.TY_ARRAY || k0 == TyKind.TY_SLICE) && inf.tt.nodes[er0].arg_count > 0)
+        {
+            return inf.check(e, expected);
+        }
+    }
     bool unsuffixed = (e.kind == Nk.N_EXPR_INT && e.p.width == 0)
                    || (e.kind == Nk.N_EXPR_FLOAT && !inf.float_suffixed(e));
     if (!unsuffixed) { return inf.infer(e); }
