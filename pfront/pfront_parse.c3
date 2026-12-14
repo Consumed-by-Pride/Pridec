@@ -257,6 +257,16 @@ fn void Parser.err_at(Parser* p, int code, int line, int col, char* msg)
     p.panicking = true;
 }
 
+// `err_at` with a hint (the "what to write instead" line). A diagnostic that
+// says WHERE the mistake is but not WHAT to write is half a diagnostic, and
+// the tuple-vs-comma-list confusion is exactly that case.
+fn void Parser.err_at_hint(Parser* p, int code, int line, int col, char* msg, char* hint)
+{
+    if (p.panicking) { return; }
+    p.diags.error_hint(pfront_core::Phase.PH_PARSE, code, line, col, msg, hint, p.filename);
+    p.panicking = true;
+}
+
 /*
  Close a generic argument list, splitting a `>>` token when necessary.
 
@@ -875,6 +885,90 @@ fn Node* Parser.parse_type(Parser* p)
     return p.parse_type_ops(0);
 }
 
+/*
+ A SIGNATURE POSITION may spell its parameters as a bare comma list:
+
+     fn f : i64, i64 -> i64
+       | (a, b) -> a + b
+
+ The grammar does NOT have that production — `parse_type` stops at the comma
+ because a comma type-list is not a type — and that is the whole of the bug
+ this function exists to close. Measured, before this existed:
+
+     fn f : i64, i64 -> i64    | (a, b) -> ...   1 error, 1:11 (the comma)
+     fn f : i64, i64 -> i64    | a, b -> ...     1 error, 1:11 (the comma)
+     fn f : (i64, i64) -> i64  | a, b -> ...     2 errors, on the BODY
+
+ The first two were reported as plain "expected an expression" ON THE COMMA,
+ which is at least true if not helpful. The third is the one that cost the
+ round-01 agents their hours: the signature is legal, `a, b` is read as
+ pattern-then-GUARD (the comma guard spelling, spec §8), `b` does not resolve
+ in a body that never bound it, and nothing in the output mentions tuples or
+ signatures at all.
+
+ So: parse the signature with the ordinary type grammar, and then — only in a
+ signature, only when the type ended in a comma but did not absorb an arrow —
+ continue the list, because `->` takes ONE parameter, not a tuple. The result
+ is the same N_TY_TUPLE that `(A, B)` produces, which is what the resolver,
+ the checker and the lowerer already agree on; nothing downstream learns a new
+ shape. `fn f : i64, () -> i64` is the usual C-style "no arguments" spelling
+ and becomes `(i64)`, not `(i64, ())`.
+
+ The diagnostic is attached HERE rather than left to the assignment path that
+ used to report it, so it can say what to write instead of "expected an
+ expression" at a comma.
+*/
+fn Node* Parser.parse_sig_type(Parser* p)
+{
+    Tok start = p.cur();
+    Node* first = p.parse_type();
+    if (p.ct() != Tk.TOKEN_COMMA) { return first; }
+
+    Tok first_comma = p.cur();
+    Node* tup = p.mk_at(Nk.N_TY_TUPLE, start);
+    p.add(tup, first);
+    // a comma with nothing valid after it: `f : A, -> R`, `f : A, , B -> R`
+    bool dangling = false;
+
+    while (p.check(Tk.TOKEN_COMMA))
+    {
+        Tok comma = p.cur();
+        p.advance();
+        // `->` ends the list: everything before it is ONE parameter, so the
+        // comma was trailing. `f : A, -> R` is not a parameter list.
+        if (p.check(Tk.TOKEN_ARROW) || p.check(Tk.TOKEN_ARROW_ASCII))
+        {
+            dangling = true;
+            first_comma = comma;
+            break;
+        }
+        // `f : () -> T` spells the nullary case; `()` contributes a parameter.
+        if (p.check(Tk.TOKEN_LPAREN) && p.peek(1).type == Tk.TOKEN_RPAREN)
+        {
+            p.advance(); p.advance();
+            continue;
+        }
+        // A list that runs away (`.` , `=`, `]`, a line break) was never a
+        // parameter list: the comma belonged to something else. Report the
+        // first one, AT the comma, and stop.
+        if (!tok_starts_type(p.ct()))
+        {
+            dangling = true;
+            first_comma = comma;
+            break;
+        }
+        p.add(tup, p.parse_type());
+    }
+
+    if (dangling)
+    {
+        p.err_at_hint(1104, first_comma.line, first_comma.col,
+            "expected a type after ',' in a parameter list",
+            "a signature lists parameters as `fn f : A, B -> R`, or as one tuple type `fn f : (A, B) -> R`");
+    }
+    return tup;
+}
+
 // Type-level operators: ∪ (union), ∩ (intersect). Left-associative, with
 // intersect binding tighter than union.
 fn Node* Parser.parse_type_ops(Parser* p, int min_prec)
@@ -1488,6 +1582,38 @@ fn Node* Parser.parse_pattern_range(Parser* p)
         return rng;
     }
     return lo;
+}
+
+// Can `t` begin a pattern? Used where a comma may be either a guard (spec §8:
+// `| n, n < 0 ->`) or a binder separator (`| a, b ->`); see parse_fn_decl.
+// Only the tokens a pattern can literally start with; a false NEGATIVE here
+// costs one pattern and lands in the clause's own error, while a false
+// POSITIVE would swallow an operator.
+fn bool tok_starts_pattern(Tk t)
+{
+    switch (t)
+    {
+        case TOKEN_IDENT:
+        case TOKEN_TYPEVAR:
+        case TOKEN_WILDCARD:
+        case TOKEN_LPAREN:
+        case TOKEN_LBRACE:
+        case TOKEN_LBRACK:
+        case TOKEN_AMP:
+        case TOKEN_LIT_INT:
+        case TOKEN_LIT_FLOAT:
+        case TOKEN_LIT_BOOL:
+        case TOKEN_LIT_CHAR:
+        case TOKEN_LIT_STRING:
+        case TOKEN_LIT_NULL:
+        case TOKEN_KW_MUT:
+        case TOKEN_KW_SELF:
+        case TOKEN_NEGATION:
+        case TOKEN_DOTDOT:
+            return true;
+        default:
+            return tok_is_member_name(t);
+    }
 }
 
 fn Node* Parser.parse_pattern_atom(Parser* p)
@@ -5193,13 +5319,23 @@ fn Node* Parser.parse_fn_decl(Parser* p, bool is_pub)
 
     p.parse_typarams(n);
 
+    // How many parameters the signature declares, when it declares them as a
+    // tuple. Zero means "not a tuple signature", which is the only thing the
+    // clause path needs to know; see the comma-guard note in the clause loop.
+    int sig_arity = 0;
+
     if (p.check(Tk.TOKEN_COLON))
     {
         // Signature form.
         p.advance();
         bool sv = p.in_fn_sig;
         p.in_fn_sig = true;
-        Node* sig = p.parse_type();
+        // `fn f : i64, i64 -> i64` — a bare comma list of parameters. The
+        // grammar has no such production; accepted here because it is what
+        // every newcomer writes first, and because seeing it is the ONLY way
+        // to diagnose the clause side below. See parse_sig_type.
+        Node* sig = p.parse_sig_type();
+        if (sig != null && sig.kind == Nk.N_TY_TUPLE) { sig_arity = (int)sig.child_count; }
         Node* ret = null;
         if (p.accept(Tk.TOKEN_ARROW) || p.accept(Tk.TOKEN_ARROW_ASCII))
         {
@@ -5370,8 +5506,53 @@ fn Node* Parser.parse_fn_decl(Parser* p, bool is_pub)
              Only the `if` spelling was accepted. The spec's own examples
              use a comma (`| n, n < 0 → "negative"`), which left the comma
              where the arrow was expected.
+
+             A COMMA here has two readings, and which one is right depends on
+             whether the signature took several parameters (parse_sig_type):
+
+                 fn f : i64 -> i64          | n, n < 0 -> ...    GUARD
+                 fn f : (i64, i64) -> i64   | a, b -> a + b      two binders
+
+             In the second case the comma was read as a guard, so `b` became
+             an unresolved name in a body that never bound it: two errors on
+             a line that is only wrong about the PATTERN. In a tuple-arity
+             signature the comma is a binder separator, and one binder per
+             tuple slot is exactly the pattern the clause needs. It is built
+             here rather than reparsed, because the first pattern is already
+             consumed and the parser has no rewind.
+
+             `sig_arity` carries the tuple arity from the signature, so this
+             needs no lookahead and no source re-reading. Writing the pattern
+             as a tuple is the other, always-unambiguous spelling:
+             `| (a, b) ->`.
+
+             The `if` spelling is unaffected: it is never ambiguous, so it is
+             never rewritten.
             */
-            if (p.check(Tk.TOKEN_KW_IF) || p.check(Tk.TOKEN_COMMA))
+            if (p.check(Tk.TOKEN_COMMA) && sig_arity >= 2)
+            {
+                Node* tup = p.mk_at(Nk.N_PAT_TUPLE, bar);
+                p.add(tup, cpat);
+                int got = 1;
+                while (got < sig_arity && p.accept(Tk.TOKEN_COMMA))
+                {
+                    if (!tok_starts_pattern(p.ct())) { break; }
+                    p.add(tup, p.parse_pattern());
+                    got = got + 1;
+                }
+                cpat = tup;
+                // The clause already adopted the single BINDER parsed above
+                // (`p.add(cl, cpat)` runs before guards are considered). Reuse
+                // that slot for the tuple instead of appending beside it: the
+                // clause's first child must be its pattern, and a second child
+                // would read as a guard. child_count IS the slot count here, so
+                // zeroing it drops the stale reference; the binder node itself
+                // stays in the arena as the tuple's first child, where it now
+                // belongs.
+                cl.child_count = 0;
+                p.add(cl, cpat);
+            }
+            else if (p.check(Tk.TOKEN_KW_IF) || p.check(Tk.TOKEN_COMMA))
             {
                 Tok g = p.advance();
                 Node* guard = p.mk_at(Nk.N_GUARD, g);
