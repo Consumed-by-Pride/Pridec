@@ -1,0 +1,19 @@
+-- N_EXPR_ASSUME carries three syntaxes (parser p.aux): 0 = `assume e`
+-- (condition, bool), 1 = `freeze e` (a VALUE that stops UB propagation, so
+-- its type is e's), 2 = `invariant e` (condition, bool). It had no arm in
+-- infer_inner, so the condition was never required to be bool -- `assume 1i64`
+-- was accepted with 0 mismatches -- and the node's own value was an
+-- unconstrained variable (so `let a = freeze x + 1` was not arithmetically
+-- checked). `assume`/`invariant` now unify the condition with bool and yield
+-- bool; `freeze` passes its operand's type through.
+fn bad_assume : () -> ()
+  | () -> assume 1i64
+
+fn bad_invariant : () -> bool
+  | () -> invariant 2i64
+
+fn good_freeze : i64 -> i64
+  | x -> freeze x + 1i64
+
+fn good_assume : i64 -> bool
+  | x -> assume x > 0i64

@@ -565,3 +565,17 @@ A `perform` has the operation's declared result type (`op ask : () -> i64` →
 path segments of `Ask.ask`, so the effect and op are found by name from the
 root, which is the by-name matching the lowerer's `eff_path` already does.
 A `handle body | arms` has its **body's** type. Both now report.
+
+---
+
+# Fourteenth finding: `assume` / `freeze` / `invariant` had no type
+
+`N_EXPR_ASSUME` carries three syntaxes, distinguished by `p.aux`: 0 =
+`assume e` (condition), 1 = `freeze e` (a value that stops UB propagation),
+2 = `invariant e` (condition). None had an arm in `infer_inner`, so:
+
+    fn f : () -> () | () -> assume 1i64        -- 0 mismatches
+
+and `let a = freeze x + 1` was never arithmetically checked, because the
+node's value was a fresh variable. `assume`/`invariant` now unify the condition
+with `bool` and yield `bool`; `freeze` passes its operand's type through.

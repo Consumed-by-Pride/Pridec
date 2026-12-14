@@ -2260,6 +2260,21 @@ fi
 # likewise. Perform takes the op's declared result type; handle takes its body.
 # `~Tree expr` (N_EXPR_QUOTE) had no arm in infer_inner (fresh var), so a
 # quotation was unconstrained. Low.hint types it `fn () -> T`.
+# N_EXPR_ASSUME (assume/freeze/invariant via p.aux) had no arm in infer_inner:
+# the condition was never required to be bool, and the node's value was an
+# unconstrained variable. assume/invariant unify cond with bool and yield bool;
+# freeze passes its operand's type through.
+aft=$("$BIN" tests/pfront/125_assume_freeze_typed.pie -I stdlib -I . --lint 2>&1)
+aft_ok=1; aft_why=""
+echo "$aft" | grep -q 'type mismatches  : 3 ' || { aft_ok=0; aft_why="$aft_why assume condition unconstrained"; }
+echo "$aft" | grep -q 'bool is not i64' || { aft_ok=0; aft_why="$aft_why assume cond type wrong"; }
+echo "$aft" | grep -q 'errors    : 0' || { aft_ok=0; aft_why="$aft_why frontend errors"; }
+if [ $aft_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (assume/invariant cond bool; freeze passthrough)\n' "assume_freeze_typed"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "assume_freeze_typed" "$aft_why"
+fi
+
 qtt=$("$BIN" tests/pfront/124_quote_typed.pie -I stdlib -I . --lint 2>&1)
 qtt_ok=1; qtt_why=""
 echo "$qtt" | grep -q 'type mismatches  : 1 ' || { qtt_ok=0; qtt_why="$qtt_why quote typed as wildcard"; }

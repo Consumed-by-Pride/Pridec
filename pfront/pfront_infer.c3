@@ -1347,6 +1347,22 @@ fn int Inferencer.infer_inner(Inferencer* inf, Node* e)
             return inf.tt.t_unit;
         }
 
+        /*
+         N_EXPR_ASSUME carries three syntaxes (parser p.aux): 0 = `assume e`
+         (condition, bool), 1 = `freeze e` (a VALUE that stops UB propagation,
+         so its type is e's), 2 = `invariant e` (condition, bool). It had no
+         arm, so the condition was never required to be bool: `assume 1i64`
+         was accepted with 0 mismatches, and the node's own value was an
+         unconstrained variable.
+        */
+        case N_EXPR_ASSUME:
+        {
+            int c = e.child_count > 0 ? inf.infer(e.child(0)) : inf.tt.t_unit;
+            if (e.p.aux == 1) { return c; }              // freeze: value passthrough
+            inf.unify_at(e.child(0), c, inf.tt.t_bool);   // assume / invariant
+            return inf.tt.t_bool;
+        }
+
         case N_EXPR_UNSAFE:
         case N_EXPR_UNCHECKED:
         case N_EXPR_COMPTIME:
