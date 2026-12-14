@@ -2212,6 +2212,27 @@ fi
 # subtype, so its wrong yes overrode the set algebra's correct no and the
 # mismatch was then suppressed: `type mismatches: 0 (1 suppressed)` against
 # `set algebra: 1 check (0 accepted, 1 rejected)`.
+# A generic type parameter is a SCHEMA, not a type. The mapper keyed its
+# variable per annotation NODE, and cached the signature for the whole program:
+# the first call bound `T = i64` and every later instantiation was compared
+# against that binding. `id(1)` then `id("hi")` reported 2 mismatches while each
+# was 0 alone. Valid calls at different types must all be accepted, and two
+# genuinely wrong calls must still be reported.
+gen=$("$BIN" tests/pfront/116_generic_instantiation.pie -I stdlib -I . 2>&1)
+gen_ok=1; gen_why=""
+echo "$gen" | grep -q 'type mismatches  : 2 ' || { gen_ok=0; gen_why="$gen_why valid instantiations rejected or wrong calls missed"; }
+echo "$gen" | grep -q 'errors    : 0' || { gen_ok=0; gen_why="$gen_why frontend errors"; }
+gen_dir=$(mktemp -d)
+printf 'fn id<T> : T -> T\n  | x -> x\nfn main : () -> i64\n  | () ->\n      let a : i64 = id(1)\n      let b : str = id("hi")\n      a\n' > "$gen_dir/p.pie"
+"$BIN" "$gen_dir/p.pie" -I stdlib -I . 2>&1 | grep -q 'mismatches  : 0 ' \
+  || { gen_ok=0; gen_why="$gen_why one generic, two instantiations rejected"; }
+rm -rf "$gen_dir"
+if [ $gen_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (T instantiated fresh per call; 2 bad calls still reported)\n' "generic_instantiation"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "generic_instantiation" "$gen_why"
+fi
+
 nvr=$("$BIN" tests/pfront/115_never_direction.pie -I stdlib -I . 2>&1)
 nvr_ok=1; nvr_why=""
 echo "$nvr" | grep -q 'type mismatches  : 4 ' || { nvr_ok=0; nvr_why="$nvr_why concrete types into never not rejected"; }

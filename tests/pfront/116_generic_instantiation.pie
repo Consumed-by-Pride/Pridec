@@ -1,0 +1,32 @@
+-- A generic type parameter (`T` in `fn id<T> : T -> T`) is a SCHEMA, not a
+-- type. The mapper keyed the variable per ANNOTATION NODE, so the argument `T`
+-- and the result `T` of one signature got two DIFFERENT variables, and the
+-- signature was cached once for the whole program. The first call then bound
+-- `T = i64` and `id("hi")` was reported as "i64 is not str", while `id(1)`
+-- and `id("hi")` were each fine alone.
+--
+-- Measured before (this program):
+--   `id(1)` then `id("hi")`  -> `type mismatches : 2` (both calls wrong)
+--   `id(1)` alone            -> `type mismatches : 0`
+--
+-- The valid calls at different types must all be accepted, and a genuinely
+-- wrong one must be reported once.
+fn id<T> : T -> T
+  | x -> x
+
+fn fst<T, U> : (T, U) -> T
+  | (a, b) -> a
+
+fn main : () -> i64
+  | () ->
+      -- one generic function, three instantiations: all valid.
+      let a : i64 = id(1)
+      let b : str = id("hi")
+      let c : bool = id(true)
+      -- two parameters, instantiated twice at different types: valid.
+      let d : i64 = fst(1, "x")
+      let e : str = fst("s", true)
+      -- two genuinely wrong calls: each must be reported.
+      let f : bool = id("bad")
+      let g : i64 = fst("no", 1)
+      a

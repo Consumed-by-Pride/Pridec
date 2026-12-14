@@ -394,3 +394,45 @@ Each was a value or fact that existed in one layer and was **not carried to the 
 That is why the matrix found this one and the error messages did not: the message said
 `1 suppressed in permissive mode`, which reads like a footnote, and the algebra's rejection was
 in a different section of the report from the mismatch count.
+
+---
+
+# Fifth finding: a type parameter is a schema, not a type
+
+`fn id<T> : T -> T` called at two different types in one function produced
+`type mismatches : 2` — for a generic identity function that should be 0. Each
+call was fine alone; only together did they fail.
+
+Two defects, same root:
+
+1. **Per-node, not per-declaration.** Every occurrence of `T` in a signature
+   resolves to the same `N_DECL_TYPEPARAM`, but they are separate annotation
+   nodes. `TypeMapper.map` gave each node its own `fresh_var`, so `T -> T` was
+   mapped to `?t4 -> ?t9` — the argument and the result were *different*
+   variables. `T` now keys to one variable by declaration
+   (`TypeMapper.tparam_var_for`), so `T -> T` is `?t -> ?t`.
+2. **One variable shared by the whole program.** That variable was cached, so
+   the first call bound `T = i64` and every later call was checked against the
+   binding: `id("hi")` was reported as `i64 is not str`. Each call now gets a
+   fresh copy (`TypeTable.instantiate_fn`, called in `infer_call`).
+
+A third subtlety: the instantiation must recognise a type parameter *before*
+`find` follows its link. If the body constrains it (`fn add1<T> | x -> x + 1`
+binds `T = i64`), `find(T)` returns `i64` and the parameter has vanished — the
+signature then instantiates to a concrete `(i64) -> i64` shared by every call.
+`subst_tparams` tests the raw node's `is_tparam` flag first.
+
+Measured:
+
+| program | before | after |
+|---|---|---|
+| `id(1)` then `id("hi")` (both valid) | 2 mismatches | **0** |
+| `id(1)` alone | 0 | 0 |
+| `id(1)`, `id("hi")`, `id(true)` + 2 wrong calls | 2 | **2** (the wrong ones) |
+| `fst<T,U>` at two types | 2 | **0** |
+| `head<T> : [T] -> T` at `[i64]` and `[str]` | — | **0** |
+| `examples/generics_demo.pie` | refused (corpus's sole refusal) | **types clean; 304/304 corpus clean** |
+
+Also worth noting from the same probe: a *non-generic* call site reports a
+mismatch twice (once at the argument, once at the call) with the same rendered
+message — pre-existing, not introduced here.

@@ -53,6 +53,7 @@ extern fn void  free(void* ptr);
 extern fn int   printf(char* fmt, ...);
 
 const usz MAX_TYPES      = 65536;
+const usz MAX_TYPARAM_VARS = 256;
 const usz MAX_TYPE_ARGS  = 32;
 const usz TYPE_HASH_SIZE = 16384;
 const int NO_TYPE        = 0;
@@ -107,6 +108,7 @@ struct TyNode
     int    link;         // union-find parent (NO_TYPE if this is a root)
     int    level;        // binding level, for generalisation
     bool   is_numeric;   // constrained to integers (literal defaulting)
+    bool   is_tparam;    // a generic type parameter (`T` in `fn f<T>`) mapped here
     uint   var_id;
 }
 
@@ -248,6 +250,7 @@ fn int TypeTable.intern(TypeTable* t, TyKind k, int bits, bool sg, bool mut_,
     nn.link = NO_TYPE;
     nn.level = 0;
     nn.is_numeric = false;
+    nn.is_tparam = false;
     nn.var_id = 0;
     t.next_in_bucket[id] = t.buckets[b];
     t.buckets[b] = id;
@@ -438,11 +441,73 @@ fn int TypeTable.fresh_var(TypeTable* t, bool numeric)
     n.link = NO_TYPE;
     n.level = t.current_level;
     n.is_numeric = numeric;
+    n.is_tparam = false;
     n.var_id = t.next_var_id;
     t.next_var_id = t.next_var_id + 1;
     t.vars_created = t.vars_created + 1;
     t.next_in_bucket[id] = 0;
     return id;
+}
+
+// ── Instantiating a polymorphic type per call ───────────────────────────────
+//
+// `TypeMapper.map` maps a type-parameter node (`T` in `fn id<T>`) to a fresh
+// variable ONCE and caches it per node, so every call site of `id` compares
+// against the same variable: the first call binds T = i64 and `id("hi")` is
+// then reported as "i64 is not str". A type parameter is a schema, not a type;
+// each call must get its own copy. `subst_tparams` walks a type and replaces
+// every variable marked `is_tparam` with a fresh one, preserving the shape.
+// The `from`/`to` pairs are supplied by the caller so a parameter recurring in
+// both argument and result position (`T -> T`) maps to ONE variable per call.
+fn int TypeTable.subst_tparams(TypeTable* t, int id, int* from, int* to,
+                               usz* n, int depth)
+{
+    if (depth > 64 || id == NO_TYPE) { return id; }
+    /*
+     A type parameter must be recognised BEFORE `find` follows its link: once
+     any family member is checked (`fn add1<T> : T -> T | x -> x + 1` binds
+     T to i64), `find` returns i64 and the parameter has vanished -- the
+     signature is then instantiated to a concrete `(i64) -> i64` shared by
+     every call, which is the same leak this function exists to stop.
+     The raw node keeps its TY_VAR kind and is_tparam flag after binding, so
+     test it first; only non-parameters get union-find resolution.
+    */
+    TyNode* raw = &t.nodes[id];
+    if (raw.kind == TyKind.TY_VAR && raw.is_tparam)
+    {
+        for (usz i = 0; i < *n; i++) { if (from[i] == id) { return to[i]; } }
+        int nv = t.fresh_var(raw.is_numeric);
+        if (nv == NO_TYPE) { return t.t_error; }
+        if (*n < MAX_TYPE_ARGS)
+        {
+            from[*n] = id;
+            to[*n] = nv;
+            *n = *n + 1;
+        }
+        return nv;
+    }
+    int r = t.find(id);
+    TyNode* n0 = &t.nodes[r];
+    if (n0.kind == TyKind.TY_VAR) { return r; }
+    if (n0.arg_count == 0) { return r; }
+    int[MAX_TYPE_ARGS] a;
+    usz ac = n0.arg_count < MAX_TYPE_ARGS ? n0.arg_count : MAX_TYPE_ARGS;
+    for (usz i = 0; i < ac; i++)
+    {
+        a[i] = t.subst_tparams(n0.args[i], from, to, n, depth + 1);
+    }
+    return t.intern(n0.kind, n0.bits, n0.is_signed, n0.is_mut, n0.length,
+                    n0.decl, n0.name_id, &a[0], ac);
+}
+
+// Fresh copy of a callee signature for one call: no type parameter survives,
+// sharing becomes per-call.
+fn int TypeTable.instantiate_fn(TypeTable* t, int fn_ty, int depth)
+{
+    int[MAX_TYPE_ARGS] from;
+    int[MAX_TYPE_ARGS] to;
+    usz n = 0;
+    return t.subst_tparams(fn_ty, &from[0], &to[0], &n, depth);
 }
 
 // ── The single write point for `link` ───────────────────────────────────────
@@ -1136,6 +1201,19 @@ struct TypeMapper
      The buffer lives HERE, not on a stack frame -- DiagBag keeps the char*.
     */
     char[64]               first_unknown;
+    /*
+     A type parameter (`T` in `fn id<T> : T -> T`) is a SCHEMA, not a type.
+     Every occurrence of `T` in a signature resolves to the same
+     N_DECL_TYPEPARAM declaration, but they are separate annotation nodes --
+     mapping per node gave the argument `T` and the result `T` two distinct
+     variables, so `T -> T` was `?t4 -> ?t9`. The variable is keyed by
+     DECLARATION here; call sites still get a fresh copy each via
+     TypeTable.instantiate_fn. Two different functions' `T` are two different
+     declarations and stay independent.
+    */
+    Node*[MAX_TYPARAM_VARS] tparam_decl;
+    int[MAX_TYPARAM_VARS]   tparam_var;
+    usz                     tparam_count;
 }
 
 fn void TypeMapper.init(TypeMapper* m, TypeTable* tt, pfront_core::Interner* it)
@@ -1145,6 +1223,26 @@ fn void TypeMapper.init(TypeMapper* m, TypeTable* tt, pfront_core::Interner* it)
     m.mapped = 0;
     m.unknown_names = 0;
     m.first_unknown[0] = 0;
+    m.tparam_count = 0;
+}
+
+// The variable representing a generic type parameter, one per declaration.
+fn int TypeMapper.tparam_var_for(TypeMapper* m, Node* decl)
+{
+    for (usz i = 0; i < m.tparam_count; i++)
+    {
+        if (m.tparam_decl[i] == decl) { return m.tparam_var[i]; }
+    }
+    int tv = m.tt.fresh_var(false);
+    if (tv == NO_TYPE) { return tv; }
+    m.tt.nodes[tv].is_tparam = true;
+    if (m.tparam_count < MAX_TYPARAM_VARS)
+    {
+        m.tparam_decl[m.tparam_count] = decl;
+        m.tparam_var[m.tparam_count] = tv;
+        m.tparam_count = m.tparam_count + 1;
+    }
+    return tv;
 }
 
 // Recognise the primitive spellings by their interned text.
@@ -1248,7 +1346,7 @@ fn int TypeMapper.map(TypeMapper* m, Node* ty, int depth)
                 {
                     return m.map(d.type_ann, depth + 1);
                 }
-                if (d.kind == Nk.N_DECL_TYPEPARAM) { return m.tt.fresh_var(false); }
+                if (d.kind == Nk.N_DECL_TYPEPARAM) { return m.tparam_var_for(d); }
             }
             /*
              No declaration and not a primitive. Two names the resolver registers

@@ -1244,6 +1244,16 @@ fn int Inferencer.infer_call(Inferencer* inf, Node* e)
     if (e.child_count == 0) { return inf.tt.t_error; }
     int callee = inf.infer(e.children[0]);
     int cr = inf.tt.find(callee);
+    // A generic callee (`fn id<T> : T -> T`) maps its parameter node to ONE
+    // variable, shared by every call site; the first call binds it and every
+    // later call is checked against that binding. Instantiate the signature
+    // for this call alone: each type parameter becomes a fresh variable, so
+    // `id(1)` and `id("hi")` no longer share a `T`. Non-generic signatures
+    // are unchanged (interning returns the same node).
+    if (inf.tt.nodes[cr].kind == TyKind.TY_FN)
+    {
+        cr = inf.tt.find(inf.tt.instantiate_fn(cr, 0));
+    }
     pfront_types::TyNode* cn = &inf.tt.nodes[cr];
 
     // Collect argument types.
