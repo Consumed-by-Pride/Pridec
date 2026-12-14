@@ -579,3 +579,25 @@ A `handle body | arms` has its **body's** type. Both now report.
 and `let a = freeze x + 1` was never arithmetically checked, because the
 node's value was a fresh variable. `assume`/`invariant` now unify the condition
 with `bool` and yield `bool`; `freeze` passes its operand's type through.
+
+---
+
+# Fifteenth finding: the machine ops and the discard rule
+
+Five expression kinds the lowerer already types via `Low.hint` had no arm in
+`infer_inner`; each fell to the default walker and returned a fresh variable:
+
+    fn f : () -> str | () -> syscall(1)     -- 0 mismatches
+    fn f : () -> str | () -> fence()        -- 0 mismatches
+
+`syscall(...)` is `i64` and its operands are checked as `i64` (the lowerer
+lowers each with `want = i64`); `fence(...)` is unit; `atomic_store` is unit and
+every other atomic op is the pointee of its first argument; `volatile e` is
+`e`'s type; `asm { ... }` is its output constraint's operand type or unit.
+
+Separately, `check_type_in` never applied the `CO_TO_UNIT` rule that
+`CoercionRules.classify` states ("anything may be discarded in statement
+position"), so a unit-returning block ending in a valued expression reported
+`i64 is not ()` — a warning about a difference the language allows (and
+`Low.finish_ret` ignores). Applying it removed 33 false warnings from the
+corpus (334 → 301).

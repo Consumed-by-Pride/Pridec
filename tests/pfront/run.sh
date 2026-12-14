@@ -2264,9 +2264,23 @@ fi
 # the condition was never required to be bool, and the node's value was an
 # unconstrained variable. assume/invariant unify cond with bool and yield bool;
 # freeze passes its operand's type through.
+# Five machine/effect ops (syscall, fence, atomic_*, volatile, asm) had no
+# infer_inner arm (fresh var); and "anything may be discarded in statement
+# position" was never applied by check_type_in.
+mot=$("$BIN" tests/pfront/126_machine_ops_typed.pie -I stdlib -I . --lint 2>&1)
+mot_ok=1; mot_why=""
+echo "$mot" | grep -q 'type mismatches  : 3 ' || { mot_ok=0; mot_why="$mot_why machine op typed as wildcard"; }
+echo "$mot" | grep -q 'syscall operand must be i64' || { mot_ok=0; mot_why="$mot_why syscall operand unchecked"; }
+echo "$mot" | grep -q 'errors    : 0' || { mot_ok=0; mot_why="$mot_why frontend errors"; }
+if [ $mot_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (syscall/fence/atomic/volatile/asm typed; unit discard)\n' "machine_ops_typed"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "machine_ops_typed" "$mot_why"
+fi
+
 aft=$("$BIN" tests/pfront/125_assume_freeze_typed.pie -I stdlib -I . --lint 2>&1)
 aft_ok=1; aft_why=""
-echo "$aft" | grep -q 'type mismatches  : 3 ' || { aft_ok=0; aft_why="$aft_why assume condition unconstrained"; }
+echo "$aft" | grep -q 'type mismatches  : 2 ' || { aft_ok=0; aft_why="$aft_why assume condition unconstrained"; }
 echo "$aft" | grep -q 'bool is not i64' || { aft_ok=0; aft_why="$aft_why assume cond type wrong"; }
 echo "$aft" | grep -q 'errors    : 0' || { aft_ok=0; aft_why="$aft_why frontend errors"; }
 if [ $aft_ok = 1 ]; then

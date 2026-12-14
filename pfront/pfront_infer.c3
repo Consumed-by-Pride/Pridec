@@ -453,6 +453,7 @@ fn char* Inferencer.mismatch_text(Inferencer* inf, Node* at)
         }
         case N_EXPR_IF:      return (char*)"if condition is not bool";
         case N_EXPR_CALL:    return (char*)"call argument type does not match";
+        case N_EXPR_SYSCALL: return (char*)"syscall operand must be i64";
         case N_EXPR_FIELD_INIT: return (char*)"a field initialiser does not match the field's type";
         case N_EXPR_FIELD:   return (char*)"no field with this name is known on the base type";
         case N_STMT_ASSIGN:  return (char*)"assigned value type does not match";
@@ -579,6 +580,15 @@ fn void Inferencer.check_type_in(Inferencer* inf, Node* at, Node* construct,
     int er = inf.tt.find(expected);
     int ar = inf.tt.find(actual);
     if (inf.tt.nodes[ar].kind == TyKind.TY_ERROR) { return; }
+    /*
+     "Anything may be discarded in statement position" -- CoercionRules.classify
+     returns CO_TO_UNIT for any value checked against unit (pfront_check.c3:165).
+     That rule was never applied here, so a unit function whose block ends in a
+     valued expression (`fn main : () -> () ! [IO] | () -> ... syscall(231, 0)`)
+     reported "i64 is not ()" -- a warning about a difference the language
+     explicitly allows, and one that Low.finish_ret ignores (air_low.c3:5586).
+    */
+    if (inf.tt.nodes[er].kind == TyKind.TY_UNIT) { return; }
     bool algebraic = inf.tt.has_set_type(er, 0) || inf.tt.has_set_type(ar, 0);
     if (!algebraic)
     {
@@ -980,6 +990,88 @@ fn int Inferencer.infer_inner(Inferencer* inf, Node* e)
         {
             for (usz i = 0; i < e.child_count; i++) { inf.infer(e.children[i]); }
             return inf.tt.t_string;
+        }
+
+        /*
+         Five expression kinds the lowerer already types via Low.hint had no
+         arm in infer_inner and fell to the default walker, so each returned an
+         unconstrained VARIABLE. `fn f : () -> str | () -> syscall(1)` and
+         `... | () -> fence()` were accepted with 0 mismatches, and the
+         operands of atomic operations were never inferred.
+
+           syscall(...)    -> i64 (Low.hint:1258; every operand is cast to i64)
+           fence(...)      -> unit (Low.hint:1108)
+           atomic_store    -> unit; every other atomic op -> pointee of arg 0's
+                              pointer type `*T` (Low.hint:1109-1113), so the
+                              pointee agrees with the result: `let a =
+                              atomic_add(cell, 5)` where cell : *i64 is i64
+           volatile e      -> e's type (Low.hint:1107) -- the load's type
+           asm ...         -> an output constraint's type, else unit
+                              (Low.hint:1115-1119)
+
+         Each operand is still inferred, so nested errors surface as before.
+        */
+        case N_EXPR_SYSCALL:
+        {
+            // Low lowers each operand with want = i64 (air_low.c3:3848), so
+            // this is the checking direction: `syscall(231, if all then 0 else
+            // 1)` types both arms as i64 instead of joining them into a union.
+            for (usz i = 0; i < e.child_count; i++)
+            {
+                if (e.children[i] == null) { continue; }
+                inf.check(e.children[i], inf.tt.t_i64);
+            }
+            return inf.tt.t_i64;
+        }
+
+        case N_EXPR_FENCE:
+        {
+            for (usz i = 0; i < e.child_count; i++) { inf.infer(e.children[i]); }
+            return inf.tt.t_unit;
+        }
+
+        case N_EXPR_ATOMIC:
+        {
+            int base = inf.tt.t_unit;
+            for (usz i = 0; i < e.child_count; i++)
+            {
+                int t = inf.infer(e.children[i]);
+                if (i == 0) { base = t; }
+            }
+            if (e.p.op == 1) { return inf.tt.t_unit; }          // atomic_store
+            if (e.child_count > 0 && e.children[0] != null)
+            {
+                int pointee = inf.tt.fresh_var(false);
+                inf.unify_at(e.children[0], base, inf.tt.mk_ptr(pointee, false));
+                return pointee;
+            }
+            return inf.tt.t_unit;
+        }
+
+        case N_EXPR_VOLATILE:
+        {
+            if (e.child_count > 0 && e.children[0] != null) { return inf.infer(e.children[0]); }
+            return inf.tt.t_unit;
+        }
+
+        case N_EXPR_ASM:
+        {
+            // An output constraint is the string child with p.aux == 1 followed
+            // by the operand it binds; that operand's type is the asm value.
+            int out_idx = -1;
+            for (usz i = 0; i + 1 < e.child_count; i++)
+            {
+                Node* cn = e.children[i];
+                if (cn != null && cn.kind == Nk.N_EXPR_STRING && cn.p.aux == 1
+                    && e.children[i + 1] != null) { out_idx = (int)(i + 1); break; }
+            }
+            int out_ty = inf.tt.t_unit;
+            for (usz i = 0; i < e.child_count; i++)
+            {
+                int t = inf.infer(e.children[i]);
+                if ((int)i == out_idx) { out_ty = t; }
+            }
+            return out_ty;
         }
 
         case N_EXPR_INT:
