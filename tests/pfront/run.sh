@@ -2280,6 +2280,7 @@ fi
 # A struct pattern must name fields the struct declares.
 # A fixed array's length is part of its type.
 # A fixed array decays to a slice of the same element type.
+# `a[lo..hi]` has slice type, not the element type.
 # An enum variant constructor is not a fn, so its payload was never checked.
 # A struct pattern naming a field the struct does not declare must say so.
 # The fixed length is part of the array type: a truncated literal must warn.
@@ -2294,6 +2295,18 @@ if [ $a2s_ok = 1 ]; then
   pass=$((pass+1)); printf '  PASS  %-26s (array decays to slice; literal elements checked)\n' "array_to_slice"
 else
   fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "array_to_slice" "$a2s_why"
+fi
+
+# A range-index is a slice, not the array's element type.
+slice_ty=$("$BIN" tests/pfront/137_slice_type.pie -I stdlib -I . --lint 2>&1)
+slice_ty_ok=1; slice_ty_why=""
+echo "$slice_ty" | grep -q 'type mismatches  : 1 ' || { slice_ty_ok=0; slice_ty_why="$slice_ty_why range-index result type wrong"; }
+echo "$slice_ty" | grep -q '\[i64\] is not \[str\]' || { slice_ty_ok=0; slice_ty_why="$slice_ty_why slice element mismatch not reported"; }
+echo "$slice_ty" | grep -q 'errors    : 0' || { slice_ty_ok=0; slice_ty_why="$slice_ty_why frontend errors"; }
+if [ $slice_ty_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (range-index expression has slice type)\n' "slice_index_type"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "slice_index_type" "$slice_ty_why"
 fi
 
 alen=$("$BIN" tests/pfront/135_array_length.pie -I stdlib -I . --lint 2>&1)

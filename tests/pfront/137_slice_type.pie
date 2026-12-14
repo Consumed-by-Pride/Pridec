@@ -1,0 +1,22 @@
+-- The lowerer treats a[lo..hi] as a slice (air_low.c3:1225), but the
+-- inferencer's N_EXPR_INDEX arm returned the element type for that AST shape.
+-- Consequently `a[1..4]` from `[i64; 6]` was inferred as i64, not [i64].
+fn take : [i64] -> i64
+  | xs -> xs[0]
+
+fn good_slice : [i64; 6] -> [i64]
+  | a -> a[0..3]
+
+fn good_len : [i64; 6] -> i64
+  | a ->
+      let b = a[1..4]
+      b.len
+
+fn good_index : [i64; 6] -> i64
+  | a -> a[1..4][0]
+
+fn good_call : [i64; 6] -> i64
+  | a -> take(a[1..4])
+
+fn bad_element_type : [i64; 6] -> [str]
+  | a -> a[1..4]

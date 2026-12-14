@@ -1208,6 +1208,18 @@ fn int Inferencer.infer_inner(Inferencer* inf, Node* e)
             // Index must be integral; element type comes from the container.
             int want_idx = inf.tt.fresh_var(true);
             inf.unify_at(e.child(1), idx, want_idx);
+            /*
+             `a[lo..hi]` parses as N_EXPR_INDEX whose index is an N_EXPR_RANGE,
+             and the lowerer treats that as a SLICE (air_low.c3:1225). This arm
+             returned element_of(base) for it too, so `let b = a[1..4]` had
+             element type `i64`: returning `b` from `-> str` reported
+             "i64 is not str" and `b.len`/`b[0]` saw an i64.
+            */
+            if (e.child_count > 1 && e.children[1] != null
+                && e.children[1].kind == Nk.N_EXPR_RANGE)
+            {
+                return inf.tt.mk_slice(inf.element_of(base));
+            }
             return inf.element_of(base);
         }
 

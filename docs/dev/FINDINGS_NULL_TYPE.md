@@ -746,3 +746,18 @@ wanted, but `TypeTable.subtype` had no `[T; N] <: [T]` rule:
 Added the subtype rule; `infer_arg_for` now checks a literal array against
 `[T]`/`[T; N]` so its elements adopt T (which also makes `[i64; 2] is not
 [i64; 3]` report the exact length mismatch).
+
+---
+
+# Twenty-sixth finding: range indexing inferred an element instead of a slice
+
+`a[lo..hi]` parses as `N_EXPR_INDEX` with an `N_EXPR_RANGE` child; the lowerer
+explicitly treats that shape as a slice (air_low.c3:1225). The inferencer
+returned `element_of(base)` for every index, though, so for `a : [i64; 6]`:
+
+    let b = a[1..4]         -- b was i64, not [i64]
+    b.len                   -- not typed as a slice
+    take(a[1..4])           -- take : [i64] -> i64, rejected
+
+The range-index branch now returns a slice of the base element type. Ordinary
+`a[i]` indexing remains element-typed.
