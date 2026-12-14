@@ -3365,6 +3365,27 @@ fn Vx Low.coerce_arg(Low* lw, Node* at, Vx a, AirTyp* want)
         pfront_core::g_st_match = pfront_core::g_st_match + 1;
         return lw.coerce(a, want);   // zero-cost: air_c re-types through the address, no conversion
     }
+    /*
+     THE RULE: a parameter (or declared type) of type `T` accepts an argument of
+     type `p.T`, because the value crossed the boundary by reference; it is
+     unwrapped with a LOAD from the reference, never ignored and never merely
+     re-typed (a wrapper read as a value would verify and then be wrong).
+     The untyped pointer `p.u8` (`ptr`) is also accepted where a 64-bit integer
+     is wanted: AIR holds `ptr/ref/refmut` as 64-bit integers, so that
+     conversion is the same-width reinterpret `as` would perform. Both cases
+     only fire where the old comparison produced its hard error, so every
+     conversion already accepted above keeps its own rule.
+    */
+    if (a.t.tag == ATYP_PTR && a.p != null && a.p.tag != APRD_NULL && a.t.args[0] != null)
+    {
+        if (air_util::ty_eq(a.t.args[0], want)) { return lw.load(a.p, want); }
+        if (air_util::ty_is_int(want) && air_util::ty_bits(want) == 64
+            && air_util::ty_is_int(a.t.args[0]) && !air_util::ty_is_signed(a.t.args[0])
+            && air_util::ty_bits(a.t.args[0]) == 8)
+        {
+            return lw.cast(a, want);   // the untyped `ptr` as its 64-bit integer value
+        }
+    }
     { char[200] lb; usz ln = mang(a.t, &lb[0], 0, 90); lb[ln] = 0; char[100] rb; usz rn = mang(want, &rb[0], 0, 90); rb[rn] = 0; char[320] mb; snprintf(&mb[0], 320, "%s given, %s wanted", &lb[0], &rb[0]); lw.err(at, "argument type differs from the parameter type", lw.dup(&mb[0])); }
     return a;
 }
