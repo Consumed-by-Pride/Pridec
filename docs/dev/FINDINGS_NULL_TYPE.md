@@ -797,3 +797,17 @@ The index arm now reports W3100 `index base is not indexable` for known
 non-container shapes while leaving unknown types permissive. Arrays, slices,
 strings and pointers retain their element types. The gradual sort pass avoids a
 duplicate W4060 when the precise W3100 already covers that base.
+
+---
+
+# Twenty-ninth finding: `for` accepted non-iterable values
+
+`N_EXPR_FOR` used `element_of(it)` to bind its pattern, and `element_of`
+returns a fresh variable for known unsupported types. Consequently:
+
+    for x in 5i64       -- 0 mismatches
+    for x in p          -- p : *i64, 0 mismatches
+
+The lowerer only handles range syntax, arrays, slices and strings. The
+inferencer now reports W3100 `for iterable is not iterable` for other known
+shapes, leaving unknown values permissive and preserving supported iterables.

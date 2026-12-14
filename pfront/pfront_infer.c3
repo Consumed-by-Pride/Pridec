@@ -286,6 +286,11 @@ fn void Inferencer.report_mismatch_in(Inferencer* inf, Node* at, Node* construct
     {
         mt = (char*)"index base is not indexable";
     }
+    else if (mc != null && mc.kind == Nk.N_EXPR_FOR
+             && mc.child_count > 1 && at == mc.children[1])
+    {
+        mt = (char*)"for iterable is not iterable";
+    }
 
     /*
      Prefer the obligation's sentence when it has one that names the SPECIFIC
@@ -1484,13 +1489,32 @@ fn int Inferencer.infer_inner(Inferencer* inf, Node* e)
              was an unconstrained name: `let mut s : i64 = 0; for x in xs
              s = x` accepted a `str`-valued x with 0 mismatches.
             */
-            int it = inf.infer(e.child(1));
+            Node* iterable = e.child_count > 1 ? e.children[1] : null;
+            int it = inf.infer(iterable);
+            int ir = inf.tt.find(it);
+            TyKind ik = inf.tt.nodes[ir].kind;
+            bool range_form = iterable != null && iterable.kind == Nk.N_EXPR_RANGE;
+            bool known_iterable = ik == TyKind.TY_ARRAY || ik == TyKind.TY_SLICE
+                               || ik == TyKind.TY_STRING;
+            bool unknown_iterable = ik == TyKind.TY_VAR || ik == TyKind.TY_ERROR
+                                 || ik == TyKind.TY_NEVER || ik == TyKind.TY_TOP
+                                 || ik == TyKind.TY_UNION || ik == TyKind.TY_INTERSECT
+                                 || ik == TyKind.TY_NEGATION;
+            if (!range_form && !known_iterable && !unknown_iterable)
+            {
+                // The lowerer iterates only over ranges, arrays, slices and
+                // strings. In particular a pointer is indexable, but is not an
+                // iterable here; element_of(ptr) previously made `for x in p`
+                // look valid even though Low.for_each refuses it.
+                int want_iter = inf.tt.mk_slice(inf.tt.fresh_var(false));
+                inf.report_mismatch_in(iterable, e, want_iter, it);
+            }
             int elem = inf.element_of(it);
             if (e.child_count > 0 && e.children[0] != null)
             {
                 inf.bind_pattern_type(e.children[0], elem);
             }
-            inf.infer(e.child(2));
+            if (e.child_count > 2) { inf.infer(e.children[2]); }
             return inf.tt.t_unit;
         }
 

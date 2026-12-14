@@ -2283,6 +2283,7 @@ fi
 # `a[lo..hi]` has slice type, not the element type.
 # A call target with a known non-function type must be diagnosed.
 # Indexing a known non-container must be diagnosed.
+# `for` must reject values the lowerer cannot iterate.
 # An enum variant constructor is not a fn, so its payload was never checked.
 # A struct pattern naming a field the struct does not declare must say so.
 # The fixed length is part of the array type: a truncated literal must warn.
@@ -2330,6 +2331,23 @@ else
 fi
 
 # A known scalar/tuple/struct/function is not indexable; valid containers stay clean.
+# A for-loop accepts ranges, arrays, slices and strings, not arbitrary values.
+fit=$("$BIN" tests/pfront/140_for_iterable.pie -I stdlib -I . --lint 2>&1)
+fit_ok=1; fit_why=""
+echo "$fit" | grep -q 'type mismatches  : 5 ' || { fit_ok=0; fit_why="$fit_why non-iterable count wrong"; }
+fit_w=$(echo "$fit" | grep -c 'warning\[W3100\]: for iterable is not iterable' || true)
+[ "$fit_w" = 5 ] || { fit_ok=0; fit_why="$fit_why invalid iterables not reported"; }
+echo "$fit" | grep -q 'errors    : 0' || { fit_ok=0; fit_why="$fit_why permissive loop rejected"; }
+fit_strict=$("$BIN" tests/pfront/140_for_iterable.pie -I stdlib -I . --strict-types --lint 2>&1)
+fit_e=$(echo "$fit_strict" | grep -c 'error\[E3100\]: for iterable is not iterable' || true)
+[ "$fit_e" = 5 ] || { fit_ok=0; fit_why="$fit_why strict-types promotion failed"; }
+echo "$fit_strict" | grep -q 'errors    : 5' || { fit_ok=0; fit_why="$fit_why strict error count wrong"; }
+if [ $fit_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (only supported iterable shapes accepted)\n' "for_iterable"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "for_iterable" "$fit_why"
+fi
+
 ixb=$("$BIN" tests/pfront/139_index_base.pie -I stdlib -I . --lint 2>&1)
 ixb_ok=1; ixb_why=""
 echo "$ixb" | grep -q 'type mismatches  : 5 ' || { ixb_ok=0; ixb_why="$ixb_why index-base mismatch count wrong"; }
