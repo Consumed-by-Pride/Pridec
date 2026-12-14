@@ -251,9 +251,13 @@ air-boundary:
 air-pass: $(AIRTOOL)
 	bash tests/air/pass.sh
 
+.PHONY: test-air-syntax
+test-air-syntax: $(AIRTOOL)
+	bash tests/air/syntax31.sh $(AIRTOOL)
+
 # AIR 3.1 text contract: hand-written good/bad .air, the corpus emitted by pfrontc
 # (canonical re-print, validity ledger) and the write->read round trip.
-test-air: $(BINARY) $(AIRTOOL)
+test-air: $(BINARY) $(AIRTOOL) test-air-syntax
 	@echo "==> AST->AIR dispatch coverage (source only; runs before anything is built)"
 	python3 tests/air/test_kind_coverage.py
 	python3 tests/air/test_pattern_fail_closed.py

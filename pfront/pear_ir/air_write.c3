@@ -898,7 +898,10 @@ fn int write_module(AirModule* m, char* path)
     // silently left one of them behind.
     { char[32] hv; (void)snprintf(&hv[0], 32, "air %d.%d", air_text::AIR_TEXT_MAJOR, air_text::AIR_TEXT_MINOR);
       w.s(&hv[0]); if (m.low) { w.s(" low"); } w.c(' '); }
-    w.name(m.name); w.c(' '); w.opt_str(m.source_path); w.s(";\n\n");
+    // Only here can a bare module name be mistaken for the profile marker.
+    if (!m.low && air_text::streq(m.name, "low")) { w.s("`low`"); }
+    else { w.name(m.name); }
+    w.c(' '); w.opt_str(m.source_path); w.s(";\n\n");
     for (usz i = 0; i < m.decl_count; i++) { w.decl(m.decls[i]); }
     /*
      The return value of fclose/fflush IS the write result.
