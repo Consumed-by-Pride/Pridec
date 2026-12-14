@@ -117,6 +117,7 @@ declare -A EXPECT=(
   [94_strata]=3               # type strata: alias cycles are errors (Loop, Ping, Pong); variant/negative/non-regular recursion diagnosed
   [93_commute]=0              # commutativity: reductions (counter/maxmin), LWW pins order, FNV mixed monoids, impure call, heap write, NF_INDEPENDENT
   [92_quals]=0                # qualifiers: purity fixpoint, param writes via callees, read-only params, discarded pure results
+  [108_sig_param_list]=0      # all four multi-parameter spellings parse; guards and bitwise-or unchanged
 )
 
 # ---------------------------------------------------------------------------
@@ -2122,6 +2123,80 @@ if [ $br_ok = 1 ]; then
 else
   fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "subtype_bridge" "$br_why"
 fi
+
+# ---------------------------------------------------------------------------
+# MULTI-PARAMETER SIGNATURES: the four combinations must agree (agent 006)
+#
+# An error count is the WRONG assertion here, and that is the whole finding.
+# Before the fix the four cells of
+#
+#     signature               clause
+#     (i64, i64) -> i64       | (a, b) ->     0 errors   (the reference)
+#     (i64, i64) -> i64       | a, b ->       2 errors   (comma read as guard)
+#     i64, i64 -> i64         | (a, b) ->     1 error    (parse_type has no comma)
+#     i64, i64 -> i64         | a, b ->       1 error    at the SIGNATURE comma
+#
+# disagreed, and the third cell reported its error with the caret on the body
+# line. A fix that merely made the comma "work" on one side would leave one
+# error sitting in a different place -- the worst outcome, because it looks
+# like progress. So assert SHAPE and EQUIVALENCE:
+#
+#   (a) each spelling's clause is an N_PAT_TUPLE with one binder per signature
+#       slot, resolved (no UNRESOLVED name anywhere in the file);
+#   (b) the four spellings emit the SAME AIR apart from the embedded filename.
+sig=tmp/pfront-sigparam
+rm -rf "$sig"; mkdir -p "$sig"
+sig_ok=1; sig_why=""
+sig_body='fn f : %s -> i64
+  | %s -> a + b
+
+fn main : () -> i64
+  | () -> f(1i64, 2i64)
+'
+row=0
+for combo in "(i64, i64)|(a, b)" "(i64, i64)|a, b" "i64, i64|(a, b)" "i64, i64|a, b"; do
+  row=$((row+1))
+  st=${combo%%|*}; sc=${combo#*|}
+  printf "$sig_body" "$st" "$sc" > "$sig/r$row.pie"
+  # (a) shape: a pat-tuple clause head holding two binders
+  ast=$(PFRONT_BIN="$BIN" "$BIN" "$sig/r$row.pie" -I stdlib -I . --dump-ast --plain --quiet 2>&1)
+  n_tup=$(printf '%s\n' "$ast" | grep -c "pat-tuple")
+  n_bind=$(printf '%s\n' "$ast" | grep -c "pat-ident")
+  n_unres=$(printf '%s\n' "$ast" | grep -c "UNRESOLVED")
+  if [ "${n_tup:-0}" -lt 1 ] || [ "${n_bind:-0}" -lt 2 ] || [ "$n_unres" != "0" ]; then
+    sig_ok=0; sig_why="row $row ($st | $sc): tuple=$n_tup binders=$n_bind unresolved=$n_unres"
+  fi
+  # (b) equivalence: the AIR, minus the source-name line
+  "$BIN" "$sig/r$row.pie" --emit-air-low --quiet >/dev/null 2>&1
+  if [ -f "$sig/r$row.low.air" ]; then
+    grep -v '^air ' "$sig/r$row.low.air" > "$sig/r$row.body"
+  else
+    sig_ok=0; sig_why="row $row ($st | $sc): no .air emitted"
+  fi
+done
+if [ "$sig_ok" = "1" ]; then
+  for row in 2 3 4; do
+    if ! cmp -s "$sig/r1.body" "$sig/r$row.body"; then
+      sig_ok=0; sig_why="row $row emits different AIR from row 1 ($(diff "$sig/r1.body" "$sig/r$row.body" | head -1))"
+    fi
+  done
+fi
+# The diagnostics path must stay reachable: a comma list that is NOT a list of
+# types has to be reported AT the comma, with the tuple spelling in the hint.
+# (This is the one case where the parser cannot accept the source.)
+printf 'fn f : i64, -> i64\n  | n -> n\n' > "$sig/bad.pie"
+bad=$("$BIN" "$sig/bad.pie" -I stdlib -I . 2>&1)
+if ! printf '%s' "$bad" | grep -qE "bad.pie:1:11: error ?\[?E1104"; then
+  sig_ok=0; sig_why="the comma diagnostic is not reported at the comma: $(printf '%s' "$bad" | grep 'error\[' | head -1)"
+elif ! printf '%s' "$bad" | grep -q "(A, B)"; then
+  sig_ok=0; sig_why="the comma diagnostic does not name the tuple spelling"
+fi
+if [ "$sig_ok" = "1" ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (4 spellings: same shape, same AIR, comma diagnosed)\n' "sig_param_list"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s %s\n' "sig_param_list" "$sig_why"
+fi
+rm -rf "$sig"
 
 echo "---"
 echo "pfront regression: pass=$pass fail=$fail"

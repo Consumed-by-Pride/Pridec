@@ -1,0 +1,88 @@
+-- Multi-parameter signatures: the four spellings, and what each one means.
+--
+-- The defect this file pins was a SILENT mis-parse, not a missing feature:
+--
+--   fn f : i64, i64 -> i64
+--     | a, b -> a + b
+--
+-- reported "expected an expression" at column 11 -- the COMMA in the type
+-- list -- with a message and a caret that made the `| a, b ->` body look like
+-- the broken line. Three agents in round 01 spent hours "fixing" bodies that
+-- were never wrong. Two separate causes produced it:
+--
+--   1. `parse_type` has no comma production, so the signature list was not
+--      grammar at all. Everything after the comma was left in the stream,
+--      where the statement terminator reported it.
+--   2. `| a, b ->` WAS grammar -- as pattern-then-GUARD (spec §8 spells a
+--      guard `| n, n < 0 ->`). So `b` was parsed as an expression, bound
+--      nowhere, and the body then reported `a` and `b` as undefined names:
+--      two errors pointing at a line whose only mistake was its pattern.
+--
+-- Both sides now accept the comma list, and the tuple form is untouched. All
+-- four combinations below must parse to the SAME tree and emit the SAME AIR;
+-- `tests/pfront/run.sh` asserts that, not merely "0 errors", because 0 errors
+-- on a silently reparented or stale AST is exactly the failure mode here.
+mod sig_param_list
+
+-- (1) tuple type + tuple pattern: the spelling the corpus uses. Unchanged.
+fn tuple_tuple : (i64, i64) -> i64
+  | (a, b) -> a + b
+
+-- (2) tuple type + bare comma pattern: WAS 2 errors ("undefined name" twice).
+-- The signature declares a 2-tuple, so a comma in the clause is a binder
+-- separator, not a guard. One binder per tuple slot is the pattern the
+-- clause needs; the parser builds it from the two binders it already read.
+fn tuple_comma : (i64, i64) -> i64
+  | a, b -> a + b
+
+-- (3) bare comma type + tuple pattern: WAS 1 error at the signature comma.
+fn commatype_tuple : i64, i64 -> i64
+  | (a, b) -> a + b
+
+-- (4) bare comma type + bare comma pattern: WAS 1 error at the signature
+-- comma (the clause side never got a chance to mis-parse). This is what
+-- every newcomer writes first, and none of it was reported as a signature
+-- problem.
+fn comma_comma : i64, i64 -> i64
+  | a, b -> a + b
+
+-- The nullary spelling mixed into a list: `()` contributes no parameter, so
+-- this is a one-parameter function, not a two-element tuple.
+fn unit_then_one : (), i64 -> i64
+  | (n) -> n
+
+-- ── the guard spellings must NOT be rewritten ──────────────────────────────
+-- A comma in a SINGLE-parameter clause is the spec's guard spelling (§8:
+-- `| n, n < 0 -> "negative"`). It is never ambiguous: there is no second
+-- parameter for it to separate, so it stays a guard.
+fn guard_comma : i64 -> i64
+  | n, n < 0i64 -> 0i64 - 1i64
+  | n, n == 0i64 -> 100i64
+  | n -> n
+
+-- `if` is the other guard spelling and is unambiguous at any arity.
+fn guard_if : (i64, i64) -> i64
+  | (a, b) if a > b -> a
+  | (_, b) -> b
+
+-- Bitwise-or in a clause body is not a guard and not a separator. The first
+-- trial of the group was rewritten as `(b, c)` -- a tuple pattern of arity 2
+-- against a 3-tuple signature -- because the comma it consumed was this `b`.
+fn bitor_body : (i64, i64, i64) -> i64
+  | (a, b, c) -> a | b | c
+
+-- A signature whose parameters are one tuple stays one parameter: `((i64,
+-- i64))` is not `(i64, i64)`, and the list splitter must not flatten it.
+fn nested_tuple : ((i64, i64), i64) -> i64
+  | (p, n) -> p.0 + p.1 + n
+
+fn use_all : () -> i64
+  | () -> tuple_tuple(1i64, 2i64)
+        + tuple_comma(3i64, 4i64)
+        + commatype_tuple(5i64, 6i64)
+        + comma_comma(7i64, 8i64)
+        + unit_then_one(9i64)
+        + guard_comma(0i64 - 1i64) + guard_comma(0i64) + guard_comma(5i64)
+        + guard_if(2i64, 1i64) + guard_if(1i64, 2i64)
+        + bitor_body(1i64, 2i64, 4i64)
+        + nested_tuple((10i64, 20i64), 3i64)
