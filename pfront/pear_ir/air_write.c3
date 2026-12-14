@@ -421,7 +421,7 @@ fn void AirW.prd_core(AirW* w, AirPrd* p, int d)
         case APRD_GEP:
         {
             if (p.sub_count < 1) { w.err("gep needs a base pointer"); }
-            w.s("gep["); w.typ(p.ty_arg); w.s("]("); w.prd(p.sub_count > 0 ? p.subs[0] : null, d);
+            w.s(p.bval ? "gep bounds_proven[" : "gep["); w.typ(p.ty_arg); w.s("]("); w.prd(p.sub_count > 0 ? p.subs[0] : null, d);
             for (usz i = 1; i < p.sub_count; i++) { w.s(", "); w.prd(p.subs[i], d); }
             w.c(')'); return;
         }

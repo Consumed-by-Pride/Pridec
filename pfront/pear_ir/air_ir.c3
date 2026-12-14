@@ -175,7 +175,7 @@ struct AirPat {
     AirPat* as_pat; AirPat* or_alt; AirTyp* ty;
 }
 struct AirPrd {
-    uint id; int source_line; int source_col; AirPrdTag tag; char* name; long ival; double fval; bool bval; char cval;
+    uint id; int source_line; int source_col; AirPrdTag tag; char* name; long ival; double fval; bool bval; char cval; // bval: bool literal, volatile load, or bounds-proven GEP
     usz bytes_len; char* bytes;
     AirPrd** subs; usz sub_count, sub_cap;   // grown on demand (a wide array/tuple/call has no operand limit)
     AirBinder*[16] binders; usz binder_count;

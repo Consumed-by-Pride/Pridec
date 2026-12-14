@@ -748,6 +748,24 @@ fn bool AbstractInterpreter.divisor_known_nonzero(AbstractInterpreter* ai, Node*
 
  So: report only when the analysis has an opinion.
 */
+// Only literal array indices are currently certified. Interval results inside
+// loops are provisional, and a flag set on an early iteration survives later
+// widening. Restrict the code-generation fact to path-independent proofs until
+// the analysis can certify the final invariant (including nested loops).
+fn void AbstractInterpreter.certify_literal_index(AbstractInterpreter* ai, Node* e)
+{
+    if (e == null || e.kind != Nk.N_EXPR_INDEX || e.child_count < 2) { return; }
+    Node* base = e.child(0); Node* idx = e.child(1);
+    if (base == null || idx == null || idx.kind != Nk.N_EXPR_INT) { return; }
+    Node* ty = base.type_ann;
+    if (ty == null && base.resolved != null) { ty = base.resolved.type_ann; }
+    if (ty == null || ty.kind != Nk.N_TY_ARRAY || ty.child_count < 2) { return; }
+    Node* len = ty.child(1);
+    if (len == null || len.kind != Nk.N_EXPR_INT) { return; }
+    long i = (long)idx.p.ival; long n = (long)len.p.ival;
+    if (i >= 0 && i < n) { e.flags = e.flags | pfront_core::NF_BOUNDS_PROVEN; }
+}
+
 fn Interval AbstractInterpreter.eval(AbstractInterpreter* ai, Node* e, int depth)
 {
     if (e == null || depth > AI_MAX_DEPTH) { return iv_top(); }
@@ -755,6 +773,13 @@ fn Interval AbstractInterpreter.eval(AbstractInterpreter* ai, Node* e, int depth
 
     switch (e.kind)
     {
+        case N_EXPR_INDEX:
+            ai.certify_literal_index(e);
+            // Find proofs in nested indexing expressions too; their results are
+            // unknown as intervals even when the access itself is safe.
+            ai.eval(e.child(0), depth + 1);
+            ai.eval(e.child(1), depth + 1);
+            return iv_top();
         case N_EXPR_INT:
             return iv_const((long)e.p.ival);
         case N_EXPR_BOOL:
@@ -1074,8 +1099,9 @@ fn void AbstractInterpreter.transfer(AbstractInterpreter* ai, Node* s, int depth
 
         case N_EXPR_INDEX:
         {
-            // Bounds: if the index interval is provably within the array's
-            // extent, the check can be elided by the backend.
+            // Interval bounds remain advisory; only the path-independent
+            // literal certificate below may authorize check elision.
+            ai.certify_literal_index(s);
             Interval idx = ai.eval(s.child(1), depth + 1);
             Node* base = s.child(0);
             if (base != null && base.type_ann != null
@@ -1088,7 +1114,6 @@ fn void AbstractInterpreter.transfer(AbstractInterpreter* ai, Node* s, int depth
                     if (!idx.is_bottom && idx.lo >= 0 && idx.hi < n)
                     {
                         ai.bounds_provable = ai.bounds_provable + 1;
-                        s.flags = s.flags | pfront_core::NF_BOUNDS_PROVEN;
                     }
                     else if (!idx.is_bottom && (idx.hi < 0 || idx.lo >= n))
                     {

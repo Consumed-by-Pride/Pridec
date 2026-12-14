@@ -195,6 +195,8 @@ fn void Verify.use_var(Verify* v, char* nm)
 fn void Verify.chk_prd(Verify* v, AirPrd* p)
 {
     if (p == null) { return; }
+    if (p.tag == APRD_GEP && p.bval && !air_util::bounds_proven_valid(v.m, p))
+    { v.viol5("bounds_proven requires a literal in-range i64 array index:", v.d.name); }
     if (p.tag == APRD_VAR) { v.use_var(p.name); v.field_recv = false; }
     usz mark = v.ncov;
     if (p.tag == APRD_MU && v.ncov < VMAX) { v.cov[v.ncov] = p.name; v.ncov++; }

@@ -703,6 +703,7 @@ fn AirPrd* Rd.prd_core(Rd* r)
         bool is_al = r.is_kw("alloca"); bool is_ld = r.is_kw("load"); r.next();
         AirPrd* p = r.new_prd(is_al ? APRD_ALLOCA : (is_ld ? APRD_LOAD : APRD_GEP)); if (p == null) { return null; }
         if (is_ld && r.eat_kw("volatile")) { p.bval = true; }
+        if (!is_al && !is_ld && r.eat_kw("bounds_proven")) { p.bval = true; }
         if (!is_al && !is_ld) { r.expect_p('['); p.ty_arg = r.typ(); r.expect_p(']'); }
         r.expect_p('(');
         if (is_al) { p.ty_arg = r.typ(); }
