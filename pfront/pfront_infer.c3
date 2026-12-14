@@ -302,10 +302,35 @@ fn void Inferencer.report_mismatch_in(Inferencer* inf, Node* at, Node* construct
         }
     }
 
+    /*
+     --strict-types was accepted, stored on the Inferencer, and NEVER READ.
+     `inf.strict` had one writer and no readers, so the flag printed "report type
+     mismatches as errors" in --help and changed nothing: a shape mismatch stayed
+     `advisory` in every mode. That is the same defect class as a counter that
+     records a rejection without ever diagnosing it.
+
+     Strict mode promotes the same text to SEV_ERROR. The TEXT is unchanged,
+     because the reason and the divergence path are what make the message
+     useful; only the severity moves, which is exactly the distinction
+     OWNER_ANSWERS.md answer 1 draws between what the compiler knows and what
+     policy does with it.
+    */
     if (have_reason || have_path)
     {
+        if (inf.strict)
+        {
+            inf.diags.error_hint(pfront_core::Phase.PH_RESOLVE, 3100, at.line, at.col,
+                                 &inf.composed_buf[0], &inf.found_buf[0], inf.file);
+            return;
+        }
         inf.diags.advisory_hint(pfront_core::Phase.PH_RESOLVE, 3100, at.line, at.col,
                                 &inf.composed_buf[0], &inf.found_buf[0], inf.file);
+        return;
+    }
+    if (inf.strict)
+    {
+        inf.diags.error_hint(pfront_core::Phase.PH_RESOLVE, 3100, at.line, at.col,
+                             mt, &inf.found_buf[0], inf.file);
         return;
     }
     inf.diags.advisory_hint(pfront_core::Phase.PH_RESOLVE, 3100, at.line, at.col,

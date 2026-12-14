@@ -152,3 +152,63 @@ list, so a future addition is not covered until someone adds it. The durable for
 the resolver to hand its list to the mapper, or for `map` to report every unmapped builtin by
 name rather than counting it — this is the difference between `unknown_names: 1` and
 `unknown type name 'Rewrite' at no position`. That is the next thing worth doing here.
+
+---
+
+# Second finding: a documented flag with no backend
+
+`--strict-types` was parsed into `inf.strict`, printed in `--help` as *"report type mismatches
+as errors"*, and **never read**. One writer, zero readers, since the flag existed.
+
+```pride
+fn takes_bool : bool -> i64
+  | b -> 1i64
+fn bad : () -> i64
+  | () -> takes_bool(42i64)
+```
+
+| mode | before | after |
+|---|---|---|
+| default | `errors: 0`, 1 advisory | `errors: 0`, 1 advisory (**unchanged**) |
+| `--strict-types` | `errors: 0`, 1 advisory | **`errors: 1`**, `E3100` |
+
+The message text is identical in both modes. Only the severity moves — which is precisely the
+line `OWNER_ANSWERS.md` answer 1 draws between *what the compiler knows* and *what policy does
+with it*. Pride's default stays untyped; the promotion is opt-in.
+
+## Why nothing noticed: two tests cancelled each other
+
+The suite had a genuine contradiction, and only because the flag was dead could both sides pass.
+
+```
+declare -A ADVISORY=( [13_typemismatch]=1 [14_arity]=1 [38_immutable_assign]=1 )
+# half 1: zero errors even with every strict switch on
+errs=$("$BIN" ... --strict-types --strict-vis 2>&1 | grep -c "error\[")
+```
+
+That loop asserted **0 errors under `--strict-types`** for the same three fixtures whose
+mismatches `--strict-types` is documented to promote. The `STRICT` loop asserted `[14_arity]=0`
+— also zero. So with the flag live, one of the two had to lose. It lost, and repairing the
+*test* rather than the *product* was the wrong move, so the test was repaired to say what each
+switch actually does:
+
+- `--strict-types` **promotes** shape mismatches. Asserted by the new `strict_types_promote` gate.
+- `--strict-vis` stays a visibility switch. The `ADVISORY` half now uses it alone.
+
+A second check, `semantic_type_values`, counted `\[W3100\] == 3` in a `--strict-types --lint`
+run. With the flag wired those three are `E3100`, so the count fell to 0 and the case failed for
+a reason that had nothing to do with the set algebra. It now counts `[[EW]3100]`, because the
+**count** is the invariant and the **severity** is policy.
+
+## The general lesson
+
+> A flag that nothing reads cannot be tested, and a test of a dead flag encodes the bug.
+
+Both halves were present here: the flag was dead, and the assertions around it were written
+against its dead behaviour. When wiring a dormant feature, expect the tests that covered it to
+have been asserting the wrong thing — a passing suite is not evidence that a flag works, only
+that something is consistent.
+
+`--dead-code`, `--no-verify`, `--no-theory`, `--no-opt` and `--strict-vis` were checked the same
+way (behavioural diff, not grep, because flags travel through parameters) and all change
+observable output. `--strict-types` was the only dead one.

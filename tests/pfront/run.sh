@@ -200,8 +200,17 @@ done
 # Untyped-language policy: never an error, advisory only under --lint.
 for name in "${!ADVISORY[@]}"; do
   want=${ADVISORY[$name]}
-  # half 1: zero errors even with every strict switch on
-  errs=$("$BIN" "tests/pfront/$name.pie" --strict-types --strict-vis 2>&1 | grep -c "error\[")
+  # half 1: zero errors even with every VISIBILITY switch on.
+  #
+  # `--strict-types` intentionally excluded. It used to be here, and it was a
+  # no-op: `inf.strict` had one writer and no readers, so the flag changed
+  # nothing and this assertion could not fail. Once the flag was actually
+  # wired, this loop and STRICT asserted opposite things about the same
+  # three fixtures (ADVISORY demanded 0 errors under --strict-types, STRICT
+  # demanded 1). The two half-requirements are now separated by which switch
+  # does what: --strict-types PROMOTES shape mismatches, --strict-vis does
+  # not, and this half stays about visibility.
+  errs=$("$BIN" "tests/pfront/$name.pie" --strict-vis 2>&1 | grep -c "error\[")
   # half 2: --lint surfaces at least `want` warnings
   warns=$("$BIN" "tests/pfront/$name.pie" --lint 2>&1 | grep -c "warning\[")
   if [ "$errs" = "0" ] && [ "$warns" -ge "$want" ]; then
@@ -2068,7 +2077,10 @@ set_ok=1; set_why=""
 echo "$set_sem" | grep -q 'type mismatches  : 3 ' || { set_ok=0; set_why="$set_why mismatch boundary"; }
 echo "$set_sem" | grep -q 'set algebra .*15 assignability checks (12 accepted, 3 rejected), 1 inferred union joins' || { set_ok=0; set_why="$set_why lattice inference"; }
 echo "$set_lint" | grep -q 'set algebra .*15 assignability checks (12 accepted, 3 rejected), 1 inferred union joins' || { set_ok=0; set_why="$set_why strict lattice inference"; }
-set_type_notes=$(echo "$set_lint" | grep -c '\[W3100\]')
+# Under --strict-types the same three sentences are E3100, not W3100. The count
+# is the invariant; the severity is policy. Counting only W3100 made this check
+# silently depend on --strict-types being a no-op.
+set_type_notes=$(echo "$set_lint" | grep -c '\[[EW]3100\]')
 set_empty_notes=$(echo "$set_lint" | grep -c '\[W3291\]')
 [ "$set_type_notes" = 3 ] || { set_ok=0; set_why="$set_why subtype advice"; }
 [ "$set_empty_notes" = 1 ] || { set_ok=0; set_why="$set_why empty-type note"; }
@@ -2125,6 +2137,30 @@ if [ $cov_ok = 1 ]; then
   pass=$((pass+1)); printf '  PASS  %-26s (every builtin type name maps; a wildcard rejects 42 and a string; an unmapped name is named)\n' "builtin_type_coverage"
 else
   fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "builtin_type_coverage" "$cov_why"
+fi
+
+# `--strict-types` PROMOTES a shape mismatch to an error; the default stays
+# untyped. The flag was a no-op for as long as this repository has existed
+# (`inf.strict` had one writer and no readers), and STRICT only ever covered
+# 14_arity with an expected count of 0, so there was no test that could notice.
+# This asserts the severity flip on ONE line: same position, same text, W->E.
+strict_prom=$(mktemp -d)
+cp tests/pfront/111_strict_types_promote.pie "$strict_prom/"
+sp_lax=$("$BIN" "$strict_prom/111_strict_types_promote.pie" -I tests/pfront -I stdlib -I . --lint 2>&1)
+sp_str=$("$BIN" "$strict_prom/111_strict_types_promote.pie" -I tests/pfront -I stdlib -I . --strict-types 2>&1)
+rm -rf "$strict_prom"
+sp_ok=1; sp_why=""
+echo "$sp_lax" | grep -q 'warning\[W3100\]: inferred shape differs' || { sp_ok=0; sp_why="$sp_why default is not an advisory"; }
+echo "$sp_lax" | grep -q 'errors    : 0' || { sp_ok=0; sp_why="$sp_why default is not untyped"; }
+echo "$sp_str" | grep -q 'error\[E3100\]: inferred shape differs' || { sp_ok=0; sp_why="$sp_why --strict-types does not promote"; }
+echo "$sp_str" | grep -q 'errors    : 1' || { sp_ok=0; sp_why="$sp_why promoted error not counted"; }
+# Same TEXT under both severities: the message must not degrade when promoted.
+echo "$sp_lax" | grep -q 'inferred shape differs from the annotation: i64 is not bool' || { sp_ok=0; sp_why="$sp_why default text"; }
+echo "$sp_str" | grep -q 'inferred shape differs from the annotation: i64 is not bool' || { sp_ok=0; sp_why="$sp_why text changed with severity"; }
+if [ $sp_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (W3100 by default, E3100 under --strict-types, same text)\n' "strict_types_promote"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "strict_types_promote" "$sp_why"
 fi
 
 # Record row semantics: exercise typed width/depth rows, incompatible field
