@@ -119,6 +119,7 @@ declare -A EXPECT=(
   [92_quals]=0                # qualifiers: purity fixpoint, param writes via callees, read-only params, discarded pure results
   [142_self_binding_type]=1    # one unbound `self` expression; two type mismatches are advisory
   [143_with_binding_type]=1    # one out-of-scope with-binder reference; three type mismatches are advisory
+  [144_air_refusal_not_published]=1 # one proven double free; output gates must honor it
 )
 
 # ---------------------------------------------------------------------------
@@ -1829,6 +1830,69 @@ if [ $og_ok = 1 ]; then
   pass=$((pass+1)); printf '  PASS  %-26s (undefined rejects; leak needs --deny-leaks; notes never promote)\n' "ownership_gate"
 else
   fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "ownership_gate" "$og_why"
+fi
+
+# A final theory-gate rejection must happen BEFORE either AIR writer decides
+# whether to publish. Check fresh and stale outputs for each profile, both
+# profiles together, and --quiet. A withheld leak is the warning-only control:
+# it still emits by default, while --deny-leaks removes/refuses the artifact.
+pg_dir=$(mktemp -d /tmp/pf_air_publish.XXXXXX)
+pg_src="$pg_dir/refusal.pie"
+cp tests/pfront/144_air_refusal_not_published.pie "$pg_src"
+pg_ok=1; pg_why=""
+for mode in air low both; do
+  if [ "$mode" = air ]; then
+    pg_flags="--emit-air"; pg_one="$pg_dir/refusal.air"; pg_two=""
+  elif [ "$mode" = low ]; then
+    pg_flags="--emit-air-low"; pg_one="$pg_dir/refusal.low.air"; pg_two=""
+  else
+    pg_flags="--emit-air --emit-air-low"; pg_one="$pg_dir/refusal.air"; pg_two="$pg_dir/refusal.low.air"
+  fi
+  for freshness in fresh stale; do
+    rm -f "$pg_dir/refusal.air" "$pg_dir/refusal.low.air"
+    if [ "$freshness" = stale ]; then
+      printf 'stale artifact\n' > "$pg_one"
+      if [ -n "$pg_two" ]; then printf 'stale artifact\n' > "$pg_two"; fi
+    fi
+    "$BIN" "$pg_src" $pg_flags --plain > "$pg_dir/$mode-$freshness.log" 2>&1
+    pg_rc=$?
+    [ "$pg_rc" = 2 ] || { pg_ok=0; pg_why="$pg_why $mode-$freshness-exit($pg_rc)"; }
+    grep -q 'E4160' "$pg_dir/$mode-$freshness.log" || { pg_ok=0; pg_why="$pg_why $mode-$freshness-missing-E4160"; }
+    [ ! -e "$pg_one" ] || { pg_ok=0; pg_why="$pg_why $mode-$freshness-kept-first-artifact"; }
+    if [ -n "$pg_two" ]; then
+      [ ! -e "$pg_two" ] || { pg_ok=0; pg_why="$pg_why $mode-$freshness-kept-second-artifact"; }
+    fi
+  done
+done
+# Quiet mode changes presentation, not the contract decision.
+rm -f "$pg_dir/refusal.air" "$pg_dir/refusal.low.air"
+"$BIN" "$pg_src" --emit-air --emit-air-low --quiet > "$pg_dir/quiet.log" 2>&1
+pg_rc=$?
+[ "$pg_rc" = 2 ] || { pg_ok=0; pg_why="$pg_why quiet-exit($pg_rc)"; }
+[ ! -e "$pg_dir/refusal.air" ] && [ ! -e "$pg_dir/refusal.low.air" ] || { pg_ok=0; pg_why="$pg_why quiet-published-artifact"; }
+
+cat > "$pg_dir/leak.pie" <<'PIE'
+fn main : () -> i64 ! [Alloc]
+  | () ->
+      let p : *u8 = alloc [u8; 8]
+      0i64
+PIE
+"$BIN" "$pg_dir/leak.pie" --emit-air --lint --plain > "$pg_dir/leak-warning.log" 2>&1
+pg_warn_rc=$?
+[ "$pg_warn_rc" = 1 ] || { pg_ok=0; pg_why="$pg_why withheld-leak-exit($pg_warn_rc)"; }
+grep -q 'W4162' "$pg_dir/leak-warning.log" || { pg_ok=0; pg_why="$pg_why missing-warning-control"; }
+[ -f "$pg_dir/leak.air" ] || { pg_ok=0; pg_why="$pg_why withheld-leak-did-not-emit"; }
+printf 'stale artifact\n' > "$pg_dir/leak.air"
+"$BIN" "$pg_dir/leak.pie" --emit-air --lint --deny-leaks --plain > "$pg_dir/leak-denied.log" 2>&1
+pg_deny_rc=$?
+[ "$pg_deny_rc" = 2 ] || { pg_ok=0; pg_why="$pg_why deny-leaks-exit($pg_deny_rc)"; }
+grep -q 'E4162' "$pg_dir/leak-denied.log" || { pg_ok=0; pg_why="$pg_why missing-promoted-leak"; }
+[ ! -e "$pg_dir/leak.air" ] || { pg_ok=0; pg_why="$pg_why deny-leaks-kept-artifact"; }
+rm -rf "$pg_dir"
+if [ $pg_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (gate verdict precedes AIR publication; warning control stays allowed)\n' "air_publication_gate"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "air_publication_gate" "$pg_why"
 fi
 
 # Effect handlers: a perform not caught by an enclosing handle must be in

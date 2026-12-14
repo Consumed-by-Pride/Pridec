@@ -404,6 +404,15 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
     // Pride is untyped. Type/mutability advice is OFF unless `--lint` asks.
     diags.advisories = lint;
 
+    // Promotion is the final semantic verdict, not a reporting-only epilogue:
+    // it must run before either AIR profile decides whether the source compiled.
+    theory_gate::Gate tg;
+    tg.init();
+    tg.attach(diags);
+    tg.deny_leaks = deny_leaks;
+    theory_gate::GateVerdict tgv = theory_gate::GateVerdict.GATE_QUIET;
+    bool tg_promoted = false;
+
     pfront_resolve::Loader* ld = (pfront_resolve::Loader*)malloc(pfront_resolve::Loader::size);
     if (ld == null) { arena.destroy(); free((void*)arena); free((void*)it); free((void*)diags); return rr; }
     ld.init(arena, it, diags);
@@ -796,6 +805,16 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
             }
         }
 
+        // The theory passes above record proved failures as advisories. Promote
+        // the finished bag NOW, before either AIR profile computes its emit gate;
+        // doing this in the epilogue publishes contract artifacts for programs
+        // the compiler has already decided to reject.
+        if (!tg_promoted)
+        {
+            tgv = tg.promote();
+            tg_promoted = true;
+        }
+
         if (emit_air && g_air_pretty)
         {
             // `--emit-air-pretty`: the old human-oriented, lossy dump of the entry
@@ -982,27 +1001,13 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
         if (mg != null) { free((void*)mg); }
     }
 
-    /*
-     The theory gate: promote what the analyses PROVED, and say what was held
-     back.
-
-     The analysis emits its findings as warnings, which is right while it is one
-     theory among many: an advisory second opinion must not fail a build. But
-     "this pointer is freed twice" is not an opinion -- it is a statement that
-     the program has no meaning -- and a compiler that knows it and returns
-     success is emitting a binary nobody can reason about.
-
-     The promotion therefore happens here, in one pass over the FINISHED bag,
-     rather than inside the analysis: the analysis stays advisory, and the gate
-     decides what advisory output meant. The summary's `errors` count is still
-     exactly the number of `error[` lines, because severity and its counters move
-     together in that one pass.
-    */
-    theory_gate::Gate tg;
-    tg.init();
-    tg.attach(diags);
-    tg.deny_leaks = deny_leaks;
-    theory_gate::GateVerdict tgv = tg.promote();
+    // Inputs that failed to produce an entry AST never reached the pre-emission
+    // point above. Still apply the gate once so the summary reflects its verdict.
+    if (!tg_promoted)
+    {
+        tgv = tg.promote();
+        tg_promoted = true;
+    }
     if (!quiet && !fmt_out)
     {
         printf("=== theory gate ===\n");
