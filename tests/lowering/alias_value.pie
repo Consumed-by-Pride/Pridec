@@ -1,0 +1,9 @@
+-- EXIT: 42
+-- Newtypes retain source-level identity but use their underlying representation in AIR low.
+newtype UserId = i64
+
+fn user_id_val : UserId -> i64
+  | u -> u as i64
+
+fn main : () -> i64
+  | () -> user_id_val(42 as UserId)
