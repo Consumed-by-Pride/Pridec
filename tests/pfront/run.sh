@@ -2097,6 +2097,29 @@ else
   fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "null_singleton_type" "$null_why"
 fi
 
+# Every builtin TYPE name must map to a real type. A name that resolves but does
+# not map becomes a fresh unification variable, which is a WILDCARD: it accepts
+# an assignment of anything and no disjointness can be proven against it. That
+# is how `null` (spec 13.1's T ∩ ¬null) and Rewrite/Rule/rune all became wild.
+# `let r : Rewrite = 42` used to typecheck with ZERO mismatches.
+cov_sem=$("$BIN" tests/pfront/110_builtin_type_coverage.pie -I stdlib -I . 2>&1)
+cov_ok=1; cov_why=""
+echo "$cov_sem" | grep -q 'types mapped .*(0 unknown names)' || { cov_ok=0; cov_why="$cov_why unmapped builtin type"; }
+echo "$cov_sem" | grep -q 'type mismatches  : 2 ' || { cov_ok=0; cov_why="$cov_why wildcard still accepts anything"; }
+echo "$cov_sem" | grep -q 'errors    : 0' || { cov_ok=0; cov_why="$cov_why frontend errors"; }
+cov_dir=$(mktemp -d)
+for t in null i128 u128 Rewrite Rule rune; do
+  printf 'type X = %s\n' "$t" > "$cov_dir/cov_$t.pie"
+  "$BIN" "$cov_dir/cov_$t.pie" -I stdlib -I . 2>&1 | grep -q 'types mapped .*(0 unknown names)' \
+    || { cov_ok=0; cov_why="$cov_why $t unresolved"; }
+done
+rm -rf "$cov_dir"
+if [ $cov_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (every builtin type name maps; a wildcard rejects 42 and a string)\n' "builtin_type_coverage"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "builtin_type_coverage" "$cov_why"
+fi
+
 # Record row semantics: exercise typed width/depth rows, incompatible field
 # intersections, Boolean row formulas, and dynamic storage beyond 64 labels.
 rec_sem=$("$BIN" tests/pfront/100_records_semantics.pie -I stdlib -I . 2>&1)

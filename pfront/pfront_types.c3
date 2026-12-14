@@ -48,6 +48,7 @@ alias Node = pfront_core::PNode;
 alias Nk   = pfront_core::NodeKind;
 
 extern fn void* malloc(usz size);
+extern fn void* calloc(usz count, usz size);
 extern fn void  free(void* ptr);
 extern fn int   printf(char* fmt, ...);
 
@@ -55,6 +56,13 @@ const usz MAX_TYPES      = 65536;
 const usz MAX_TYPE_ARGS  = 32;
 const usz TYPE_HASH_SIZE = 16384;
 const int NO_TYPE        = 0;
+// Declared as builtin TYPES by the resolver, but compile-time-only or an alias
+// with no representation of its own. Each gets a synthetic declaration so the
+// type is a NAMED type rather than an unconstrained variable.
+const usz OPAQUE_DECL_COUNT = 3;
+const int OPAQUE_REWRITE    = 0;
+const int OPAQUE_RULE       = 1;
+const int OPAQUE_RUNE       = 2;
 
 // ── Type universe ───────────────────────────────────────────────────────────
 enum TyKind : int
@@ -128,6 +136,26 @@ struct TypeTable
     int t_null;
     int t_i8; int t_i16; int t_i32; int t_i64;
     int t_u8; int t_u16; int t_u32; int t_u64;
+    int t_i128; int t_u128;
+    /*
+     Names the resolver declares as builtin TYPES but that denote
+     compile-time-only things with no runtime representation: Rewrite, Rule
+     (spec 16) and rune (a u32 codepoint, intended as an alias).
+
+     Mapping them to a fresh unification variable made them WILDCARDS:
+     `let r : Rewrite = 42` was accepted with ZERO mismatches, and nothing
+     could prove disjointness against them. They get a synthetic declaration so
+     TY_NAMED can name them -- `decl` is never null for a named type, which four
+     other modules rely on -- while staying distinct from every concrete type,
+     so `Rewrite` no longer accepts an i64.
+
+     Storage is a calloc'd table, created on first use and never freed: exactly
+     one such table exists per process, and it is the same lifetime as the
+     interned type universe that points into it. DO NOT use a stack frame here;
+     the whole point of this bug class is that a buffer died while a type still
+     pointed at it.
+    */
+    Node* opaque_decls;   // OPAQUE_DECL_COUNT entries, or null until first use
     int t_f32; int t_f64;
 
     /*
@@ -180,6 +208,8 @@ fn void TypeTable.init(TypeTable* t)
     t.t_i16 = t.mk_int(16, true);  t.t_u16 = t.mk_int(16, false);
     t.t_i32 = t.mk_int(32, true);  t.t_u32 = t.mk_int(32, false);
     t.t_i64 = t.mk_int(64, true);  t.t_u64 = t.mk_int(64, false);
+    t.t_i128 = t.mk_int(128, true); t.t_u128 = t.mk_int(128, false);
+    t.opaque_decls = null;   // allocated on first use by TypeTable.opaque_decl
     t.t_f32 = t.mk_float(32);      t.t_f64 = t.mk_float(64);
 }
 
@@ -1090,6 +1120,37 @@ fn void TypeMapper.init(TypeMapper* m, TypeTable* tt, pfront_core::Interner* it)
 }
 
 // Recognise the primitive spellings by their interned text.
+// A stable, per-table synthetic declaration for a compile-time-only type.
+// `decl` is never null for a TY_NAMED type -- four modules dereference it -- so
+// these cannot be represented by leaving the field empty.
+fn Node* TypeTable.opaque_decl(TypeTable* t, int which)
+{
+    if (which < 0 || which >= (int)OPAQUE_DECL_COUNT) { return null; }
+    if (t.opaque_decls == null)
+    {
+        t.opaque_decls = (Node*)calloc(OPAQUE_DECL_COUNT, @sizeof(t.opaque_decls[0]));
+        if (t.opaque_decls == null) { return null; }
+    }
+    Node* d = &t.opaque_decls[which];
+    d.kind = Nk.N_DECL_STRUCT;   // a nominal declaration with no fields
+    d.id = (uint)(70000 + which);
+    return d;
+}
+
+// Which synthetic declaration, if any, this builtin type name denotes.
+// Returns -1 for every name that is not one of the compile-time-only types.
+fn int TypeMapper.opaque_of(TypeMapper* m, uint name_id)
+{
+    char* s = m.interner.text(name_id);
+    usz n = m.interner.text_len(name_id);
+    if (s == null) { return -1; }
+    if (n == 7 && s[0] == 'R' && s[1] == 'e' && s[2] == 'w' && s[3] == 'r'
+        && s[4] == 'i' && s[5] == 't' && s[6] == 'e') { return OPAQUE_REWRITE; }
+    if (n == 4 && s[0] == 'R' && s[1] == 'u' && s[2] == 'l' && s[3] == 'e') { return OPAQUE_RULE; }
+    if (n == 4 && s[0] == 'r' && s[1] == 'u' && s[2] == 'n' && s[3] == 'e') { return OPAQUE_RUNE; }
+    return -1;
+}
+
 fn int TypeMapper.primitive_of(TypeMapper* m, uint name_id)
 {
     char* s = m.interner.text(name_id);
@@ -1099,6 +1160,12 @@ fn int TypeMapper.primitive_of(TypeMapper* m, uint name_id)
     if (n == 3 && s[0] == 'i' && s[1] == '3' && s[2] == '2') { return m.tt.t_i32; }
     if (n == 3 && s[0] == 'i' && s[1] == '1' && s[2] == '6') { return m.tt.t_i16; }
     if (n == 2 && s[0] == 'i' && s[1] == '8') { return m.tt.t_i8; }
+    // The resolver declares i128/u128 and AIR accepts the width, but the
+    // reference spec (section 4) lists only i8..i64/u8..u64. Map them anyway:
+    // an unmapped name becomes a fresh variable, which makes disjointness
+    // unprovable AND accepts assignments of anything (see t_last_unknown).
+    if (n == 4 && s[0] == 'i' && s[1] == '1' && s[2] == '2' && s[3] == '8') { return m.tt.t_i128; }
+    if (n == 4 && s[0] == 'u' && s[1] == '1' && s[2] == '2' && s[3] == '8') { return m.tt.t_u128; }
     if (n == 3 && s[0] == 'u' && s[1] == '6' && s[2] == '4') { return m.tt.t_u64; }
     if (n == 3 && s[0] == 'u' && s[1] == '3' && s[2] == '2') { return m.tt.t_u32; }
     if (n == 3 && s[0] == 'u' && s[1] == '1' && s[2] == '6') { return m.tt.t_u16; }
@@ -1154,6 +1221,16 @@ fn int TypeMapper.map(TypeMapper* m, Node* ty, int depth)
                     return m.map(d.type_ann, depth + 1);
                 }
                 if (d.kind == Nk.N_DECL_TYPEPARAM) { return m.tt.fresh_var(false); }
+            }
+            // No declaration and not a primitive. Three names the resolver
+            // registers as builtin TYPES have no runtime representation; give
+            // them a nominal identity instead of a wildcard variable, or
+            // `let r : Rewrite = 42` typechecks (it did).
+            int opaque = m.opaque_of(ty.name_id);
+            if (opaque >= 0)
+            {
+                Node* od = m.tt.opaque_decl(opaque);
+                if (od != null) { return m.tt.mk_named(od, ty.name_id); }
             }
             m.unknown_names = m.unknown_names + 1;
             return m.tt.fresh_var(false);

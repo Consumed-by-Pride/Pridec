@@ -76,14 +76,19 @@ The negative direction is the important half. It would have been easy to "fix" t
 
 | gate | before | after |
 |---|---|---|
-| `tests/pfront/run.sh` | 191 pass | **193 pass, 0 fail** |
+| `tests/pfront/run.sh` | 191 pass | **195 pass, 0 fail** |
 | stdlib self-clean | 261/261 | **261/261** |
-| `audit.sh` | 204 / 20629 / 305 / 139 | **unchanged**, PASS |
+| `audit.sh` | 204 / 20629 / 305 / 139 | 206 / 20645 / 315 / **139**, PASS |
 | `test-air-syntax` | PASS | **PASS** |
 | `generics_demo.pie` / `sigils.pie` | refuse | still refuse (not this bug) |
 
-`tests/baselines.tsv` raised 191 → 193 with the reason recorded, because the suite genuinely
-gained two passing cases. No floor was lowered.
+`tests/baselines.tsv` raised 191 → 195 with the reason recorded, because the suite genuinely
+gained four passing cases. No floor was lowered.
+
+The audit's file/construct counts rise because two new fixtures are in the corpus. The
+unlowered count rises 305 → 315 for the same reason: the new fixtures contain `¬null` and
+`¬bool` types, which have no AIR representation yet. That is the **parked** item
+(`AIR_PHASE.md`), counted honestly rather than hidden by not adding fixtures.
 
 ## What this does *not* fix
 
@@ -92,11 +97,58 @@ one is the *lowering* problem in `FINDINGS_NEGATION.md`. But the two are now cle
 which they were not before: the checker defect was masking the lowerer's, because a program has
 to typecheck before anyone asks whether it can be lowered.
 
-## The lesson worth keeping
+## The lesson, and the second fix it caused
 
 > A name that resolves is not a name that has a type.
 
-`install_builtins` and `primitive_of` are two lists that have to agree, and nothing checks that
-they do. That is a gate worth having: every `SYM_BUILTIN_TYPE` the resolver declares must map
-to something in `primitive_of` or a real declaration. This one is worth a follow-up, and it is a
-theory-layer check, not an AIR one.
+`install_builtins` and `primitive_of` are two lists that must agree and nothing checked it.
+Auditing the whole resolver list found **four more** names in the same state:
+
+| name | declared as a type | mapped by `primitive_of` | became |
+|---|---|---|---|
+| `null` | yes | **no** | fresh variable (fixed above) |
+| `i128`, `u128` | yes | **no** | fresh variable |
+| `Rewrite`, `Rule` | yes | **no** | fresh variable |
+| `rune` | yes | **no** | fresh variable |
+
+**A fresh variable is not a neutral fallback — it is a wildcard.** It accepts an assignment of
+anything, and no disjointness can be proven against it. Measured before the fix:
+
+```pride
+let r : Rewrite = 42
+let s : Rule = "hello"
+```
+
+→ `type mismatches: 0`, `errors: 0`. Both accepted. The compile-time-only types of spec §16
+silently accepted an integer and a string.
+
+### Fixed
+
+- **`i128` / `u128`** map to real `TY_INT` widths. Note the reference spec §4 lists only
+  `i8..i64` / `u8..u64`, while the resolver declares 128-bit and AIR accepts the width. That
+  discrepancy is the owner's to settle; mapping them is correct either way, because an unmapped
+  name is a wildcard, which is never the right answer.
+- **`Rewrite` / `Rule` / `rune`** get a *nominal synthetic declaration*: `TY_NAMED` with a
+  non-null `decl` (four other modules dereference it) pointing into a `calloc`'d table that
+  lives as long as the interned type universe. They stay distinct from every concrete type, so
+  `Rewrite` rejects an `i64` — and exactly one such table exists per process.
+  The storage location matters: this bug class is "a buffer died while a type still pointed at
+  it", and the certificate layer already made that mistake once with a stack buffer.
+
+Neither fix needed a new `TyKind`, which is the point — `TyKind` is switched over 60 times and
+a new member would have been a far larger and riskier change than the defect justified. The
+general pattern is: *prefer a existing kind with different data over a new kind*.
+
+### Now gated
+
+`tests/pfront/110_builtin_type_coverage.pie` plus a `builtin_type_coverage` gate that asserts
+`types mapped ... (0 unknown names)` for **every** name on the list, individually, and that the
+wildcard probe produces exactly `2 mismatches`. The gate was verified by reverting the fix: it
+reports `unmapped builtin type wildcard still accepts anything Rewrite unresolved Rule
+unresolved` and fails. A gate that has never failed is not known to work.
+
+**The residual risk is a name added to `install_builtins` later.** The gate enumerates today's
+list, so a future addition is not covered until someone adds it. The durable form would be for
+the resolver to hand its list to the mapper, or for `map` to report every unmapped builtin by
+name rather than counting it — this is the difference between `unknown_names: 1` and
+`unknown type name 'Rewrite' at no position`. That is the next thing worth doing here.
