@@ -2183,6 +2183,29 @@ else
   fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "fn_value_hint" "$fnv_why"
 fi
 
+# 128-bit integer literals must be typed and signed must discriminate from
+# unsigned. PROPERTY test, not a regression test for one change: it passes both
+# with and without the air_prim_ty i128/u128 rows, because the mapping that
+# matters is the t_i128/t_u128 TY_INT mapping in pfront_types. Kept because the
+# property is worth pinning even where the mechanism is not what I first thought.
+w128=$("$BIN" tests/pfront/114_width128.pie -I stdlib -I . 2>&1)
+w128_ok=1; w128_why=""
+echo "$w128" | grep -q 'type mismatches  : 2 ' || { w128_ok=0; w128_why="$w128_why signedness does not discriminate"; }
+echo "$w128" | grep -q 'errors    : 0' || { w128_ok=0; w128_why="$w128_why frontend errors"; }
+w128_dir=$(mktemp -d)
+for pair in "i128 u128" "u128 i128"; do
+  set -- $pair
+  printf 'fn f : () -> %s\n  | () -> 1%s\n' "$2" "$1" > "$w128_dir/p.pie"
+  "$BIN" "$w128_dir/p.pie" -I stdlib -I . 2>&1 | grep -q 'type mismatches  : 1 ' \
+    || { w128_ok=0; w128_why="$w128_why 1$1 into $2 accepted"; }
+done
+rm -rf "$w128_dir"
+if [ $w128_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (i128/u128 literals typed; signedness discriminates)\n' "width128"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "width128" "$w128_why"
+fi
+
 # Record row semantics: exercise typed width/depth rows, incompatible field
 # intersections, Boolean row formulas, and dynamic storage beyond 64 labels.
 rec_sem=$("$BIN" tests/pfront/100_records_semantics.pie -I stdlib -I . 2>&1)

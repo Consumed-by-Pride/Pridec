@@ -1231,10 +1231,21 @@ fn int TypeMapper.map(TypeMapper* m, Node* ty, int depth)
                 }
                 if (d.kind == Nk.N_DECL_TYPEPARAM) { return m.tt.fresh_var(false); }
             }
-            // No declaration and not a primitive. Three names the resolver
-            // registers as builtin TYPES have no runtime representation; give
-            // them a nominal identity instead of a wildcard variable, or
-            // `let r : Rewrite = 42` typechecks (it did).
+            /*
+             No declaration and not a primitive. Two names the resolver registers
+             as builtin TYPES have no runtime representation; give them a nominal
+             identity instead of a wildcard variable, or `let r : Rewrite = 42`
+             typechecks (it did).
+
+             `rune` is also registered, but it is NOT opaque in practice: the
+             auto-injected prelude declares `type rune = i32`, and the
+             N_DECL_TYPE arm above resolves it to i32 before control reaches
+             here. OPAQUE_RUNE therefore matches nothing today. It is kept as the
+             fallback for a program that resolves `rune` with no prelude, where
+             the alternative is a wildcard -- and NOT as a claim that rune is a
+             distinct type. Verified: `rune -> i32` is accepted and
+             `rune -> char` is rejected, both before and after this change.
+            */
             int opaque = m.opaque_of(ty.name_id);
             if (opaque >= 0)
             {

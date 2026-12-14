@@ -1,0 +1,18 @@
+-- 128-bit integer literals must be typed, and signed must discriminate from
+-- unsigned. This pins that behaviour. It PASSES on the tree before and after the
+-- air_prim_ty rows were considered, so it is a property test, not a regression
+-- test for a specific change -- the mapping that makes it work is the t_i128 /
+-- t_u128 TY_INT mapping in pfront_types, not the AIR name table.
+--   i128 -> i128 accept   i128 -> u128 reject
+--   u128 -> u128 accept   u128 -> i128 reject
+fn signed_ok : () -> i128
+  | () -> 1i128
+
+fn unsigned_ok : () -> u128
+  | () -> 1u128
+
+fn signed_into_unsigned : () -> u128
+  | () -> 2i128
+
+fn unsigned_into_signed : () -> i128
+  | () -> 2u128
