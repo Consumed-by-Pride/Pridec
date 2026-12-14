@@ -1377,7 +1377,18 @@ fn int Inferencer.infer_inner(Inferencer* inf, Node* e)
 
         case N_EXPR_FOR:
         {
-            inf.infer(e.child(1));
+            /*
+             `for x in xs` binds x to the ITERABLE's ELEMENT type. The arm
+             inferred the iterable and body but never bound the pattern, so x
+             was an unconstrained name: `let mut s : i64 = 0; for x in xs
+             s = x` accepted a `str`-valued x with 0 mismatches.
+            */
+            int it = inf.infer(e.child(1));
+            int elem = inf.element_of(it);
+            if (e.child_count > 0 && e.children[0] != null)
+            {
+                inf.bind_pattern_type(e.children[0], elem);
+            }
             inf.infer(e.child(2));
             return inf.tt.t_unit;
         }

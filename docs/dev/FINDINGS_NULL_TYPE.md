@@ -629,3 +629,16 @@ variable. So:
 The arm pattern is now bound from the scrutinee's type; variant payload types
 come from the enum declaration's variant children, struct field types from the
 struct's `N_DECL_FIELD` declarations. `stdlib/opt/option.pie` drops 5 → 0.
+
+---
+
+# Eighteenth finding: a `for` binder bound nothing
+
+`N_EXPR_FOR` inferred the iterable and the body but never bound the loop
+pattern, so the binder was an unconstrained name:
+
+    for x in xs        -- xs : [str]
+      s = x            -- s : i64; accepted, 0 mismatches
+
+The arm now binds the pattern to `element_of(iterable_type)` via
+`bind_pattern_type`.

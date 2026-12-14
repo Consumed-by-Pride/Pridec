@@ -2271,6 +2271,18 @@ fi
 # N_PAT_IDENT, so components were fresh variables.
 # A match arm's pattern was never bound: variant payload / struct-field
 # binders were fresh variables.
+# `for x in xs` never bound x to the iterable's element type.
+fbt=$("$BIN" tests/pfront/129_for_binder_typed.pie -I stdlib -I . --lint 2>&1)
+fbt_ok=1; fbt_why=""
+echo "$fbt" | grep -q 'type mismatches  : 1 ' || { fbt_ok=0; fbt_why="$fbt_why for binder untyped"; }
+echo "$fbt" | grep -q 'assigned value type does not match: str is not i64' || { fbt_ok=0; fbt_why="$fbt_why for binder element type wrong"; }
+echo "$fbt" | grep -q 'errors    : 0' || { fbt_ok=0; fbt_why="$fbt_why frontend errors"; }
+if [ $fbt_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (for binder is the iterable element type)\n' "for_binder_typed"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "for_binder_typed" "$fbt_why"
+fi
+
 mbt=$("$BIN" tests/pfront/128_match_binds_typed.pie -I stdlib -I . --lint 2>&1)
 mbt_ok=1; mbt_why=""
 echo "$mbt" | grep -q 'type mismatches  : 2 ' || { mbt_ok=0; mbt_why="$mbt_why match binders untyped"; }
