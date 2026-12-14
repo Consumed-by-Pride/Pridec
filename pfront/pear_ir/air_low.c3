@@ -1842,6 +1842,16 @@ fn bool Low.is_str_t(Low* lw, AirTyp* t)
     for (usz i = 0; i < lw.nfat; i++) { if (lw.fats[i].is_str && seq(lw.fats[i].ty.name, t.name)) { return true; } }
     return false;
 }
+// Is `t` the UNTYPED pointer `ptr` (AIR spells it `p.u8`)? Only this spelling
+// may stand in for an arbitrary pointer type at a call boundary: a typed
+// pointer is a different address, and treating it as interchangeable would be
+// a real type error rather than a missing conversion.
+fn bool Low.is_untyped_ptr(Low* lw, AirTyp* t)
+{
+    if (t == null || t.tag != ATYP_PTR || t.args[0] == null) { return false; }
+    AirTyp* e = t.args[0];
+    return air_util::ty_is_int(e) && air_util::ty_bits(e) == 8 && !air_util::ty_is_signed(e);
+}
 
 
 
@@ -3386,6 +3396,13 @@ fn Vx Low.coerce_arg(Low* lw, Node* at, Vx a, AirTyp* want)
      conversion is the same-width reinterpret `as` would perform. Both cases
      only fire where the old comparison produced its hard error, so every
      conversion already accepted above keeps its own rule.
+
+     THE SECOND RULE: a parameter of type `*T` accepts an argument of type
+     `p.ptr`, because `ptr` and `*T` are the same 64-bit address and the
+     argument is a REFERENCE TO THE SLOT that holds it: the slot is loaded as
+     `ptr` and the loaded address re-tagged as `*T`. A typed `p.*U` is still
+     refused, because that slot really holds a `*U` and reading it as a `*T`
+     would be a different address, not the same one under another name.
     */
     if (a.t.tag == ATYP_PTR && a.p != null && a.p.tag != APRD_NULL && a.t.args[0] != null)
     {
@@ -3395,6 +3412,16 @@ fn Vx Low.coerce_arg(Low* lw, Node* at, Vx a, AirTyp* want)
             && air_util::ty_bits(a.t.args[0]) == 8)
         {
             return lw.cast(a, want);   // the untyped `ptr` as its 64-bit integer value
+        }
+        // `p.ptr` where `*T` is wanted: read the untyped slot (a real load,
+        // annotated with the slot's own type `ptr`), then re-tag the same
+        // address as the `*T` the callee declared. Only the UNTYPED pointer
+        // qualifies; `p.*U` for a typed `U` stays a refusal, because the slot
+        // really does hold a `*U` and handing it back as a `*T` would be wrong.
+        if (want.tag == ATYP_PTR && lw.is_untyped_ptr(a.t.args[0]))
+        {
+            Vx raw = lw.load(a.p, a.t.args[0]);
+            return lw.coerce(raw, want);
         }
     }
     { char[200] lb; usz ln = mang(a.t, &lb[0], 0, 90); lb[ln] = 0; char[100] rb; usz rn = mang(want, &rb[0], 0, 90); rb[rn] = 0; char[320] mb; snprintf(&mb[0], 320, "%s given, %s wanted", &lb[0], &rb[0]); lw.err(at, "argument type differs from the parameter type", lw.dup(&mb[0])); }
