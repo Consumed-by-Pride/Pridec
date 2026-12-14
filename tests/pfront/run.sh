@@ -2250,6 +2250,20 @@ fi
 # `!` on an integer was typed bool (lowerer does AUN_BITNOT).
 # The lambda arm returned a fresh variable: closures carried no type and their
 # bodies were unchecked. A `() -> i64` closure returning `"s"` gave 0 warnings.
+# A one-line clause body is the bare statement node, not a block. infer_inner
+# had no statement arm, so `| () -> return "s"` fell to the default walker and
+# the return value was never checked (0 mismatches).
+ooc=$("$BIN" tests/pfront/121_oneline_return_checked.pie -I stdlib -I . --lint 2>&1)
+ooc_ok=1; ooc_why=""
+echo "$ooc" | grep -q 'type mismatches  : 2 ' || { ooc_ok=0; ooc_why="$ooc_why one-line return not checked"; }
+echo "$ooc" | grep -q ':11:.*str is not i64' || { ooc_ok=0; ooc_why="$ooc_why one-line form missed"; }
+echo "$ooc" | grep -q 'errors    : 0' || { ooc_ok=0; ooc_why="$ooc_why frontend errors"; }
+if [ $ooc_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (one-line clause return checked like a block)\n' "oneline_return_checked"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "oneline_return_checked" "$ooc_why"
+fi
+
 lmt=$("$BIN" tests/pfront/120_lambda_typed.pie -I stdlib -I . --lint 2>&1)
 lmt_ok=1; lmt_why=""
 echo "$lmt" | grep -q 'type mismatches  : 2 ' || { lmt_ok=0; lmt_why="$lmt_why closure check count"; }

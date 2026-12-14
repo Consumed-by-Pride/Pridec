@@ -535,3 +535,18 @@ the parameter annotations, `type_ann` the result), its parameters are bound,
 and the body is checked against the result — the shape of `check_fn`, per
 expression. The two bad closures above now report `str is not i64` and
 `(str) -> i64 is not (i64) -> i64`.
+
+---
+
+# Twelfth finding: a one-line clause body was never checked
+
+`| () -> return "s"` in a `() -> i64` function reported **0 mismatches**. The
+same `return` on its own indented line did report. The AST shows why: the
+one-line form's clause body is the bare `N_STMT_RETURN` node (`clause -> return
+-> string`), while the indented form wraps it in an `N_BLOCK`.
+
+`infer_inner` had no arm for any statement kind. A statement arriving there fell
+to the `default:` walker, which inferred the children and returned a fresh
+variable — so the return value was inferred and then discarded. The statement
+kinds (`N_STMT_EXPR/RETURN/BREAK/CONTINUE/DEFER/ASSIGN/COMPOUND_ASSIGN`) now
+dispatch to `infer_stmt`, which is where their checking lives.

@@ -867,6 +867,24 @@ fn int Inferencer.infer_inner(Inferencer* inf, Node* e)
 {
     switch (e.kind)
     {
+        /*
+         A STATEMENT can reach infer_inner directly: a one-line clause body
+         (`| () -> return "s"`) is the bare statement node, not a block.
+         There was no statement arm here, so `return "s"` in a `() -> i64`
+         function fell to the default arm, which merely walked the child
+         expression and returned a fresh variable -- the return value was
+         NEVER checked against the result type (0 mismatches). Route the
+         statement kinds to infer_stmt, which is where their checking lives.
+        */
+        case N_STMT_EXPR:
+        case N_STMT_RETURN:
+        case N_STMT_BREAK:
+        case N_STMT_CONTINUE:
+        case N_STMT_DEFER:
+        case N_STMT_ASSIGN:
+        case N_STMT_COMPOUND_ASSIGN:
+            return inf.infer_stmt(e);
+
         case N_EXPR_INT:
         {
             // A suffixed literal is concrete; an unsuffixed one is a numeric
