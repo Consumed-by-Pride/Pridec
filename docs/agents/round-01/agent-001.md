@@ -87,7 +87,7 @@ shows no regression.
 # must print 0 errors
 
 # 3. no regression, in both directions
-make test-pfront C3C=$HOME/.cache/c3tool/c3c086 C3C_LIB=$HOME/c3lib086   # pass>=191 fail=0
+make test-pfront   # pass>=191 fail=0
 bash tests/pfront/audit.sh                                              # "no file got worse"
 ```
 
@@ -106,12 +106,8 @@ commit first.
 
 ### Environment (do this first)
 
-```sh
-bash tests/grown/setup_toolchain.sh     # restores the c3c 0.8.6 toolchain
-make pfrontc C3C=$HOME/.cache/c3tool/c3c086 C3C_LIB=$HOME/c3lib086
-make airtool C3C=$HOME/.cache/c3tool/c3c086 C3C_LIB=$HOME/c3lib086
-./tmp/airtool verify-low <file>          # NOTE: the binary is tmp/airtool, not ./airtool
-```
+See **Getting the compiler** at the end of this file. One command, no network,
+no build arguments.
 
 ### Do not
 
@@ -136,3 +132,46 @@ say which information is missing — that is a real finding, not a failure.
 Branch from the repo's current session branch. Title: `unit/A1: alloc of a builtin scalar`.
 Body: the three transcripts (red, green, gates), one paragraph on the rule you added,
 and the list of files touched. Nothing else.
+
+---
+
+## You are good to open a PR once your explicitly stated task is complete
+
+Nothing else matters. Do not expand scope to prove diligence.
+
+If you could solve other things, know more than the task asked, or have suggestions,
+put them **in the PR description** under this exact heading:
+
+```
+## agent X's words:
+```
+
+with `X` your task file's number (this file is `agent-001.md`, so `## agent 001's words:`).
+The reviewer attributes feedback by that number, so your ideas are kept and credited
+without being merged as unrequested code.
+
+Always include there: anything the task file got wrong (a moved line number, a fixture
+that did not reproduce, a card claim that was false), and the next step you would take.
+
+---
+
+## Getting the compiler (do not spend effort here)
+
+The toolchain tarball is committed in the repo at `google_drive/c3-binaries.tar.gz`
+(c3c **0.8.7**). One command restores it, no network:
+
+```sh
+bash tests/grown/setup_toolchain.sh
+```
+
+After that, **no build arguments are needed**:
+
+```sh
+make pfrontc          # -> ./pfrontc
+make airtool          # -> ./tmp/airtool   (NOTE: tmp/airtool, not ./airtool)
+```
+
+If a build ever tries to fetch from `github.com`, the toolchain is missing — run the
+setup script again rather than waiting on a download. This sandbox **cannot** reach
+GitHub release assets; that failure has cost agents half their time before.
+

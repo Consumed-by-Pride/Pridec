@@ -206,6 +206,44 @@ A card without an acceptance command that has been **seen to fail** is not a
 card. I write cards at the rate I can verify that, which is the real limit on
 this grid.
 
+## 4c. What round 01 taught the grid
+
+Five units, five PRs, five merges. Recorded because the fixes are structural, not
+per-agent.
+
+**The toolchain was the largest single cost, and it was the repo's fault.** Agents
+reported spending about half their effort getting a compiler. Three stacked traps:
+
+1. `tests/grown/setup_toolchain.sh` extracted `google_drive/c3-linux-static.tar.gz`.
+   That file does not exist. The tarball on disk and in Drive is
+   `google_drive/c3-binaries.tar.gz`. The restore path was dead on arrival.
+2. `make pfrontc` with no `C3C=` tries to **download** c3c v0.8.4 from GitHub.
+   Sandbox has no route to `release-assets.githubusercontent.com`, so it fails with a
+   TLS error that points at the Makefile rather than at the missing toolchain.
+3. Compiler binaries live outside the persisted workspace, so every reset loses them.
+
+Fixed at the root: toolchain resolution now lives in the `c3c:` rule —
+local installs first (`~/.cache/c3tool/c3c087`, `~/c3bin/c3c`), the committed
+workspace tarball second (0.8.7, no network), the network last. Verified by wiping
+the toolchain and running a bare `make pfrontc`: it installs and builds. **Cards no
+longer contain build arguments at all**, because there are none to contain.
+
+**Every card now ends with the same two blocks**, so they stop being pasted in by
+hand each round:
+
+- *"You are good to open a PR once your explicitly stated task is complete"* — with
+  the `## agent N's words:` heading, where N is the card's own number. Extra ideas go
+  there, not into the diff.
+- *"Getting the compiler"* — one command, and the explicit warning that a GitHub
+  fetch means the toolchain is missing rather than slow.
+
+**Cards under-promise blast radius.** Unit C4 was carded as
+`air_write`/`air_read`/`air_verify` and legitimately needed ten files, because the
+fact could not be carried without `air_ir`, `air_util` and `theory_absint`. That is
+not scope creep, it is the card being wrong. Future cards for contract work should
+say: *"expect to touch the writer, the reader, the verifier, and one supporting type
+module; if you need more, say so."*
+
 ## 5. How the review works
 
 The owner's rule is "keep only the absolute perfect ones". Made mechanical:

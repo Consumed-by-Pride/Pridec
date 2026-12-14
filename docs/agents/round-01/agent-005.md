@@ -96,10 +96,8 @@ useful, explain why in the PR and do not commit it anyway — the reviewer decid
 
 ### Environment (first)
 
-```sh
-bash tests/grown/setup_toolchain.sh
-make pfrontc C3C=$HOME/.cache/c3tool/c3c086 C3C_LIB=$HOME/c3lib086
-```
+See **Getting the compiler** at the end of this file. One command, no network,
+no build arguments.
 
 ### PR
 
@@ -107,3 +105,46 @@ Title: `unit/D6: unsup reachability gate`. Body: the script's own output (trunca
 fine — paste the counts plus 10 sample lines), the red/green transcripts from the
 deliberate-failure test, the timing, and the count split
 `REACHED / UNREACHED / DYNAMIC`.
+
+---
+
+## You are good to open a PR once your explicitly stated task is complete
+
+Nothing else matters. Do not expand scope to prove diligence.
+
+If you could solve other things, know more than the task asked, or have suggestions,
+put them **in the PR description** under this exact heading:
+
+```
+## agent X's words:
+```
+
+with `X` your task file's number (this file is `agent-005.md`, so `## agent 005's words:`).
+The reviewer attributes feedback by that number, so your ideas are kept and credited
+without being merged as unrequested code.
+
+Always include there: anything the task file got wrong (a moved line number, a fixture
+that did not reproduce, a card claim that was false), and the next step you would take.
+
+---
+
+## Getting the compiler (do not spend effort here)
+
+The toolchain tarball is committed in the repo at `google_drive/c3-binaries.tar.gz`
+(c3c **0.8.7**). One command restores it, no network:
+
+```sh
+bash tests/grown/setup_toolchain.sh
+```
+
+After that, **no build arguments are needed**:
+
+```sh
+make pfrontc          # -> ./pfrontc
+make airtool          # -> ./tmp/airtool   (NOTE: tmp/airtool, not ./airtool)
+```
+
+If a build ever tries to fetch from `github.com`, the toolchain is missing — run the
+setup script again rather than waiting on a download. This sandbox **cannot** reach
+GitHub release assets; that failure has cost agents half their time before.
+
