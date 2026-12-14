@@ -1789,8 +1789,20 @@ fn int Inferencer.infer_stmt(Inferencer* inf, Node* s)
             }
             int final_ty = declared != pfront_types::NO_TYPE ? declared
                          : (init != pfront_types::NO_TYPE ? init : inf.tt.fresh_var(false));
-            // Bind the pattern so later references see the type.
-            if (pat != null && pat.kind == Nk.N_PAT_IDENT) { inf.cache_type(pat, final_ty); }
+            /*
+             Bind the pattern so later references see the type. This used to be
+             `if (pat.kind == N_PAT_IDENT) cache_type(pat, final_ty)` ONLY, so a
+             destructuring let -- `let (a, b) = g(x)` where g returns (i64, bool)
+             -- bound NOTHING: `a` was a fresh variable, not i64, and
+             `fn f : i64 -> str | x -> let (a, b) = g(x); a` was accepted with 0
+             mismatches. bind_pattern_type distributes the tuple's components to
+             the sub-patterns (and honours a component annotation).
+            */
+            if (pat != null)
+            {
+                if (pat.kind == Nk.N_PAT_IDENT) { inf.cache_type(pat, final_ty); }
+                else { inf.bind_pattern_type(pat, final_ty); }
+            }
             inf.cache_type(s, final_ty);
             return inf.tt.t_unit;
         }

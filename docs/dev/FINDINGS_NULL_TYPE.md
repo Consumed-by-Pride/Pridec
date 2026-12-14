@@ -601,3 +601,16 @@ position"), so a unit-returning block ending in a valued expression reported
 `i64 is not ()` — a warning about a difference the language allows (and
 `Low.finish_ret` ignores). Applying it removed 33 false warnings from the
 corpus (334 → 301).
+
+---
+
+# Sixteenth finding: a destructuring `let` bound nothing
+
+`infer_stmt`'s `let` arm bound the pattern only when it was an ident:
+
+    let (a, b) = g(x)     -- a and b are fresh variables, not the components
+
+so `fn f : i64 -> str | x -> let (a, b) = g(x); a` was accepted with 0
+mismatches. `bind_pattern_type` already distributes a tuple's component types
+to the sub-patterns (recursively, honouring component annotations) and was
+used for parameters; route every non-ident pattern through it.

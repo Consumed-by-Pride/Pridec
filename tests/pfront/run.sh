@@ -2267,6 +2267,19 @@ fi
 # Five machine/effect ops (syscall, fence, atomic_*, volatile, asm) had no
 # infer_inner arm (fresh var); and "anything may be discarded in statement
 # position" was never applied by check_type_in.
+# A destructuring `let (a, b) = g(x)` bound nothing: the let arm only cached
+# N_PAT_IDENT, so components were fresh variables.
+dst=$("$BIN" tests/pfront/127_destructure_typed.pie -I stdlib -I . --lint 2>&1)
+dst_ok=1; dst_why=""
+echo "$dst" | grep -q 'type mismatches  : 2 ' || { dst_ok=0; dst_why="$dst_why destructured binders untyped"; }
+echo "$dst" | grep -q 'i64 is not str' || { dst_ok=0; dst_why="$dst_why first component type wrong"; }
+echo "$dst" | grep -q 'errors    : 0' || { dst_ok=0; dst_why="$dst_why frontend errors"; }
+if [ $dst_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (destructuring let binds component types)\n' "destructure_typed"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "destructure_typed" "$dst_why"
+fi
+
 mot=$("$BIN" tests/pfront/126_machine_ops_typed.pie -I stdlib -I . --lint 2>&1)
 mot_ok=1; mot_why=""
 echo "$mot" | grep -q 'type mismatches  : 3 ' || { mot_ok=0; mot_why="$mot_why machine op typed as wildcard"; }
