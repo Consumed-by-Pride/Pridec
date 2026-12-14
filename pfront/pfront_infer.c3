@@ -885,6 +885,20 @@ fn int Inferencer.infer_inner(Inferencer* inf, Node* e)
         case N_STMT_COMPOUND_ASSIGN:
             return inf.infer_stmt(e);
 
+        /*
+         String interpolation `"value \\{x}"` has kind N_EXPR_INTERP and had
+         no arm here: it fell to the default walker, which inferred the parts
+         and returned a fresh VARIABLE -- so the expression's type was unknown
+         and `"value \\{x}"` returned from a `() -> i64` function was accepted
+         with 0 mismatches. Its value is a string; the parts are checked (a
+         non-string part is formatted by lowering, so only infer them).
+        */
+        case N_EXPR_INTERP:
+        {
+            for (usz i = 0; i < e.child_count; i++) { inf.infer(e.children[i]); }
+            return inf.tt.t_string;
+        }
+
         case N_EXPR_INT:
         {
             // A suffixed literal is concrete; an unsuffixed one is a numeric

@@ -2253,6 +2253,19 @@ fi
 # A one-line clause body is the bare statement node, not a block. infer_inner
 # had no statement arm, so `| () -> return "s"` fell to the default walker and
 # the return value was never checked (0 mismatches).
+# String interpolation (N_EXPR_INTERP) had no arm in infer_inner and fell to
+# the default walker: its type was a fresh variable, so `"value \{x}"` in an
+# i64-returning function was accepted (0 mismatches).
+itp=$("$BIN" tests/pfront/122_interp_typed.pie -I stdlib -I . --lint 2>&1)
+itp_ok=1; itp_why=""
+echo "$itp" | grep -q 'type mismatches  : 1 ' || { itp_ok=0; itp_why="$itp_why interpolation typed as wildcard"; }
+echo "$itp" | grep -q 'errors    : 0' || { itp_ok=0; itp_why="$itp_why frontend errors"; }
+if [ $itp_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (string interpolation has type str)\n' "interp_typed"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "interp_typed" "$itp_why"
+fi
+
 ooc=$("$BIN" tests/pfront/121_oneline_return_checked.pie -I stdlib -I . --lint 2>&1)
 ooc_ok=1; ooc_why=""
 echo "$ooc" | grep -q 'type mismatches  : 2 ' || { ooc_ok=0; ooc_why="$ooc_why one-line return not checked"; }
