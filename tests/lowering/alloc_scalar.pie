@@ -1,0 +1,14 @@
+-- EXIT: 41
+-- unit A1: `alloc` of a builtin scalar. `alloc [i64; 2]` and `alloc Grid`
+-- already lowered; this is the third spelling -- a bare builtin type name --
+-- which the lowerer used to refuse with "not lowered yet (alloc of this type)".
+fn make : () -> *i32 ! [Alloc]
+  | () -> alloc i32
+
+fn main : () -> i64 ! [Alloc]
+  | () ->
+      let p : *i32 = make()
+      *p = 41i32
+      let r : i64 = (*p) as i64
+      free p
+      r
