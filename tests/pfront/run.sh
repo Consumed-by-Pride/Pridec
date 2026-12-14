@@ -2163,6 +2163,26 @@ else
   fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "strict_types_promote" "$sp_why"
 fi
 
+# A function VALUE's type is its closure record. `Low.hint` had no arm for a bare
+# function identifier, so `~Bytes my_function` refused with "cannot determine the
+# type of the quoted code" -- blaming the quotation for a missing identifier
+# answer. examples/sigils.pie never emitted because of it.
+fnv=$(mktemp -d)
+cp tests/pfront/112_fn_value_hint.pie "$fnv/"
+fnv_out=$("$BIN" "$fnv/112_fn_value_hint.pie" -I tests/pfront -I stdlib -I . --emit-air-low 2>&1)
+rm -rf "$fnv"
+fnv_ok=1; fnv_why=""
+echo "$fnv_out" | grep -q 'lowered ->' || { fnv_ok=0; fnv_why="$fnv_why function value not typed"; }
+echo "$fnv_out" | grep -q 'errors    : 0' || { fnv_ok=0; fnv_why="$fnv_why frontend errors"; }
+sig_out=$("$BIN" examples/sigils.pie -I stdlib -I . --emit-air-low 2>&1)
+echo "$sig_out" | grep -q 'lowered ->' || { fnv_ok=0; fnv_why="$fnv_why sigils.pie still refuses"; }
+rm -f examples/sigils.low.air
+if [ $fnv_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (a function name has a type; sigils.pie emits)\n' "fn_value_hint"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "fn_value_hint" "$fnv_why"
+fi
+
 # Record row semantics: exercise typed width/depth rows, incompatible field
 # intersections, Boolean row formulas, and dynamic storage beyond 64 labels.
 rec_sem=$("$BIN" tests/pfront/100_records_semantics.pie -I stdlib -I . 2>&1)

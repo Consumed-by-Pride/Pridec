@@ -1160,6 +1160,26 @@ fn AirTyp* Low.hint(Low* lw, Node* n)
             if (v != null) { return v.t; }
             if (r != null && r.kind == Nk.N_DECL_CONST && r.type_ann != null) { return lw.ty(r.type_ann); }
             if (r != null && (r.kind == Nk.N_DECL_STATIC || r.kind == Nk.N_DECL_LET)) { return lw.static_ty(r); }
+            /*
+             A FUNCTION is a value too, and it has a type: the closure record it
+             is converted to when used as one. Without this arm `hint` had no
+             answer for a bare function name, so `~Bytes my_function` refused
+             with "cannot determine the type of the quoted code" -- the quoted
+             operand's type is that closure type, and the only thing missing was
+             the identifier having an answer at all.
+
+             Errors are saved and restored because fn_for reports unsupported
+             shapes (a generic function used without type arguments); a HINT
+             must never turn a probe into a diagnostic. `hint` returns null on
+             failure and the caller reports once.
+            */
+            if (r != null && (r.kind == Nk.N_DECL_FN || r.kind == Nk.N_DECL_EXTERN_FN))
+            {
+                int he = lw.errors; int hfe = lw.fn_errors;
+                FnInfo* hfi = lw.fn_for(r);
+                if (hfi == null) { lw.errors = he; lw.fn_errors = hfe; return null; }
+                return hfi.fnty;   // a function VALUE's type is its closure record, not its return
+            }
             return null;
         }
         case Nk.N_EXPR_CAST: return lw.ty(n.type_ann);

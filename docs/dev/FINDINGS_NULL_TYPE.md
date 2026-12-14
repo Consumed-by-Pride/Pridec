@@ -212,3 +212,61 @@ that something is consistent.
 `--dead-code`, `--no-verify`, `--no-theory`, `--no-opt` and `--strict-vis` were checked the same
 way (behavioural diff, not grep, because flags travel through parameters) and all change
 observable output. `--strict-types` was the only dead one.
+
+---
+
+# Third finding: a function had no type, so a quotation blamed itself
+
+`examples/sigils.pie` was one of two corpus programs that never emitted:
+
+```
+air-low: error: 31:22: in `main`: cannot determine the type of the quoted code
+```
+
+The message blames the **quotation**. The missing answer was the **identifier**. `Low.hint`
+answers for `N_DECL_VAR`, `N_DECL_CONST` and `N_DECL_STATIC` — and for nothing else. A bare
+function name fell through to `return null`, so any construct that needed the *type* of a
+function used as a value had nothing to ask.
+
+Isolated by trying each sigil in `sigils.pie` separately:
+
+| expression | before | after |
+|---|---|---|
+| `~Tree (x + y * z)` | emits | emits |
+| `~Data my_vec3f` | emits | emits |
+| **`~Bytes my_function`** | **refuses** | **emits** |
+| `~Bytes (f(x) + g(y))` | emits | emits |
+
+The fix is `hfi.fnty`, **not** `hfi.ret`: a function *value* has its closure-record type, not
+its return type. Getting that wrong would have made `~Bytes my_function` type as `i64` and
+produce a silently wrong quotation — a worse outcome than the refusal.
+
+Errors are saved and restored around the probe. `fn_for` reports unsupported shapes (a generic
+function used without type arguments), and a hint must never turn a probe into a diagnostic:
+`hint` returns null and the *caller* reports once.
+
+## Measured
+
+| | before | after |
+|---|---:|---:|
+| corpus programs that emit cleanly | 234 / 237 | **235 / 237** |
+| corpus programs that refuse | 2 | **1** |
+| clean audit files | 139 | **140** |
+| pfront | 197 | **199** |
+
+Only `examples/generics_demo.pie` refuses now, and that one needs a representation decision,
+not a missing arm.
+
+## The pattern, stated once
+
+Three findings in a row had the same shape:
+
+1. `null` resolved as a builtin type and had no type → wildcard.
+2. `--strict-types` parsed into a field nothing read → dead flag.
+3. A function identifier was a value nothing could type → refusal blamed the wrong construct.
+
+> **A name that resolves is not a value that has a type, a field that is written is not a flag
+> that works, and a diagnostic names where it surfaced, not where it is missing.**
+
+Each was found by asking "what would have to be true for this to work?" rather than by reading
+the error message. The error messages were, in all three cases, pointing at the wrong thing.
