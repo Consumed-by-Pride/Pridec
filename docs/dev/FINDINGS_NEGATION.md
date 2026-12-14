@@ -54,11 +54,18 @@ level** and fails at two distinct layers beneath it, neither of which is "erasur
 | layer | negation support | evidence |
 |---|---|---|
 | front-end set algebra, *simple* complements | **works, correctly** | `tests/pfront/102_semantic_types.pie`: `15 assignability checks (12 accepted, 3 rejected)`, `errors: 0` |
-| front-end set algebra, *negation inside an intersection* | **FAILS** | `i32 -> i32 ∩ ¬null` rejects the identity function: `set algebra 1 check (0 accepted, 1 rejected)` |
+| front-end set algebra, *negation inside an intersection* | **was failing, now works** | was `1 check (0 rejected)` because `null` was an unknown; now `4 checks (3 accepted, 1 rejected)` |
 | `TypeTable.disjoint` (the disjointness proof) | **deliberately excluded** | `pfront/pfront_types.c3:639` returns `false` for `TY_NEGATION` / `TY_TOP` / `TY_VAR` |
 | AIR `Low.ty` (representation) | **absent** | no `N_TY_NEGATION` arm; falls to `default` |
 
-**The second row is the important one, and it is not what I expected.** `¬bool` alone works
+> **UPDATE (same day): the `null` half of this is FIXED, and it was a different bug.**
+> `T ∩ ¬null` failed because `null` — though registered as a builtin type name — was never mapped
+> to a type, so it became an unconstrained variable. See `FINDINGS_NULL_TYPE.md`. With that fixed,
+> `i32 -> i32 ∩ ¬null` is **accepted** and `*i32 -> i32 ∩ ¬null` is still **rejected**. The
+> negation-in-intersection machinery was correct all along; it was being handed an unknown.
+> What remains below is the *lowering* problem, which is real and separate.
+
+**The second row was the important one, and it was not what I expected.** `¬bool` alone works
 (`let accepts_complement: NotBool = 7` is accepted, `= true` is rejected). But the moment a
 negation appears **inside an intersection**, the checker refuses a value that is obviously
 valid:
@@ -89,9 +96,11 @@ confirmed instance in the front end, after a refusal that could publish AIR. It 
 whether the pattern should be a gate: **any counter that can record a rejection must be able to
 become an error.**
 
-So `docs/reference/v.md:714`'s headline example fails **twice**, at two independent layers:
-the checker cannot prove `i32` satisfies `i32 ∩ ¬null`, and the lowerer cannot represent it.
-Fixing the lowerer alone would not make the spec's own example work.
+So `docs/reference/v.md:714`'s headline example failed **twice**, at two independent layers: the
+checker could not prove `i32` satisfies `i32 ∩ ¬null`, and the lowerer cannot represent it. Both
+were real. **The checker layer is now fixed** (`FINDINGS_NULL_TYPE.md`); the lowerer layer is the
+subject of the rest of this file. The ordering claim that follows still holds — it just turns out
+the checker fix was smaller than I thought, because the bug was not in the set algebra at all.
 
 The first row deserves emphasis, because it means the *language* is not the problem. In
 `102_semantic_types.pie`, `let accepts_complement: NotBool = 7` is **accepted** and

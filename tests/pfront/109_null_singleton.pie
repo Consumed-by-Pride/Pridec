@@ -1,0 +1,19 @@
+-- `null` is a TYPE as well as a literal: the singleton set holding only the
+-- null pointer. Spec 13.1's canonical example is `type NonNull<T> = T ∩ ¬null`,
+-- and it could not be checked because `null` was registered as a builtin type
+-- name but never mapped to a type: `T ∩ ¬null` became `T ∩ ¬?t`.
+--
+-- The pointer representation is ptr(never) -- a pointer with no addressable
+-- value -- so no new TyKind is needed and TY_PTR/TY_NEVER/TY_NEVER disjointness
+-- already behave correctly.
+type NonNullInt = i32 ∩ ¬null
+type NonNullPtr = *i32 ∩ ¬null
+
+fn accepts_int : i32 -> NonNullInt
+  | n -> n
+
+fn rejects_ptr : *i32 -> NonNullInt
+  | p -> p
+
+fn keeps_ptr : NonNullPtr -> *i32
+  | p -> p

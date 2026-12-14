@@ -2079,6 +2079,24 @@ else
   fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "semantic_type_values" "$set_why"
 fi
 
+# `null` is a TYPE, not only a literal: the singleton holding the null pointer.
+# Spec 13.1's `type NonNull<T> = T ∩ ¬null` silently became `T ∩ ¬?t` because
+# the builtin name resolved but was never mapped to a type, so no disjointness
+# could be proven and the canonical example was rejected. The mapping is
+# ptr(never), which needs no new TyKind. The rejected case must STAY rejected:
+# a pointer into an i32 is a value that could be null.
+null_sem=$("$BIN" tests/pfront/109_null_singleton.pie -I stdlib -I . 2>&1)
+null_ok=1; null_why=""
+echo "$null_sem" | grep -q 'types mapped .*(0 unknown names)' || { null_ok=0; null_why="$null_why null is unresolved"; }
+echo "$null_sem" | grep -q 'set algebra .*4 assignability checks (3 accepted, 1 rejected)' || { null_ok=0; null_why="$null_why null disjointness"; }
+echo "$null_sem" | grep -q 'type mismatches  : 1 ' || { null_ok=0; null_why="$null_why rejection boundary"; }
+echo "$null_sem" | grep -q 'errors    : 0' || { null_ok=0; null_why="$null_why frontend errors"; }
+if [ $null_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (null is a type: T ∩ ¬null accepts T, rejects *T, 0 unknown names)\n' "null_singleton_type"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "null_singleton_type" "$null_why"
+fi
+
 # Record row semantics: exercise typed width/depth rows, incompatible field
 # intersections, Boolean row formulas, and dynamic storage beyond 64 labels.
 rec_sem=$("$BIN" tests/pfront/100_records_semantics.pie -I stdlib -I . 2>&1)

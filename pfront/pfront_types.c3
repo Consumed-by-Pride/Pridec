@@ -119,6 +119,13 @@ struct TypeTable
     int t_string;
     int t_never;
     int t_top;
+    // The type `null` names: the null pointer, i.e. ptr(never) -- a pointer
+    // that contains no addressable value. `null` is registered as a builtin
+    // TYPE in the resolver (spec 13.1: `T ∩ ¬null`), but primitive_of never
+    // mapped it, so `T ∩ ¬null` became `T ∩ ¬?t` and nothing could prove
+    // disjointness. ptr(never) needs no new TyKind: TY_PTR, TY_NEVER,
+    // disjoint and subtype all already handle it correctly.
+    int t_null;
     int t_i8; int t_i16; int t_i32; int t_i64;
     int t_u8; int t_u16; int t_u32; int t_u64;
     int t_f32; int t_f64;
@@ -168,6 +175,7 @@ fn void TypeTable.init(TypeTable* t)
     t.t_string = t.mk_simple(TyKind.TY_STRING);
     t.t_never  = t.mk_simple(TyKind.TY_NEVER);
     t.t_top    = t.mk_simple(TyKind.TY_TOP);
+    t.t_null   = t.mk_ptr(t.t_never, false);   // the null pointer: no addressable value
     t.t_i8  = t.mk_int(8, true);   t.t_u8  = t.mk_int(8, false);
     t.t_i16 = t.mk_int(16, true);  t.t_u16 = t.mk_int(16, false);
     t.t_i32 = t.mk_int(32, true);  t.t_u32 = t.mk_int(32, false);
@@ -675,6 +683,19 @@ fn bool TypeTable.disjoint(TypeTable* t, int a, int b, int depth)
     {
         case TyKind.TY_NAMED:
             return na.decl != nb.decl;
+        case TyKind.TY_PTR:
+            // ptr(never) is the null pointer: no addressable value, so it
+            // shares no value with a pointer into a real type. This is what
+            // makes `i32 <: ¬null` and `*T <: ¬null` provable.
+            if (na.arg_count == 1 && nb.arg_count == 1)
+            {
+                int ca = t.find(na.args[0]); int cb = t.find(nb.args[0]);
+                if (t.nodes[ca].kind == TyKind.TY_NEVER || t.nodes[cb].kind == TyKind.TY_NEVER)
+                {
+                    return t.nodes[ca].kind != t.nodes[cb].kind;
+                }
+            }
+            return false;
         case TyKind.TY_TUPLE:
         {
             if (na.arg_count != nb.arg_count) { return true; }
@@ -940,8 +961,15 @@ fn void TypeTable.write(TypeTable* t, int id, char* buf, usz cap, usz* pos, int 
         }
         case TY_PTR:
         {
-            append(buf, cap, pos, n.is_mut ? "*mut " : "*");
-            if (n.arg_count > 0) { t.write(n.args[0], buf, cap, pos, depth + 1); }
+            if (n.arg_count == 1 && t.find(n.args[0]) == t.find(t.t_never))
+            {
+                append(buf, cap, pos, "null");   // the null pointer, not `*never`
+            }
+            else
+            {
+                append(buf, cap, pos, n.is_mut ? "*mut " : "*");
+                if (n.arg_count > 0) { t.write(n.args[0], buf, cap, pos, depth + 1); }
+            }
         }
         case TY_REF:
         {
@@ -1091,6 +1119,9 @@ fn int TypeMapper.primitive_of(TypeMapper* m, uint name_id)
     if (n == 3 && s[0] == 'a' && s[1] == 'n' && s[2] == 'y') { return m.tt.t_top; }
     if (n == 5 && s[0] == 'n' && s[1] == 'e' && s[2] == 'v') { return m.tt.t_never; }
     if (n == 4 && s[0] == 'b' && s[1] == 'y' && s[2] == 't' && s[3] == 'e') { return m.tt.t_u8; }
+    if (n == 4 && s[0] == 'n' && s[1] == 'u' && s[2] == 'l' && s[3] == 'l') { return m.tt.t_null; }
+    if (n == 8 && s[0] == 'n' && s[1] == 'u' && s[2] == 'l' && s[3] == 'l'
+        && s[4] == 'p' && s[5] == 't' && s[6] == 'r') { return m.tt.t_null; }   // C23 spelling
     return NO_TYPE;
 }
 
