@@ -2272,6 +2272,19 @@ fi
 # A match arm's pattern was never bound: variant payload / struct-field
 # binders were fresh variables.
 # `for x in xs` never bound x to the iterable's element type.
+# An unsuffixed float literal must adopt its expected float type (f32), like
+# an unsuffixed int literal; an explicit 1.5f64 must still warn.
+flt=$("$BIN" tests/pfront/130_float_literal_adapts.pie -I stdlib -I . --lint 2>&1)
+flt_ok=1; flt_why=""
+echo "$flt" | grep -q 'type mismatches  : 1 ' || { flt_ok=0; flt_why="$flt_why float literal not adapting"; }
+echo "$flt" | grep -q 'f64 is not f32' || { flt_ok=0; flt_why="$flt_why explicit f64 should warn"; }
+echo "$flt" | grep -q 'errors    : 0' || { flt_ok=0; flt_why="$flt_why frontend errors"; }
+if [ $flt_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (unsuffixed float literal adopts f32; explicit f64 warns)\n' "float_literal_adapts"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "float_literal_adapts" "$flt_why"
+fi
+
 fbt=$("$BIN" tests/pfront/129_for_binder_typed.pie -I stdlib -I . --lint 2>&1)
 fbt_ok=1; fbt_why=""
 echo "$fbt" | grep -q 'type mismatches  : 1 ' || { fbt_ok=0; fbt_why="$fbt_why for binder untyped"; }

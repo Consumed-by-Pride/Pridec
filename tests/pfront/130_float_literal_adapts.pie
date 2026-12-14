@@ -1,0 +1,27 @@
+-- An unsuffixed FLOAT literal never adopted its expected type, unlike an
+-- unsuffixed integer literal (and unlike Low.lit, which already lowers a
+-- float literal at the wanted width, air_low.c3:2299). docs/reference/v.md:181
+-- "floats (suffix selects type, default f64)". So every f32 context warned:
+--   fn f : () -> f32 | () -> 1.5
+--   let mut x : f32 = 0.0; x = 2.5
+--   g(1.5)  with g : f32 -> f32
+-- The parser stamps both 3.14 and 3.14f64 with width 64 (pfront_parse.c3:2894),
+-- so the suffix is read off the literal text: an `f` in TOKEN_LIT_FLOAT is the
+-- width suffix. An EXPLICIT f64 in an f32 position must still warn.
+fn lit : () -> f32
+  | () -> 1.5
+
+fn assign : () -> f32
+  | () ->
+      let mut x : f32 = 0.0
+      x = 2.5
+      x
+
+fn take : f32 -> f32
+  | x -> x
+
+fn arg : () -> f32
+  | () -> take(1.5)
+
+fn explicit_f64_still_warns : () -> f32
+  | () -> 1.5f64

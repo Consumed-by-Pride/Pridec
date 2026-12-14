@@ -1676,12 +1676,45 @@ fn int Inferencer.infer_call(Inferencer* inf, Node* e)
     }
     pfront_types::TyNode* cn = &inf.tt.nodes[cr];
 
-    // Collect argument types.
+    /*
+     Collect argument types. When the callee is a known fn, each argument is
+     checked against ITS parameter type, so an unsuffixed numeric literal
+     adopts it: `g(1.5)` with `g : f32 -> f32` used to infer the literal as
+     f64 in argument position and warn "f64 is not f32" -- while
+     `let x : f32 = 1.5` was accepted. The parameter type is known here, so
+     this is the one place the literal can adapt.
+    */
     int[pfront_types::MAX_TYPE_ARGS] args;
     usz na = 0;
-    for (usz i = 1; i < e.child_count && na < pfront_types::MAX_TYPE_ARGS - 1; i++)
+    usz argc = e.child_count > 1 ? e.child_count - 1 : 0;
+    if (argc > pfront_types::MAX_TYPE_ARGS - 1) { argc = pfront_types::MAX_TYPE_ARGS - 1; }
+    usz np0 = 0;
+    int ret0 = pfront_types::NO_TYPE;
+    bool tuple_form = false;
+    int tup0 = pfront_types::NO_TYPE;
+    if (cn.kind == TyKind.TY_FN)
     {
-        args[na] = inf.infer(e.children[i]);
+        np0 = cn.arg_count > 0 ? cn.arg_count - 1 : 0;
+        ret0 = cn.arg_count > 0 ? cn.args[cn.arg_count - 1] : inf.tt.t_unit;
+        if (np0 == 1 && argc > 1)
+        {
+            int p0 = inf.tt.find(cn.args[0]);
+            if (inf.tt.nodes[p0].kind == TyKind.TY_TUPLE && inf.tt.nodes[p0].arg_count == argc)
+            {
+                tuple_form = true;
+                tup0 = p0;
+            }
+        }
+    }
+    for (usz i = 0; i < argc; i++)
+    {
+        int want = pfront_types::NO_TYPE;
+        if (cn.kind == TyKind.TY_FN)
+        {
+            if (tuple_form) { want = inf.tt.nodes[tup0].args[i]; }
+            else if (np0 == argc && i < np0) { want = cn.args[i]; }
+        }
+        args[na] = inf.infer_arg_for(e.children[i + 1], want);
         na = na + 1;
     }
 
@@ -1874,6 +1907,48 @@ fn int Inferencer.infer_stmt(Inferencer* inf, Node* s)
     }
 }
 
+/*
+ `3.14f32` carries an explicit width suffix; `3.14` does not. The parser
+ stamps BOTH with p.width (it writes `w == 0 ? 64 : w` into the node,
+ pfront_parse.c3:2894), so the only way to tell a defaulted f64 from a
+ written f64 is the literal text: in a TOKEN_LIT_FLOAT an `f` is the width
+ suffix (`3.14f32`, `1.5e-3f32`), never an exponent or hex digit.
+*/
+fn bool Inferencer.float_suffixed(Inferencer* inf, Node* e)
+{
+    (void)inf;
+    if (e.p.sptr == null) { return true; }   // nothing to inspect: assume explicit
+    for (usz i = 0; i < e.p.slen; i++)
+    {
+        if (e.p.sptr[i] == 'f') { return true; }
+    }
+    return false;
+}
+
+/*
+ An argument in a checking position: an unsuffixed numeric literal adopts the
+ parameter's type, exactly as in `let x : f32 = 0.0`. Everything else is
+ inferred, and its mismatch is reported by the caller's check_type_in so the
+ sentence still names the call.
+*/
+fn int Inferencer.infer_arg_for(Inferencer* inf, Node* e, int expected)
+{
+    if (e == null) { return inf.tt.t_error; }
+    if (expected == pfront_types::NO_TYPE) { return inf.infer(e); }
+    bool unsuffixed = (e.kind == Nk.N_EXPR_INT && e.p.width == 0)
+                   || (e.kind == Nk.N_EXPR_FLOAT && !inf.float_suffixed(e));
+    if (!unsuffixed) { return inf.infer(e); }
+    int er = inf.tt.find(expected);
+    TyKind k = inf.tt.nodes[er].kind;
+    if (k == TyKind.TY_INT || k == TyKind.TY_FLOAT || k == TyKind.TY_VAR)
+    {
+        return inf.check(e, expected);
+    }
+    // Set-typed parameters keep their existing path (infer here, then the
+    // caller's check_type_in does the one assignability check).
+    return inf.infer(e);
+}
+
 // ── Checking direction ──────────────────────────────────────────────────────
 fn int Inferencer.check(Inferencer* inf, Node* e, int expected)
 {
@@ -1901,6 +1976,26 @@ fn int Inferencer.check(Inferencer* inf, Node* e, int expected)
                 inf.check_type(e, expected, found);
                 return expected;
             }
+        }
+    }
+    /*
+     An unsuffixed FLOAT literal adapts to the expected float type, exactly as
+     an unsuffixed integer literal does above -- docs/reference/v.md:181
+     "floats (suffix selects type, default f64)", and Low.lit adopts the
+     wanted float width (air_low.c3:2299: `want != null && ty_is_float(want)`
+     ? want : f64). There was no such branch, so `let v : Tensor<f32; 3> =
+     [| 1.0, 2.0, 3.0 |]` and `fn f : () -> f32 | () -> 1.5` and
+     `g(1.5)` with g : f32 -> f32 all warned "f64 is not f32".
+    */
+    if (e.kind == Nk.N_EXPR_FLOAT && !inf.float_suffixed(e))
+    {
+        int er = inf.tt.find(expected);
+        TyKind k = inf.tt.nodes[er].kind;
+        if (k == TyKind.TY_FLOAT)
+        {
+            inf.cache_type(e, expected);
+            inf.exprs_typed = inf.exprs_typed + 1;
+            return expected;
         }
     }
     if (e.kind == Nk.N_EXPR_ARRAY)

@@ -642,3 +642,22 @@ pattern, so the binder was an unconstrained name:
 
 The arm now binds the pattern to `element_of(iterable_type)` via
 `bind_pattern_type`.
+
+---
+
+# Nineteenth finding: an unsuffixed float literal never adapted
+
+An unsuffixed integer literal adopts its expected type (`let x : i32 = 0`),
+but a float literal did not — and the lowerer already adopted it
+(`Low.lit`, `air_low.c3:2299`: `want != null && ty_is_float(want) ? want : f64`):
+
+    fn f : () -> f32 | () -> 1.5                  -- "f64 is not f32"
+    let mut x : f32 = 0.0; x = 2.5                -- two warnings
+    g(1.5)   with g : f32 -> f32                  -- "f64 is not f32"
+
+The parser stamps both `3.14` and `3.14f64` with width 64, so the suffix is
+read off the literal text (an `f` in a `TOKEN_LIT_FLOAT` is the width suffix).
+`check` adopts a float expectation for an unsuffixed literal, and `infer_call`
+checks each argument against its parameter type (`infer_arg_for`) so the
+literal adapts in argument position as well. An explicit `1.5f64` in an `f32`
+position still warns. `examples/tensor_demo.pie` 14 → 1.
