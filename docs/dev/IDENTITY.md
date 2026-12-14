@@ -1,5 +1,16 @@
 # Pride's identity: the discussion the owner asked for
 
+> **SUPERSEDED IN PART — read `OWNER_ANSWERS.md` first.** The owner answered all five
+> questions on 2026-12-14. §4 below is now closed; the answers live in `OWNER_ANSWERS.md` and
+> they govern. Two claims in this file are **wrong** and corrected: §2.3's "there is no
+> type-erasure pass" (see `FINDINGS_NEGATION.md` — representation inference exists and works
+> for newtypes and collapsing intersections; only the `¬` arm is missing), and the identity
+> formulation, which the owner's advisor sharpened to *"the compiler must not impose an
+> unchosen programming discipline; it must be honest about what it understands, what it
+> assumes, and what it can represent."*
+>
+> This file is kept because the *reasoning* is still useful. It is not the current policy.
+
 Written 2026-12-14, after `PRIDE_DIRECTION.md` merged (#47). This is an agenda, not a
 decision record. It puts the identity question first and keeps the engineering second,
 because that is the order the owner asked for: *"we gotta have a discussion about pride's
@@ -118,21 +129,24 @@ fn as_notbool : i32 -> NotBool
   | n -> n
 ```
 
-The front end accepts this. `¬bool` is a real Pride type. The AIR emitter cannot represent
-it because there is **no type-erasure pass in the pipeline** — `¬bool` has no runtime
-representation to lower to, and nothing erases it on the way down.
+The front end accepts this. `¬bool` is a real Pride type. **CORRECTED:** the AIR emitter
+cannot represent it *not* because erasure is absent from the pipeline — representation
+inference exists and works, handling `newtype` and collapsing intersections — but because
+`Nk.N_TY_NEGATION` has no arm in `Low.ty` and there is no notion of unresolved disjointness.
+`¬A` is a set complement (`docs/reference/v.md:709`), not a refinement of `A`, so it has no
+single representation in general. See `FINDINGS_NEGATION.md` for the measured layering.
 
 So this program is refused not because Pride has a rule against it, which would be a
 legitimate opinion, but because a pass that should exist does not exist yet. That is not a
 veto; it is a hole. Holes get filled.
 
-And §2.1 now shows *how* to fill it. `--no-theory` demonstrates that the compiler already
-knows how to erase a compile-time fact — it erases a proven bound into nothing, and the
-unproven case into a `trap`. Erasure is not missing from the compiler; it is missing from
-the **type** path. `¬bool` is the same situation as a proven bound, one layer up: it is
-compile-time information that needs a runtime representation or a proof that none is needed.
-So §2.1 and this section are the same deliverable seen from two directions, which is why
-they should be designed together rather than queued separately.
+**And this is where I was wrong and the advisor was right.** I previously argued that §2.1
+(proof-driven check elimination) and this section (semantic erasure) were "the same deliverable
+seen from two directions." They are not. §2.1 answers *does this operation need a dynamic
+check?* This section answers *what representation remains when a type distinction disappears?*
+The corpus proves they are separate: `newtype UserId = i64` and `type Both = A ∩ A` both
+**emit today**, so representation inference exists; only the `¬` arm is missing. Answer 5
+splits them into two investigations. `FINDINGS_NEGATION.md` has the measurements.
 
 Note the totals moved the right way this round: refusals went **4 → 2** across the four
 merged round-02 PRs, and the corpus grew **229 → 235** (audit count) at the same time.

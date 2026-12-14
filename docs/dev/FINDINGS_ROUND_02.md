@@ -8,6 +8,13 @@ filed as work; the rest are recorded so they are not rediscovered.
 
 ## 1. There is no type-erasure pass (blocking, architectural)
 
+> **CORRECTED 2026-12-14 — this finding is too strong; see `FINDINGS_NEGATION.md`.** There *is*
+> representation inference in `Low.ty`, and it works: `newtype UserId = i64` emits, and so does
+> `type Both = A ∩ A`. What is missing is specifically an arm for `Nk.N_TY_NEGATION` plus a
+> notion of unresolved disjointness. The correct statement is one paragraph long in the new
+> file, with the measured table. Keep reading the rest of this entry only for the framing of
+> *why* it is architectural; ignore the claim that no pass exists.
+
 Found by agent 008. `examples/generics_demo.pie` refuses at
 `not lowered yet (type): ty-negation`. The reason is not a missing arm in `Low.ty`:
 
