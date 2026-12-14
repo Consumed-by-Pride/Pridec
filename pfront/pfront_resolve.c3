@@ -2057,6 +2057,49 @@ fn void Resolver.resolve_expr(Resolver* r, Node* e)
     r.expr_depth = r.expr_depth - 1;
 }
 
+fn void Resolver.resolve_value_name(Resolver* r, Node* e)
+{
+    if (e == null || e.name_id == 0) { return; }
+    Sym* s = r.scopes == null ? null : r.scopes.lookup(e.name_id, pfront_core::NS_VALUE);
+    if (s == null)
+    {
+        // A bare uppercase name may denote a type used as a value
+        // (constructor position), so try the type namespace too.
+        s = r.scopes == null ? null : r.scopes.lookup(e.name_id, pfront_core::NS_TYPE);
+    }
+    if (s != null)
+    {
+        e.resolved = s.decl;
+        e.sym = s;
+        s.used = true;
+        e.flags = e.flags | pfront_core::NF_RESOLVED;
+        r.resolved_count = r.resolved_count + 1;
+        if (s.kind == pfront_core::SymKind.SYM_BUILTIN_FN)
+        {
+            r.builtin_hits = r.builtin_hits + 1;
+        }
+        if (s.decl != null) { s.decl.flags = s.decl.flags | pfront_core::NF_USED; }
+    }
+    else if (r.iface_method_named(e.name_id) != null)
+    {
+        // `area(x)` where `area` is an interface method: bound to the
+        // interface declaration, lowered as `x.area()`.
+        Node* im = r.iface_method_named(e.name_id);
+        e.resolved = im;
+        e.flags = e.flags | pfront_core::NF_RESOLVED;
+        r.resolved_count = r.resolved_count + 1;
+        im.flags = im.flags | pfront_core::NF_USED;
+    }
+    else
+    {
+        r.unresolved_count = r.unresolved_count + 1;
+        r.diags.error_hint(pfront_core::Phase.PH_RESOLVE, 3005, e.line, e.col,
+                           "undefined name",
+                           "check spelling, or import the module that defines it",
+                           r.cur_file);
+    }
+}
+
 fn void Resolver.resolve_expr_inner(Resolver* r, Node* e)
 {
     if (e == null) { return; }
@@ -2082,45 +2125,15 @@ fn void Resolver.resolve_expr_inner(Resolver* r, Node* e)
             r.resolve_fn(e);
         }
         case N_EXPR_IDENT:
+            r.resolve_value_name(e);
+        case N_EXPR_SELF:
         {
-            if (e.name_id == 0) { break; }
-            Sym* s = r.scopes == null ? null : r.scopes.lookup(e.name_id, pfront_core::NS_VALUE);
-            if (s == null)
-            {
-                // A bare uppercase name may denote a type used as a value
-                // (constructor position), so try the type namespace too.
-                s = r.scopes == null ? null : r.scopes.lookup(e.name_id, pfront_core::NS_TYPE);
-            }
-            if (s != null)
-            {
-                e.resolved = s.decl;
-                e.sym = s;
-                s.used = true;
-                e.flags = e.flags | pfront_core::NF_RESOLVED;
-                r.resolved_count = r.resolved_count + 1;
-                if (s.kind == pfront_core::SymKind.SYM_BUILTIN_FN)
-                {
-                    r.builtin_hits = r.builtin_hits + 1;
-                }
-                if (s.decl != null) { s.decl.flags = s.decl.flags | pfront_core::NF_USED; }
-            }
-            else if (r.iface_method_named(e.name_id) != null)
-            {
-                // `area(x)` where `area` is an interface method: bound to the interface's declaration, lowered as `x.area()`
-                Node* im = r.iface_method_named(e.name_id);
-                e.resolved = im;
-                e.flags = e.flags | pfront_core::NF_RESOLVED;
-                r.resolved_count = r.resolved_count + 1;
-                im.flags = im.flags | pfront_core::NF_USED;
-            }
-            else
-            {
-                r.unresolved_count = r.unresolved_count + 1;
-                r.diags.error_hint(pfront_core::Phase.PH_RESOLVE, 3005, e.line, e.col,
-                                   "undefined name",
-                                   "check spelling, or import the module that defines it",
-                                   r.cur_file);
-            }
+            // The keyword spelling is also a binder name (`| self -> ...`).
+            // Give the expression the same symbol lookup as an ordinary value
+            // reference so type inference and unused-name analysis see that
+            // parameter rather than a fresh, unbound type.
+            if (e.name_id == 0) { e.name_id = r.interner.intern((char*)"self", 4); }
+            r.resolve_value_name(e);
         }
 
         case N_EXPR_PATH:

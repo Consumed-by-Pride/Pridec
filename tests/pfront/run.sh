@@ -117,6 +117,7 @@ declare -A EXPECT=(
   [94_strata]=3               # type strata: alias cycles are errors (Loop, Ping, Pong); variant/negative/non-regular recursion diagnosed
   [93_commute]=0              # commutativity: reductions (counter/maxmin), LWW pins order, FNV mixed monoids, impure call, heap write, NF_INDEPENDENT
   [92_quals]=0                # qualifiers: purity fixpoint, param writes via callees, read-only params, discarded pure results
+  [142_self_binding_type]=1    # one unbound `self` expression; two type mismatches are advisory
 )
 
 # ---------------------------------------------------------------------------
@@ -2285,6 +2286,7 @@ fi
 # Indexing a known non-container must be diagnosed.
 # `for` must reject values the lowerer cannot iterate.
 # Unary arithmetic/bitwise operators must reject incompatible operands.
+# `self` expressions must resolve to their pattern binder and inherit its type.
 # An enum variant constructor is not a fn, so its payload was never checked.
 # A struct pattern naming a field the struct does not declare must say so.
 # The fixed length is part of the array type: a truncated literal must warn.
@@ -2348,6 +2350,26 @@ if [ $uo_ok = 1 ]; then
   pass=$((pass+1)); printf '  PASS  %-26s (numeric/bitwise operand kinds checked)\n' "unary_operands"
 else
   fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "unary_operands" "$uo_why"
+fi
+
+# `self`'s keyword expression must resolve to the lexical self binder.
+sb=$("$BIN" tests/pfront/142_self_binding_type.pie -I stdlib -I . --lint 2>&1)
+sb_ok=1; sb_why=""
+echo "$sb" | grep -q 'type mismatches  : 2 ' || { sb_ok=0; sb_why="$sb_why self binder type mismatch count wrong"; }
+sb_w=$(echo "$sb" | grep -c 'warning\[W3100\]: inferred shape differs from the annotation' || true)
+[ "$sb_w" = 2 ] || { sb_ok=0; sb_why="$sb_why self values not typed from their binders"; }
+sb_u=$(echo "$sb" | grep -c 'error\[E3005\]: undefined name' || true)
+[ "$sb_u" = 1 ] || { sb_ok=0; sb_why="$sb_why unbound self was accepted"; }
+echo "$sb" | grep -q 'errors    : 1' || { sb_ok=0; sb_why="$sb_why permissive diagnostics count wrong"; }
+! echo "$sb" | grep -q 'warning\[W4001\]' || { sb_ok=0; sb_why="$sb_why resolved self binding still marked unused"; }
+sb_strict=$("$BIN" tests/pfront/142_self_binding_type.pie -I stdlib -I . --strict-types --lint 2>&1)
+sb_e=$(echo "$sb_strict" | grep -c 'error\[E3100\]: inferred shape differs from the annotation' || true)
+[ "$sb_e" = 2 ] || { sb_ok=0; sb_why="$sb_why strict-types promotion failed"; }
+echo "$sb_strict" | grep -q 'errors    : 3' || { sb_ok=0; sb_why="$sb_why strict error count wrong"; }
+if [ $sb_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (self references resolve to binder types)\n' "self_binding_type"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "self_binding_type" "$sb_why"
 fi
 
 fit=$("$BIN" tests/pfront/140_for_iterable.pie -I stdlib -I . --lint 2>&1)

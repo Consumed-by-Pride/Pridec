@@ -1,0 +1,26 @@
+-- `self` is a value name in patterns, but the parser gives its expression
+-- spelling a distinct N_EXPR_SELF node. Both spellings must resolve to and
+-- inherit the binder's type, rather than treating the expression as fresh.
+fn bad_self_result : i64 -> str
+  | self -> self
+
+fn bad_tuple_self_result : (i64, str) -> str
+  | (self, _) -> self
+
+fn good_self_int : i64 -> i64
+  | self -> self
+
+fn good_self_bool : bool -> bool
+  | self -> not self
+
+struct SelfCarrier
+  value : i64
+
+impl SelfCarrier
+  fn get : SelfCarrier -> i64
+    | self -> self.value
+
+-- Outside a scope that binds `self`, this must be an ordinary undefined-name
+-- error, not an unconstrained value.
+fn bad_unbound_self : () -> i64
+  | () -> self

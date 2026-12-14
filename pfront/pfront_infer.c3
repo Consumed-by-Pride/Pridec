@@ -1166,6 +1166,7 @@ fn int Inferencer.infer_inner(Inferencer* inf, Node* e)
             return inf.tt.t_never;
 
         case N_EXPR_IDENT:
+        case N_EXPR_SELF:
         case N_EXPR_PATH:
         {
             if (e.resolved != null) { return inf.type_of_decl(e.resolved); }

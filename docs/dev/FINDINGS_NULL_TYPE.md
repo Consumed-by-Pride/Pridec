@@ -836,3 +836,22 @@ resolves five spurious `i64 ∪ ?tN` mismatches in `stdlib/io.pie`,
 Fixture `141_unary_operands.pie` covers nine invalid operands, strict promotion,
 and valid scalar and union alternatives; the `unary_operands` gate was verified
 to fail when the inference fix was reverted.
+
+---
+
+# Thirty-first finding: `self` expressions lost their binder type
+
+The parser emits a `N_PAT_IDENT` for a `self` pattern but a separate
+`N_EXPR_SELF` for the expression spelling. The resolver did not look up that
+expression, and the inferencer had no `N_EXPR_SELF` case, so the expression
+fell through to a fresh type:
+
+    fn f : i64 -> str | self -> self                 -- 0 mismatches
+    fn g : (i64, str) -> str | (self, _) -> self    -- 0 mismatches
+
+The resolver now resolves the keyword expression through the ordinary value
+scope, marking the matching binder used; inference reads the binder's cached
+type. An unbound `self` now gets the same E3005 undefined-name diagnostic as
+other unbound values. Fixture `142_self_binding_type.pie` covers scalar and
+tuple binders, valid uses, an unbound reference, and `--strict-types`; the gate
+was verified to fail when the resolver/inference changes were reverted.
