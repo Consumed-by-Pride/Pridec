@@ -677,3 +677,18 @@ fills it for impl methods. When that is a function declaration, the node is a
 call whose arguments are the receiver followed by the written arguments —
 except a TYPE receiver (`Type.method(inst)`), which is disambiguation only,
 the same rule the lowerer applies. Type it like a call. Corpus 279 → 232.
+
+---
+
+# Twenty-first finding: struct literals never checked unknown/missing fields
+
+`docs/reference/v.md:502` says construction validates *"unknown / missing /
+mistyped fields"*; only the mistyped half existed in the inferencer:
+
+    P { x: 1, y: 2, z: 3 }     -- P has no z: 0 diagnostics
+    P { x: 1 }                 -- P also declares y: 0 diagnostics
+
+`N_EXPR_STRUCT_LIT` now reports `W3104 no such field on this struct: <name>`
+for an unknown field initialiser and, for a literal (an update carries the
+base's remaining fields), `W3105 struct literal is missing a declared field:
+<name>`.

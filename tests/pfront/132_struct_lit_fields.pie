@@ -1,0 +1,19 @@
+-- docs/reference/v.md:502 says struct construction validates "unknown /
+-- missing / mistyped fields". Only the mistyped half existed: `P { x: 1, z: 2 }`
+-- (P has no z) and `P { x: 1 }` (P also declares y) produced 0 diagnostics.
+-- An UPDATE (p { x: 2 }) is not required to list the other fields; a LITERAL is.
+type P = struct
+  x : i64
+  y : i64
+
+fn ok : () -> P
+  | () -> P { x: 1i64, y: 2i64 }
+
+fn unknown_field : () -> P
+  | () -> P { x: 1i64, y: 2i64, z: 3i64 }
+
+fn missing_field : () -> P
+  | () -> P { x: 1i64 }
+
+fn update_ok : P -> P
+  | p -> p { x: 5i64 }

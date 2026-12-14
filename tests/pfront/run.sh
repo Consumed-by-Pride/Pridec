@@ -2275,6 +2275,18 @@ fi
 # An unsuffixed float literal must adopt its expected float type (f32), like
 # an unsuffixed int literal; an explicit 1.5f64 must still warn.
 # N_EXPR_METHOD returned a fresh var regardless of what the method resolved to.
+# Struct construction must validate unknown and missing fields (docs:502).
+slf=$("$BIN" tests/pfront/132_struct_lit_fields.pie -I stdlib -I . --lint 2>&1)
+slf_ok=1; slf_why=""
+echo "$slf" | grep -q 'no such field on this struct: z' || { slf_ok=0; slf_why="$slf_why unknown field not reported"; }
+echo "$slf" | grep -q 'missing a declared field: y' || { slf_ok=0; slf_why="$slf_why missing field not reported"; }
+echo "$slf" | grep -q 'errors    : 0' || { slf_ok=0; slf_why="$slf_why frontend errors"; }
+if [ $slf_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (unknown and missing struct-literal fields reported)\n' "struct_lit_fields"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "struct_lit_fields" "$slf_why"
+fi
+
 mth=$("$BIN" tests/pfront/131_method_typed.pie -I stdlib -I . --lint 2>&1)
 mth_ok=1; mth_why=""
 echo "$mth" | grep -q 'type mismatches  : 1 ' || { mth_ok=0; mth_why="$mth_why method result untyped"; }

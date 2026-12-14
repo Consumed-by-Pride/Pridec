@@ -1257,17 +1257,62 @@ fn int Inferencer.infer_inner(Inferencer* inf, Node* e)
                 if (fi == null) { continue; }
                 int fv = inf.infer(fi.child(0));
                 if (sdecl == null) { continue; }
+                bool found = false;
                 for (usz k = 0; k < sdecl.child_count; k++)
                 {
                     Node* fd = sdecl.children[k];
                     if (fd == null || fd.kind != Nk.N_DECL_FIELD) { continue; }
                     if (fd.name_id != fi.name_id) { continue; }
+                    found = true;
                     if (fd.type_ann != null)
                     {
                         int want = inf.map_type(fd.type_ann);
                         inf.check_type_in(fi.child(0), fi, want, fv);
                     }
                     break;
+                }
+                /*
+                 docs/reference/v.md:502 -- construction validates "unknown /
+                 missing / mistyped fields". Only the mistyped half existed:
+                 `P { x: 1, z: 2 }` (P has no z) and `P { x: 1 }` (P also has
+                 y) both produced 0 diagnostics. Name the unknown field, and
+                 for a LITERAL (not an update, which carries the base's other
+                 fields) require the declared fields to be present.
+                */
+                if (!found)
+                {
+                    char[128] mb;
+                    char* fnm = inf.interner.text(fi.name_id);
+                    usz p2 = 0;
+                    mb[0] = 0;
+                    obl_copy(&mb[0], 128, &p2, "no such field on this struct: ");
+                    if (fnm != null) { obl_copy(&mb[0], 128, &p2, fnm); }
+                    inf.diags.advisory(pfront_core::Phase.PH_RESOLVE, 3104, fi.line, fi.col,
+                                       &mb[0], inf.file);
+                }
+            }
+            if (sdecl != null && e.resolved != null
+                && (e.resolved.kind == Nk.N_DECL_STRUCT || e.resolved.kind == Nk.N_DECL_UNION))
+            {
+                for (usz k = 0; k < sdecl.child_count; k++)
+                {
+                    Node* fd = sdecl.children[k];
+                    if (fd == null || fd.kind != Nk.N_DECL_FIELD) { continue; }
+                    bool given = false;
+                    for (usz i = 1; i < e.child_count; i++)
+                    {
+                        Node* fi = e.children[i];
+                        if (fi != null && fi.name_id == fd.name_id) { given = true; break; }
+                    }
+                    if (given) { continue; }
+                    char* fnm = inf.interner.text(fd.name_id);
+                    char[128] mb;
+                    usz p2 = 0;
+                    mb[0] = 0;
+                    obl_copy(&mb[0], 128, &p2, "struct literal is missing a declared field: ");
+                    if (fnm != null) { obl_copy(&mb[0], 128, &p2, fnm); }
+                    inf.diags.advisory(pfront_core::Phase.PH_RESOLVE, 3105, e.line, e.col,
+                                       &mb[0], inf.file);
                 }
             }
             /*
