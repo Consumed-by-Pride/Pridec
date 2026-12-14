@@ -518,3 +518,20 @@ findings from (2) (`str` initialising a `*u8` field, `0.0` as `f32`) remain.
 
 > A probe that finds nothing is evidence about the probe. Four silent
 > acceptances only surfaced once the rules were walked one construct at a time.
+
+---
+
+# Eleventh finding: a lambda carried no type
+
+The `N_EXPR_LAMBDA` arm walked its children for side effects and returned a
+`fresh_var`. So a closure was an unconstrained variable, and **nothing checked
+its body**:
+
+    let g = fn () -> i64 { "not an i64" }      -- 0 diagnostics
+    take(fn (x: str) -> i64 { 1i64 })          -- accepted for `fn(i64) -> i64`
+
+A lambda now gets the fn type it declares (its `N_DECL_PARAM` children carry
+the parameter annotations, `type_ann` the result), its parameters are bound,
+and the body is checked against the result — the shape of `check_fn`, per
+expression. The two bad closures above now report `str is not i64` and
+`(str) -> i64 is not (i64) -> i64`.

@@ -2248,6 +2248,20 @@ fi
 # Struct field values were never checked (0 diagnostics for `P { x: "nope" }`);
 # the `[v; n]` repeat marker was never read (inferred as a 2-element array);
 # `!` on an integer was typed bool (lowerer does AUN_BITNOT).
+# The lambda arm returned a fresh variable: closures carried no type and their
+# bodies were unchecked. A `() -> i64` closure returning `"s"` gave 0 warnings.
+lmt=$("$BIN" tests/pfront/120_lambda_typed.pie -I stdlib -I . --lint 2>&1)
+lmt_ok=1; lmt_why=""
+echo "$lmt" | grep -q 'type mismatches  : 2 ' || { lmt_ok=0; lmt_why="$lmt_why closure check count"; }
+echo "$lmt" | grep -q ':23:.*str is not i64' || { lmt_ok=0; lmt_why="$lmt_why bad closure result not reported"; }
+echo "$lmt" | grep -q 'call argument type does not match' || { lmt_ok=0; lmt_why="$lmt_why lambda param type not checked"; }
+echo "$lmt" | grep -q 'errors    : 0' || { lmt_ok=0; lmt_why="$lmt_why frontend errors"; }
+if [ $lmt_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (lambdas typed from their declaration; body checked)\n' "lambda_typed"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "lambda_typed" "$lmt_why"
+fi
+
 fir=$("$BIN" tests/pfront/119_field_init_and_repeat.pie -I stdlib -I . --lint 2>&1)
 fir_ok=1; fir_why=""
 echo "$fir" | grep -q 'type mismatches  : 2 ' || { fir_ok=0; fir_why="$fir_why field-init check count"; }

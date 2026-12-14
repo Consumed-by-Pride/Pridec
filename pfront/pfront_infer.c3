@@ -1249,17 +1249,66 @@ fn int Inferencer.infer_inner(Inferencer* inf, Node* e)
 
         case N_EXPR_LAMBDA:
         {
+            /*
+             A lambda was walked for side effects only and then given a FRESH
+             variable, so it carried no type and its body was never checked
+             against anything: `fn () -> i64 { "s" }` produced 0 diagnostics,
+             and a lambda argument with the wrong parameter type was accepted
+             by the callee. Build the fn type the lambda declares (its
+             N_DECL_PARAM children carry the parameter annotations, `type_ann`
+             the result), bind the parameters, and CHECK the body against the
+             result -- the same shape as check_fn, one expression at a time.
+            */
+            int[pfront_types::MAX_TYPE_ARGS] ps;
+            usz np = 0;
+            for (usz i = 0; i < e.child_count; i++)
+            {
+                Node* c = e.children[i];
+                if (c == null || c.kind != Nk.N_DECL_PARAM) { continue; }
+                Node* pat = c.child(0);
+                Node* pt = c.type_ann;
+                if (pt == null && pat != null) { pt = pat.type_ann; }
+                ps[np] = pt != null ? inf.map_type(pt) : inf.tt.fresh_var(false);
+                if (np + 1 < pfront_types::MAX_TYPE_ARGS) { np = np + 1; }
+            }
+            int rr = e.type_ann != null ? inf.map_type(e.type_ann)
+                                        : inf.tt.fresh_var(false);
+            int fnty = inf.tt.mk_fn(&ps[0], np, rr);
+
+            int saved_ret = inf.current_ret;
+            inf.current_ret = rr;
+            usz pi = 0;
             for (usz i = 0; i < e.child_count; i++)
             {
                 Node* c = e.children[i];
                 if (c == null) { continue; }
-                if (c.kind == Nk.N_CLAUSE)
+                if (c.kind == Nk.N_DECL_PARAM)
                 {
-                    for (usz j = 1; j < c.child_count; j++) { inf.infer(c.children[j]); }
+                    if (pi < np)
+                    {
+                        Node* pat = c.child(0);
+                        if (pat != null) { inf.bind_pattern_type(pat, ps[pi]); }
+                    }
+                    pi = pi + 1;
                 }
-                else if (c.kind != Nk.N_DECL_PARAM) { inf.infer(c); }
+                else if (c.kind == Nk.N_CLAUSE)
+                {
+                    for (usz j = 1; j < c.child_count; j++)
+                    {
+                        Node* body = c.children[j];
+                        if (body == null) { continue; }
+                        if (e.type_ann != null) { inf.check(body, rr); }
+                        else { inf.infer(body); }
+                    }
+                }
+                else
+                {
+                    if (e.type_ann != null) { inf.check(c, rr); }
+                    else { inf.infer(c); }
+                }
             }
-            return inf.tt.fresh_var(false);
+            inf.current_ret = saved_ret;
+            return fnty;
         }
 
         default:
