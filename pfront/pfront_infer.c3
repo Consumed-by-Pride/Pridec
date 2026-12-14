@@ -2170,6 +2170,32 @@ fn int Inferencer.check(Inferencer* inf, Node* e, int expected)
             {
                 for (usz i = 0; i < e.child_count; i++) { inf.check(e.children[i], en.args[0]); }
             }
+            /*
+             The fixed length is part of the type: `[1, 2]` is NOT a
+             `[i64; 3]`, yet this branch checked only the elements and cached
+             the whole literal at the expected type, so `let a : [i64; 3] =
+             [1i64, 2i64]` and `a = [1i64, 2i64, 3i64]` were both accepted
+             with 0 mismatches (call arguments agreed only because unify
+             compares lengths).
+            */
+            if (en.kind == TyKind.TY_ARRAY)
+            {
+                bool have_len = true;
+                ulong actual_len = (ulong)e.child_count;
+                if (e.p.aux == 8 && e.child_count >= 2)
+                {
+                    if (e.children[1] != null && e.children[1].kind == Nk.N_EXPR_INT)
+                    {
+                        actual_len = (ulong)e.children[1].p.ival;
+                    }
+                    else { have_len = false; }
+                }
+                if (have_len && actual_len != en.length)
+                {
+                    int got = inf.tt.mk_array(en.args[0], actual_len);
+                    inf.report_mismatch_in(e, e, expected, got);
+                }
+            }
             inf.cache_type(e, expected);
             return expected;
         }

@@ -1,0 +1,19 @@
+-- The fixed length is part of the type: `[1, 2]` is not a `[i64; 3]`.
+-- The array check branch checked only the elements and cached the literal
+-- at the expected type, so a let/assign/return truncated array went unseen.
+fn ok : () -> [i64; 3]
+  | () -> [1i64, 2i64, 3i64]
+
+fn bad_let : () -> i64
+  | () ->
+      let a : [i64; 3] = [1i64, 2i64]
+      0i64
+
+fn bad_assign : () -> i64
+  | () ->
+      let mut a = [1i64, 2i64]
+      a = [1i64, 2i64, 3i64]
+      0i64
+
+fn bad_ret : () -> [i64; 3]
+  | () -> [1i64, 2i64]

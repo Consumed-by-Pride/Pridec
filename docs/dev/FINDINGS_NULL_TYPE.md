@@ -718,3 +718,16 @@ accepted; the binder became a fresh variable:
     fn bad : P -> i64 | P { q: a } -> a     -- 0 diagnostics
 
 `N_PAT_STRUCT` now reports `W3104 no such field on this struct: q`.
+
+---
+
+# Twenty-fourth finding: fixed array length not checked in the checking direction
+
+`check()` on an array literal against `[T; N]` checked the elements and then
+cached the literal at the expected type without comparing lengths:
+
+    let a : [i64; 3] = [1i64, 2i64]     -- 0 mismatches
+    a = [1i64, 2i64, 3i64]              -- a : [i64; 2]: 0 mismatches
+
+Call arguments were fine only because `unify` compares `length`. The array
+branch now reports `[i64; 2] is not [i64; 3]` (repeat form `[v; n]` included).

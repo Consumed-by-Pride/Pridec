@@ -2278,8 +2278,21 @@ fi
 # Struct construction must validate unknown and missing fields (docs:502).
 # An enum variant constructor is not a fn; its payload must still be checked.
 # A struct pattern must name fields the struct declares.
+# A fixed array's length is part of its type.
 # An enum variant constructor is not a fn, so its payload was never checked.
 # A struct pattern naming a field the struct does not declare must say so.
+# The fixed length is part of the array type: a truncated literal must warn.
+alen=$("$BIN" tests/pfront/135_array_length.pie -I stdlib -I . --lint 2>&1)
+alen_ok=1; alen_why=""
+echo "$alen" | grep -q 'type mismatches  : 3 ' || { alen_ok=0; alen_why="$alen_why array length unchecked"; }
+echo "$alen" | grep -q '\[i64; 2\] is not \[i64; 3\]' || { alen_ok=0; alen_why="$alen_why wrong length text"; }
+echo "$alen" | grep -q 'errors    : 0' || { alen_ok=0; alen_why="$alen_why frontend errors"; }
+if [ $alen_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (fixed array length checked against the annotation)\n' "array_length"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "array_length" "$alen_why"
+fi
+
 spf=$("$BIN" tests/pfront/134_struct_pattern_field.pie -I stdlib -I . --lint 2>&1)
 spf_ok=1; spf_why=""
 echo "$spf" | grep -q 'no such field on this struct: q' || { spf_ok=0; spf_why="$spf_why unknown pattern field not reported"; }
