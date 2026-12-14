@@ -2276,6 +2276,19 @@ fi
 # an unsuffixed int literal; an explicit 1.5f64 must still warn.
 # N_EXPR_METHOD returned a fresh var regardless of what the method resolved to.
 # Struct construction must validate unknown and missing fields (docs:502).
+# An enum variant constructor is not a fn; its payload must still be checked.
+# An enum variant constructor is not a fn, so its payload was never checked.
+vp=$("$BIN" tests/pfront/133_variant_payload.pie -I stdlib -I . --lint 2>&1)
+vp_ok=1; vp_why=""
+echo "$vp" | grep -q 'type mismatches  : 1 ' || { vp_ok=0; vp_why="$vp_why variant payload unchecked"; }
+echo "$vp" | grep -q 'is not i64' || { vp_ok=0; vp_why="$vp_why payload type wrong"; }
+echo "$vp" | grep -q 'errors    : 0' || { vp_ok=0; vp_why="$vp_why frontend errors"; }
+if [ $vp_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (enum variant payload checked against declaration)\n' "variant_payload"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "variant_payload" "$vp_why"
+fi
+
 slf=$("$BIN" tests/pfront/132_struct_lit_fields.pie -I stdlib -I . --lint 2>&1)
 slf_ok=1; slf_why=""
 echo "$slf" | grep -q 'no such field on this struct: z' || { slf_ok=0; slf_why="$slf_why unknown field not reported"; }

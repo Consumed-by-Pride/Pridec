@@ -1778,6 +1778,44 @@ fn int Inferencer.infer_binary(Inferencer* inf, Node* e)
 fn int Inferencer.infer_call(Inferencer* inf, Node* e)
 {
     if (e.child_count == 0) { return inf.tt.t_error; }
+    /*
+     An enum variant constructor is not a fn, so its payload was never
+     checked: `A("s")` for `A(i64)` produced 0 diagnostics (the TY_NAMED
+     fall-through returned the enum type and ignored every argument). Type
+     the call from the variant's declared payload fields and check each
+     argument against its field type.
+    */
+    Node* cn0 = e.children[0];
+    if (cn0 != null && cn0.resolved != null && cn0.resolved.kind == Nk.N_DECL_VARIANT)
+    {
+        Node* vd = cn0.resolved;
+        Node* ed = vd.parent;
+        int vret = ed != null ? inf.tt.mk_named(ed, ed.name_id) : inf.tt.fresh_var(false);
+        int[pfront_types::MAX_TYPE_ARGS] pty;
+        usz pn = 0;
+        for (usz i = 0; i < vd.child_count && pn < pfront_types::MAX_TYPE_ARGS - 1; i++)
+        {
+            Node* c = vd.children[i];
+            if (c == null || !pfront_core::is_type(c.kind)) { continue; }
+            pty[pn] = inf.map_type(c);
+            pn = pn + 1;
+        }
+        usz argc0 = e.child_count > 1 ? e.child_count - 1 : 0;
+        if (argc0 != pn)
+        {
+            inf.arity_errors = inf.arity_errors + 1;
+            inf.diags.advisory(pfront_core::Phase.PH_RESOLVE, 3102, e.line, e.col,
+                               (char*)(argc0 < pn ? "too few arguments" : (char*)"too many arguments"),
+                               inf.file);
+            return vret;
+        }
+        for (usz i = 0; i < pn; i++)
+        {
+            int av = inf.infer_arg_for(e.children[i + 1], pty[i]);
+            inf.check_type_in(e.children[i + 1], e, pty[i], av);
+        }
+        return vret;
+    }
     int callee = inf.infer(e.children[0]);
     int cr = inf.tt.find(callee);
     // A generic callee (`fn id<T> : T -> T`) maps its parameter node to ONE

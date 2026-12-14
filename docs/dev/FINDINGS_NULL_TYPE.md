@@ -692,3 +692,17 @@ mistyped fields"*; only the mistyped half existed in the inferencer:
 for an unknown field initialiser and, for a literal (an update carries the
 base's remaining fields), `W3105 struct literal is missing a declared field:
 <name>`.
+
+---
+
+# Twenty-second finding: enum variant payloads never checked
+
+An enum variant constructor is not a `fn`, so `infer_call` fell through to the
+`TY_NAMED` branch and ignored every argument:
+
+    type E = enum A(i64)
+    fn f : () -> E | () -> A("s")     -- 0 diagnostics
+
+A call whose callee resolved to `N_DECL_VARIANT` is now typed from the
+variant's declared payload fields; each argument is checked against its field
+type (arity mismatches also report W3102).
