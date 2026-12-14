@@ -614,3 +614,18 @@ so `fn f : i64 -> str | x -> let (a, b) = g(x); a` was accepted with 0
 mismatches. `bind_pattern_type` already distributes a tuple's component types
 to the sub-patterns (recursively, honouring component annotations) and was
 used for parameters; route every non-ident pattern through it.
+
+---
+
+# Seventeenth finding: a match arm's pattern bound nothing
+
+`N_EXPR_MATCH` inferred each arm's body without binding its pattern, and
+`bind_pattern_type`'s variant/struct arms gave every sub-pattern a fresh
+variable. So:
+
+    match e | A(x) -> x | B -> 0i64        -- inferred (i64 ∪ ?t1)
+    match p | P { x: a, y: b } -> b        -- str result accepted, 0 mismatches
+
+The arm pattern is now bound from the scrutinee's type; variant payload types
+come from the enum declaration's variant children, struct field types from the
+struct's `N_DECL_FIELD` declarations. `stdlib/opt/option.pie` drops 5 → 0.

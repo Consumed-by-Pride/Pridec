@@ -1331,12 +1331,22 @@ fn int Inferencer.infer_inner(Inferencer* inf, Node* e)
 
         case N_EXPR_MATCH:
         {
-            inf.infer(e.child(0));
+            int scrut = inf.infer(e.child(0));
             int result = pfront_types::NO_TYPE;
             for (usz i = 1; i < e.child_count; i++)
             {
                 Node* arm = e.children[i];
                 if (arm == null) { continue; }
+                /*
+                 The arm's pattern was never bound: `| A(x) -> x` left x a fresh
+                 variable, so `match e | A(x) -> x | B -> 0` inferred
+                 `(i64 ∪ ?t1)` and `| P { x: a } -> a` as a `str` result passed
+                 with 0 mismatches. Bind the pattern from the scrutinee's type.
+                */
+                if (arm.child_count > 0 && arm.children[0] != null)
+                {
+                    inf.bind_pattern_type(arm.children[0], scrut);
+                }
                 int armty = pfront_types::NO_TYPE;
                 for (usz j = 1; j < arm.child_count; j++)
                 {
@@ -2030,11 +2040,69 @@ fn void Inferencer.bind_pattern_type(Inferencer* inf, Node* pat, int ty)
                 for (usz i = 0; i < k; i++) { inf.bind_pattern_type(pat.children[i], n.args[i]); }
             }
         }
+        /*
+         A variant pattern (`A(x, y)`) or a struct pattern (`P { x: a }`) used
+         to bind every sub-pattern to a FRESH variable, so the payload's type
+         was unknown -- `match e | A(x) -> x` inferred `(i64 ∪ ?t1)` and
+         `| P { x: a } -> a` accepted a `str` result with 0 mismatches. Look
+         the constructor up in the matched type's declaration and distribute
+         the payload/field types.
+        */
         case N_PAT_VARIANT:
         {
+            int r = inf.tt.find(ty);
+            pfront_types::TyNode* n = &inf.tt.nodes[r];
+            Node* decl = (n.kind == TyKind.TY_NAMED) ? n.decl : null;
+            Node* vd = null;
+            if (decl != null && pat.name_id != 0)
+            {
+                for (usz i = 0; i < decl.child_count; i++)
+                {
+                    Node* v = decl.children[i];
+                    if (v != null && v.kind == Nk.N_DECL_VARIANT && v.name_id == pat.name_id)
+                    {
+                        vd = v;
+                        break;
+                    }
+                }
+            }
             for (usz i = 1; i < pat.child_count; i++)
             {
-                inf.bind_pattern_type(pat.children[i], inf.tt.fresh_var(false));
+                Node* sub = pat.children[i];
+                if (sub == null) { continue; }
+                int st = inf.tt.fresh_var(false);
+                // Child 0 of the variant pattern is the constructor path; the
+                // payload types are the variant declaration's children.
+                if (vd != null && i - 1 < vd.child_count && vd.children[i - 1] != null)
+                {
+                    st = inf.map_type(vd.children[i - 1]);
+                }
+                inf.bind_pattern_type(sub, st);
+            }
+        }
+        case N_PAT_STRUCT:
+        {
+            int r = inf.tt.find(ty);
+            pfront_types::TyNode* n = &inf.tt.nodes[r];
+            Node* decl = (n.kind == TyKind.TY_NAMED) ? n.decl : null;
+            for (usz i = 1; i < pat.child_count; i++)
+            {
+                Node* fld = pat.children[i];
+                if (fld == null || fld.kind != Nk.N_PAT_FIELD) { continue; }
+                int ft = inf.tt.fresh_var(false);
+                if (decl != null && fld.name_id != 0)
+                {
+                    for (usz j = 0; j < decl.child_count; j++)
+                    {
+                        Node* f = decl.children[j];
+                        if (f != null && f.kind == Nk.N_DECL_FIELD && f.name_id == fld.name_id)
+                        {
+                            ft = inf.type_of_decl(f);
+                            break;
+                        }
+                    }
+                }
+                if (fld.child_count > 0) { inf.bind_pattern_type(fld.children[0], ft); }
             }
         }
         default:

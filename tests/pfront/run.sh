@@ -2269,6 +2269,19 @@ fi
 # position" was never applied by check_type_in.
 # A destructuring `let (a, b) = g(x)` bound nothing: the let arm only cached
 # N_PAT_IDENT, so components were fresh variables.
+# A match arm's pattern was never bound: variant payload / struct-field
+# binders were fresh variables.
+mbt=$("$BIN" tests/pfront/128_match_binds_typed.pie -I stdlib -I . --lint 2>&1)
+mbt_ok=1; mbt_why=""
+echo "$mbt" | grep -q 'type mismatches  : 2 ' || { mbt_ok=0; mbt_why="$mbt_why match binders untyped"; }
+echo "$mbt" | grep -q 'separates bool from str' || { mbt_ok=0; mbt_why="$mbt_why struct field type wrong"; }
+echo "$mbt" | grep -q 'errors    : 0' || { mbt_ok=0; mbt_why="$mbt_why frontend errors"; }
+if [ $mbt_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (match arm binds variant payload / struct fields)\n' "match_binds_typed"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "match_binds_typed" "$mbt_why"
+fi
+
 dst=$("$BIN" tests/pfront/127_destructure_typed.pie -I stdlib -I . --lint 2>&1)
 dst_ok=1; dst_why=""
 echo "$dst" | grep -q 'type mismatches  : 2 ' || { dst_ok=0; dst_why="$dst_why destructured binders untyped"; }
