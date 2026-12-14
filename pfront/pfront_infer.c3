@@ -451,6 +451,7 @@ fn char* Inferencer.mismatch_text(Inferencer* inf, Node* at)
         }
         case N_EXPR_IF:      return (char*)"if condition is not bool";
         case N_EXPR_CALL:    return (char*)"call argument type does not match";
+        case N_EXPR_FIELD_INIT: return (char*)"a field initialiser does not match the field's type";
         case N_EXPR_FIELD:   return (char*)"no field with this name is known on the base type";
         case N_STMT_ASSIGN:  return (char*)"assigned value type does not match";
         case N_EXPR_STRUCT_LIT: return (char*)"a field initialiser does not match the field's type";
@@ -680,7 +681,21 @@ fn void Inferencer.specialize_set_members(Inferencer* inf, int actual,
 fn int Inferencer.type_of_decl(Inferencer* inf, Node* d)
 {
     if (d == null) { return inf.tt.t_error; }
-    if (d.type_slot != null) { return (int)d.type_slot.p.ival; }
+    /*
+     `cache_type` stores the TypeId in `type_id` when there is no `type_slot`
+     marker node -- and there normally is none (`type_slot` is a separate
+     PNode most nodes do not have). This function only checked `type_slot`, so
+     a `let` binding cached by infer_stmt was invisible here: every
+     `N_EXPR_IDENT` read of a bound name fell through to this switch and got a
+     FRESH variable. Two reads of the same binding were therefore unrelated
+     variables, and `if b then termsig else 0i64` inferred to
+     `(i64 ∪ ?t4)` instead of i64 -- a union with an unbound variable, since
+     the two occurrences could not be seen to be the same binder.
+     Read the cache the way it was written (cached_type, which handles both
+     storage forms).
+    */
+    int cached = inf.cached_type(d);
+    if (cached != pfront_types::NO_TYPE) { return cached; }
 
     int result = pfront_types::NO_TYPE;
     switch (d.kind)
@@ -888,6 +903,18 @@ fn int Inferencer.infer_inner(Inferencer* inf, Node* e)
             Tk op = (Tk)e.p.op;
             if (op == Tk.TOKEN_BANG || op == Tk.TOKEN_KW_NOT)
             {
+                /*
+                 `!` is overloaded: logical not on bool, BITWISE not on an
+                 integer. The lowerer already dispatches on the operand type
+                 (`v.t.tag == ATYP_BOOL ? AUN_NOT : AUN_BITNOT`), but this arm
+                 said `!x` is bool and unified the operand with bool -- so
+                 `!s.lo` for a u64 field reported "bool is not u64" against
+                 the struct field and turned every bitwise mask into a bool.
+                 Return the operand's own type for an integer.
+                */
+                int orr = inf.tt.find(operand);
+                pfront_types::TyKind ok = inf.tt.nodes[orr].kind;
+                if (ok == TyKind.TY_INT || ok == TyKind.TY_VAR) { return operand; }
                 inf.unify_at(e, operand, inf.tt.t_bool);
                 return inf.tt.t_bool;
             }
@@ -936,6 +963,28 @@ fn int Inferencer.infer_inner(Inferencer* inf, Node* e)
         case N_EXPR_ARRAY:
         {
             if (e.child_count == 0) { return inf.tt.mk_array(inf.tt.fresh_var(false), 0); }
+            /*
+             `[v; n]` is the array REPEAT form (parser marker p.aux == 8):
+             children are [value, count], NOT a list of elements. Nothing in
+             the inferencer read the marker, so `[0i64; 128]` was inferred as a
+             TWO-element array of `join(i64, {integer})` -- masked everywhere
+             an annotation was present, exposed in a struct literal field
+             where the field's declared type is what the value is checked
+             against: `[(i64 ∪ {integer}); 2] is not [i64; 128]`.
+            */
+            if (e.p.aux == 8 && e.child_count >= 2)
+            {
+                int elem = inf.infer(e.children[0]);
+                int cnt = inf.infer(e.children[1]);
+                // The count must be an integer; it is NOT an element.
+                inf.unify_at_in(e.children[1], e, cnt, inf.tt.t_i64);
+                ulong len = 0;
+                if (e.children[1] != null && e.children[1].kind == Nk.N_EXPR_INT)
+                {
+                    len = (ulong)e.children[1].p.ival;
+                }
+                return inf.tt.mk_array(elem, len);
+            }
             int elem = inf.infer(e.children[0]);
             for (usz i = 1; i < e.child_count; i++)
             {
@@ -967,10 +1016,52 @@ fn int Inferencer.infer_inner(Inferencer* inf, Node* e)
 
         case N_EXPR_STRUCT_LIT:
         {
+            /*
+             The field's declared type was never consulted: a struct literal
+             inferred each value and dropped it, so `P { x: "nope" }` for
+             `struct P { x : i64 }` produced NO diagnostic at all (0
+             mismatches), and a struct UPDATE (`a { x: "bad" }`) was equally
+             silent. `mismatch_text` already had the sentence "a field
+             initialiser does not match the field's type" for a check that did
+             not exist.
+
+             Two shapes: a LITERAL names its struct in `e.resolved`; an UPDATE
+             names the BINDING it updates there, and takes its type from the
+             base in child 0.
+            */
+            Node* sdecl = null;
+            if (e.resolved != null
+                && (e.resolved.kind == Nk.N_DECL_STRUCT || e.resolved.kind == Nk.N_DECL_UNION))
+            {
+                sdecl = e.resolved;
+            }
+            else if (e.child_count > 0 && e.children[0] != null
+                     && e.children[0].kind == Nk.N_EXPR_IDENT)
+            {
+                int bt = inf.tt.find(inf.infer(e.children[0]));
+                if (inf.tt.nodes[bt].kind == TyKind.TY_NAMED)
+                {
+                    sdecl = inf.tt.nodes[bt].decl;
+                }
+            }
             for (usz i = 1; i < e.child_count; i++)
             {
                 Node* fi = e.children[i];
-                if (fi != null) { inf.infer(fi.child(0)); }
+                if (fi == null) { continue; }
+                int fv = inf.infer(fi.child(0));
+                if (sdecl == null) { continue; }
+                for (usz k = 0; k < sdecl.child_count; k++)
+                {
+                    Node* fd = sdecl.children[k];
+                    if (fd == null || fd.kind != Nk.N_DECL_FIELD) { continue; }
+                    if (fd.name_id != fi.name_id) { continue; }
+                    if (fd.type_ann != null)
+                    {
+                        int want = inf.map_type(fd.type_ann);
+                        inf.check_type_in(fi.child(0), fi, want, fv);
+                    }
+                    break;
+                }
             }
             /*
              `resolved` is only a TYPE when it names a declared type. For a struct
@@ -1513,7 +1604,18 @@ fn int Inferencer.check(Inferencer* inf, Node* e, int expected)
         pfront_types::TyNode* en = &inf.tt.nodes[er];
         if ((en.kind == TyKind.TY_ARRAY || en.kind == TyKind.TY_SLICE) && en.arg_count > 0)
         {
-            for (usz i = 0; i < e.child_count; i++) { inf.check(e.children[i], en.args[0]); }
+            if (e.p.aux == 8 && e.child_count >= 2)
+            {
+                // `[v; n]`: child 0 is the VALUE, child 1 the COUNT. Checking
+                // both as elements made `[0i64; 128]` against `[i64; 128]`
+                // check 128 against i64 and dropped the value check entirely.
+                inf.check(e.children[0], en.args[0]);
+                if (e.children[1] != null) { inf.infer(e.children[1]); }
+            }
+            else
+            {
+                for (usz i = 0; i < e.child_count; i++) { inf.check(e.children[i], en.args[0]); }
+            }
             inf.cache_type(e, expected);
             return expected;
         }

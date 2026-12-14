@@ -478,3 +478,43 @@ now **a message stored as a pointer into a buffer the next message overwrites**.
 
 > A struct that stores `char*` has not stored a string. It has stored a promise
 > that nobody will write there later.
+
+---
+
+# Seventh through tenth findings: probing the type rules
+
+After the diagnostic sink was fixed, the rule checkers could be probed for
+**wrong verdicts**. Four silent acceptances / wrong types, in one batch:
+
+1. **`type_of_decl` read the wrong cache.** It checked only `d.type_slot`, but
+   `cache_type` stores the TypeId into `type_id` when there is no `type_slot`
+   marker node — which is the normal case. A `let` binding's type was
+   therefore invisible: every `N_EXPR_IDENT` read of a bound name created a
+   *fresh* variable. Two reads of the same binding were unrelated, so
+   `let t = s` then `if true then t else 0i64` inferred `i64 ∪ ?t1`.
+   Fix: read through `cached_type` (handles both storage forms).
+   *A gate that counts mismatches could not see this* — the fixture always had
+   one genuinely-correct mismatch; the gate asserts on the text.
+2. **Struct literal / update field values were never checked.** `P { x:
+   "nope" }` for `struct P { x : i64 }` produced 0 diagnostics, and
+   `mismatch_text` already carried the sentence "a field initialiser does not
+   match the field's type" for a check that did not exist. Both the literal
+   (`e.resolved` is the struct) and the update (`e.resolved` is the binding,
+   type comes from the base in child 0) are now checked.
+3. **`ARRAY_REPEAT` was written by the parser and read by nothing** in the
+   inferencer (the lowerer matches the raw `aux == 8`). `[v; n]` has children
+   `[value, count]`; treating it as an element list inferred `[0i64; 128]` as
+   a **two-element** array `[(i64 ∪ {integer}); 2]`. Exposed only once (2)
+   checked a struct field's declared `[i64; 128]`.
+4. **`!` on an integer is bitwise not** — the lowerer dispatches on the
+   operand type (`AUN_NOT` for bool, `AUN_BITNOT` otherwise) — but the
+   inferencer returned `bool` and unified the operand with `bool`. Every
+   `!s.lo` bitwise mask became a bool and reported `bool is not u64`.
+
+Corpus effect: 401 mismatches -> 335, because (1) and (4) were producing false
+positives across the stdlib (8 in `stdlib/ast.pie`, 9 in `stdlib/io.pie`, 4-5
+in several math files, 6 in `os/linux/structs.pie`, ...), while the genuine
+findings from (2) (`str` initialising a `*u8` field, `0.0` as `f32`) remain.
+
+> A probe that finds nothing is evidence about the probe. Four silent
+> acceptances only surfaced once the rules were walked one construct at a time.

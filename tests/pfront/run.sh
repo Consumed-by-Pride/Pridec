@@ -2225,6 +2225,40 @@ fi
 # of reusable buffers (composed_buf/found_buf), so every diagnostic rendered the
 # LAST mismatch's text. The bag now owns its strings. Argument and result call
 # mismatches also used to share one sentence; they are distinct roles.
+# `type_of_decl` read only `d.type_slot`, but cache_type stores into
+# `type_id` when type_slot is null (the normal case). Every read of a `let`
+# binding therefore got a FRESH variable and two reads were unrelated.
+lbc=$("$BIN" tests/pfront/118_let_binding_type_cached.pie -I stdlib -I . --lint 2>&1)
+lbc_ok=1; lbc_why=""
+echo "$lbc" | grep -q 'type mismatches  : 1 ' || { lbc_ok=0; lbc_why="$lbc_why binding read as fresh var"; }
+echo "$lbc" | grep -q 'errors    : 0' || { lbc_ok=0; lbc_why="$lbc_why frontend errors"; }
+# The ASSERTION IS THE ABSENCE OF A UNION WITH AN UNBOUND VAR at `pick`'s
+# return: with the old check the `if` branch joined `i64` with a fresh `?t`
+# and reported `expected i64, found (i64 ∪ ?tN)` at line 13. Counting
+# mismatches alone missed it (the file always had one real one), which is why
+# this asserts the TEXT.
+echo "$lbc" | grep -q '∪ ?t' && { lbc_ok=0; lbc_why="$lbc_why union with unbound var"; }
+echo "$lbc" | grep -q ':13:' && { lbc_ok=0; lbc_why="$lbc_why pick return rejected"; }
+if [ $lbc_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (let binding type read from cache; 1 real mismatch kept)\n' "let_binding_type_cached"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "let_binding_type_cached" "$lbc_why"
+fi
+
+# Struct field values were never checked (0 diagnostics for `P { x: "nope" }`);
+# the `[v; n]` repeat marker was never read (inferred as a 2-element array);
+# `!` on an integer was typed bool (lowerer does AUN_BITNOT).
+fir=$("$BIN" tests/pfront/119_field_init_and_repeat.pie -I stdlib -I . --lint 2>&1)
+fir_ok=1; fir_why=""
+echo "$fir" | grep -q 'type mismatches  : 2 ' || { fir_ok=0; fir_why="$fir_why field-init check count"; }
+echo "$fir" | grep -q 'a field initialiser does not match the field.s type: str is not i64' || { fir_ok=0; fir_why="$fir_why field-init message"; }
+echo "$fir" | grep -q 'errors    : 0' || { fir_ok=0; fir_why="$fir_why frontend errors"; }
+if [ $fir_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (struct fields checked; repeat form; ! on int)\n' "field_init_and_repeat"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "field_init_and_repeat" "$fir_why"
+fi
+
 dmd=$("$BIN" tests/pfront/117_diag_messages_distinct.pie -I stdlib -I . --lint 2>&1)
 dmd_ok=1; dmd_why=""
 echo "$dmd" | grep -q 'call argument type does not match: str is not i64' || { dmd_ok=0; dmd_why="$dmd_why arg message lost"; }

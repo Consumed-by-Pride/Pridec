@@ -1,0 +1,24 @@
+-- `type_of_decl` checked only `d.type_slot`, but `cache_type` stores the
+-- TypeId in `type_id` when there is no `type_slot` marker node -- which is
+-- the normal case. A `let` binding cached by infer_stmt was therefore
+-- invisible here: every read of the bound name got a FRESH variable, so two
+-- reads of one binding were unrelated variables.
+--
+-- Measured before: `let t = s` then `if true then t else 0i64` inferred to
+--   `i64 ∪ ?t1` (a union with an unbound variable), reported against the
+--   annotation as "expected i64, found (i64 ∪ ?t1)".
+--
+-- Two reads of the same binding must be the SAME type.
+fn pick : i64 -> i64
+  | s ->
+      let t = s
+      let a : i64 = t
+      let b : i64 = t
+      if a > 0i64 then t else 0i64
+
+-- A genuine mismatch must still be reported.
+fn bad : () -> i64
+  | () ->
+      let s = "not an i64"
+      let x : i64 = s
+      x
