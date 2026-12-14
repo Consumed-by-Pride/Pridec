@@ -318,6 +318,8 @@ counted, not hidden, by `airtool verify`. PEAR 2 must implement them or the prod
 | D1 | **Duplicates**: first definition of a top-level name wins (§2). |
 | E1 | **Externs**: `extern declare` names are resolved by the platform linker (libc); backend 1 links libc dynamically. |
 
+A definition's `attr posttest N` states that its low body contains N post-test loops, each of which evaluates its body once before its first condition test.
+
 ## 9 Claims (`facts`, `readonly`, `nocapture`)
 
 The text may carry **qualifier claims** the front end derived: `facts air_checked`, `readonly` on a def (the
