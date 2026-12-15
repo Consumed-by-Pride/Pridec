@@ -1,0 +1,3 @@
+# Handwritten language specimens, not output from Pfront.
+!/examples/*.air
+/build/

@@ -1,0 +1,145 @@
+#include "ir.hpp"
+#include <charconv>
+#include <unordered_map>
+#include <unordered_set>
+
+namespace air4 {
+namespace {
+using Signatures = std::unordered_map<string, const Function*>;
+struct Checker {
+    const Signatures& signatures;
+    Function& f;
+    std::unordered_set<string> declared, labels;
+    std::unordered_map<string, unsigned> available;
+    std::unordered_map<string, const Params*> targets;
+
+    Checker(const Signatures& signatures, Function& f) : signatures(signatures), f(f) {}
+
+    void define(Location at, const string& name, unsigned width) {
+        if (!declared.insert(name).second) at.fail("duplicate definition " + name);
+        available.emplace(name, width);
+    }
+    void bind(Location at, const Params& params) {
+        for (const auto& p : params) define(at, p.name, p.width);
+    }
+    void leave(const Params& params, const Block& b) {
+        for (const auto& p : params) available.erase(p.name);
+        for (const auto& inst : b.bindings) available.erase(inst.name);
+    }
+    unsigned value(const Value& v, unsigned expected = 0) const {
+        unsigned w;
+        if (v.text.starts_with('%')) {
+            auto it = available.find(v.text);
+            if (it == available.end()) v.at.fail("undefined or non-dominating value " + v.text);
+            w = it->second;
+        } else {
+            w = v.width ? v.width : expected;
+            uint64_t bits;
+            auto r = std::from_chars(v.text.data(), v.text.data() + v.text.size(), bits);
+            if (r.ec != std::errc{} || (w < 64 && bits >= (uint64_t{1} << w)))
+                v.at.fail("literal out of range for i" + std::to_string(w));
+        }
+        if (expected && w != expected) v.at.fail("expected i" + std::to_string(expected) +
+                                               ", got i" + std::to_string(w));
+        return w;
+    }
+    void arguments(Location at, const vector<Value>& args, const Params& params) const {
+        if (args.size() != params.size()) at.fail("argument count mismatch");
+        for (size_t i = 0; i < args.size(); ++i) value(args[i], params[i].width);
+    }
+    void bindings(Block& b) {
+        for (auto& inst : b.bindings) {
+            if (inst.op.starts_with('@')) {
+                auto it = signatures.find(inst.op);
+                if (it == signatures.end()) inst.at.fail("unknown function " + inst.op);
+                const auto& callee = *it->second;
+                arguments(inst.at, inst.args, callee.params);
+                if (inst.width && inst.width != callee.result) inst.at.fail("wrong call result width");
+                inst.width = callee.result;
+            } else {
+                inst.width = value(inst.args[0], inst.width);
+                value(inst.args[1], inst.width);
+            }
+            define(inst.at, inst.name, inst.result());
+        }
+    }
+    const Params& target(Location at, const string& label) const {
+        auto it = targets.find(label);
+        if (it == targets.end()) at.fail("unknown or out-of-scope destination " + label);
+        return *it->second;
+    }
+    void transfers(const End& e) const {
+        for (const auto& edge : e.edges) arguments(e.at, edge.args, target(e.at, edge.label));
+    }
+    void air(size_t i, const Params& params) {
+        auto& b = f.blocks[i];
+        bind(b.at, params);
+        bindings(b);
+        const auto& e = b.end;
+        switch (e.kind) {
+        case Kind::Cut:
+            if (e.dest == f.exit) value(e.value, f.result);
+            else {
+                const auto& p = target(e.at, e.dest);
+                if (p.size() != 1) e.at.fail("cut needs a unary destination");
+                value(e.value, p[0].width);
+            }
+            break;
+        case Kind::Join:
+            if (e.dest == f.exit || !labels.insert(e.dest).second) e.at.fail("duplicate join " + e.dest);
+            targets.emplace(e.dest, &e.params);
+            air(e.first, e.params);
+            air(e.second, {});
+            targets.erase(e.dest);
+            break;
+        case Kind::If:
+            value(e.value, 1);
+            air(e.first, {});
+            air(e.second, {});
+            break;
+        case Kind::Jump: transfers(e); break;
+        case Kind::Trap: break;
+        default: throw std::logic_error("LAIR transfer in AIR");
+        }
+        leave(params, b);
+    }
+    void lair() {
+        Flow flow(f);
+        auto children = flow.dominator_tree();
+        for (const auto& b : f.blocks) targets.emplace(b.label, &b.params);
+        bind(f.at, f.params);
+        // Entering a dominator exposes its definitions. Leaving hides them
+        // before visiting siblings. Treat each unreachable block as a root.
+        vector<bool> reached(f.blocks.size());
+        for (size_t i : flow.order) reached[i] = true;
+        vector<std::pair<size_t, bool>> stack;
+        for (size_t i = 1; i < reached.size(); ++i) if (!reached[i]) stack.emplace_back(i, false);
+        stack.emplace_back(0, false);
+        while (!stack.empty()) {
+            auto [i, leaving] = stack.back();
+            stack.pop_back();
+            auto& b = f.blocks[i];
+            if (leaving) { leave(b.params, b); continue; }
+            bind(b.at, b.params);
+            bindings(b);
+            const auto& e = b.end;
+            if (e.kind == Kind::Branch) value(e.value, 1);
+            if (e.kind == Kind::Return) value(e.value, f.result);
+            transfers(e);
+            stack.emplace_back(i, true);
+            for (size_t child : children[i]) stack.emplace_back(child, false);
+        }
+    }
+};
+} // namespace
+void verify(Module& m) {
+    Signatures signatures;
+    for (const auto& f : m.functions)
+        if (!signatures.emplace(f.name, &f).second) f.at.fail("duplicate function " + f.name);
+    for (auto& f : m.functions) {
+        Checker checker(signatures, f);
+        if (m.low) checker.lair();
+        else checker.air(0, f.params);
+    }
+}
+} // namespace air4

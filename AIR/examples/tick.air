@@ -1,0 +1,12 @@
+air 4.0;
+module @Counter {
+  pub def @tick(%x: i8) -> i8 as ^done {
+    let %full = eq(%x, 255:i8);
+    if %full {
+      ⟨%x | ^done⟩
+    } else {
+      let %next = add(%x, 1:i8);
+      ⟨%next | ^done⟩
+    }
+  }
+}

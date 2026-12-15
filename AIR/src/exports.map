@@ -1,0 +1,12 @@
+AIR4_1 {
+    global: air4_process; air4_free;
+    local: *;
+};
+AIR4_2 {
+    global: air4_doc_open; air4_doc_close; air4_doc_summary; air4_doc_edit;
+            air4_doc_token; air4_doc_node; air4_doc_diagnostic; air4_doc_offset;
+            air4_doc_position; air4_doc_query; air4_fragment;
+} AIR4_1;
+AIR4_3 {
+    global: air4_doc_pattern; air4_doc_rename; air4_doc_reindent; air4_doc_space; air4_diff; air4_merge; air4_stream_open; air4_stream_feed; air4_stream_finish; air4_stream_report; air4_stream_close;
+} AIR4_2;

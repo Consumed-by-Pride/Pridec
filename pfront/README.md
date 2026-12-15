@@ -63,7 +63,7 @@ pfront/
 make pfrontc pieparser
 ./pieparser FILE.pie             # Pfront parser/resolver -> experimental AIR 4 subset (.air4)
 pfrontc --emit-air-low FILE.pie  # legacy AIR 3.0 low-profile output
-make test-pfront-air4 AIR4=./AIR/build/air4
+make test-pfront-air4              # builds AIR/build/air4 from checked-in AIR/ when needed
 ```
 
 `pieparser` is a focused driver over Pfront's existing parser, not a forked

@@ -1,0 +1,21 @@
+air 4.0;
+module @Guard {
+  pub def @checked_square(%x: i8) -> i8 as ^done {
+    join ^accept(%y: i8) {
+      let %result = call @square(%y);
+      ⟨%result | ^done⟩
+    } in {
+      let %fits = ult(%x, 16:i8);
+      if %fits {
+        ⟨%x | ^accept⟩
+      } else {
+        trap;
+      }
+    }
+  }
+
+  def @square(%v: i8) -> i8 as ^return {
+    let %product = mul(%v, %v);
+    ⟨%product | ^return⟩
+  }
+}
