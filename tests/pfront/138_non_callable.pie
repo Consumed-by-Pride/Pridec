@@ -1,0 +1,53 @@
+-- A call through a known non-function value must report W3100 rather than
+-- silently returning a fresh type. Function names and closures remain callable.
+type P = struct
+    x : i64
+
+fn bad_int : () -> i64
+  | () ->
+      let x : i64 = 1i64
+      x()
+
+fn bad_bool : () -> i64
+  | () ->
+      let x = true
+      x()
+
+fn bad_string : () -> i64
+  | () -> ("nope")()
+
+fn bad_literal : () -> i64
+  | () -> (1i64)()
+
+fn bad_array : () -> i64
+  | () ->
+      let x = [1i64, 2i64]
+      x()
+
+fn bad_tuple : () -> i64
+  | () ->
+      let x = (1i64, 2i64)
+      x()
+
+fn bad_pointer : () -> i64
+  | () ->
+      let x : *i64 = null
+      x()
+
+fn bad_struct : () -> i64
+  | () ->
+      let x = P { x: 1i64 }
+      x()
+
+fn inc : i64 -> i64
+  | x -> x + 1i64
+
+fn good_function_value : () -> i64
+  | () ->
+      let f = inc
+      f(1i64)
+
+fn good_closure : () -> i64
+  | () ->
+      let f = fn (x: i64) -> i64 { x + 1i64 }
+      f(1i64)

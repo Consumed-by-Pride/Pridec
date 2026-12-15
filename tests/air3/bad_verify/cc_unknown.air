@@ -1,5 +1,5 @@
 // ERROR: unknown calling convention
-air 3.0 Main "v.pie";
+air 3.0 low Main "v.pie";
 
 attr callconv "stdcall9" def f() : i64 = ret(1 : i64);
 

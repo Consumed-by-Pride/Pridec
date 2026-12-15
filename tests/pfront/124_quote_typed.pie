@@ -1,0 +1,12 @@
+-- `~Tree expr` is N_EXPR_QUOTE and had no arm in infer_inner: it fell to the
+-- default walker and returned a fresh variable, so a quotation was an
+-- unconstrained value -- `fn f : () -> i64 | () -> ~Tree (1 + 2)` was accepted
+-- with 0 mismatches. Low.hint types it as the delayed computation
+-- `fn () -> T` (Low.lam_sig: "`quote e` is the delayed computation
+-- `fn () -> T { e }`"). Type it the same way here; the child's type is the
+-- result.
+fn good : () -> (() -> i64)
+  | () -> ~Tree (1i64 + 2i64)
+
+fn bad : () -> i64
+  | () -> ~Tree (1i64 + 2i64)

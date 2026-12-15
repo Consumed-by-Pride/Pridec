@@ -1,0 +1,6 @@
+-- A post-test loop runs its body once before checking the condition.
+fn main(_) -> i64 {
+    let mut i: i64 = 0;
+    do { i = i + 1i64; } while i < 1i64;
+    return i;
+}

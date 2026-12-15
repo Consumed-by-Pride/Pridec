@@ -34,6 +34,11 @@ import theory_irdl;
 import theory_egraph;
 import pfront_source;
 import pfront_types;
+import pfront_obligation;
+import theory_gate;
+import pfront_subtypebridge;
+import pfront_typequery;
+import pfront_typetrail;
 import pfront_infer;
 import pfront_narrow;
 import pfront_check;
@@ -378,7 +383,8 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
                          bool lint, bool optimize, int opt_level,
                          bool emit_ast, bool emit_sexp, bool time_passes,
                          bool dump_cfg, bool emit_air, bool emit_cps, bool emit_dtree,
-                         bool fmt_out)
+                         bool fmt_out, bool print_src, char* out_path,
+                         bool deny_leaks)
 {
     RunResult rr;
     rr.errors = 0; rr.warnings = 0; rr.modules = 0;
@@ -397,6 +403,15 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
     diags.init();
     // Pride is untyped. Type/mutability advice is OFF unless `--lint` asks.
     diags.advisories = lint;
+
+    // Promotion is the final semantic verdict, not a reporting-only epilogue:
+    // it must run before either AIR profile decides whether the source compiled.
+    theory_gate::Gate tg;
+    tg.init();
+    tg.attach(diags);
+    tg.deny_leaks = deny_leaks;
+    theory_gate::GateVerdict tgv = theory_gate::GateVerdict.GATE_QUIET;
+    bool tg_promoted = false;
 
     pfront_resolve::Loader* ld = (pfront_resolve::Loader*)malloc(pfront_resolve::Loader::size);
     if (ld == null) { arena.destroy(); free((void*)arena); free((void*)it); free((void*)diags); return rr; }
@@ -541,9 +556,50 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
         {
             tt.init();
             inf = (pfront_infer::Inferencer*)malloc(pfront_infer::Inferencer::size);
+            // The obligation set is the inferencer's decision log. It is a
+            // separate allocation because it is large (see OB_MAX) and because
+            // the checker may later share the same queue.
+            pfront_obligation::ObligationSet* obls =
+                (pfront_obligation::ObligationSet*)malloc(pfront_obligation::ObligationSet::size);
+            /*
+             Attach the undo log. Every union-find write now records its old
+             value, so a failed or speculative unification can be rewound instead
+             of leaving the table holding a binding that nothing justified.
+            */
+            pfront_typetrail::TypeTrail* trail =
+                (pfront_typetrail::TypeTrail*)malloc(pfront_typetrail::TypeTrail::size);
+            if (trail != null)
+            {
+                trail.init(tt);
+                tt.trail = trail;
+            }
+            if (obls != null)
+            {
+                obls.init(tt);
+                if (trail != null) { obls.trail = trail; }
+            }
+            /*
+             Attach the theory-backed second opinion. It owns a TypeStore and an
+             Engine, both large and both optional: if either allocation fails the
+             bridge reports itself unavailable and every query becomes BR_SKIP,
+             which leaves the solver exactly as it was. A missing second opinion
+             must never change an answer.
+            */
+            pfront_subtypebridge::SubtypeBridge* sbridge =
+                (pfront_subtypebridge::SubtypeBridge*)malloc(pfront_subtypebridge::SubtypeBridge::size);
+            if (sbridge != null)
+            {
+                sbridge.init(tt);
+                if (sbridge.attach() && obls != null) { obls.bridge = sbridge; }
+            }
+            pfront_typequery::QueryTable* tq =
+                (pfront_typequery::QueryTable*)malloc(pfront_typequery::QueryTable::size);
+            if (tq != null) { tq.init(tt); }
             if (inf != null)
             {
                 inf.init(tt, diags, it, path);
+                inf.obls = obls;
+                inf.queries = tq;
                 inf.strict = strict_types;
                 inf.run(entry.ast);
             }
@@ -632,6 +688,13 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
                 tp.optimize = optimize;
                 if (tp.crdt != null) { tp.crdt.split_enabled = optimize; }   // the reduction split is an -O transform
                 tp.opt_level = opt_level;
+                /*
+                 The theory gate's policy for this build. It is set here,
+                 before the pass list runs, because the gate's verdict is read
+                 in tp.report() at the end of the same run: a flag applied
+                 afterwards would be a flag that never affects anything.
+                */
+                if (tp.tgate != null) { tp.tgate.deny_leaks = deny_leaks; }
                 entry.ast = tp.run(entry.ast);
             }
         }
@@ -717,6 +780,39 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
         if (emit_ast)
         {
             pfront_dump::emit_ast(entry.ast, it, path, emit_sexp);
+        }
+
+        if (print_src)
+        {
+            if (out_path != null)
+            {
+                // A file keeps the printed source out of the diagnostic
+                // stream, which is what makes the round-trip gate able to
+                // measure the printer rather than its own stdout filter.
+                if (!pfront_dump::print_source_to_file(entry.ast, it, out_path))
+                {
+                    printf("error: cannot write '%s'\n", out_path);
+                }
+            }
+            else
+            {
+                usz n = pfront_dump::print_source(entry.ast, it);
+                printf("%s", pfront_dump::print_buffer());
+                if (!quiet)
+                {
+                    printf("%% printed %d bytes of source from the final tree\n", (int)n);
+                }
+            }
+        }
+
+        // The theory passes above record proved failures as advisories. Promote
+        // the finished bag NOW, before either AIR profile computes its emit gate;
+        // doing this in the epilogue publishes contract artifacts for programs
+        // the compiler has already decided to reject.
+        if (!tg_promoted)
+        {
+            tgv = tg.promote();
+            tg_promoted = true;
         }
 
         if (emit_air && g_air_pretty)
@@ -889,6 +985,7 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
             printf("  effect fixpoint  : %d rounds\n", eff_rounds);
             fa.report();
             if (theory_ok && tp != null) { tp.report(); }
+    
             printf("=== ast statistics ===\n");
             st.report(it);
             sug.report();
@@ -902,6 +999,19 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
         if (theory_ok && tp != null) { tp.destroy(); }
         if (tp != null) { free((void*)tp); }
         if (mg != null) { free((void*)mg); }
+    }
+
+    // Inputs that failed to produce an entry AST never reached the pre-emission
+    // point above. Still apply the gate once so the summary reflects its verdict.
+    if (!tg_promoted)
+    {
+        tgv = tg.promote();
+        tg_promoted = true;
+    }
+    if (!quiet && !fmt_out)
+    {
+        printf("=== theory gate ===\n");
+        tg.report(tgv);
     }
 
     // A lowering failure is an error even though no Diag was created for it: the
@@ -965,6 +1075,7 @@ fn void print_usage()
     printf("  --air-audit       with --emit-air: list source constructs the AIR lowering never consumed\n");
     printf("  --emit-air-pretty print the entry module in the old human-oriented, lossy AIR notation\n");
     printf("  --emit-ast        print the annotated AST with pass flags (pure, readonly, reduction, indep, ...)\n");
+    printf("  --print-src       re-emit the tree as .pie SOURCE (-o FILE writes it)\n");
     printf("  --emit-sexp       print the AST as s-expressions\n");
     printf("  --emit-cps        print every function's CPS term after eta/beta contraction\n");
     printf("  --emit-dtree      print the decision DAG compiled for every match / clause set\n");
@@ -974,6 +1085,7 @@ fn void print_usage()
     printf("  --context <n>     lines of context around each diagnostic (max 8)\n");
     printf("  --plain           one-line diagnostics (no snippets)\n");
     printf("  --strict-types    report type mismatches as errors\n");
+    printf("  --deny-leaks      a provable leak fails the build (exit 2), not just a warning\n");
     printf("  --dead-code       warn about functions no entry point reaches\n");
     printf("                    main/pub/extern are roots; no roots means a library (no warning)\n");
     printf("  --strict-vis      enforce pub/private across module boundaries\n");
@@ -1027,9 +1139,12 @@ fn int main(String[] args)
     bool report_dead = false;
     bool strict_vis = false;
     bool run_theory = true;
+    bool deny_leaks = false;
     bool lint = false;
     bool emit_ast = false;
     bool emit_sexp = false;
+    bool print_src = false;
+    char* out_path = null;
     bool emit_air = false;
     bool fmt_out = false;
     bool time_passes = false;
@@ -1074,9 +1189,20 @@ fn int main(String[] args)
         else if (streq(a, "--dead-code"))    { report_dead = true; }
         else if (streq(a, "--strict-vis"))   { strict_vis = true; }
         else if (streq(a, "--no-theory"))    { run_theory = false; }
+        // Freeing twice, using after free and overwriting a live owner are
+        // undefined, so the ownership theory refuses them (exit 2) without
+        // being asked. A leak is wasteful rather than undefined: it is reported
+        // either way, but only fails the build when the owner says so.
+        else if (streq(a, "--deny-leaks"))   { deny_leaks = true; }
         else if (streq(a, "--lint"))         { lint = true; }
         else if (streq(a, "--emit-ast"))     { emit_ast = true; }
         else if (streq(a, "--emit-sexp"))    { emit_ast = true; emit_sexp = true; }
+        else if (streq(a, "--print-src"))    { print_src = true; quiet = true; }
+        else if (streq(a, "-o") || streq(a, "--out"))
+        {
+            if (i + 1 < args.len) { out_path = (char*)args[i + 1].ptr; i = i + 1; }
+            else { printf("error: -o requires a path\n"); return 2; }
+        }
         else if (streq(a, "--emit-air"))     { emit_air = true; }
         else if (streq(a, "--fmt"))          { fmt_out = true; quiet = true; }
         else if (streq(a, "--emit-air-low")) { g_air_low = true; }
@@ -1175,7 +1301,8 @@ fn int main(String[] args)
     RunResult rr = compile_one(input, roots[..], root_count, exe_dir,
                                dump_ast, dump_mods, verify, quiet,
                                rich, context_lines, strict_types, report_dead, strict_vis, run_theory,
-                               lint, optimize, opt_level, emit_ast, emit_sexp, time_passes, dump_cfg, emit_air, emit_cps, emit_dtree, fmt_out);
+                               lint, optimize, opt_level, emit_ast, emit_sexp, time_passes, dump_cfg, emit_air, emit_cps, emit_dtree, fmt_out, print_src, out_path,
+                               deny_leaks);
 
     if (!fmt_out)
     {

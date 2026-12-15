@@ -1,5 +1,5 @@
 // EXIT: 85
-air 3.0 Main "low2.pie";
+air 3.0 low Main "low2.pie";
 
 data Vec2 {
   ctor Vec2(x : i64, y : i64) : nominal Vec2;

@@ -3,8 +3,15 @@
 The goal, in your words: **`pfront` emits a rich AIR, that AIR is optimised over
 and over, and only then does a backend see it.**
 
-Today that middle end does not exist (see `PROJECT_MAP.md`). This is the ordered
-path to it. Each phase has a **gate** that is a command producing a number, so
+Today that middle end does not exist: `pfront` ends at a typed `.air` module and
+the only surviving consumer is `airtool verify-low`. This is the ordered path to
+it.
+
+> **Rewritten starting point (round 16).** Earlier revisions of this roadmap
+> planned to *move* an optimiser out of a backend (`pear2_opt`) and to reuse
+> `tests/pear2/` fixtures. Both are gone — the whole `pear2` tree was deleted at
+> the `.air` boundary, and so were the audit and status documents this page
+> linked to. Every phase below starts from the tree as it is now. Each phase has a **gate** that is a command producing a number, so
 progress is visible without an LLVM build and without trusting a doc.
 
 Rule that applies to every phase: **a pass is not done until it has a test that
@@ -35,9 +42,9 @@ air3 programs. No LLVM needed: `pfrontc --emit-air-low` is enough.
 
 ## Phase 1 — the pass manager (the missing engine)
 
-**Problem.** There is nowhere to put a pass. `pfront` writes AIR and exits; the
-only AIR optimiser lives inside one backend (`pear2_opt`), so a second backend
-cannot use it.
+**Problem.** There is nowhere to put a pass. `pfront` writes AIR and exits, and
+`airtool` can only verify and lint; no optimiser exists anywhere in the tree, so
+every future backend starts from unoptimised AIR.
 
 **Do.** `airtool opt FILE.low.air`:
 
@@ -88,17 +95,18 @@ instructions for straight-line code, and it is the prerequisite for P3–P5.
 
 ## Phase 3 — a real InstCombine
 
-**Problem.** `pear2_opt` has the folding (`fold_binary`, `fold_coerce`,
-strength reduction, reassociation, 2,097 LoC) but it is *in the backend*, so the
-AIR that comes out of `pfront` is unoptimised, and a second backend duplicates
-it.
+**Problem.** There is no InstCombine at all. The AirFold pass in `pfront`
+(`air_fold.c3`) folds only what is needed to decide branches; the expression-level
+rewriting (strength reduction, reassociation, algebraic identities) has never
+been written against AIR 3.
 
-**Do.** Move the expression-level rewriting to `pfront`, phase by phase, gated by
-the existing `tests/pear2/opt_*_main.air` fixtures translated to the new driver.
-Then delete the copies in `pear2_opt` so there is one implementation.
+**Do.** Write it as a `airtool opt` pass, phase by phase, gated by
+`tests/lowering/` fixtures — the surviving corpus — plus new ones for each
+rewrite, with every rewrite reported by `airtool opt --stats` so progress is a
+number.
 
-**Gate.** For every fixture in `tests/pear2/opt_*`, the AIR after `airtool opt`
-contains the folded form; `pear2_opt` shrinks by the moved LoC.
+**Gate.** Each new fixture's AIR after `airtool opt` contains the folded form, and
+`--stats` counts the rewrite it exercises; no fixture changes its verified type.
 
 ---
 
@@ -162,15 +170,15 @@ through it; `air_low` and `air_lower` do not both walk the AST.
 
 The point of the whole exercise. When phases 1–5 are done:
 
-* `pear2c` loses `pear2_opt` (moved to P3) and keeps only: AIR → LLVM IR, plus the
-  memory-provenance checks that are its actual value.
-* `airtool emit-ll` (the reference consumer) becomes the *check*: two independent
-  AIR→LLVM translators agreeing on a corpus is what proves the AIR is well
-  defined.
-* the native `pear2_x64` stops needing its own peephole work.
+* a rebuilt backend keeps only: AIR → machine code, plus the memory-provenance
+  checks that are its actual value.
+* two independent consumers agreeing on a corpus is what proves the AIR is well
+  defined — `airtool verify-low` is the first of them.
+* the native backend stops needing its own peephole work.
 
-**Gate.** `pear2c` and `airtool` produce the same exit codes and stdout for all
-84 programs, from the same optimised AIR, with optimiser code in neither.
+**Gate.** Two consumers produce the same diagnostic verdicts for all 36
+`tests/lowering/*.pie` programs, from the same optimised AIR, with optimiser code in
+neither.
 
 ---
 
@@ -194,7 +202,7 @@ ends' worth of lowering to keep in sync, and no middle.
 1. `scripts/air-stats` + baseline TSV — *see the AIR.*
 2. `airtool opt` driver + verify-after-pass — *have somewhere to put a pass.*
 3. mem2reg — *make the AIR worth optimising.*
-4. move folding out of `pear2_opt` into `pfront` — *stop duplicating.*
+4. write the InstCombine into `airtool opt` — *stop folding nothing.*
 5. DCE → GVN → LICM → inline → … — *start the hundreds of times.*
 6. one lowering, structured AIR — *fix the layer that is missing.*
 7. backends to text translation only — *finish what the plan promised.*

@@ -1,6 +1,6 @@
 > **Superseded for implementation purposes.** This is the original AIR 1.0 design text. It is aspirational and
-> was never parseable against what the compiler emits (see `AIR.md`, "Why 2.0"). The normative, implemented
-> format is **AIR 2.0** in [`AIR.md`](AIR.md). Keep this file for the design intent of the calculus; do not build
+> was never parseable against what the compiler emits (see `AIR.md`, "Why 2.x"). The normative, implemented
+> format is **AIR 3.1** in [`AIR.md`](AIR.md). Keep this file for the design intent of the calculus; do not build
 > a backend from its examples.
 
 # AIR 1.0 — Abstractive Intermediate Representation

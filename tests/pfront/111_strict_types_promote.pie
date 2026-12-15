@@ -1,0 +1,18 @@
+-- `--strict-types` had ONE writer and NO readers: the flag was parsed, stored on
+-- the Inferencer, printed in --help as "report type mismatches as errors", and
+-- never consulted. A shape mismatch stayed an advisory in every mode, so the
+-- documented promise was false and untestable.
+--
+-- This fixture carries exactly one shape mismatch, so the assertion is a
+-- severity flip on the same line rather than a count change:
+--   default          -> warnings [W3100], errors 0
+--   --strict-types   -> error    [E3100], errors 1
+--
+-- Pride's default stays untyped: the promotion is opt-in, which is the
+-- distinction OWNER_ANSWERS.md answer 1 draws between what the compiler knows
+-- and what policy does with it.
+fn takes_bool : bool -> i64
+  | b -> 1i64
+
+fn bad : () -> i64
+  | () -> takes_bool(42i64)

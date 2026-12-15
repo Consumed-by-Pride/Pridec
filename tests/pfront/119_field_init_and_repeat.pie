@@ -1,0 +1,53 @@
+-- Three silent acceptances found by probing:
+--
+-- 1. A struct literal never checked its field values against the field's
+--    declared type. `P { x: "nope" }` for `struct P { x : i64 }` produced NO
+--    diagnostic (0 mismatches). `mismatch_text` already had the sentence "a
+--    field initialiser does not match the field's type" for a check that did
+--    not exist. A struct UPDATE (`a { x: "bad" }`) was equally silent.
+--
+-- 2. `[v; n]` is the array REPEAT form (parser marker p.aux == 8, children
+--    [value, count]). Nothing in the inferencer read the marker, so
+--    `[0i64; 128]` was inferred as a TWO-element array of join(i64,{integer})
+--    -- exposed as `[(i64 ∪ {integer}); 2] is not [i64; 128]` once a struct
+--    field's declared type was checked.
+--
+-- 3. `!` on an integer is BITWISE not (the lowerer dispatches on the operand
+--    type: AUN_NOT for bool, AUN_BITNOT otherwise), but the inferencer said
+--    `!x` is bool and unified the operand with bool. `!s.lo` for a u64 field
+--    reported "bool is not u64" and turned bitwise masks into bools.
+struct P { x : i64, y : str }
+
+fn good : () -> i64
+  | () ->
+      let p : P = P { x: 1, y: "hi" }
+      p.x
+
+fn bad_lit : () -> i64
+  | () ->
+      let p : P = P { x: "nope", y: "hi" }
+      p.x
+
+fn bad_upd : () -> i64
+  | () ->
+      let p : P = P { x: 1, y: "hi" }
+      let q : P = p { x: "bad" }
+      q.x
+
+fn repeat_ok : () -> [i64; 128]
+  | () -> [0i64; 128]
+
+fn bitnot_ok : *P -> P
+  | s -> P { x: !s.x, y: s.y }
+
+fn bitnot_mask : i64 -> i64
+  | s -> !s & 0xFFi64
+
+-- The REPEAT infer arm (not the check arm) is exercised through a struct
+-- field whose value is a repeat: the literal is INFERRED first and then
+-- checked against the field type. Before the fix that inferred
+-- `[(i64 ∪ {integer}); 2]` against `[i64; 128]`.
+struct Arr { v : [i64; 128] }
+
+fn repeat_field : () -> Arr
+  | () -> Arr { v: [0i64; 128] }

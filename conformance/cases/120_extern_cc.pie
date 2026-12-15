@@ -1,6 +1,6 @@
 -- EXPECT-CLEAN
-fn puts #[extern("puts")] #[cc(c)] : ptr -> i32
-fn malloc #[extern("malloc")] : i64 -> ptr
-fn free #[extern("free")] : ptr -> ()
+fn puts : ptr -> i32 #[extern("puts")] #[cc(c)]
+fn malloc : i64 -> ptr #[extern("malloc")]
+fn free : ptr -> () #[extern("free")]
 fn f : i32 -> i32
   | n -> n

@@ -1,5 +1,13 @@
--- EXPECT: effect-warn 4:1 IO
-fn sink : i32 -> () ! [IO]
-  | x -> ()
-fn caller : i32 -> ()
-  | x -> sink(x)
+-- EXPECT: effect-warn 13:7 does not list
+-- `sink` performs IO but its row lists only Log: the call site is fine, the
+-- DECLARATION is the one that lies. (The original fixture declared `! [IO]` and
+-- then never performed anything -- `sink(x)` merely calls a function whose own
+-- row says IO, and calling is not performing, so there was nothing to report.)
+effect Log
+  log : i32 -> ()
+effect IO
+  write : i32 -> ()
+fn sink : i32 -> () ! [Log]
+  | x ->
+      perform Log.log(x)
+      perform IO.write(x)

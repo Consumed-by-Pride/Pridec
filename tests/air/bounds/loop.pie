@@ -1,0 +1,7 @@
+fn main(_) -> i64 {
+    let a: [i64; 2] = [10, 20];
+    let mut i: i64 = 0;
+    let mut s: i64 = 0;
+    while i < 4 { s = s + a[i]; i = i + 1; }
+    return s;
+}

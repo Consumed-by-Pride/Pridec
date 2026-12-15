@@ -1,0 +1,60 @@
+-- Unary minus accepts integers/floats, bitwise complement accepts integers,
+-- and !/not/¬ accept bools or integers. Known bad operands previously just
+-- inherited their operand type and could be returned as that same type.
+fn bad_minus_bool : () -> bool
+  | () -> -true
+
+fn bad_minus_string : () -> str
+  | () -> -"nope"
+
+fn bad_tilde_bool : () -> bool
+  | () -> ~true
+
+fn bad_tilde_float : () -> f64
+  | () -> ~1.5
+
+fn bad_unicode_not_float : () -> f64
+  | () -> ¬1.5
+
+fn bad_not_string : () -> str
+  | () -> not "nope"
+
+-- A union is valid only when every member supports the operator.
+fn bad_minus_union : (bool ∪ f64) -> (bool ∪ f64)
+  | x -> -x
+
+fn bad_tilde_union : (i64 ∪ f64) -> (i64 ∪ f64)
+  | x -> ~x
+
+fn bad_not_union : (i64 ∪ str) -> (i64 ∪ str)
+  | x -> not x
+
+fn good_minus_int : () -> i64
+  | () -> -5i64
+
+fn good_minus_float : () -> f64
+  | () -> -1.5
+
+fn good_tilde_uint : () -> u8
+  | () -> ~5u8
+
+fn good_bang_bool : () -> bool
+  | () -> !true
+
+fn good_not_int : () -> i64
+  | () -> not 5i64
+
+fn good_unicode_not_int : () -> i64
+  | () -> ¬5i64
+
+fn good_unicode_not_bool : () -> bool
+  | () -> ¬true
+
+fn good_minus_numeric_union : (i64 ∪ f64) -> (i64 ∪ f64)
+  | x -> -x
+
+fn good_tilde_integer_union : (i8 ∪ i64) -> (i8 ∪ i64)
+  | x -> ~x
+
+fn good_not_bool_integer_union : (bool ∪ i64) -> (bool ∪ i64)
+  | x -> not x

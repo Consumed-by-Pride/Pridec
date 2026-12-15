@@ -1,0 +1,17 @@
+-- `for x in xs` never bound x to the iterable's ELEMENT type, so the binder
+-- was an unconstrained name: with xs : [str], `let mut s : i64 = 0; for x in
+-- xs; s = x` was accepted with 0 mismatches. N_EXPR_FOR now infers the
+-- iterable and binds its pattern via bind_pattern_type(element_of(it)).
+fn bad_elem : [str] -> str
+  | xs ->
+      let mut s : i64 = 0
+      for x in xs
+        s = x
+      "done"
+
+fn good_elem : [i64] -> str
+  | xs ->
+      let mut s : i64 = 0
+      for x in xs
+        s = x
+      "done"

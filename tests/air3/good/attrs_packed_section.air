@@ -1,5 +1,5 @@
 // EXIT: 50
-air 3.0 Main "attrs.pie";
+air 3.0 low Main "attrs.pie";
 
 attr packed data H {
   ctor H(a : i8, b : i64, c : i8) : nominal H;

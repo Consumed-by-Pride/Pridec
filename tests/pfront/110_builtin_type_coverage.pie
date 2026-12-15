@@ -1,0 +1,22 @@
+-- Every name the resolver registers as a builtin TYPE must map to a real type.
+-- The gap was invisible: `null` resolved as a builtin, then TypeMapper.map fell
+-- through to unknown_names and returned a fresh unification variable. A variable
+-- is a WILDCARD -- disjointness can never be proven against it, and it accepts
+-- an assignment of anything. `let r : Rewrite = 42` typed cleanly with zero
+-- mismatches before this was fixed.
+--
+-- Two distinct failures came out of the same list:
+--   * i128 / u128 were declared and never mapped  -> real integers now
+--   * Rewrite / Rule / rune are compile-time-only -> a nominal identity now
+--
+-- The assertion lives in run.sh: `types mapped ... (0 unknown names)` for each
+-- of these, and a mismatch for the wildcard probe below.
+type A = null
+type B = i128
+type C = u128
+type D = Rewrite
+type E = Rule
+type F = rune
+
+let wildcard_1 : Rewrite = 42
+let wildcard_2 : Rule = "not a rule"

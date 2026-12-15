@@ -1,5 +1,5 @@
 // ERROR: section/align apply to functions and globals
-air 3.0 Main "v.pie";
+air 3.0 low Main "v.pie";
 
 attr section ".x" data P {
   ctor P(a : i64) : nominal P;

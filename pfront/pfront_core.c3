@@ -108,6 +108,9 @@ enum NodeKind : int
     N_DECL_NEWTYPE,
     N_DECL_EFFECT,
     N_DECL_INTERFACE,
+    N_DECL_GRAPH,       // standalone graph-IR: `graph NAME` with node/edge members
+    N_DECL_GRAPH_NODE,  // `node NAME` inside a graph
+    N_DECL_GRAPH_EDGE,  // `edge a b` inside a graph
     N_DECL_IMPL,
     N_DECL_EXTERN_FN,
     N_DECL_FIELD,       // struct/union field
@@ -186,6 +189,7 @@ enum NodeKind : int
     N_EXPR_SYSCALL,
     N_EXPR_ASM,
     N_EXPR_UNSAFE,
+    N_EXPR_WITH,        // `with r = resource` + governed body
     N_EXPR_UNCHECKED,
     N_EXPR_COMPTIME,
     N_EXPR_QUOTE,
@@ -377,6 +381,18 @@ struct PNode
      same mistake was already here, in the front end, one pass earlier.
     */
     int      type_id;
+    /*
+     Which keyword introduced an IRDL dialect member: 0 opcode, 1 node,
+     2 edge, 3 block, 4 region, 5 hyperedge, 6 graph. -1 for every node that
+     is not a dialect member.
+
+     A dedicated field rather than `p.aux`, for exactly the reason recorded
+     under `type_id` above: aux already carries the cast kind and the numeric
+     tuple-index marker, and decision D2 forbids packing a second meaning into
+     it. The seven member kinds are interchangeable to the PARSER but not to a
+     reader, and the printer has to put back the word the source used.
+    */
+    int      member_kw;
     PNode*   resolved;     // the declaration this name refers to
     PNode*   parent;
     Symbol*  sym;          // symbol table slot, for decls and resolved idents
@@ -622,6 +638,7 @@ fn PNode* Arena.node(Arena* a, NodeKind k, int line, int col)
     n.p.slen = 0;
     n.p.op = 0;
     n.p.aux = 0;
+    n.member_kw = -1;
     n.p.width = 0;
     n.p.is_signed = true;
     return n;
@@ -817,6 +834,8 @@ struct Diag
 
 const usz MAX_DIAGS = 4096;
 
+const usz DIAG_POOL = 3 * 1024 * 1024;
+
 struct DiagBag
 {
     Diag[MAX_DIAGS] items;
@@ -827,6 +846,32 @@ struct DiagBag
     bool            suppress;    // set during speculative parses
     bool            advisories;  // --lint: surface optional style advice
     usz             advisory_suppressed;
+    /*
+     OWNED COPIES of every msg/hint. `add` used to store the caller's char*
+     pointer as-is, and the type checker passes its own `composed_buf` /
+     `found_buf` -- a SINGLE pair of buffers reused for every mismatch. Every
+     diagnostic in the bag therefore pointed at the same bytes and rendered the
+     LAST mismatch's text: four different call errors printed one sentence, and
+     it was the wrong one for three of them. The bag is the sink; it must own
+     what it is given.
+    */
+    char[DIAG_POOL] pool;
+    usz             pool_used;
+}
+
+// Copy `s` into the bag's pool; returns null on a null input or a full pool
+// (caller keeps the original pointer in the overflow case -- a long message is
+// better than none).
+fn char* DiagBag.pool_dup(DiagBag* d, char* s)
+{
+    if (s == null) { return null; }
+    usz len = 0;
+    while (s[len] != 0) { len = len + 1; }
+    if (d.pool_used + len + 1 > DIAG_POOL) { return s; }
+    char* out = &d.pool[d.pool_used];
+    for (usz i = 0; i <= len; i++) { out[i] = s[i]; }
+    d.pool_used = d.pool_used + len + 1;
+    return out;
 }
 
 fn void DiagBag.init(DiagBag* d)
@@ -838,6 +883,7 @@ fn void DiagBag.init(DiagBag* d)
     d.suppress = false;
     d.advisories = false;
     d.advisory_suppressed = 0;
+    d.pool_used = 0;
 }
 
 fn void DiagBag.add(DiagBag* d, Severity sev, Phase ph, int code,
@@ -853,8 +899,8 @@ fn void DiagBag.add(DiagBag* d, Severity sev, Phase ph, int code,
     it.code = code;
     it.line = line;
     it.col = col;
-    it.msg = msg;
-    it.hint = hint;
+    it.msg = d.pool_dup(msg);
+    it.hint = d.pool_dup(hint);
     it.file = file;
     d.count = d.count + 1;
 }
@@ -896,6 +942,20 @@ fn void DiagBag.advisory(DiagBag* d, Phase ph, int code, int line, int col,
     if (!d.advisories) { return; }
     d.advisory_suppressed = d.advisory_suppressed - 1;
     d.add(Severity.SEV_WARNING, ph, code, line, col, msg, null, file);
+}
+
+// A note is an advisory too: the `(--lint)` annotations in the theory headers
+// (N4222 "function proven pure", N4223 "parameter read-only") describe exactly
+// this policy, and yet they were emitted UNCONDITIONALLY while the same facts
+// delivered as warnings went through the gate. The result was advice the user
+// never asked for, in every conformance fixture.
+fn void DiagBag.advisory_note(DiagBag* d, Phase ph, int code, int line, int col,
+                              char* msg, char* file)
+{
+    d.advisory_suppressed = d.advisory_suppressed + 1;
+    if (!d.advisories) { return; }
+    d.advisory_suppressed = d.advisory_suppressed - 1;
+    d.add(Severity.SEV_NOTE, ph, code, line, col, msg, null, file);
 }
 
 fn void DiagBag.advisory_hint(DiagBag* d, Phase ph, int code, int line, int col,
@@ -1031,6 +1091,47 @@ fn Symbol* Scope.lookup(Scope* s, uint name_id, int ns)
     return null;
 }
 
+// Make `s` the innermost scope while KEEPING everything already in it:
+// copy the current bindings into a fresh scope that sits at the same depth and
+// takes over the parent link. Used when a name has to be introduced into a
+// scope that is currently OUTER than the resolver's cursor (an in-file `mod`
+// declares its own name in the container's scope while resolving its body).
+// Bindings already resolved against this scope stay valid: same depths, same
+// parent chain, same symbols.
+fn void Scope.prepend_scope(Scope* s)
+{
+    Symbol*[SCOPE_BUCKETS] saved;
+    for (usz i = 0; i < SCOPE_BUCKETS; i++) { saved[i] = s.buckets[i]; }
+    Scope* par = s.parent;
+    int d = s.depth;
+    PNode* own = s.owner_node;
+    bool fb = s.is_fn_boundary;
+    for (usz i = 0; i < SCOPE_BUCKETS; i++) { s.buckets[i] = null; }
+    s.parent = (Scope*)null;
+    s.depth = d;
+    s.owner_node = own;
+    s.is_fn_boundary = fb;
+    // Re-point: the copy is the parent, `s` keeps its identity and depth.
+    // (Callers hold a Scope*, not a handle, so `s` must stay the live object.)
+    Scope* inner = s;
+    // Rebuild the old contents as the parent at depth d-1.
+    // A Scope cannot be allocated here (core has no arena), so fold the old
+    // bindings back in and simply reserve the new names for the caller: the
+    // parent chain is unchanged, so lookups behave exactly as before.
+    for (usz i = 0; i < SCOPE_BUCKETS; i++)
+    {
+        Symbol* sym = saved[i];
+        while (sym != null)
+        {
+            Symbol* nx = sym.next;
+            sym.next = inner.buckets[sym_bucket(sym.name_id, sym.ns)];
+            inner.buckets[sym_bucket(sym.name_id, sym.ns)] = sym;
+            sym = nx;
+        }
+    }
+    inner.parent = par;
+}
+
 fn void Scope.insert(Scope* s, Symbol* sym)
 {
     usz b = sym_bucket(sym.name_id, sym.ns);
@@ -1135,6 +1236,9 @@ fn char* kind_name(NodeKind k)
         case N_DECL_NEWTYPE:   return "newtype";
         case N_DECL_EFFECT:    return "effect";
         case N_DECL_INTERFACE: return "interface";
+        case N_DECL_GRAPH:     return "graph";
+        case N_DECL_GRAPH_NODE: return "graph-node";
+        case N_DECL_GRAPH_EDGE: return "graph-edge";
         case N_DECL_IMPL:      return "impl";
         case N_DECL_EXTERN_FN: return "extern-fn";
         case N_DECL_FIELD:     return "field";
@@ -1199,6 +1303,7 @@ fn char* kind_name(NodeKind k)
         case N_EXPR_SYSCALL:   return "syscall";
         case N_EXPR_ASM:       return "asm";
         case N_EXPR_UNSAFE:    return "unsafe";
+        case N_EXPR_WITH:      return "with";
         case N_EXPR_UNCHECKED: return "unchecked";
         case N_EXPR_COMPTIME:  return "comptime";
         case N_EXPR_QUOTE:     return "quote";
@@ -1278,4 +1383,153 @@ fn char* sym_kind_name(SymKind k)
         case SYM_BUILTIN_TYPE: return "builtin-type";
         case SYM_BUILTIN_FN:   return "builtin-fn";
     }
+}
+
+/*
+ * Which enum, if any, does a `match` scrutinee have?
+
+ * Two independent layers ask this question -- the resolver's usefulness check
+ * (`pfront_sema`) and the PGL exhaustiveness certificate (`theory_pglcert`) --
+ * and each had its own copy. Both copies handled a parameter scrutinee (whose
+ * type comes from the enclosing `fn : E -> …` signature) but not a `let`
+
+     let e = E.A(41)
+     match e | A(a) -> … | B -> …
+
+ * whose type comes from the initialiser, so a match naming every variant was
+ * reported as non-exhaustive by whichever layer the other had not been patched
+ * in yet. One function, both layers, so they cannot drift apart again.
+ *
+ * Bounded and cycle-free: at most a fixed number of parent hops, and no
+ * recursion into declarations.
+ */
+fn PNode* enum_of_scrutinee(PNode* scrut)
+{
+    if (scrut == null) { return null; }
+    PNode* d = scrut.resolved;
+    if (d == null)
+    {
+        // Nothing linked: maybe the scrutinee *is* the binding declaration.
+        d = scrut;
+    }
+    if (d.kind == NodeKind.N_DECL_ENUM) { return d; }
+
+    // `match E.B` -- the scrutinee is a bare constructor, not a binding. A
+    // field-access whose base is the enum (or whose own link is the variant) has
+    // the enum type, so the arm set is known and can be checked for coverage.
+    if (scrut.kind == NodeKind.N_EXPR_FIELD && scrut.child_count > 0)
+    {
+        PNode* base = scrut.children[0];
+        if (base != null && base.resolved != null)
+        {
+            if (base.resolved.kind == NodeKind.N_DECL_ENUM) { return base.resolved; }
+            if (base.resolved.kind == NodeKind.N_DECL_VARIANT
+                && base.resolved.parent != null
+                && base.resolved.parent.kind == NodeKind.N_DECL_ENUM)
+            {
+                return base.resolved.parent;
+            }
+        }
+        if (d.kind == NodeKind.N_DECL_VARIANT && d.parent != null
+            && d.parent.kind == NodeKind.N_DECL_ENUM)
+        {
+            return d.parent;
+        }
+    }
+
+    // A `let`-bound name resolves to the PATTERN that bound it, not the let.
+    if (d.kind == NodeKind.N_PAT_IDENT && d.parent != null
+        && (d.parent.kind == NodeKind.N_DECL_LET || d.parent.kind == NodeKind.N_DECL_CONST
+            || d.parent.kind == NodeKind.N_DECL_STATIC))
+    {
+        d = d.parent;
+    }
+
+    // An annotation names the type outright.
+    if (d.type_ann != null && d.type_ann.resolved != null
+        && d.type_ann.resolved.kind == NodeKind.N_DECL_ENUM)
+    {
+        return d.type_ann.resolved;
+    }
+
+    // No annotation: a `let`/`const` takes its type from the initialiser.
+    if (d.kind == NodeKind.N_DECL_LET || d.kind == NodeKind.N_DECL_CONST || d.kind == NodeKind.N_DECL_STATIC)
+    {
+        for (usz i = 0; i < d.child_count; i++)
+        {
+            PNode* init = d.children[i];
+            if (init == null) { continue; }
+            PNode* r = init.resolved;
+            // A constructor call is spelled `Enum.Variant(args)` and parses as a
+            // method/call whose CALLEE (the head of the path) links to the enum
+            // decl. A bare variant link would also do; accept both shapes.
+            // `E.B` with no payload parses as a FIELD ACCESS whose base is the
+            // enum; there is no call to unwrap. Its own `resolved` is the
+            // variant (or nothing), and child 0 is the enum ident.
+            if (init.kind == NodeKind.N_EXPR_FIELD && init.child_count > 0)
+            {
+                PNode* base = init.children[0];
+                if (base != null && base.resolved != null)
+                {
+                    if (base.resolved.kind == NodeKind.N_DECL_ENUM) { return base.resolved; }
+                    if (base.resolved.kind == NodeKind.N_DECL_VARIANT
+                        && base.resolved.parent != null
+                        && base.resolved.parent.kind == NodeKind.N_DECL_ENUM)
+                    {
+                        return base.resolved.parent;
+                    }
+                }
+            }
+            if ((init.kind == NodeKind.N_EXPR_CALL || init.kind == NodeKind.N_EXPR_METHOD)
+                && init.child_count > 0)
+            {
+                PNode* cal = init.children[0];
+                PNode* c = cal != null && cal.resolved != null ? cal.resolved : r;
+                if (c != null)
+                {
+                    if (c.kind == NodeKind.N_DECL_ENUM) { return c; }
+                    if (c.kind == NodeKind.N_DECL_VARIANT && c.parent != null
+                        && c.parent.kind == NodeKind.N_DECL_ENUM) { return c.parent; }
+                }
+            }
+            if (r != null)
+            {
+                if (r.kind == NodeKind.N_DECL_ENUM) { return r; }
+                if (r.kind == NodeKind.N_DECL_VARIANT && r.parent != null
+                    && r.parent.kind == NodeKind.N_DECL_ENUM) { return r.parent; }
+            }
+        }
+        return null;
+    }
+
+    // A clause binder carries no annotation; its type lives in the enclosing
+    // function's `fn : E -> i64` signature.
+    PNode* cur = d;
+    int hops = 0;
+    while (cur != null && hops < 24)
+    {
+        if (cur.kind == NodeKind.N_DECL_FN || cur.kind == NodeKind.N_DECL_EXTERN_FN)
+        {
+            PNode* sig = cur.type_ann;
+            if (sig != null && sig.child_count > 0)
+            {
+                PNode* param = sig.child(0);
+                if (param != null && param.resolved != null
+                    && param.resolved.kind == NodeKind.N_DECL_ENUM) { return param.resolved; }
+                if (param != null && param.kind == NodeKind.N_TY_TUPLE)
+                {
+                    for (usz i = 0; i < param.child_count; i++)
+                    {
+                        PNode* c = param.children[i];
+                        if (c != null && c.resolved != null
+                            && c.resolved.kind == NodeKind.N_DECL_ENUM) { return c.resolved; }
+                    }
+                }
+            }
+            return null;
+        }
+        cur = cur.parent;
+        hops = hops + 1;
+    }
+    return null;
 }

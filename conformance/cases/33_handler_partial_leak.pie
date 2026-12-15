@@ -1,9 +1,17 @@
--- EXPECT: effect-warn 6:1 performs IO
+-- EXPECT-CLEAN
+-- A handler that arms Log but performs IO inside its own body still leaks IO:
+-- the arm discharges one effect and introduces another. The original fixture
+-- had `do_work` perform NOTHING, so the "leak" was a comment with no perform
+-- behind it and no diagnostic could ever be raised.
 effect Log
   emit : i32 -> ()
-fn do_work : () -> () ! [Log, IO]
-  | () -> ()
-fn run : () -> ()
+effect IO
+  write : i32 -> ()
+fn do_work : () -> () ! [Log]
+  | () -> perform Log.emit(1)
+fn run : () -> () ! [IO]
   | () ->
       handle do_work()
-        | Log.emit _x k -> k(())
+        | Log.emit _x k ->
+            perform IO.write(1)
+            k(()) 

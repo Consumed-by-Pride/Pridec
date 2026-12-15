@@ -248,12 +248,11 @@ fn main : () -> i64
 
 ```
 ./pfrontc hello.pie --emit-air-low      # hello.low.air
-./pear2/pear2c hello.low.air            # hello.low
-./hello.low; echo $?                    # hello / 0
+tmp/airtool verify-low hello.low.air    # the module must verify
 ```
 
-`pear2c` has **no `-o`**: input `hello.low.air` → output `hello.low`.
-`--emit-ll` writes `hello.low.ll`; `--probe` only type-checks the AIR.
+There is no run step: no backend exists below `.air` yet. `verify-low` is the
+contract a rebuild must satisfy.
 
 ---
 

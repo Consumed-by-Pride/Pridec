@@ -3,7 +3,7 @@
 Status: implemented for a deliberately small, checked fragment. Anything outside
 it is an **error**, never a placeholder value.
 
-## What was wrong (audit, `docs/audits/theory-2026-10-01/REPORT.md`)
+## What was wrong (found by the 2026-10-01 theory audit)
 
 `DialectTable.add_lowering` had no caller. Dialects/opcodes were registered and
 names validated, but no `irdl` rule was ever registered, so `D.add(20, 22)`

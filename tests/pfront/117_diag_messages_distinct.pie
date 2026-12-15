@@ -1,0 +1,23 @@
+-- DiagBag.add stored the caller's char* pointer as-is, but the type checker
+-- hands it `inf.composed_buf` / `inf.found_buf` -- ONE pair of buffers reused
+-- for every mismatch. Every diagnostic in the bag therefore pointed at the
+-- same bytes and rendered the LAST mismatch's text: four different call errors
+-- printed one sentence, and it was the wrong one for three of them.
+--
+-- The bag is the sink; it now owns a copy of msg and hint (DiagBag.pool_dup).
+--
+-- Also pinned here: a call mismatch has TWO roles and they used to share one
+-- sentence. An argument that does not fit says "call argument type does not
+-- match"; the call's RESULT that does not fit its context says "call result
+-- type does not match".
+fn takes_i64 : i64 -> i64
+  | x -> x
+
+fn takes_bool : bool -> bool
+  | b -> b
+
+fn main : () -> i64
+  | () ->
+      let e : bool = takes_i64("bad")
+      let f : i64 = takes_bool("no")
+      0

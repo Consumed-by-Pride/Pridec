@@ -1598,8 +1598,20 @@ fn AirCmd* AirLower.stmts(AirLower* lr, Node* container, char* k, bool tail_is_k
                 // next — is emitted into that block by the backend. (Passing the
                 // container's own `k` made the statement jump out of the block,
                 // and is_terminal_cmd() then let seq_cmds() drop `cur`.)
+                // …and BIND it. Minting `after` and cutting the statement into
+                // it (`<…|%kN>`) left %kN free: nothing in the emitted module
+                // ever evaluated that cut's body, because the body was not
+                // inside the cut -- it was sequenced AFTER the whole command as
+                // `next`. So a block like `let v = …; let w = …; p = …` emitted
+                // `<unit | %k16>` in a comu chain with no `mu %k16.` anywhere,
+                // i.e. a cut to a continuation that is not in scope (convention
+                // J1, which the verifier counts rather than fails). Wrapping the
+                // statement in `mu~ %kN.` makes the join a real binder whose body
+                // is the continuation, which is the same shape the `defer` case
+                // above already uses, and it is what AIR.md §12 step 2 asks for.
                 char* after = lr.fresh_k();
-                sc = lr.cmd(s, after);
+                lr.mutilde++;
+                sc = air_ir::air_mk_mutilde(lr.arena, after, lr.cmd(s, after));
             }
             if (sc_consumes_cur)
             {
@@ -2472,8 +2484,30 @@ fn AirCmd* AirLower.struct_lit(AirLower* lr, Node* n, AirCns* k)
 // of multi-argument application.  air_mk_call reverses the args onto a STACK
 // chain and tags the outermost as ACNS_CALL so the emitter prints (a1,...,an).
 
+// is_iface_method_decl — is `d` a method declared INSIDE an `interface`?
+// The whole-program AIR 2.x emitter has no interface dispatch of its own (the
+// low profile resolves `area(x)` to the receiver's `impl` instead). A call to
+// such a method therefore has no callee to name: `prd()` on the bare `area`
+// identifier mints a VARIABLE called `area`, which published a module whose
+// callee is unbound (verify V3: "variable is not bound in its declaration and
+// is not a top-level name: `area`"). Refuse honestly -- a note_bad is a
+// front-end refusal and a non-zero exit, not a module that looks well-formed.
+fn bool AirLower.is_iface_method_decl(AirLower* lr, Node* d)
+{
+    // Walk from the decl into its parent: `interface Shape { fn area ... }`
+    // makes the method's parent the interface node itself.
+    if (d == null || d.kind != Nk.N_DECL_FN) return false;
+    Node* p = d.parent;
+    return p != null && p.kind == Nk.N_DECL_INTERFACE;
+}
+
 fn AirCmd* AirLower.call(AirLower* lr, Node* callee, Node** args, usz ac, AirCns* k)
 {
+    if (callee != null && lr.is_iface_method_decl(callee.resolved))
+    {
+        lr.note_bad(lr.dup("a bare interface method called as a function (`area(x)`): this emitter has no interface dispatch; the low profile resolves it to the receiver's impl -- use --emit-air-low"));
+        return null;
+    }
     lr.scope.enter();
 
     // Strategy: build <callee_var | call(arg_vars; k)> and wrap each non-value
@@ -2655,9 +2689,48 @@ fn AirCmd* AirLower.method_generic(AirLower* lr, Node* recv, char* mname, Node**
     return out;
 }
 
+// mod_const_ref — if `n` is a module-qualified reference to a CONSTANT
+// (`os.linux.PROT_READ`), name that constant directly instead of emitting a
+// field chain.
+//
+// This is AIR.md §12 step 3 ("resolve module-path roots"). The resolver already
+// links the whole chain: `try_resolve_module_chain` sets `e.resolved` to the
+// const's declaration and `e.sym` to its export. Lowering ignored that and
+// walked the chain as field accesses on its FIRST SEGMENT, which is a module
+// name and therefore not a value -- producing `<os | field linux #0 · field
+// PROT_READ #0 · …>`, a chain rooted at an unbound variable `os`. The verifier
+// counts that as N1 (module-path root) rather than failing it, so it showed up
+// as ~385 per module and made every emitted module depend on a convention that
+// a consumer has to re-implement. The const is a real `def` in `module os.linux`,
+// so a call to it is the honest encoding; unknown paths fall through untouched.
+fn char* AirLower.mod_const_ref(AirLower* lr, Node* n)
+{
+    if (n == null || n.kind != Nk.N_EXPR_FIELD) return null;
+    Node* d = n.resolved;
+    if (d == null) return null;
+    if (d.kind != Nk.N_DECL_CONST && d.kind != Nk.N_DECL_STATIC) return null;
+    // Only a chain whose root is NOT a local value is a module path; a real
+    // field access on a struct value must keep its field semantics.
+    if (n.child_count < 1 || n.children[0] == null) return null;
+    Node* base = n.children[0];
+    char* bt = node_text(base, lr.it);
+    if (bt != null && lr.scope.lookup_var(bt) != null) return null;
+    char* nm = node_text(d, lr.it);
+    return nm != null ? lr.dup(nm) : null;
+}
+
 fn AirCmd* AirLower.field_acc(AirLower* lr, Node* n, AirCns* k)
 {
     if (n.child_count < 1) return lr.cut(lr.mod.p_unit, k);
+    char* cref = lr.mod_const_ref(n);
+    if (cref != null)
+    {
+        air_audit::mark_tree(n);
+        lr.total_prd++;
+        AirPrd*[1] no_args; no_args[0] = null;
+        AirCns* call_k = air_ir::air_mk_call(lr.arena, &no_args[0], 0, k);
+        return lr.cut(air_ir::air_mk_var(lr.arena, cref), call_k);
+    }
     char* f = node_text(n, lr.it);
     if (f == null) f = (char*)"f";
     lr.total_cns++;
@@ -3260,14 +3333,36 @@ fn AirCmd* AirLower.for_(AirLower* lr, Node* n, AirCns* k)
 
     if (iter == null || iter.kind != Nk.N_EXPR_RANGE)
     {
+        // `for x in <array/slice/value>` -- the iteration is the identity (the
+        // value is bound to the pattern once) but the body is still a LOOP
+        // BODY: `break` and `continue` inside it resolve against the labels
+        // pushed here. This branch used to lower the body through expr_to_cns
+        // with NO loop labels pushed, so `current_break()` fell back to
+        // "%ret" and a bare `break` printed `jump %ret()` -- a V2 violation
+        // ("jump target is not an enclosing label"), and the compile-time
+        // contract emitted for a program that plainly breaks out of a loop.
         lr.scope.enter();
         char* pat_nm = null;
         if (pat != null) { pat_nm = node_text(pat, lr.it); }
         if (pat_nm == null || pat_nm[0] == 0) { pat_nm = (char*)"_"; }
+        char* brk = lr.fresh_lbl("exit");
+        char* cont = lr.fresh_lbl("loop");
+        lr.scope.push_loop(brk, cont);
         char* pat_bound = lr.scope.bind_var(pat_nm, pat);
         AirPrd* iter_prd = lr.prd_or_bind(iter);
-        AirCmd* body_cmd = body != null ? lr.expr_to_cns(body, k) : lr.cut(lr.mod.p_unit, k);
-        AirCmd* let_pat = air_ir::air_mk_let(lr.arena, pat_bound, iter_prd, body_cmd);
+        AirCmd* body_cmd = body != null ? lr.cmd(body, lr.fresh_k()) : lr.cut(lr.mod.p_unit, k);
+        // the body's own exit cut is dead once it falls through; the loop
+        // exits into k through brk, exactly like the range form.
+        AirBinder*[1] no_args_arr;
+        no_args_arr[0] = null;
+        AirCmd* exit_body = lr.cut(lr.mod.p_unit, k);
+        lr.labels++;
+        AirCmd* exit_lbl = air_ir::air_mk_label(lr.arena, brk, &no_args_arr[0], 0, exit_body);
+        lr.labels++;
+        AirCmd* cont_lbl = air_ir::air_mk_label(lr.arena, cont, &no_args_arr[0], 0, body_cmd);
+        AirCmd* inner = air_ir::air_mk_seq(lr.arena, exit_lbl, cont_lbl);
+        AirCmd* let_pat = air_ir::air_mk_let(lr.arena, pat_bound, iter_prd, inner);
+        lr.scope.pop_loop();
         lr.scope.leave();
         return let_pat;
     }
@@ -3681,7 +3776,22 @@ fn AirCmd* AirLower.control_expr(AirLower* lr, Node* n, AirCns* k)
         case Nk.N_EXPR_OFFSETOF:
         {
             lr.total_prd++;
-            return lr.cut(air_ir::air_mk_sizeof(lr.arena, lr.mod.t_usz), k);
+            // `offsetof(T, f)` used to be cut as `sizeof(usz)` -- the SIZE OF A
+            // WORD, not the field's offset. That is a silent wrong answer, not a
+            // refusal: the module verified (sizeof(usz) is well formed) and
+            // computed 8 for every offsetof. Emit the real producer; if the type
+            // or field cannot be named, refuse rather than invent a number.
+            AirPrd* op = air_ir::air_new_AirPrd(lr.arena);
+            if (op == null) { return lr.cut(air_ir::air_mk_sizeof(lr.arena, lr.mod.t_usz), k); }
+            op.tag = APRD_OFFSETOF;
+            op.ty = air_types::air_ty(lr.mod, n.type_ann, lr.it);
+            op.name = node_text(n, lr.it);
+            if (op.ty == null || op.name == null)
+            {
+                lr.note_bad(lr.dup("offsetof whose type or field cannot be named at this point in lowering"));
+                return lr.cut(air_ir::air_mk_sizeof(lr.arena, lr.mod.t_usz), k);
+            }
+            return lr.cut(op, k);
         }
         default:
         {
@@ -3891,6 +4001,24 @@ fn AirCmd* AirLower.handle(AirLower* lr, Node* n, AirCns* k)
             }
             if (pfront_core::is_pattern(ac.kind))
             {
+                // The FIRST pattern of an arm whose operation is not a path IS
+                // the operation name. `| return(x) -> x + 5` parses as
+                // (handler-arm (pat-ident return) (pat-ident x) body): the
+                // return arm names its operation with a pattern, not a path, so
+                // the old path-only test left op_name null -> the branch became
+                // the WILDCARD, `x` was never bound, and the body published a
+                // free variable (V3: "variable is not bound ...: `x`"). It also
+                // made the return arm match EVERY operation.
+                if (op_name == null && hpc == 0 && ac.kind == Nk.N_PAT_IDENT)
+                {
+                    char* rn = node_text(ac, lr.it);
+                    if (rn != null && rn[0] != 0 && rn[0] != '_')
+                    {
+                        op_name = lr.qual_name(ac);
+                        air_audit::mark_tree(ac);
+                        continue;
+                    }
+                }
                 AirPat* bp = lr.pat(ac);
                 if (bp != null && hpc < 8) { hp[hpc] = bp; hpc++; }
                 continue;

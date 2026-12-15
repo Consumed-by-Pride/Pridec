@@ -1,0 +1,64 @@
+-- `for` supports ranges, arrays, slices and strings. `element_of` made every
+-- other type look iterable by returning a fresh variable, even though the
+-- lowerer refuses scalar and pointer iterables.
+type P = struct
+    x : i64
+
+fn bad_int : () -> i64
+  | () ->
+      for x in 5i64
+        x
+      0i64
+
+fn bad_bool : () -> i64
+  | () ->
+      for x in true
+        x
+      0i64
+
+fn bad_pointer : *i64 -> i64
+  | p ->
+      for x in p
+        x
+      0i64
+
+fn bad_function : () -> i64
+  | () ->
+      for x in bad_int
+        x
+      0i64
+
+fn bad_struct : () -> i64
+  | () ->
+      let p = P { x: 1i64 }
+      for x in p
+        x
+      0i64
+
+fn good_range : () -> i64
+  | () ->
+      let mut s : i64 = 0i64
+      for x in 0i64..3i64
+        s = s + x
+      s
+
+fn good_array : () -> i64
+  | () ->
+      let mut s : i64 = 0i64
+      for x in [1i64, 2i64]
+        s = s + x
+      s
+
+fn good_slice : [i64] -> i64
+  | xs ->
+      let mut s : i64 = 0i64
+      for x in xs
+        s = s + x
+      s
+
+fn good_string : str -> i64
+  | s ->
+      let mut n : i64 = 0i64
+      for c in s
+        n = n + (c as i64)
+      n

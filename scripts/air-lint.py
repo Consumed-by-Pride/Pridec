@@ -4,7 +4,7 @@
 Compiles every program of the working corpus with pfrontc --emit-air and runs
 `airtool lint -e` (entry module only) on the result. Prints, per rule of
 pfront/pear_ir/air_lint.c3, the total number of deficiencies and the number of
-programs that still have at least one. Target (docs/legacy/pear2/AIR3_PLAN.md): every row 0.
+programs that still have at least one. Target: every row 0.
 
 Usage: python3 scripts/air-lint.py [-v] [--save tests/air/LINT_BASELINE.tsv] [--check tests/air/LINT_BASELINE.tsv]
   --check  exit 1 if any rule got WORSE than the recorded baseline (improvements are reported, not failed)
@@ -50,7 +50,7 @@ def load(p):
 if "--save" in sys.argv:
     p = sys.argv[sys.argv.index("--save") + 1]
     with open(p, "w") as f:
-        f.write("# tests/air/LINT_BASELINE.tsv -- scripts/air-lint.py result. Columns: rule | deficiencies | programs affected.\n# Only ever goes DOWN (docs/legacy/pear2/AIR3_PLAN.md); regenerate with --save after a real improvement.\n")
+        f.write("# tests/air/LINT_BASELINE.tsv -- scripts/air-lint.py result. Columns: rule | deficiencies | programs affected.\n# Only ever goes DOWN; regenerate with --save after a real improvement.\n")
         for k, t, g in rows: f.write(f"{k}\t{t}\t{g}\n")
 if "--check" in sys.argv:
     b = load(sys.argv[sys.argv.index("--check") + 1]); bad = 0

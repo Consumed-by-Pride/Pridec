@@ -1,0 +1,23 @@
+-- `let (a, b) = g(x)` (destructuring let) bound NOTHING: infer_stmt's let arm
+-- cached the type only when `pat.kind == N_PAT_IDENT`, so tuple components
+-- stayed fresh variables. `fn f : i64 -> str | x -> let (a, b) = g(x); a` was
+-- accepted with 0 mismatches. bind_pattern_type distributes the tuple's
+-- component types to the sub-patterns (recursively, and honours component
+-- annotations); use it for every non-ident pattern.
+fn pair : i64 -> (i64, bool)
+  | x -> (x, true)
+
+fn good_i64 : i64 -> i64
+  | x ->
+      let (a, b) = pair(x)
+      a
+
+fn bad_str : i64 -> str
+  | x ->
+      let (a, b) = pair(x)
+      a
+
+fn bad_bool : i64 -> str
+  | x ->
+      let (a, b) = pair(x)
+      b

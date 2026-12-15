@@ -20,7 +20,8 @@ when it agrees with those rules on `tests/air3/`, `tests/exec/` and the corpus.
 ## 1. Toolchain (once per machine)
 
 ```sh
-# c3c 0.8.6 + C3 stdlib (see a.md §4 for the google_drive restore recipe)
+# c3c 0.8.6 + C3 stdlib (the archive is google_drive/c3-linux-static.tar.gz;
+# the recipe is in docs/README.md, 'Environment')
 export C3C=$HOME/.cache/c3tool/c3c086 C3C_LIB=$HOME/c3lib086
 make            # ./pfrontc   (no LLVM is needed or linked)
 make airtool    # tmp/airtool

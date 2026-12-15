@@ -1,0 +1,4 @@
+// ERROR: posttest needs a positive loop count:
+air 3.0 low Main "posttest_zero.pie";
+
+attr posttest 0 def main() : i64 = ret(0 : i64);

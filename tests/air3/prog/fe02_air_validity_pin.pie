@@ -1,0 +1,100 @@
+-- EXIT: 0
+-- Round 18 pin: the three AIR validity defects fixed this round, each of which
+-- published a module the verifier rejects. All three are PRODUCER defects, so
+-- this file is checked two ways: it must emit and verify (tests/air3 gate), and
+-- its .air must contain none of the broken shapes.
+--
+--   1. `break`/`continue` inside `for x in <slice|array|value>`. The non-range
+--      branch of `for_` lowered its body with no loop labels pushed, so
+--      `current_break()` fell back to the literal "%ret" and a bare `break`
+--      printed `jump %ret()` -- V2, "jump target is not an enclosing label".
+--      The labels now exist, so the printed jump names a real `%exitN`.
+--   2. the handler RETURN ARM `| return(x) -> ...`. The arm node is
+--      (handler-arm (pat-ident return) (pat-ident x) body): the operation is
+--      named by a PATTERN, not a path, so the arm used to become the wildcard
+--      (matching every operation) with `x` never bound -- V3, a free variable.
+--      It must now print `ctor return(bind x)`.
+--   3. `offsetof(T, f)`. Two separate defects, with different failure modes:
+--      the low profile refused it ("not lowered yet (expression)"), and the
+--      2.x emitter answered it with `sizeof(usz)` -- 8 for EVERY field of
+--      EVERY type, a silent wrong answer that still verified. It now lowers
+--      to APRD_OFFSETOF on both paths.
+--
+-- Exit code 0 means every arm agreed; each arm adds 2^i so a regression names
+-- itself.
+
+struct P
+  a : i64
+  b : i64
+  c : i64
+
+effect Ask
+  ask : i64 -> i64
+
+fn body : () -> i64 ! [Ask]
+  | () -> Ask.ask(1) + Ask.ask(2)
+
+fn sum_break : [i64] -> i64
+  | xs ->
+      let mut s : i64 = 0
+      for x in xs
+        if x > 10
+          break
+        s = s + x
+      s
+
+fn sum_cont : [i64] -> i64
+  | xs ->
+      let mut s : i64 = 0
+      for x in xs
+        if x == 0
+          continue
+        s = s + x
+      s
+
+fn sum_while_cont : [i64] -> i64
+  | xs ->
+      let mut s : i64 = 0
+      let mut i : i64 = 0
+      while i < 4
+        i = i + 1
+        if i == 2
+          continue
+        s = s + i
+      s
+
+fn handled : () -> i64 ! [Ask]
+  | () ->
+      handle body()
+        | Ask.ask n k -> k (n * 10)
+        | return(x) -> x + 5
+
+fn main : () -> i64
+  | () ->
+      let mut f : i64 = 0
+      let a : [i64; 4] = [1, 2, 30, 4]
+
+      -- (1) break out of a for-in over an ARRAY (the broken shape)
+      if sum_break(a) == 3
+        f = f + 1
+      -- (2) continue in a for-in over an array
+      if sum_cont([0, 2, 0, 3]) == 5
+        f = f + 2
+      -- (3) the range form must keep working (it always had labels)
+      let mut t : i64 = 0
+      for i in 0..4
+        t = t + i
+      if t == 6
+        f = f + 4
+      -- (4) continue in a while
+      if sum_while_cont(a) == 8
+        f = f + 8
+      -- (5) the handler return arm binds its value (through a helper: the
+      -- handle expression is not accepted inline in an `if` condition)
+      let h : i64 = handled()
+      if h == 35
+        f = f + 16
+      -- (6) offsetof is a constant expression, not a refusal
+      if offsetof(P, c) - offsetof(P, a) == 16
+        f = f + 32
+      f

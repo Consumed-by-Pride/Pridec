@@ -78,6 +78,17 @@ CONSUMED_BY_PARENT.update({
     "N_MATCH_ARM": "a match arm: the match case iterates arms directly",
     "N_HANDLER_ARM": "a handler arm: the handler case iterates arms directly",
     "N_GUARD": "`if g` on an arm: the match case reads it off the arm",
+    # Standalone graph-IR (`graph cfg` / `node a` / `edge a b`) is a
+    # DESCRIPTION, not code: it seeds the IRDL table so a dialect can refer to
+    # the shape, and it produces no instruction. The dialect census walks these
+    # three (DialectTable.scan_graphs counts them and checks that every edge
+    # endpoint names a node of the same graph), which is the only consumer they
+    # have or need -- there is no value to lower.
+    "N_DECL_GRAPH": "a standalone graph description: counted by "
+                     "DialectTable.scan_graphs for the IRDL table, never a value",
+    "N_DECL_GRAPH_NODE": "a node of such a graph: ditto",
+    "N_DECL_GRAPH_EDGE": "an edge of such a graph (endpoints checked by "
+                         "scan_graphs): ditto",
 })
 
 # Kinds the RESOLVER consumes: rewritten into an ordinary node (or refused with

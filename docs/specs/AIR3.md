@@ -1,6 +1,11 @@
-# AIR 3.0 — the low profile (what PEAR 2 consumes)
+# AIR 3.1 — the low profile
 
-AIR 3.0 is AIR 2.x restricted to a **low profile** and extended with explicit memory, so that a consumer can
+[The AIR 3.1 syntax freeze and grammar](AIR.md#syntax-freeze-air-31) apply here. This profile was
+introduced in 3.0. Its canonical header is `air 3.1 low Main "src";`. The explicit `low` token
+selects the profile. The reader also accepts legacy 3.0 files; a bare `air 3.0` does not set the
+profile flag even though the legacy reader enables memory forms for that version.
+
+Low AIR restricts the general calculus and adds explicit memory, so that a consumer can
 translate it to LLVM IR (or any SSA/CFG machine IR) *one form at a time, with no type inference and no
 evaluation*. It is the level of LLVM's `.ll`: typed values, explicit `alloca`/`load`/`store`/`gep`, basic-block
 structure, calls through pointers, `syscall`, atomics.
@@ -15,14 +20,14 @@ Everything a consumer needs to agree on is stated in this document and enforced 
 `verify` and `lint`; a consumer is correct when its output matches those rules on `tests/air3/`,
 `tests/exec/` and the corpus. The rebuilt backend re-implements this document one form at a time.
 
-Header: `air 3.0 Main "src";`. A file is a list of declarations; the syntax is that of `docs/specs/AIR.md` plus:
+A file is a header followed by declarations. Selected low forms from [the grammar](AIR.md#4-grammar):
 
 | form | meaning |
 |---|---|
 | `alloca(T) : ptr(T)` | one stack slot of type `T` for the activation |
-| `load(p) : T` | read through `p : ptr(T)` |
-| `store(p, v)` | write `v : T` through `p : ptr(T)` |
-| `gep[T](p, i, …) : ptr(U)` | address arithmetic over `T` (struct field index / array index) |
+| `load(p) : T`, `load volatile(p) : T` | read through `p : ptr(T)` |
+| `store(p, v)`, `store volatile(p, v)` | write `v : T` through `p : ptr(T)` |
+| `gep[T](p, i, …) : ptr(U)`, `gep bounds_proven[T](p, i, j) : ptr(U)` | address arithmetic over `T` (struct field index / array index) |
 | `[pub] [extern] global [mut] NAME : T [= c];` | module storage; `c` is a constant tree: int/float/bool/char/null, string, record, tuple, array, zero-array |
 | `declare` / `extern declare f(..) : R` | an external symbol (a name `llvm.*` is an LLVM intrinsic) |
 
@@ -148,7 +153,9 @@ silent truncation.
 
 ## Not lowered (producer reports a diagnostic instead of a file)
 
-See `docs/pear2/AIR3_PLAN.md` §3 for the current list.
+The producer reports `not lowered yet (<construct>)` and writes no file; the
+census in `scripts/sweep-air.sh` classifies every source in the tree, and its
+FRONT rows are the current list.
 
 ## Profile semantics pinned by the round-15 census (2026-11-27)
 

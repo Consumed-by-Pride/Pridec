@@ -1,0 +1,58 @@
+-- EXIT: 0
+-- Round 16 pin (m02): a method whose name is a FUNCTION-VALUED FIELD of the
+-- receiver's struct.
+--
+-- `v.f(a)` is ambiguous until the receiver's type is known: it is the method
+-- call `f(v, a)` when `f` is a function, and it is a call THROUGH the field's
+-- value when `v`'s struct declares a field named `f` of function type.
+-- `tests/grown/regress/28_fn_struct_field` pins the pointer-receiver form
+-- (`o.add(v, v)` where `o : *Ops`) and the call-node form (`fnv(3)`); the
+-- VALUE-receiver form (`v.f(a)` on a struct held by value) refused with
+-- "not lowered yet (method call): method" until this round: the closure record
+-- has to be read off the receiver's ADDRESS, and an immutable `let` binding is
+-- an SSA name with none, so the receiver is materialised into a slot first.
+--
+-- Arms are weighted 2^i, so 0 means every spelling lowered and agreed.
+
+struct Ops
+  name_id : i64
+  fnval : fn(i64) -> i64
+
+fn sq : i64 -> i64
+  | x -> x * x
+
+fn add1 : (i64, i64) -> i64
+  | (a, b) -> a + b
+
+fn run : (Ops, i64) -> i64
+  | (o, x) -> o.fnval(x)
+
+fn main : () -> i64
+  | () ->
+      let mut f : i64 = 0i64
+      let table : Ops = Ops { name_id: 1i64, fnval: sq }
+
+      -- (1) value receiver, immutable binding (an SSA name: materialised)
+      if table.fnval(4i64) != 16i64
+        f = f + 1i64
+      -- (2) the field read out as a value and called separately
+      let g = table.fnval
+      if g(5i64) != 25i64
+        f = f + 2i64
+      -- (3) value receiver through a function parameter
+      if run(table, 6i64) != 36i64
+        f = f + 4i64
+      -- (4) pointer receiver, field assigned after the allocation
+      let mut heap : *Ops = alloc [Ops; 1]
+      heap[0].name_id = 2i64
+      heap[0].fnval = sq
+      if heap[0].fnval(7i64) != 49i64
+        f = f + 8i64
+      if run(*heap, 3i64) != 9i64
+        f = f + 16i64
+      free heap
+      -- (5) a REAL method with the same spelling still wins over a UFCS call:
+      -- `add1` takes two arguments, so `add1(x)` can only be a plain call
+      if add1(1i64, 2i64) != 3i64
+        f = f + 32i64
+      f

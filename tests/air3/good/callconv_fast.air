@@ -1,5 +1,5 @@
 // EXIT: 46
-air 3.0 Main "cc.pie";
+air 3.0 low Main "cc.pie";
 
 attr callconv "fast" def add3(a : i64, b : i64, c : i64) : i64 =
   let s = (add a b : i64) : i64 in

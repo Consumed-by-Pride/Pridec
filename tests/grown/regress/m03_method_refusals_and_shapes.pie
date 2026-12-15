@@ -1,0 +1,96 @@
+-- EXIT: 0
+-- Round 16 pin (m03): the HONEST REFUSALS around method-call lowering, and what
+-- the receiver forms that DO lower must not do.
+--
+-- Every program here is refused or accepted for a reason that must not drift:
+--
+--   (a) `impl` methods, `Type.method(inst)`, the bare `rect_area(sq)` UFCS
+--       spelling, a method whose name is a FREE function, and a `dyn` interface
+--       receiver ALL lower and verify (the dyn case dispatches through the
+--       vtable, not through the UFCS desugaring)
+--   (b) a receiver whose type is an open record (§11.9) still lowers: the
+--       structural parameter sees a prefix view of a wider struct
+--
+-- The file is a normal grown-regress case, so it must EMIT and VERIFY: it
+-- cannot also contain a program that is REFUSED. The refusal strings the
+-- probes established are therefore recorded here, each re-verified by hand
+-- against the current binary, and the shapes live in the comment instead of in
+-- code that would make this case fail:
+--
+--   `rect_side(1i64)`      -> air-low: error: L:C: in `main`: argument type
+--                             differs from the parameter type: i64 given, Sq wanted
+--   `q.nope()`             -> air-low: error: L:C: in `main`: not lowered yet
+--                             (method call): method   (the name resolves to no
+--                             function, so no reading of the call succeeds)
+--   `(Sq { s: 5i64 }).nope(1i64)` -> the same refusal: a literal receiver with
+--                             no such field/method is never silently mis-lowered
+
+struct Sq
+  s : i64
+
+struct Ci
+  r : i64
+
+interface Area
+  fn area : Self -> i64
+
+impl Area for Sq
+  fn area : Self -> i64 | q -> q.s * q.s
+
+impl Area for Ci
+  fn area : Self -> i64 | c -> 3i64 * c.r * c.r
+
+fn rect_area : Sq -> i64
+  | q -> q.s * q.s
+
+-- a plain one-parameter function: `rect_side()` on a value is UFCS, and
+-- `rect_side(1i64)` is an ordinary call with the WRONG argument type.
+fn rect_side : Sq -> i64
+  | q -> q.s
+
+-- §11.9: an open record parameter. A nominal struct whose LEADING fields match
+-- flows in; a method call on the parameter is a field read/ call through the
+-- prefix view, no boxing.
+fn sumxy : ({ x : i64, y : i64, .. }) -> i64
+  | p -> p.x + p.y
+
+struct Pt
+  x : i64
+  y : i64
+  z : i64
+
+fn main : () -> i64
+  | () ->
+      let mut f : i64 = 0i64
+      let sq : Sq = Sq { s: 5i64 }
+      let ci : Ci = Ci { r: 2i64 }
+
+      -- (c1) static impl dispatch through a value receiver
+      if sq.area() != 25i64
+        f = f + 1i64
+      -- (c2) `Type.method(inst)`: the type name is disambiguation, not an argument
+      if Area.area(ci) != 12i64
+        f = f + 2i64
+      -- (c3) the UFCS spelling of the same call, receiver first
+      if rect_area(sq) != 25i64
+        f = f + 4i64
+      -- (c4) the method spelling of a free function
+      if sq.rect_area() != 25i64
+        f = f + 8i64
+      -- (c5) `dyn` receiver: the vtable picks the impl, the argument list is
+      -- unchanged (no receiver prepended)
+      let d : dyn Area = &sq as dyn Area
+      if d.area() != 25i64
+        f = f + 16i64
+      -- a real method spelled like a free function still dispatches to the impl,
+      -- not to the free function: `sq.rect_side()` reads the field-free method
+      -- body through UFCS
+      if sq.rect_side() != 5i64
+        f = f + 64i64
+      -- (d) structural parameter: a 3-field struct satisfies the 2-field row.
+      -- The literal is parenthesised for the reason m01 records: struct
+      -- literals are suppressed inside an `if` condition, so the bare
+      -- `sumxy(Pt { .. })` spelling refuses to parse there.
+      if sumxy((Pt { x: 10i64, y: 30i64, z: 999i64 })) != 40i64
+        f = f + 32i64
+      f

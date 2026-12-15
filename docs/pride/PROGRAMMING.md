@@ -33,16 +33,19 @@ whole standard library you get, so design around it.
 ## 1. What the toolchain does with your file
 
 ```
-prog.pie  --pfrontc-->  prog.low.air  --pear2c-->  prog.low   (ELF, x86-64 Linux)
+prog.pie  --pfrontc-->  prog.low.air  (typed AIR; there is no backend below it)
 ```
 
-`pfrontc` parses, resolves, type-checks and lowers to typed AIR; `pear2c` turns
-that into machine code and links it. Two consequences shape everything below:
+`pfrontc` parses, resolves, type-checks and lowers to typed AIR — and stops
+there. **No backend exists today**: the emitters were deleted at the `.air`
+boundary and the rebuild is a separate project. Programs written against this
+guide are checked and lowered, but they cannot yet be run. Two consequences
+shape everything below:
 
-1. **The front end is strict about types; the backend is strict about memory.** A
-   program can type-check and still be refused by `pear2c` because of a pointer it
-   cannot track — with a source line and a reason.
-2. **The backend never guesses.** `memory access with unknown/out-of-bounds/
+1. **The front end is strict about types.** Types are checked; the memory model
+   below is what a future backend will enforce, and what you should write
+   against now.
+2. **The backend will never guess.** `memory access with unknown/out-of-bounds/
    misaligned provenance` means it lost the history of that pointer. §5 and §9
    are about never letting it lose history.
 
@@ -1054,25 +1057,20 @@ uninitialised value.
 
 ```
 # once, in the repo root
-make pfrontc pear2c
+make pfrontc airtool
 
 # per program
 ./pfrontc prog.pie --emit-air-low          # writes prog.low.air
-./pear2/pear2c prog.low.air                # writes prog.low  (ELF executable)
-./prog.low; echo "exit=$?"
+./tmp/airtool verify-low prog.low.air      # the module must verify
 ```
 
-- `pear2c` takes **no `-o`**: the artifact is the input path with the extension
-  swapped (`prog.low.air` → `prog.low`).
-- `--emit-ll` writes `prog.low.ll` — the thing to read when a program
-  misbehaves or a construct needs inspecting.
-- `--probe` answers only "does this backend accept the AIR"; it writes nothing and
-  needs no LLVM context at run time.
-- `-O0` is the debugging pipeline; `-O2` and `-Os` are the shipping ones.
-- If `pfrontc` prints `errors=` or no `.low.air` appears, the problem is front-end
-  (syntax, types, an unlowered construct): fix it there first.
-- If `pear2c` refuses with a source position, it is a memory-model or shape
-  refusal: find the line, pick the flat pattern from §5–§9, retry.
+- **There is no execution step.** The backend was deleted at the `.air`
+  boundary; `verify-low` is the only consumer that runs today, and it is the
+  contract a rebuild must satisfy (`docs/specs/AIR3.md`).
+- If `pfrontc` prints `errors=` or no `.low.air` appears, the problem is
+  front-end (syntax, types, an unlowered construct): fix it there first.
+- An unlowered construct is reported as `not lowered yet (<construct>)`, an
+  honest refusal, never a silently wrong module.
 
 ---
 

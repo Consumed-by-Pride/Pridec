@@ -1,0 +1,10 @@
+-- `"value \{x}"` has kind N_EXPR_INTERP and had NO arm in infer_inner: it fell
+-- to the default walker, which inferred the parts and returned a fresh
+-- VARIABLE -- so the expression's type was unknown and
+--   fn f : i64 -> i64 | x -> "value \{x}"
+-- was accepted with 0 mismatches. An interpolation is a string.
+fn ok : i64 -> str
+  | x -> "value \{x}"
+
+fn bad : i64 -> i64
+  | x -> "value \{x}"

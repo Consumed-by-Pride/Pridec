@@ -19,9 +19,21 @@
 #   make legacy       build the legacy pride1 compiler under legacy/pride1/
 # ============================================================================
 
-C3C       ?= $(if $(wildcard $(HOME)/.cache/c3src/build-llvm23-clang/c3c),$(HOME)/.cache/c3src/build-llvm23-clang/c3c,$(HOME)/c3bin/c3c)
-C3C_LIB   ?= $(if $(wildcard $(HOME)/.cache/c3src/src/lib/std),$(HOME)/.cache/c3src/src/lib,$(HOME)/c3lib)
-C3C_VER   := v0.8.4
+# Toolchain resolution, in order of preference. Every agent wasted real effort
+# here, so the rule is: a toolchain that is already on disk wins, and the
+# workspace tarball (committed at google_drive/c3-binaries.tar.gz, 0.8.7) is the
+# fallback. Downloading is the LAST resort and needs network access this sandbox
+# usually does not have.
+#
+#   make pfrontc              # 0.8.7 from the workspace tarball, no network
+#   make pfrontc C3C=... C3C_LIB=...   # explicit, still supported
+C3C_LOCAL_CANDIDATES := $(HOME)/.cache/c3tool/c3c087 $(HOME)/.cache/c3tool/c3c086 $(HOME)/c3bin/c3c $(HOME)/.cache/c3src/build-llvm23-clang/c3c
+C3C_LOCAL   := $(firstword $(foreach f,$(C3C_LOCAL_CANDIDATES),$(if $(wildcard $(f)),$(f))))
+C3C       ?= $(if $(C3C_LOCAL),$(C3C_LOCAL),$(HOME)/.cache/c3tool/c3c087)
+C3C_LIB_LOCAL := $(firstword $(foreach d,$(HOME)/c3lib087 $(HOME)/c3lib086 $(HOME)/.cache/c3src/src/lib $(HOME)/c3lib,$(if $(wildcard $(d)/std),$(d))))
+C3C_LIB   ?= $(if $(C3C_LIB_LOCAL),$(C3C_LIB_LOCAL),$(HOME)/c3lib087)
+C3_TARBALL := google_drive/c3-binaries.tar.gz
+C3C_VER   := v0.8.7
 C3C_URL   := https://github.com/c3lang/c3c/releases/download/$(C3C_VER)/c3-linux-static.tar.gz
 
 BINARY    := pfrontc
@@ -36,7 +48,8 @@ C3_RUNTIME_ENV = PATH="$(LLVM23_BIN):$(LLVM23_DIR)/../llvm-runtime-lld-linux-x64
 # the compiler links fine but every -O1/-O2 build dies inside
 # InstCombinePass::run -> CallBase::getArgOperandWithAttribute ("out of bounds
 # memory access") — i.e. optimisation is broken in a way that looks like a code
-# bug. Verified both ways: see legacy/A2A/from_agent3.md report #3.
+# bug. Verified both ways: see the 2026-08 agent report (legacy/A2A/ was
+# deleted with the other agent-coordination notes; the finding stands).
 #
 # If only LLVM 19 is installed, overriding works, but expect -O1/-O2 to crash:
 #     make LLVM_LIB=LLVM-19
@@ -129,21 +142,36 @@ $(BINARY): $(PFRONT_SRC) | c3c
 c3c:
 	@set -eu; \
 	if [ ! -x "$(C3C)" ] || [ ! -d "$(C3C_LIB)/std" ]; then \
-	  echo "==> fetching c3c $(C3C_VER)"; \
+	  if [ -f "$(C3_TARBALL)" ]; then \
+	    echo "==> installing c3c from workspace tarball $(C3_TARBALL) (no network needed)"; \
+	    rm -rf /tmp/c3tb; mkdir -p /tmp/c3tb; \
+	    tar xzf "$(C3_TARBALL)" -C /tmp/c3tb; \
+	    mkdir -p "$$(dirname $(C3C))" "$(C3C_LIB)"; \
+	    cp /tmp/c3tb/c3/c3c "$(C3C)"; chmod +x "$(C3C)"; \
+	    rm -rf "$(C3C_LIB)/std"; cp -r /tmp/c3tb/c3/lib/std "$(C3C_LIB)/std"; \
+	    rm -rf /tmp/c3tb; \
+	    echo "==> installed c3c -> $(C3C) and stdlib -> $(C3C_LIB)/std"; \
+	  else \
+	  echo "==> fetching c3c $(C3C_VER) (network required)"; \
 	  mkdir -p $$(dirname $(C3C)) $(C3C_LIB) /tmp/c3i; \
 	  (cd /tmp/c3i && curl -fsSL $(C3C_URL) -o c3.tgz && tar -xzf c3.tgz) || { echo "failed to download/extract c3c $(C3C_VER)" >&2; exit 1; }; \
-	  cp /tmp/c3i/c3/c3c $$(dirname $(C3C))/c3c; \
-	  cp /tmp/c3i/c3/c3fmt $$(dirname $(C3C))/cfmt 2>/dev/null || true; \
-	  chmod +x $$(dirname $(C3C))/c3c; \
-	  rm -rf $(C3C_LIB)/std; \
-	  cp -r /tmp/c3i/c3/lib/std $(C3C_LIB)/std; \
-	  rm -f $(C3C_LIB)/std/std; \
+	  cp /tmp/c3i/c3/c3c $(C3C); chmod +x $(C3C); \
+	  rm -rf $(C3C_LIB)/std; cp -r /tmp/c3i/c3/lib/std $(C3C_LIB)/std; \
 	  rm -rf /tmp/c3i; \
+	  fi; \
 	fi
 	@$(C3C) --version >/dev/null && echo "c3c available: $(C3C)"
 
 # ── Tests ───────────────────────────────────────────────────────────────
-test: test-pfront test-conform test-fmt test-modules test-harness test-experiments test-subtype test-type-store test-air-contracts test-air test-air3 test-lowering test-bounty test-grown test-tokei
+test: test-vision test-pfront test-conform test-fmt test-modules test-harness test-experiments test-subtype test-type-store test-air-contracts test-air test-air3 test-lowering test-bounty test-grown test-tokei
+
+# The goal sentence exists in exactly one place -- the owner's words -- and is
+# quoted in the four files a new agent is told to read. This checks it is still
+# there, verbatim and correctly punctuated, because unmeasured text drifts.
+.PHONY: test-vision
+test-vision:
+	@echo "==> the goal is still the goal"
+	bash tests/vision/run.sh
 
 # Test the test infrastructure too: missing/crashing compilers must never
 # produce a false EXPECT-CLEAN pass.
@@ -223,9 +251,13 @@ air-boundary:
 air-pass: $(AIRTOOL)
 	bash tests/air/pass.sh
 
+.PHONY: test-air-syntax
+test-air-syntax: $(AIRTOOL)
+	bash tests/air/syntax31.sh $(AIRTOOL)
+
 # AIR 3.1 text contract: hand-written good/bad .air, the corpus emitted by pfrontc
 # (canonical re-print, validity ledger) and the write->read round trip.
-test-air: $(BINARY) $(AIRTOOL)
+test-air: $(BINARY) $(AIRTOOL) test-air-syntax
 	@echo "==> AST->AIR dispatch coverage (source only; runs before anything is built)"
 	python3 tests/air/test_kind_coverage.py
 	python3 tests/air/test_pattern_fail_closed.py
@@ -254,6 +286,8 @@ test-air3: $(BINARY) $(AIRTOOL)
 test-lowering: $(BINARY) $(AIRTOOL)
 	@echo "==> AIR lowering table (audit, verify)"
 	bash tests/lowering/run.sh ./$(BINARY)
+	@echo "==> bounds proof contract"
+	bash tests/air/bounds/run.sh ./$(BINARY) ./$(AIRTOOL)
 
 # Quick smoke: build + emit AIR for everything.pie kitchen sink
 air-everything: $(BINARY)

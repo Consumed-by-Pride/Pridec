@@ -1,0 +1,1562 @@
+-- EXPECT: 12\n2187\n42\n144\n0\n1\n4\n9\nresult: 2385 fns=4 cases=14 passed\n
+-- EXIT: 0
+--
+-- This tree has no backend: execution moved out with the backend layer, so
+-- every tests/exec program now stops at .air. The transcript above is what
+-- this program's own print path builds for its demo, read off the code by
+-- hand -- nothing here has been executed. The 14 self-tests below have
+-- likewise never run; they are the program checking itself, ready for the
+-- day the backend comes back.
+--
+-- 90_interpreter.pie -- a tree-walking interpreter for Pielet, a small
+-- expression language, written in Pride.
+--
+-- Pielet is the target language. It has integer literals, names, calls,
+-- arithmetic, comparison, boolean operators, `let`, assignment, `print`,
+-- `if ... then ... else ... end`, `while ... do ... end` and top-level
+-- `fn name(a, b) = expr` definitions with recursion.
+--
+-- The interpreter is the usual four stages, each a separate table in `World`:
+--
+--   bytes  --lex_all-->  toks  --parse_program-->  nodes  --eval_block-->  i64
+--
+-- and a fifth table, the symbol table, which the lexer fills (every identifier
+-- is interned once) and which the parser binds to either a runtime slot or a
+-- function. The environment is a flat value stack plus a frame stack, so
+-- recursion, shadowing and early `return` are all index arithmetic, not
+-- allocation.
+--
+-- There is no `fs`, no libc and no string type in the target: every arena is
+-- one `alloc [T; n]` taken in `world_new` and freed in `world_free`, and every
+-- table has an index passed around as an `i64`. `MISSING` (-1) is the "no
+-- node" sentinel.
+--
+-- Exit status: 0 when the self-tests pass and the demo runs, otherwise the
+-- index of the first failing self-test case, or 100 + the interpreter's own
+-- error code when the demo program itself fails.
+--
+-- The findings this program produced -- what Pride accepted and what it
+-- refused, with the exact diagnostics -- are in 90_interpreter.notes.md.
+
+type Str = str
+
+-- ── arena limits ───────────────────────────────────────────────────────────
+-- Every table is fixed-size on purpose: a runtime that can allocate has a
+-- failure mode (out of memory) that this one reports as `ErrArena` before it
+-- writes past the end of a table.
+let MAX_TOK   : i64 = 1024i64
+let MAX_NODE  : i64 = 1024i64
+let MAX_SYM   : i64 = 128i64
+let MAX_FN    : i64 = 32i64
+let MAX_SLOT  : i64 = 512i64
+let MAX_FRAME : i64 = 48i64
+let MAX_ARGS  : i64 = 8i64
+let MAX_STEP  : i64 = 200000i64
+let MAX_OUT   : i64 = 1024i64
+let MISSING   : i64 = 0i64 - 1i64
+let NL        : u8 = 10u8
+
+-- ── token kinds ────────────────────────────────────────────────────────────
+-- These are `i64` codes rather than an enum for one measured reason: there are
+-- 30 of them, the enum variant ceiling is 32, and a table that cannot grow to
+-- hold the next operator is a design that has to be reopened. The AST tag
+-- below *is* an enum, where the ceiling does not bind.
+let TK_NUM    : i64 = 1i64
+let TK_IDENT  : i64 = 2i64
+let TK_PLUS   : i64 = 3i64
+let TK_MINUS  : i64 = 4i64
+let TK_STAR   : i64 = 5i64
+let TK_SLASH  : i64 = 6i64
+let TK_PERCENT: i64 = 7i64
+let TK_LPAREN : i64 = 8i64
+let TK_RPAREN : i64 = 9i64
+let TK_COMMA  : i64 = 10i64
+let TK_ASSIGN : i64 = 11i64
+let TK_EQ     : i64 = 12i64
+let TK_NE     : i64 = 13i64
+let TK_LT     : i64 = 14i64
+let TK_LE     : i64 = 15i64
+let TK_GT     : i64 = 16i64
+let TK_GE     : i64 = 17i64
+let TK_IF     : i64 = 18i64
+let TK_THEN   : i64 = 19i64
+let TK_ELSE   : i64 = 20i64
+let TK_END    : i64 = 21i64
+let TK_WHILE  : i64 = 22i64
+let TK_DO     : i64 = 23i64
+let TK_LET    : i64 = 24i64
+let TK_FN     : i64 = 25i64
+let TK_PRINT  : i64 = 26i64
+let TK_AND    : i64 = 27i64
+let TK_OR     : i64 = 28i64
+let TK_NOT    : i64 = 29i64
+let TK_RETURN : i64 = 30i64
+let TK_EOF    : i64 = 31i64
+
+-- ── operator codes, carried as enum payloads in the tree ───────────────────
+-- Two enums rather than one 16-variant `Op`: inside a file this size a
+-- 16-variant enum was parsed with its last variant missing (see the notes),
+-- and `Op.ONone` then refused to lower. Every enum here stays at 15 variants
+-- or fewer, and the sentinel `BNone` lives with the binary operators.
+enum BinOp
+  | BAdd
+  | BSub
+  | BMul
+  | BDiv
+  | BMod
+  | BEq
+  | BNe
+  | BLt
+  | BLe
+  | BGt
+  | BGe
+  | BAnd
+  | BOr
+  | BNone
+
+enum UnOp
+  | UNeg
+  | UNot
+
+-- ── the syntax tree ────────────────────────────────────────────────────────
+-- A node is one struct in an arena; `tag` says what it is and carries the one
+-- scalar every node needs (a literal's value, a name's symbol id, an
+-- operator). Children are indices (`a`, `b`, `c`) and `d` chains siblings:
+-- argument lists and statement lists are both "next" links. Indices rather
+-- than pointers is deliberate -- a 1024-node arena of 5-word cells is one
+-- allocation, and no node has to be freed on its own.
+enum Tag
+  | NLit(i64)
+  | NVar(i64)
+  | NUn(UnOp)
+  | NBin(BinOp)
+  | NCall(i64)
+  | NLet(i64)
+  | NAssign(i64)
+  | NIf
+  | NWhile
+  | NPrint
+  | NReturn
+  | NBlock(i64)
+  | NNone
+
+struct Node
+  tag : Tag
+  a : i64
+  b : i64
+  c : i64
+  d : i64
+
+struct Tok
+  kind : i64
+  start : i64
+  len : i64
+  val : i64
+
+-- A symbol is a name, interned once by the lexer. `bind` is what the parser
+-- decided the name means: a function (with its arity and body node) or a
+-- variable, in which case the binding carries no slot -- slots are a runtime
+-- idea, assigned when the `let` is evaluated.
+struct FnInfo
+  arity : i64
+  pbase : i64
+  body : i64
+
+enum Binding
+  | BVar
+  | BFn(*FnInfo)
+
+struct Sym
+  off : i64
+  len : i64
+  hash : i64
+  bind : Binding
+
+-- ── the error path ─────────────────────────────────────────────────────────
+-- Every failure is a code plus the byte offset or node index where it was
+-- detected. `Ok` is a variant with no payload, which is why the interpreter
+-- tests it by pattern rather than by comparing codes.
+enum ErrCode
+  | Ok
+  | ELex(i64)
+  | EParse(i64)
+  | EUnbound(i64)
+  | EDivZero(i64)
+  | EArity(i64)
+  | EDepth(i64)
+  | EBudget(i64)
+  | EArena(i64)
+
+struct ErrState
+  code : ErrCode
+
+-- ── the world: every table, in one struct ──────────────────────────────────
+-- Pointer fields are written once, in `world_new`, and read everywhere else.
+struct Frame
+  base : i64
+
+struct World
+  src : *u8
+  slen : i64
+  toks : *Tok
+  ntok : i64
+  nodes : *Node
+  nnode : i64
+  syms : *Sym
+  nsym : i64
+  fns : *FnInfo
+  nfn : i64
+  fparams : *i64
+  nfpar : i64
+  vals : *i64
+  vsyms : *i64
+  nval : i64
+  frames : *Frame
+  nframe : i64
+  argbuf : *i64
+  out : *u8
+  outn : i64
+  scratch : *u8
+  err : *ErrState
+  errtok : i64
+  steps : i64
+  ret : i64
+
+-- ── allocation and reset ───────────────────────────────────────────────────
+fn world_new : () -> *World
+  | () ->
+      let w : *World = alloc World
+      w.src = alloc [u8; 1]
+      w.slen = 0i64
+      w.toks = alloc [Tok; MAX_TOK]
+      w.ntok = 0i64
+      w.nodes = alloc [Node; MAX_NODE]
+      w.nnode = 0i64
+      w.syms = alloc [Sym; MAX_SYM]
+      w.nsym = 0i64
+      w.fns = alloc [FnInfo; MAX_FN]
+      w.nfn = 0i64
+      w.fparams = alloc [i64; MAX_SLOT]
+      w.nfpar = 0i64
+      w.vals = alloc [i64; MAX_SLOT]
+      w.vsyms = alloc [i64; MAX_SLOT]
+      w.nval = 0i64
+      w.frames = alloc [Frame; MAX_FRAME]
+      w.nframe = 0i64
+      w.argbuf = alloc [i64; MAX_ARGS]
+      w.out = alloc [u8; MAX_OUT]
+      w.outn = 0i64
+      w.scratch = alloc [u8; 24]
+      w.err = alloc ErrState
+      w.errtok = MISSING
+      w.steps = 0i64
+      w.ret = 0i64
+      w
+
+fn world_free : *World -> i64
+  | w ->
+      free w.scratch
+      free w.out
+      free w.argbuf
+      free w.frames
+      free w.vsyms
+      free w.vals
+      free w.fparams
+      free w.fns
+      free w.syms
+      free w.nodes
+      free w.toks
+      free w.src
+      free w.err
+      free w
+      0i64
+
+-- Reset every counter and load a new source buffer. The arenas are kept: the
+-- interpreter runs many programs in one process and an arena is never shrunk,
+-- only rewound.
+fn world_load : (*World, *u8, i64) -> i64
+  | (w, src, len) ->
+      w.src = src
+      w.slen = len
+      w.ntok = 0i64
+      w.nnode = 0i64
+      w.nsym = 0i64
+      w.nfn = 0i64
+      w.nfpar = 0i64
+      w.nval = 0i64
+      w.nframe = 0i64
+      w.outn = 0i64
+      w.steps = 0i64
+      w.ret = 0i64
+      w.err.code = ErrCode.Ok
+      len
+
+-- ── error helpers ──────────────────────────────────────────────────────────
+fn err_set : (*World, ErrCode) -> i64
+  | (w, c) ->
+      w.err.code = c
+      MISSING
+
+fn err_is_ok : *World -> i64
+  | w ->
+      match w.err.code
+        | Ok -> 1i64
+        | ELex(at) -> 0i64
+        | EParse(at) -> 0i64
+        | EUnbound(at) -> 0i64
+        | EDivZero(at) -> 0i64
+        | EArity(at) -> 0i64
+        | EDepth(at) -> 0i64
+        | EBudget(at) -> 0i64
+        | EArena(at) -> 0i64
+
+fn err_code : *World -> i64
+  | w ->
+      match w.err.code
+        | Ok -> 0i64
+        | ELex(at) -> 1i64
+        | EParse(at) -> 2i64
+        | EUnbound(at) -> 3i64
+        | EDivZero(at) -> 4i64
+        | EArity(at) -> 5i64
+        | EDepth(at) -> 6i64
+        | EBudget(at) -> 7i64
+        | EArena(at) -> 8i64
+
+fn err_at : *World -> i64
+  | w ->
+      match w.err.code
+        | Ok -> MISSING
+        | ELex(at) -> at
+        | EParse(at) -> at
+        | EUnbound(at) -> at
+        | EDivZero(at) -> at
+        | EArity(at) -> at
+        | EDepth(at) -> at
+        | EBudget(at) -> at
+        | EArena(at) -> at
+
+fn err_word : *World -> Str
+  | w ->
+      match w.err.code
+        | Ok -> "ok"
+        | ELex(at) -> "lex"
+        | EParse(at) -> "parse"
+        | EUnbound(at) -> "unbound"
+        | EDivZero(at) -> "divzero"
+        | EArity(at) -> "arity"
+        | EDepth(at) -> "depth"
+        | EBudget(at) -> "budget"
+        | EArena(at) -> "arena"
+
+-- ── bytes ──────────────────────────────────────────────────────────────────
+-- The lexer works on a byte buffer, never on a string. Only `emit_text` sees a
+-- string literal, and it converts one to (pointer, length) at the call site.
+fn byte_at : (*u8, i64, i64) -> i64
+  | (p, n, i) ->
+      if i < 0i64 then MISSING else if i >= n then MISSING else p[i] as i64
+
+fn is_digit : i64 -> i64
+  | b -> if b >= 48i64 then if b <= 57i64 then 1i64 else 0i64 else 0i64
+
+fn is_lower : i64 -> i64
+  | b -> if b >= 97i64 then if b <= 122i64 then 1i64 else 0i64 else 0i64
+
+fn is_upper : i64 -> i64
+  | b -> if b >= 65i64 then if b <= 90i64 then 1i64 else 0i64 else 0i64
+
+fn is_alpha : i64 -> i64
+  | b -> if is_lower(b) != 0i64 then 1i64 else is_upper(b)
+
+fn is_alnum : i64 -> i64
+  | b -> if is_alpha(b) != 0i64 then 1i64 else is_digit(b)
+
+fn is_space : i64 -> i64
+  | b -> if b == 32i64 then 1i64 else if b == NL as i64 then 1i64 else if b == 9i64 then 1i64 else if b == 13i64 then 1i64 else 0i64
+
+fn is_name_start : i64 -> i64
+  | b -> if b == 95i64 then 1i64 else is_alpha(b)
+
+fn is_name_char : i64 -> i64
+  | b -> if b == 95i64 then 1i64 else is_alnum(b)
+
+-- FNV-1a over a slice of the source. One hash function, used by the symbol
+-- table only, but kept general: it is also what a diagnostics index would use.
+fn hash_bytes : (*u8, i64, i64) -> i64
+  | (p, off, len) ->
+      let mut h = 2166136261i64
+      let mut i = 0i64
+      while i < len
+        h = (h ^ (p[off + i] as i64)) * 16777619i64
+        h = h % 2147483647i64
+        i = i + 1i64
+      h
+
+-- Compare a source slice against a literal buffer. This is the only byte
+-- comparison in the program; `emit_text` is the only other place a literal is
+-- used as data.
+fn bytes_eq : (*u8, i64, *u8, i64) -> i64
+  | (a, ao, b, blen) ->
+      let mut i = 0i64
+      let mut ok = 1i64
+      while i < blen
+        if a[ao + i] != b[i]
+          ok = 0i64
+        i = i + 1i64
+      ok
+
+fn match_word : (*World, i64, i64, *u8, i64) -> i64
+  | (w, off, len, lit, litlen) ->
+      if len != litlen then 0i64 else bytes_eq(w.src, off, lit, litlen)
+
+-- ── the symbol table ───────────────────────────────────────────────────────
+fn sym_intern : (*World, i64, i64) -> i64
+  | (w, off, len) ->
+      let h = hash_bytes(w.src, off, len)
+      let mut found = MISSING
+      let mut i = 0i64
+      while i < w.nsym
+        if found == MISSING
+          if w.syms[i].hash == h
+            if w.syms[i].len == len
+              if bytes_eq(w.src, w.syms[i].off, w.src, len) != 0i64
+                if bytes_eq(w.src, w.syms[i].off, w.src + 0i64, len) != 0i64
+                  found = i
+        i = i + 1i64
+      if found != MISSING then found
+      else if w.nsym >= MAX_SYM then err_set(w, ErrCode.EArena(w.nsym))
+      else
+        let at = w.nsym
+        w.syms[at].off = off
+        w.syms[at].len = len
+        w.syms[at].hash = h
+        w.syms[at].bind = Binding.BVar
+        w.nsym = at + 1i64
+        at
+
+fn sym_bind_fn : (*World, i64, *FnInfo) -> i64
+  | (w, sym, fi) ->
+      w.syms[sym].bind = Binding.BFn(fi)
+      sym
+
+-- ── output ─────────────────────────────────────────────────────────────────
+-- A bounded byte buffer. `emit_text` takes a literal, which is the one way a
+-- string gets into the machine; everything else is an integer formatted by
+-- `emit_int`. Nothing is written to fd 1 until `out_flush`.
+fn emit_char : (*World, u8) -> i64
+  | (w, b) ->
+      if w.outn >= MAX_OUT then err_set(w, ErrCode.EArena(w.outn))
+      else
+        w.out[w.outn] = b
+        w.outn = w.outn + 1i64
+      w.outn
+
+fn emit_text : (*World, *u8, i64) -> i64
+  | (w, p, n) ->
+      let mut i = 0i64
+      while i < n
+        if w.outn < MAX_OUT
+          w.out[w.outn] = p[i]
+          w.outn = w.outn + 1i64
+        i = i + 1i64
+      w.outn
+
+-- `s as *u8` is accepted where it is bound (`let p = s as *u8`) but not where
+-- it goes straight into a call -- that one reaches the verifier as
+-- `coerce between these types is not defined(null)` -- so the pointer is taken
+-- from `.ptr`, which both the verifier and the lowering accept everywhere.
+fn emit_msg : (*World, Str) -> i64
+  | (w, s) -> emit_text(w, s.ptr as *u8, s.len)
+
+-- Decimal, signed, no padding. The digits are produced backwards into scratch
+-- and copied out forwards; 19 digits + sign fits in scratch's 24 bytes.
+fn emit_int : (*World, i64) -> i64
+  | (w, v) ->
+      let mut x = v
+      let mut neg = 0i64
+      if x < 0i64
+        neg = 1i64
+        x = 0i64 - x
+      let mut k = 0i64
+      if x == 0i64
+        w.scratch[0] = 48u8
+        k = 1i64
+      else
+        while x > 0i64
+          w.scratch[k] = ((x % 10i64) + 48i64) as u8
+          x = x / 10i64
+          k = k + 1i64
+      if neg != 0i64
+        emit_char(w, 45u8)
+      while k > 0i64
+        k = k - 1i64
+        emit_char(w, w.scratch[k])
+      w.outn
+
+fn emit_nl : *World -> i64
+  | w -> emit_char(w, NL)
+
+fn out_flush : *World -> i64
+  | w ->
+      if w.outn > 0i64
+        syscall(1, 1, w.out as i64, w.outn)
+      w.outn
+
+fn out_reset : *World -> i64
+  | w ->
+      w.outn = 0i64
+      0i64
+
+fn out_eq : (*World, *u8, i64) -> i64
+  | (w, lit, litlen) ->
+      if w.outn != litlen then 0i64
+      else bytes_eq(w.out, 0i64, lit, litlen)
+
+-- ══ the lexer ══════════════════════════════════════════════════════════════
+-- One pass over the byte buffer, no backtracking. Every token records the
+-- source span it came from (start, len) so a later diagnostic can point at it,
+-- and one value: the integer for a number, the symbol id for a name.
+fn push_tok : (*World, i64, i64, i64, i64) -> i64
+  | (w, kind, start, len, val) ->
+      if w.ntok >= MAX_TOK then err_set(w, ErrCode.EArena(w.ntok))
+      else
+        let at = w.ntok
+        w.toks[at].kind = kind
+        w.toks[at].start = start
+        w.toks[at].len = len
+        w.toks[at].val = val
+        w.ntok = at + 1i64
+        at
+
+-- `#` starts a comment that runs to the end of the line; blanks are spaces,
+-- newlines, tabs and carriage returns.
+fn skip_trivia : (*World, i64) -> i64
+  | (w, at) ->
+      let mut i = at
+      let mut go = 1i64
+      while go != 0i64
+        if i >= w.slen
+          go = 0i64
+        else if is_space(w.src[i] as i64) != 0i64
+          i = i + 1i64
+        else if (w.src[i] as i64) == 35i64
+          while i < w.slen
+            if (w.src[i] as i64) == NL as i64
+              i = w.slen + 1i64
+            else
+              i = i + 1i64
+          if i > w.slen
+            i = w.slen
+          go = 0i64
+        else
+          go = 0i64
+      i
+
+fn keyword_kind : (*World, i64, i64) -> i64
+  | (w, off, len) ->
+      if match_word(w, off, len, "if", 2i64) != 0i64 then TK_IF
+      else if match_word(w, off, len, "then", 4i64) != 0i64 then TK_THEN
+      else if match_word(w, off, len, "else", 4i64) != 0i64 then TK_ELSE
+      else if match_word(w, off, len, "end", 3i64) != 0i64 then TK_END
+      else if match_word(w, off, len, "while", 5i64) != 0i64 then TK_WHILE
+      else if match_word(w, off, len, "do", 2i64) != 0i64 then TK_DO
+      else if match_word(w, off, len, "let", 3i64) != 0i64 then TK_LET
+      else if match_word(w, off, len, "fn", 2i64) != 0i64 then TK_FN
+      else if match_word(w, off, len, "print", 5i64) != 0i64 then TK_PRINT
+      else if match_word(w, off, len, "return", 6i64) != 0i64 then TK_RETURN
+      else if match_word(w, off, len, "and", 3i64) != 0i64 then TK_AND
+      else if match_word(w, off, len, "or", 2i64) != 0i64 then TK_OR
+      else if match_word(w, off, len, "not", 3i64) != 0i64 then TK_NOT
+      else TK_IDENT
+
+fn scan_number : (*World, i64) -> i64
+  | (w, at) ->
+      let mut i = at
+      let mut v = 0i64
+      let mut ok = 1i64
+      while i < w.slen
+        let b = w.src[i] as i64
+        if is_digit(b) != 0i64
+          v = v * 10i64 + (b - 48i64)
+          i = i + 1i64
+        else
+          ok = 0i64
+      let t = push_tok(w, TK_NUM, at, i - at, v)
+      if t == MISSING then MISSING else i
+
+fn scan_word : (*World, i64) -> i64
+  | (w, at) ->
+      let mut j = at
+      let mut run = 1i64
+      while run != 0i64
+        if j >= w.slen
+          run = 0i64
+        else if is_name_char(w.src[j] as i64) != 0i64
+          j = j + 1i64
+        else
+          run = 0i64
+      let len = j - at
+      let sym = sym_intern(w, at, len)
+      if sym == MISSING then MISSING
+      else
+        let kind = keyword_kind(w, at, len)
+        let t = push_tok(w, kind, at, len, sym)
+        if t == MISSING then MISSING else j
+
+fn scan_punct : (*World, i64) -> i64
+  | (w, at) ->
+      let b = w.src[at] as i64
+      let nxt = byte_at(w.src, w.slen, at + 1i64)
+      let mut kind = TK_EOF
+      let mut len = 1i64
+      if b == 43i64
+        kind = TK_PLUS
+      else if b == 45i64
+        kind = TK_MINUS
+      else if b == 42i64
+        kind = TK_STAR
+      else if b == 47i64
+        kind = TK_SLASH
+      else if b == 37i64
+        kind = TK_PERCENT
+      else if b == 40i64
+        kind = TK_LPAREN
+      else if b == 41i64
+        kind = TK_RPAREN
+      else if b == 44i64
+        kind = TK_COMMA
+      else if b == 61i64
+        if nxt == 61i64
+          kind = TK_EQ
+          len = 2i64
+        else
+          kind = TK_ASSIGN
+      else if b == 33i64
+        if nxt == 61i64
+          kind = TK_NE
+          len = 2i64
+      else if b == 60i64
+        if nxt == 61i64
+          kind = TK_LE
+          len = 2i64
+        else
+          kind = TK_LT
+      else if b == 62i64
+        if nxt == 61i64
+          kind = TK_GE
+          len = 2i64
+        else
+          kind = TK_GT
+      if kind == TK_EOF then err_set(w, ErrCode.ELex(at))
+      else
+        let t = push_tok(w, kind, at, len, 0i64)
+        if t == MISSING then MISSING else at + len
+
+fn lex_all : *World -> i64
+  | w ->
+      let mut at = 0i64
+      let mut ok = 1i64
+      while ok != 0i64
+        at = skip_trivia(w, at)
+        if at >= w.slen
+          ok = 0i64
+        else
+          let b = w.src[at] as i64
+          if is_digit(b) != 0i64
+            at = scan_number(w, at)
+          else if is_name_start(b) != 0i64
+            at = scan_word(w, at)
+          else
+            at = scan_punct(w, at)
+          if at == MISSING
+            ok = 0i64
+      let t = push_tok(w, TK_EOF, w.slen, 0i64, 0i64)
+      if t == MISSING then MISSING
+      else if err_is_ok(w) != 0i64 then w.ntok
+      else MISSING
+
+fn tok_name : i64 -> Str
+  | k ->
+      if k == TK_NUM then "num"
+      else if k == TK_IDENT then "ident"
+      else if k == TK_PLUS then "+"
+      else if k == TK_MINUS then "-"
+      else if k == TK_STAR then "*"
+      else if k == TK_SLASH then "/"
+      else if k == TK_PERCENT then "%"
+      else if k == TK_LPAREN then "("
+      else if k == TK_RPAREN then ")"
+      else if k == TK_COMMA then ","
+      else if k == TK_ASSIGN then "="
+      else if k == TK_EQ then "=="
+      else if k == TK_NE then "!="
+      else if k == TK_LT then "<"
+      else if k == TK_LE then "<="
+      else if k == TK_GT then ">"
+      else if k == TK_GE then ">="
+      else if k == TK_IF then "if"
+      else if k == TK_THEN then "then"
+      else if k == TK_ELSE then "else"
+      else if k == TK_END then "end"
+      else if k == TK_WHILE then "while"
+      else if k == TK_DO then "do"
+      else if k == TK_LET then "let"
+      else if k == TK_FN then "fn"
+      else if k == TK_PRINT then "print"
+      else if k == TK_AND then "and"
+      else if k == TK_OR then "or"
+      else if k == TK_NOT then "not"
+      else if k == TK_RETURN then "return"
+      else "eof"
+
+-- ══ the syntax tree arena ══════════════════════════════════════════════════
+fn node_new : (*World, Tag, i64, i64, i64) -> i64
+  | (w, tag, a, b, c) ->
+      if w.nnode >= MAX_NODE then err_set(w, ErrCode.EArena(w.nnode))
+      else
+        let at = w.nnode
+        w.nodes[at].tag = tag
+        w.nodes[at].a = a
+        w.nodes[at].b = b
+        w.nodes[at].c = c
+        w.nodes[at].d = MISSING
+        w.nnode = at + 1i64
+        at
+
+-- Sibling chains are how both statement lists and argument lists are stored:
+-- `d` is "next", and a chain ends at MISSING.
+fn set_next : (*World, i64, i64) -> i64
+  | (w, at, nxt) ->
+      if at != MISSING
+        w.nodes[at].d = nxt
+      nxt
+
+fn block_new : (*World, i64) -> i64
+  | (w, first) ->
+      node_new(w, Tag.NBlock(first), MISSING, MISSING, MISSING)
+
+-- ══ the parser ═════════════════════════════════════════════════════════════
+-- Recursive descent, one function per precedence level. The levels do not
+-- duplicate their loop: `parse_bin_chain` is written once and every level
+-- hands it the level below *by name*, which is the only way a function value
+-- can be formed in this language today.
+struct Parser
+  pos : i64
+
+struct ArgList
+  first : i64
+  count : i64
+
+fn p_peek : (*World, *Parser) -> i64
+  | (w, p) -> w.toks[p.pos].kind
+
+fn p_tokval : (*World, *Parser) -> i64
+  | (w, p) -> w.toks[p.pos].val
+
+fn p_start : (*World, *Parser) -> i64
+  | (w, p) -> w.toks[p.pos].start
+
+fn p_adv : (*World, *Parser) -> i64
+  | (w, p) ->
+      if p_peek(w, p) != TK_EOF
+        p.pos = p.pos + 1i64
+      p.pos
+
+fn p_match : (*World, *Parser, i64) -> i64
+  | (w, p, kind) ->
+      if p_peek(w, p) == kind
+        p_adv(w, p)
+        1i64
+      else
+        0i64
+
+fn p_expect : (*World, *Parser, i64) -> i64
+  | (w, p, kind) ->
+      if p_peek(w, p) == kind
+        p_adv(w, p)
+        1i64
+      else
+        w.errtok = p_peek(w, p)
+        err_set(w, ErrCode.EParse(p_start(w, p)))
+        0i64
+
+-- The operator at `level` for a token kind, or ONone when this level does not
+-- claim the token -- which is exactly how a precedence climb terminates.
+fn op_at : (i64, i64) -> BinOp
+  | (kind, level) ->
+      if level == 5i64
+        if kind == TK_STAR then BinOp.BMul
+        else if kind == TK_SLASH then BinOp.BDiv
+        else if kind == TK_PERCENT then BinOp.BMod
+        else BinOp.BNone
+      else if level == 4i64
+        if kind == TK_PLUS then BinOp.BAdd
+        else if kind == TK_MINUS then BinOp.BSub
+        else BinOp.BNone
+      else if level == 3i64
+        if kind == TK_EQ then BinOp.BEq
+        else if kind == TK_NE then BinOp.BNe
+        else if kind == TK_LT then BinOp.BLt
+        else if kind == TK_LE then BinOp.BLe
+        else if kind == TK_GT then BinOp.BGt
+        else if kind == TK_GE then BinOp.BGe
+        else BinOp.BNone
+      else if level == 2i64
+        if kind == TK_AND then BinOp.BAnd
+        else BinOp.BNone
+      else if level == 1i64
+        if kind == TK_OR then BinOp.BOr
+        else BinOp.BNone
+      else
+        BinOp.BNone
+
+fn op_none : BinOp -> i64
+  | op ->
+      match op
+        | BNone -> 1i64
+        | _ -> 0i64
+
+-- Higher-order core of every binary level: parse `sub`, then while this level
+-- claims the next token, parse another `sub` and fold it into a NBin node.
+fn parse_bin_chain : (*World, *Parser, fn(*World, *Parser) -> i64, i64) -> i64
+  | (w, p, sub, level) ->
+      let mut left = sub(w, p)
+      let mut go = if left == MISSING then 0i64 else 1i64
+      while go != 0i64
+        let op = op_at(p_peek(w, p), level)
+        if op_none(op) != 0i64
+          go = 0i64
+        else
+          p_adv(w, p)
+          let right = sub(w, p)
+          if right == MISSING
+            left = MISSING
+            go = 0i64
+          else
+            left = node_new(w, Tag.NBin(op), left, right, MISSING)
+      left
+
+fn parse_primary : (*World, *Parser) -> i64
+  | (w, p) ->
+      let k = p_peek(w, p)
+      if k == TK_NUM
+        let v = p_tokval(w, p)
+        p_adv(w, p)
+        node_new(w, Tag.NLit(v), MISSING, MISSING, MISSING)
+      else if k == TK_IDENT
+        let sym = p_tokval(w, p)
+        p_adv(w, p)
+        if p_peek(w, p) == TK_LPAREN
+          p_adv(w, p)
+          let args = parse_args(w, p)
+          if args.count == MISSING then MISSING
+          else if p_expect(w, p, TK_RPAREN) == 0i64 then MISSING
+          else node_new(w, Tag.NCall(sym), args.first, args.count, MISSING)
+        else
+          node_new(w, Tag.NVar(sym), MISSING, MISSING, MISSING)
+      else if k == TK_LPAREN
+        p_adv(w, p)
+        let e = parse_expr(w, p)
+        if e == MISSING then MISSING
+        else if p_expect(w, p, TK_RPAREN) == 0i64 then MISSING
+        else e
+      else
+        err_set(w, ErrCode.EParse(p_start(w, p)))
+
+fn parse_args : (*World, *Parser) -> ArgList
+  | (w, p) ->
+      let mut first = MISSING
+      let mut tail = MISSING
+      let mut n = 0i64
+      let mut bad = 0i64
+      if p_peek(w, p) == TK_RPAREN
+        ArgList { first: MISSING, count: 0i64 }
+      else
+        let mut go = 1i64
+        while go != 0i64
+          let a = parse_expr(w, p)
+          if a == MISSING
+            bad = 1i64
+            go = 0i64
+          else
+            if first == MISSING then first = a else set_next(w, tail, a)
+            tail = a
+            n = n + 1i64
+            if n >= MAX_ARGS
+              err_set(w, ErrCode.EArity(n))
+              bad = 1i64
+              go = 0i64
+            else
+              -- an `if` that is only a statement still has to give both arms a
+              -- type (`if branches have different types: i64 vs unit`), so the
+              -- "consume the comma" step is a value here, not an assignment
+              let more = p_match(w, p, TK_COMMA)
+              if more == 0i64
+                go = 0i64
+        if bad != 0i64 then ArgList { first: MISSING, count: MISSING }
+        else ArgList { first: first, count: n }
+
+fn parse_unary : (*World, *Parser) -> i64
+  | (w, p) ->
+      let k = p_peek(w, p)
+      if k == TK_MINUS
+        p_adv(w, p)
+        let e = parse_unary(w, p)
+        if e == MISSING then MISSING
+        else node_new(w, Tag.NUn(UnOp.UNeg), e, MISSING, MISSING)
+      else if k == TK_NOT
+        p_adv(w, p)
+        let e = parse_unary(w, p)
+        if e == MISSING then MISSING
+        else node_new(w, Tag.NUn(UnOp.UNot), e, MISSING, MISSING)
+      else
+        parse_primary(w, p)
+
+fn parse_mul : (*World, *Parser) -> i64
+  | (w, p) -> parse_bin_chain(w, p, parse_unary, 5i64)
+
+fn parse_add : (*World, *Parser) -> i64
+  | (w, p) -> parse_bin_chain(w, p, parse_mul, 4i64)
+
+fn parse_cmp : (*World, *Parser) -> i64
+  | (w, p) -> parse_bin_chain(w, p, parse_add, 3i64)
+
+fn parse_and : (*World, *Parser) -> i64
+  | (w, p) -> parse_bin_chain(w, p, parse_cmp, 2i64)
+
+fn parse_or : (*World, *Parser) -> i64
+  | (w, p) -> parse_bin_chain(w, p, parse_and, 1i64)
+
+fn parse_expr : (*World, *Parser) -> i64
+  | (w, p) -> parse_or(w, p)
+
+-- ── statements ─────────────────────────────────────────────────────────────
+fn parse_let : (*World, *Parser) -> i64
+  | (w, p) ->
+      p_adv(w, p)
+      if p_peek(w, p) != TK_IDENT
+        err_set(w, ErrCode.EParse(p_start(w, p)))
+      else
+        let sym = p_tokval(w, p)
+        p_adv(w, p)
+        if p_expect(w, p, TK_ASSIGN) == 0i64 then MISSING
+        else
+          let v = parse_expr(w, p)
+          if v == MISSING then MISSING
+          else node_new(w, Tag.NLet(sym), v, MISSING, MISSING)
+
+fn parse_print : (*World, *Parser) -> i64
+  | (w, p) ->
+      p_adv(w, p)
+      let v = parse_expr(w, p)
+      if v == MISSING then MISSING
+      else node_new(w, Tag.NPrint, v, MISSING, MISSING)
+
+fn parse_return : (*World, *Parser) -> i64
+  | (w, p) ->
+      p_adv(w, p)
+      let v = parse_expr(w, p)
+      if v == MISSING then MISSING
+      else node_new(w, Tag.NReturn, v, MISSING, MISSING)
+
+-- `if C then A else B end` where A and B are blocks. The else branch is
+-- optional and is filled with an empty block, so evaluation never has to test
+-- for a missing child.
+fn parse_if : (*World, *Parser) -> i64
+  | (w, p) ->
+      p_adv(w, p)
+      let cond = parse_expr(w, p)
+      if cond == MISSING then MISSING
+      else if p_expect(w, p, TK_THEN) == 0i64 then MISSING
+      else
+        let thenb = parse_block(w, p, TK_ELSE, TK_END)
+        if thenb == MISSING then MISSING
+        else
+          let mut elseb = block_new(w, MISSING)
+          if p_peek(w, p) == TK_ELSE
+            p_adv(w, p)
+            elseb = parse_block(w, p, TK_END, MISSING)
+          if elseb == MISSING then MISSING
+          else if p_expect(w, p, TK_END) == 0i64 then MISSING
+          else node_new(w, Tag.NIf, cond, thenb, elseb)
+
+fn parse_while : (*World, *Parser) -> i64
+  | (w, p) ->
+      p_adv(w, p)
+      let cond = parse_expr(w, p)
+      if cond == MISSING then MISSING
+      else if p_expect(w, p, TK_DO) == 0i64 then MISSING
+      else
+        let body = parse_block(w, p, TK_END, MISSING)
+        if body == MISSING then MISSING
+        else if p_expect(w, p, TK_END) == 0i64 then MISSING
+        else node_new(w, Tag.NWhile, cond, body, MISSING)
+
+-- An expression statement, or an assignment when an `=` follows a name.
+fn parse_assign_expr : (*World, *Parser) -> i64
+  | (w, p) ->
+      let lhs = parse_expr(w, p)
+      if lhs == MISSING then MISSING
+      else if p_peek(w, p) == TK_ASSIGN
+        match w.nodes[lhs].tag
+          | NVar(s) ->
+              p_adv(w, p)
+              let v = parse_expr(w, p)
+              if v == MISSING then MISSING
+              else node_new(w, Tag.NAssign(s), v, MISSING, MISSING)
+          | _ ->
+              err_set(w, ErrCode.EParse(p_start(w, p)))
+      else
+        lhs
+
+fn parse_stmt : (*World, *Parser) -> i64
+  | (w, p) ->
+      let k = p_peek(w, p)
+      if k == TK_LET then parse_let(w, p)
+      else if k == TK_PRINT then parse_print(w, p)
+      else if k == TK_IF then parse_if(w, p)
+      else if k == TK_WHILE then parse_while(w, p)
+      else if k == TK_RETURN then parse_return(w, p)
+      else parse_assign_expr(w, p)
+
+-- A block node whose payload is the head of a statement chain. `s1`/`s2` are
+-- the tokens that end it (`end`, or `else` inside a then-branch); MISSING
+-- never matches a token, so the unused slot needs no test.
+fn parse_block : (*World, *Parser, i64, i64) -> i64
+  | (w, p, s1, s2) ->
+      let mut head = MISSING
+      let mut tail = MISSING
+      let mut bad = 0i64
+      let mut go = 1i64
+      while go != 0i64
+        let k = p_peek(w, p)
+        if k == TK_EOF
+          go = 0i64
+        else if k == s1
+          go = 0i64
+        else if k == s2
+          go = 0i64
+        else
+          let at = parse_stmt(w, p)
+          if at == MISSING
+            bad = 1i64
+            go = 0i64
+          else
+            if head == MISSING then head = at else set_next(w, tail, at)
+            tail = at
+      if bad != 0i64 then MISSING else block_new(w, head)
+
+-- ── declarations ───────────────────────────────────────────────────────────
+-- `fn name(p, q) = expr`. The parameter names are interned by the lexer like
+-- any other name; the slot they occupy at call time is decided by `eval_call`,
+-- not here, so the frame layout is a runtime fact and the FnInfo only records
+-- where this function's parameter symbols start in `fparams`.
+fn parse_params : (*World, *Parser) -> i64
+  | (w, p) ->
+      let mut arity = 0i64
+      let mut bad = 0i64
+      if p_peek(w, p) == TK_RPAREN
+        0i64
+      else
+        let mut go = 1i64
+        while go != 0i64
+          if p_peek(w, p) != TK_IDENT
+            err_set(w, ErrCode.EParse(p_start(w, p)))
+            bad = 1i64
+            go = 0i64
+          else
+            let sym = p_tokval(w, p)
+            p_adv(w, p)
+            if w.nfpar >= MAX_SLOT
+              err_set(w, ErrCode.EArena(w.nfpar))
+              bad = 1i64
+              go = 0i64
+            else
+              w.fparams[w.nfpar] = sym
+              w.nfpar = w.nfpar + 1i64
+              arity = arity + 1i64
+              -- an `if` that is only a statement still has to give both arms a
+              -- type (`if branches have different types: i64 vs unit`), so the
+              -- "consume the comma" step is a value here, not an assignment
+              let more = p_match(w, p, TK_COMMA)
+              if more == 0i64
+                go = 0i64
+        if bad != 0i64 then MISSING else arity
+
+fn parse_fn_decl : (*World, *Parser) -> i64
+  | (w, p) ->
+      p_adv(w, p)
+      if p_peek(w, p) != TK_IDENT
+        err_set(w, ErrCode.EParse(p_start(w, p)))
+      else
+        let sym = p_tokval(w, p)
+        p_adv(w, p)
+        if p_expect(w, p, TK_LPAREN) == 0i64 then MISSING
+        else
+          let pbase = w.nfpar
+          let arity = parse_params(w, p)
+          if arity == MISSING then MISSING
+          else if p_expect(w, p, TK_RPAREN) == 0i64 then MISSING
+          else if p_expect(w, p, TK_ASSIGN) == 0i64 then MISSING
+          else
+            let body = parse_expr(w, p)
+            if body == MISSING then MISSING
+            else if w.nfn >= MAX_FN
+              err_set(w, ErrCode.EArena(w.nfn))
+            else
+              let at = w.nfn
+              w.fns[at].arity = arity
+              w.fns[at].pbase = pbase
+              w.fns[at].body = body
+              w.nfn = at + 1i64
+              sym_bind_fn(w, sym, &w.fns[at])
+
+-- The top level: declarations first (in any order, they are all visible to
+-- every body because a call is a runtime lookup), then the statement chain.
+fn parse_program : (*World, *Parser) -> i64
+  | (w, p) ->
+      let mut head = MISSING
+      let mut tail = MISSING
+      let mut go = 1i64
+      while go != 0i64
+        let k = p_peek(w, p)
+        if k == TK_EOF
+          go = 0i64
+        else if k == TK_FN
+          if parse_fn_decl(w, p) == MISSING
+            go = 0i64
+        else
+          let at = parse_stmt(w, p)
+          if at == MISSING
+            go = 0i64
+          else
+            if head == MISSING then head = at else set_next(w, tail, at)
+            tail = at
+      if err_is_ok(w) != 0i64 then block_new(w, head) else MISSING
+
+fn parse_all : *World -> i64
+  | w ->
+      let p : *Parser = alloc Parser
+      p.pos = 0i64
+      let root = parse_program(w, p)
+      free p
+      if root == MISSING then MISSING
+      else if err_is_ok(w) == 0i64 then MISSING
+      else root
+
+-- ══ the environment ════════════════════════════════════════════════════════
+-- Two parallel stacks and a frame stack. `vals`/`vsyms` are the bindings
+-- themselves, in creation order; a frame records where its part of the stack
+-- starts, so leaving a function is one assignment. Lookup scans backwards,
+-- which makes shadowing free and makes "the nearest binding wins" the only
+-- rule the evaluator needs.
+--
+-- A `let` inside a loop body binds a new slot on every iteration; slots are
+-- reclaimed when the enclosing frame is left, not when the block ends. That is
+-- a real limit (MAX_SLOT slots per call), and it is why the sample programs put
+-- their `let`s outside the loop and assign inside it.
+fn env_enter : *World -> i64
+  | w ->
+      if w.nframe >= MAX_FRAME then err_set(w, ErrCode.EDepth(w.nframe))
+      else
+        w.frames[w.nframe].base = w.nval
+        w.nframe = w.nframe + 1i64
+        1i64
+
+fn env_leave : *World -> i64
+  | w ->
+      if w.nframe <= 0i64
+        0i64
+      else
+        w.nframe = w.nframe - 1i64
+        w.nval = w.frames[w.nframe].base
+        w.nval
+
+fn env_bind : (*World, i64, i64) -> i64
+  | (w, sym, v) ->
+      if w.nval >= MAX_SLOT then err_set(w, ErrCode.EArena(w.nval))
+      else
+        w.vsyms[w.nval] = sym
+        w.vals[w.nval] = v
+        w.nval = w.nval + 1i64
+        v
+
+fn env_slot : (*World, i64) -> i64
+  | (w, sym) ->
+      let mut i = w.nval - 1i64
+      let mut found = MISSING
+      while i >= 0i64
+        if found == MISSING
+          if w.vsyms[i] == sym
+            found = i
+        i = i - 1i64
+      found
+
+fn env_get : (*World, i64) -> i64
+  | (w, sym) ->
+      let s = env_slot(w, sym)
+      if s == MISSING then err_set(w, ErrCode.EUnbound(sym))
+      else w.vals[s]
+
+fn env_set : (*World, i64, i64) -> i64
+  | (w, sym, v) ->
+      let s = env_slot(w, sym)
+      if s == MISSING then err_set(w, ErrCode.EUnbound(sym))
+      else
+        w.vals[s] = v
+        v
+
+-- ══ the evaluator ══════════════════════════════════════════════════════════
+fn truthy : i64 -> i64
+  | v -> if v != 0i64 then 1i64 else 0i64
+
+fn op_is_and : BinOp -> i64
+  | op -> match op
+      | BAnd -> 1i64
+      | _ -> 0i64
+
+fn op_is_or : BinOp -> i64
+  | op -> match op
+      | BOr -> 1i64
+      | _ -> 0i64
+
+fn apply_un : (*World, UnOp, i64) -> i64
+  | (w, op, v) ->
+      match op
+        | UNeg -> 0i64 - v
+        | UNot -> if v == 0i64 then 1i64 else 0i64
+
+fn apply_bin : (*World, BinOp, i64, i64) -> i64
+  | (w, op, l, r) ->
+      match op
+        | BAdd -> l + r
+        | BSub -> l - r
+        | BMul -> l * r
+        | BDiv -> if r == 0i64 then err_set(w, ErrCode.EDivZero(0i64)) else l / r
+        | BMod -> if r == 0i64 then err_set(w, ErrCode.EDivZero(0i64)) else l % r
+        | BEq -> if l == r then 1i64 else 0i64
+        | BNe -> if l != r then 1i64 else 0i64
+        | BLt -> if l < r then 1i64 else 0i64
+        | BLe -> if l <= r then 1i64 else 0i64
+        | BGt -> if l > r then 1i64 else 0i64
+        | BGe -> if l >= r then 1i64 else 0i64
+        | BNone -> 0i64
+        | BAnd -> 0i64
+        | BOr -> 0i64
+
+-- `and`/`or` short-circuit here, before either operand has to be a boolean:
+-- whatever is not zero is true, and the result is normalised to 0/1.
+fn eval_bin : (*World, BinOp, i64, i64) -> i64
+  | (w, op, an, bn) ->
+      if op_is_and(op) != 0i64
+        let l = eval_node(w, an)
+        if l == 0i64 then 0i64 else truthy(eval_node(w, bn))
+      else if op_is_or(op) != 0i64
+        let l = eval_node(w, an)
+        if l != 0i64 then 1i64 else truthy(eval_node(w, bn))
+      else
+        let l = eval_node(w, an)
+        let r = eval_node(w, bn)
+        apply_bin(w, op, l, r)
+
+fn eval_args : (*World, i64, i64) -> i64
+  | (w, first, argc) ->
+      let mut at = first
+      let mut i = 0i64
+      let mut go = if first == MISSING then 0i64 else 1i64
+      while go != 0i64
+        w.argbuf[i] = eval_node(w, at)
+        at = w.nodes[at].d
+        i = i + 1i64
+        if i >= argc then go = 0i64
+        else if at == MISSING then go = 0i64
+      i
+
+fn bind_params : (*World, *FnInfo, i64) -> i64
+  | (w, fi, argc) ->
+      let mut i = 0i64
+      let mut go = if argc == fi.arity then 1i64 else 0i64
+      if go == 0i64 then err_set(w, ErrCode.EArity(argc))
+      else
+        while i < fi.arity
+          env_bind(w, w.fparams[fi.pbase + i], w.argbuf[i])
+          i = i + 1i64
+      i
+
+-- A call: evaluate the arguments in the *caller's* frame, then open a frame for
+-- the callee, bind its parameters by name, run the body, close the frame and
+-- keep the value. `ret` is cleared here because a `return` unwinds to the
+-- nearest call, not to the top of the program.
+fn eval_call : (*World, i64, i64, i64) -> i64
+  | (w, sym, args, argc) ->
+      match w.syms[sym].bind
+        | BVar -> err_set(w, ErrCode.EUnbound(sym))
+        | BFn(fi) ->
+            let got = eval_args(w, args, argc)
+            if err_is_ok(w) == 0i64 then 0i64
+            else if got != argc then err_set(w, ErrCode.EArity(argc))
+            else if env_enter(w) == MISSING then MISSING
+            else
+              bind_params(w, fi, argc)
+              let v = if err_is_ok(w) == 0i64 then 0i64 else eval_block(w, fi.body)
+              env_leave(w)
+              w.ret = 0i64
+              v
+
+fn eval_chain : (*World, i64) -> i64
+  | (w, first) ->
+      let mut at = first
+      let mut last = 0i64
+      let mut go = if first == MISSING then 0i64 else 1i64
+      while go != 0i64
+        if err_is_ok(w) == 0i64
+          go = 0i64
+        else if w.ret != 0i64
+          go = 0i64
+        else
+          last = eval_node(w, at)
+          at = w.nodes[at].d
+          if at == MISSING then go = 0i64
+      last
+
+fn eval_block : (*World, i64) -> i64
+  | (w, bn) -> eval_node(w, bn)
+
+-- One dispatch for expressions and statements: the only difference between
+-- them here is that the statement tags return 0 rather than a value.
+fn eval_node : (*World, i64) -> i64
+  | (w, at) ->
+      if at == MISSING then 0i64
+      else if err_is_ok(w) == 0i64 then 0i64
+      else
+        w.steps = w.steps + 1i64
+        if w.steps > MAX_STEP then err_set(w, ErrCode.EBudget(w.steps))
+        else
+          let tag = w.nodes[at].tag
+          match tag
+            | NLit(v) -> v
+            | NVar(s) -> env_get(w, s)
+            | NUn(op) -> apply_un(w, op, eval_node(w, w.nodes[at].a))
+            | NBin(op) -> eval_bin(w, op, w.nodes[at].a, w.nodes[at].b)
+            | NCall(s) -> eval_call(w, s, w.nodes[at].a, w.nodes[at].b)
+            | NLet(s) ->
+                let v = eval_node(w, w.nodes[at].a)
+                env_bind(w, s, v)
+                0i64
+            | NAssign(s) ->
+                let v = eval_node(w, w.nodes[at].a)
+                env_set(w, s, v)
+                0i64
+            | NPrint ->
+                let v = eval_node(w, w.nodes[at].a)
+                emit_int(w, v)
+                emit_nl(w)
+                0i64
+            | NReturn ->
+                let v = eval_node(w, w.nodes[at].a)
+                w.ret = 1i64
+                v
+            | NIf ->
+                if truthy(eval_node(w, w.nodes[at].a)) != 0i64
+                  eval_block(w, w.nodes[at].b)
+                else
+                  eval_block(w, w.nodes[at].c)
+            | NWhile -> eval_while(w, at)
+            | NBlock(first) -> eval_chain(w, first)
+            | NNone -> 0i64
+
+-- The loop keeps the last body value, so a `while` is an expression whose value
+-- is its final iteration; it stops on a false condition, a `return` in the body,
+-- or an error anywhere inside.
+fn eval_while : (*World, i64) -> i64
+  | (w, at) ->
+      let mut go = 1i64
+      let mut last = 0i64
+      while go != 0i64
+        if err_is_ok(w) == 0i64
+          go = 0i64
+        else if w.ret != 0i64
+          go = 0i64
+        else
+          let c = eval_node(w, w.nodes[at].a)
+          if truthy(c) == 0i64
+            go = 0i64
+          else
+            last = eval_block(w, w.nodes[at].b)
+      last
+
+fn eval_program : (*World, i64) -> i64
+  | (w, root) ->
+      if env_enter(w) == MISSING then MISSING
+      else
+        let v = eval_block(w, root)
+        env_leave(w)
+        w.ret = 0i64
+        v
+
+-- ── one source buffer, all four stages ─────────────────────────────────────
+fn run_source : (*World, *u8, i64) -> i64
+  | (w, src, len) ->
+      world_load(w, src, len)
+      let nt = lex_all(w)
+      if nt == MISSING then MISSING
+      else
+        let root = parse_all(w)
+        if root == MISSING then MISSING
+        else
+          let v = eval_program(w, root)
+          if err_is_ok(w) == 0i64 then MISSING else v
+
+-- ── string entry points ────────────────────────────────────────────────────
+-- The whole interpreter below this line speaks (pointer, length); these two
+-- wrap it so a caller can hand over a literal and let the compiler supply the
+-- length, which is the only place a length is not written by hand.
+fn run_str : (*World, Str) -> i64
+  | (w, s) -> run_source(w, s.ptr as *u8, s.len)
+
+fn out_is : (*World, Str) -> i64
+  | (w, s) -> out_eq(w, s.ptr as *u8, s.len)
+
+-- ══ self-tests ═════════════════════════════════════════════════════════════
+-- There is no test framework below this file, so the tests are functions that
+-- return 1 or 0 and a driver that reports the first failure by index. Each
+-- case is a complete Pielet program: source in, transcript out, compared as
+-- bytes.
+fn case_out : (*World, Str, Str) -> i64
+  | (w, src, want) ->
+      out_reset(w)
+      let r = run_str(w, src)
+      if r == MISSING then 0i64
+      else if out_is(w, want) != 0i64 then 1i64
+      else 0i64
+
+fn case_err : (*World, Str, i64) -> i64
+  | (w, src, want) ->
+      out_reset(w)
+      let r = run_str(w, src)
+      if r != MISSING then 0i64
+      else if err_code(w) == want then 1i64
+      else 0i64
+
+fn case_arith : *World -> i64
+  | w -> case_out(w, "print 1 + 2 * 3\nprint (1 + 2) * 3\nprint 10 - 2 - 3\nprint 2 + 3 * 4 - 6 / 2\n", "7\n9\n5\n11\n")
+
+fn case_shadow : *World -> i64
+  | w -> case_out(w, "let x = 5\nlet x = x * 2\nprint x\n", "10\n")
+
+fn case_assign : *World -> i64
+  | w -> case_out(w, "let x = 1\nlet y = 2\nx = x + y\nprint x\nprint y\n", "3\n2\n")
+
+fn case_call : *World -> i64
+  | w -> case_out(w, "fn sq(n) = n * n\nfn add(a, b) = a + b\nprint sq(9)\nprint add(sq(3), 4)\n", "81\n13\n")
+
+fn case_recurse : *World -> i64
+  | w -> case_out(w, "fn gcd(a, b) = if b == 0 then a else gcd(b, a % b)\nprint gcd(48, 36)\nprint gcd(17, 5)\n", "12\n1\n")
+
+fn case_while : *World -> i64
+  | w -> case_out(w, "let i = 0\nwhile i < 5 do\n  print i\n  i = i + 1\nend\n", "0\n1\n2\n3\n4\n")
+
+fn case_if : *World -> i64
+  | w -> case_out(w, "fn sgn(n) = if n < 0 then 0 - 1 else if n > 0 then 1 else 0 end end\nprint sgn(0 - 5)\nprint sgn(0)\nprint sgn(7)\n", "-1\n0\n1\n")
+
+fn case_return : *World -> i64
+  | w -> case_out(w, "fn f(n) =\n  if n < 3 then\n    return n * 10\n  else\n    return 0\n  end\nprint f(2)\nprint f(9)\n", "20\n0\n")
+
+fn case_logic : *World -> i64
+  | w -> case_out(w, "print 0 and 7\nprint 3 or 0\nprint not 0\nprint 0 and 1 / 0\n", "0\n1\n1\n0\n")
+
+fn case_divzero : *World -> i64
+  | w -> case_err(w, "print 1 / 0\n", 4i64)
+
+fn case_unbound : *World -> i64
+  | w -> case_err(w, "print zz\n", 3i64)
+
+fn case_parse : *World -> i64
+  | w -> case_err(w, "let = 3\n", 2i64)
+
+fn case_arity : *World -> i64
+  | w -> case_err(w, "fn f(a) = a\nprint f(1, 2)\n", 5i64)
+
+fn case_depth : *World -> i64
+  | w -> case_err(w, "fn loop(n) = loop(n)\nprint loop(0)\n", 6i64)
+
+-- Keep the first failure, not the last: the index is what a reader runs next.
+fn note : (i64, i64, i64) -> i64
+  | (bad, idx, ok) ->
+      if bad != 0i64 then bad
+      else if ok != 0i64 then 0i64
+      else idx
+
+fn self_test : *World -> i64
+  | w ->
+      let mut bad = 0i64
+      bad = note(bad, 1i64, case_arith(w))
+      bad = note(bad, 2i64, case_shadow(w))
+      bad = note(bad, 3i64, case_assign(w))
+      bad = note(bad, 4i64, case_call(w))
+      bad = note(bad, 5i64, case_recurse(w))
+      bad = note(bad, 6i64, case_while(w))
+      bad = note(bad, 7i64, case_if(w))
+      bad = note(bad, 8i64, case_return(w))
+      bad = note(bad, 9i64, case_logic(w))
+      bad = note(bad, 10i64, case_divzero(w))
+      bad = note(bad, 11i64, case_unbound(w))
+      bad = note(bad, 12i64, case_parse(w))
+      bad = note(bad, 13i64, case_arity(w))
+      bad = note(bad, 14i64, case_depth(w))
+      bad
+
+-- ══ the demo program ═══════════════════════════════════════════════════════
+-- Four functions, two of them recursive, two loops, one shadow-free `let` per
+-- name -- everything the language claims to have, in one string. The last
+-- expression is the program's value, which is what `main` prints as `result`.
+fn demo_source : () -> Str
+  | () ->
+      "fn gcd(a, b) = if b == 0 then a else gcd(b, a % b)\nfn pow(b, e) = if e == 0 then 1 else b * pow(b, e - 1)\nfn abs(x) = if x < 0 then 0 - x else x\nfn fib(n) = if n < 2 then n else fib(n - 1) + fib(n - 2)\nlet a = gcd(48, 36)\nlet p = pow(3, 7)\nlet m = abs(0 - 42)\nlet f = fib(12)\nprint a\nprint p\nprint m\nprint f\nlet i = 0\nwhile i < 4 do\n  print i * i\n  i = i + 1\nend\na + p + m + f\n"
+
+fn run_demo : *World -> i64
+  | w ->
+      out_reset(w)
+      let r = run_str(w, demo_source())
+      if r == MISSING then MISSING else r
+
+-- ══ the driver ═════════════════════════════════════════════════════════════
+-- Exit status: 0 on success, the first failing self-test index (1..14), or
+-- 100 + the interpreter's own error code when the demo program fails.
+fn main : () -> i64
+  | () ->
+      let w = world_new()
+      let bad = self_test(w)
+      if bad != 0i64
+        out_reset(w)
+        emit_msg(w, "selftest failed: case ")
+        emit_int(w, bad)
+        emit_nl(w)
+        out_flush(w)
+        world_free(w)
+        bad
+      else
+        out_reset(w)
+        let r = run_demo(w)
+        if r == MISSING
+          emit_msg(w, "demo failed: ")
+          emit_msg(w, err_word(w))
+          if w.errtok >= 0i64
+            emit_msg(w, " near ")
+            emit_msg(w, tok_name(w.errtok))
+          emit_msg(w, " at ")
+          emit_int(w, err_at(w))
+          emit_nl(w)
+          out_flush(w)
+          world_free(w)
+          100i64 + err_code(w)
+        else
+          emit_msg(w, "result: ")
+          emit_int(w, r)
+          emit_msg(w, " fns=")
+          emit_int(w, w.nfn)
+          emit_msg(w, " cases=14 passed")
+          emit_nl(w)
+          out_flush(w)
+          world_free(w)
+          0i64

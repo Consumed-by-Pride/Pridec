@@ -122,7 +122,8 @@ air_write.c3        THE `.air` printer (AIR 3.1, docs/specs/AIR.md): whole progr
   ▼  a backend starts from the file and nowhere else
   ├─ legacy/pear1/pear1c   PEAR 1: .air → LLVM 23 → bitcode / native ELF (frozen;
   │                         the regression gate for the front end)
-  └─ PEAR 2                 new backend, built against docs/pear2/ (contract, coverage)
+  └─ (the rebuild)          a new backend, built against docs/specs/AIR3.md;
+                            nothing below this line exists yet
 ```
 
 ## PNode, the universal tree
@@ -197,7 +198,7 @@ Roughly where to hook in:
 * **New AIR syntactic form** → add a tag to `AirPrdTag`/`AirCnsTag`/
   `AirCmdTag`, a smart constructor in `air_ir.c3`, cases in lower +
   write + read, and document the form in `docs/specs/AIR.md`; a backend must refuse it until implemented
-  (`docs/pear2/CONTRACT.md` §2).
+  (the contract a rebuild must satisfy is in `docs/specs/AIR3.md`).
 
 ## Invariants worth not breaking
 
@@ -259,19 +260,14 @@ Legacy — retired or superseded, kept under `legacy/` for reference; no
 active pipeline step reads them:
 
 * `legacy/pride1/` the previous monolithic compiler (see below).
-* `legacy/pear2/` the second backend attempt (direct AIR → x64/ELF, plus
-  its opt driver); its tests moved to `tests/legacy/pear2/`.
-* `legacy/lair/` the AIR → LAIR → .ll/.bc vertical slice; its gate moved
-  to `tests/legacy/lair/`.
-* `legacy/A2A/` historical agent-coordination notes (audit reports the
-  XFAIL.tsv comments cite).
+* (deleted) `legacy/pear2/` the second backend attempt (direct AIR → x64/ELF,
+  plus its opt driver) and `legacy/lair/` the AIR → LAIR → .ll/.bc slice — both
+  removed with their documentation and gates.
 * `legacy/experiments/` the theory demo corpus (`make test-experiments`).
 * `legacy/bench/` old benchmarking inputs.
-* `tests/legacy/c89c/` a C89 subset written in Pride, kept as parser/
-  layout regression inputs.
 
-The planned successor to the retired backends is the AIR → PIR →
-LLVM-fork pipeline; see `docs/design/PIR_ROADMAP.md`.
+The planned successor to the retired backends is a new backend built against
+the `.air` contract in `docs/specs/AIR3.md`. Nothing of it exists yet.
 
 ## Legacy code
 

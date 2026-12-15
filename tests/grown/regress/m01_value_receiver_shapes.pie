@@ -1,0 +1,72 @@
+-- EXIT: 0
+-- Round 16 pin (m01): every VALUE-receiver shape of `recv.method(args)`,
+-- which desugars to `method(recv, args)` (UFCS) and hands the receiver to the
+-- method's first parameter.
+--
+-- Before this pin, three shapes refused or mis-lowered:
+--   * an immutable `let` receiver (`let q = ...; q.area()`): a let-bound
+--     struct is an SSA NAME with no address, and the method path only knew
+--     the place reading, so the whole call refused
+--     "not lowered yet (method call): method";
+--   * a struct-LITERAL receiver (`Sq { side: 5 }.area()`): the literal head
+--     resolves to the very same struct declaration a type qualifier does, so
+--     the "is this `Type.method(x)`?" test dropped it from the argument list
+--     -> "wrong number of arguments: area";
+--   * an if-EXPRESSION receiver (`(if c then a else b).area()`): a value
+--     receiver wrapped in a branch had no type at all.
+--
+-- Each arm contributes 2^i to the exit code, so any single regression names
+-- itself: 0 = all seven shapes lowered and agreed on the value.
+
+struct Sq
+  side : i64
+
+struct Ci
+  r : i64
+
+fn area : Sq -> i64
+  | s -> s.side * s.side
+
+fn circ : Ci -> i64
+  | c -> 3i64 * c.r * c.r
+
+fn mk : i64 -> Sq
+  | k -> Sq { side: k }
+
+fn pick : (Sq, Sq, i64) -> Sq
+  | (a, b, c) -> if c > 0i64 then a else b
+
+fn main : () -> i64
+  | () ->
+      let mut f : i64 = 0i64
+      let q : Sq = Sq { side: 5i64 }
+      let mut m : Sq = Sq { side: 4i64 }
+      let k : i64 = 1i64
+
+      -- (1) immutable binding receiver (an SSA name: no address of its own)
+      if q.area() != 25i64
+        f = f + 1i64
+      -- (2) mutable binding receiver (a stack slot)
+      if m.area() != 16i64
+        f = f + 2i64
+      -- (3) struct-literal receiver. The parentheses are LOAD-BEARING, not
+      -- cosmetic: struct literals are suppressed EVERYWHERE inside an `if`
+      -- condition (so the layout body's `{` is never eaten as one), and a
+      -- literal-headed condition is a parse refusal. The bare spelling
+      -- `if Sq { side: 3 }.area() == 9` still refuses today.
+      if (Sq { side: 3i64 }).area() != 9i64
+        f = f + 4i64
+      -- (4) call receiver, evaluated once
+      if mk(6i64).area() != 36i64
+        f = f + 8i64
+      -- (5) if-expression receiver, through a helper
+      if pick(q, m, k).area() != 25i64
+        f = f + 16i64
+      -- (6) inline if-expression receiver (non-constant condition)
+      if (if k > 0i64 then Ci { r: 2i64 } else Ci { r: 1i64 }).circ() != 12i64
+        f = f + 32i64
+      -- (7) parenthesised branch receiver, true arm selected
+      if (if k > 0i64 then Sq { side: 2i64 } else Sq { side: 7i64 }).area() != 4i64
+        f = f + 64i64
+      -- the receiver is EVALUATED ONCE: mk is called once per method call
+      f

@@ -1,0 +1,4 @@
+fn main(_) -> i64 {
+    let a: [i64; 3] = [10, 20, 30];
+    unchecked { return a[1]; }
+}

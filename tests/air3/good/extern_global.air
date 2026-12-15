@@ -1,5 +1,5 @@
 // EXIT: 3
-air 3.0 Main "eg.pie";
+air 3.0 low Main "eg.pie";
 
 extern global environ : ptr(u8);
 extern global __bss_start : u8;

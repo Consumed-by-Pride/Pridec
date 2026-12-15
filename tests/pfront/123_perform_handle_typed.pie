@@ -1,0 +1,25 @@
+-- `perform Ask.ask()` had NO arm in infer_inner: it fell to the default walker
+-- and returned a fresh VARIABLE, so its type was unknown and
+--   fn f : () -> str | () -> perform Ask.ask()        -- 0 mismatches
+-- was accepted. Its type is the operation's declared result type
+-- (`op ask : () -> i64` -> i64). The resolver does not link the path segments,
+-- so the effect and op are found by name from the root -- the same by-name
+-- matching the lowerer's eff_path does.
+--
+-- `handle body | arms` likewise fell through; it evaluates to its BODY's type.
+effect Ask
+  op ask : () -> i64
+
+fn perform_ok : () -> i64
+  | () -> perform Ask.ask()
+
+fn perform_bad : () -> str
+  | () -> perform Ask.ask()
+
+fn handle_ok : () -> i64
+  | () -> handle perform Ask.ask() * 2i64
+    | Ask.ask() -> resume(21i64)
+
+fn handle_bad : () -> str
+  | () -> handle perform Ask.ask() * 2i64
+    | Ask.ask() -> resume(21i64)

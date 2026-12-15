@@ -294,12 +294,8 @@ class ArmCapTests(unittest.TestCase):
         ROOT / "pfront/pear_ir/air_read.c3",
         ROOT / "pfront/pear_ir/air_lower.c3",
         ROOT / "pfront/pear_ir/air_low.c3",
-        ROOT / "pfront/pear_ir/air_ll.c3",
-        ROOT / "pfront/pear_ir/air_c.c3",
-        ROOT / "pfront/pear_ir/air_c3.c3",
         ROOT / "pfront/pear_ir/air_facts.c3",
         ROOT / "legacy/pear1/pear.c3",
-        ROOT / "legacy/pear2/pear2_match.c3",
     ]
 
     def test_the_ir_arm_list_is_not_fixed_width(self):

@@ -116,6 +116,9 @@ struct GlInfo { Node* decl; char* name; AirTyp* ty; bool is_ext; AirDecl* ad; }
 // compile-time handler stack entry (file scope: C3 inner structs need lowercase names)
 struct LexH { HndI* h; Node*[16] ops; char*[16] fnm; Vx[16] env; usz nops; }
 
+// one materialised value receiver: its SOURCE node, the stack slot that holds
+// the lowered value, and the slot's type
+struct TmpB { Node* src; char* name; AirTyp* t; }
 struct Low
 {
     AirArena* a; AirModule* m; pfront_core::Interner* it;
@@ -128,6 +131,8 @@ struct Low
     LoopF[64] loops; usz nloops;
     char** names; usz nnames; usz tmpn; usz lbln;
     AirTyp* ret_ty; char* cur_fn; Node* cur_node;
+    usz posttest_count; // post-test loops seen in the function currently being lowered
+    TmpB[256] tmps; usz ntmps;   // value receivers materialised into an addressable stack slot (see recv_slot)
     int errors; int fn_errors; int fns_ok; int fail_fn; Node* entry_decl;
     bool audit;   // --air-audit: mark source nodes as the live lowerer consumes them
     bool uses_alloc;
@@ -391,6 +396,11 @@ fn void Low.copy_attrs(Low* lw, AirDecl* ad, Node* src)
 }
 fn AirTyp* Low.struct_inst(Low* lw, Node* decl, AirTyp** targs, usz nt)
 {
+    // Same rule as union_ty and enum_for: this emits a `data` (+ ctor + fields)
+    // for the struct, so the declaration is consumed here. The tell that it was
+    // missing: on tests/exec/55_type_capacity.pie the audit reported exactly 60
+    // UNLOWERED structs for a file that emits exactly 60 `data S0..S59`.
+    if (lw.audit && decl != null) { air_audit::mark_tree(decl); }
     for (usz i = 0; i < lw.nst; i++)
     {
         if (lw.sts[i].decl != decl || lw.sts[i].nt != nt) { continue; }
@@ -517,7 +527,12 @@ fn AirTyp* Low.ty(Low* lw, Node* t)
             if (r != null && (r.kind == Nk.N_DECL_STRUCT)) { return lw.struct_ty(r); }
             if (r != null && r.kind == Nk.N_DECL_UNION) { return lw.union_ty(r); }
             if (r != null && r.kind == Nk.N_DECL_ENUM) { Enm* en = lw.enum_for(r); return en == null ? null : en.ty; }
-            if (r != null && r.kind == Nk.N_DECL_TYPE && r.type_ann != null && r.type_ann != t) { return lw.ty(r.type_ann); }
+            // A newtype has a distinct source-level identity, but its low-profile
+            // runtime representation is its single declared underlying type.
+            // Resolve it here just like a transparent alias: N_DECL_NEWTYPE is a
+            // separate declaration kind, so the alias arm above cannot match it.
+            if (r != null && (r.kind == Nk.N_DECL_TYPE || r.kind == Nk.N_DECL_NEWTYPE)
+                && r.type_ann != null && r.type_ann != t) { return lw.ty(r.type_ann); }
             lw.unsup(t, nm != null ? nm : "type"); return null;
         }
         case Nk.N_TY_PTR:
@@ -1109,6 +1124,20 @@ fn AirTyp* Low.hint(Low* lw, Node* n)
             return qr == null ? null : lw.clo_ty(null, 0, qr);
         }
         case Nk.N_EXPR_INTERP: return lw.ptr(lw.m.t_u8);
+        case Nk.N_EXPR_IF:
+        {
+            // An if-EXPRESSION's value type is its branches' type. Without this
+            // arm the node had no type at all, so `(if c then a else b).field`
+            // -- and every value receiver built out of a branch -- refused with
+            // "not lowered yet (method call)". children[0] is the CONDITION and
+            // carries no value, so only the two arms are consulted; they agree
+            // because the checker's join already typed them as one type.
+            if (n.child_count < 3) { return null; }
+            AirTyp* tt = lw.hint(n.children[1]);
+            AirTyp* et = lw.hint(n.children[2]);
+            if (tt == null || et == null || !air_util::ty_eq(tt, et)) { return null; }
+            return tt;
+        }
         case Nk.N_EXPR_SPLICE:
         case Nk.N_EXPR_EVAL:
         {
@@ -1131,6 +1160,26 @@ fn AirTyp* Low.hint(Low* lw, Node* n)
             if (v != null) { return v.t; }
             if (r != null && r.kind == Nk.N_DECL_CONST && r.type_ann != null) { return lw.ty(r.type_ann); }
             if (r != null && (r.kind == Nk.N_DECL_STATIC || r.kind == Nk.N_DECL_LET)) { return lw.static_ty(r); }
+            /*
+             A FUNCTION is a value too, and it has a type: the closure record it
+             is converted to when used as one. Without this arm `hint` had no
+             answer for a bare function name, so `~Bytes my_function` refused
+             with "cannot determine the type of the quoted code" -- the quoted
+             operand's type is that closure type, and the only thing missing was
+             the identifier having an answer at all.
+
+             Errors are saved and restored because fn_for reports unsupported
+             shapes (a generic function used without type arguments); a HINT
+             must never turn a probe into a diagnostic. `hint` returns null on
+             failure and the caller reports once.
+            */
+            if (r != null && (r.kind == Nk.N_DECL_FN || r.kind == Nk.N_DECL_EXTERN_FN))
+            {
+                int he = lw.errors; int hfe = lw.fn_errors;
+                FnInfo* hfi = lw.fn_for(r);
+                if (hfi == null) { lw.errors = he; lw.fn_errors = hfe; return null; }
+                return hfi.fnty;   // a function VALUE's type is its closure record, not its return
+            }
             return null;
         }
         case Nk.N_EXPR_CAST: return lw.ty(n.type_ann);
@@ -1390,13 +1439,17 @@ fn Vx Low.array_to_slice(Low* lw, Vx arr, AirTyp* sl)
 }
 // trap unless 0 <= i < len (one unsigned compare); `unchecked { }` removes the
 // test, and an index the abstract interpreter PROVED in range (the
-// NF_BOUNDS_PROVEN flag it writes on the index node) removes it too: the
+// NF_BOUNDS_PROVEN flag it writes on the access node) removes it too: the
 // analysis fact has a codegen consumer, so proven-safe indexes cost nothing
 // at run time and unproven ones still get checked.
 fn void Low.bounds_n(Low* lw, Node* src, Vx i, Vx len)
 {
     if (lw.unchecked > 0 || !lw.live()) { return; }
-    if (src != null && (src.flags & pfront_core::NF_BOUNDS_PROVEN) != 0) { return; }
+    // Defense in depth: only elide for an independently checkable literal
+    // array bound, even if a future analysis accidentally sets a bad flag.
+    if (src != null && (src.flags & pfront_core::NF_BOUNDS_PROVEN) != 0 &&
+        i.p != null && i.p.tag == APRD_INT && len.p != null && len.p.tag == APRD_INT &&
+        i.p.ival >= 0 && i.p.ival < len.p.ival) { return; }
     lw.bounds(i, len);
 }
 fn void Low.bounds(Low* lw, Vx i, Vx len)
@@ -1814,12 +1867,30 @@ fn bool Low.is_str_t(Low* lw, AirTyp* t)
     for (usz i = 0; i < lw.nfat; i++) { if (lw.fats[i].is_str && seq(lw.fats[i].ty.name, t.name)) { return true; } }
     return false;
 }
+// Is `t` the UNTYPED pointer `ptr` (AIR spells it `p.u8`)? Only this spelling
+// may stand in for an arbitrary pointer type at a call boundary: a typed
+// pointer is a different address, and treating it as interchangeable would be
+// a real type error rather than a missing conversion.
+fn bool Low.is_untyped_ptr(Low* lw, AirTyp* t)
+{
+    if (t == null || t.tag != ATYP_PTR || t.args[0] == null) { return false; }
+    AirTyp* e = t.args[0];
+    return air_util::ty_is_int(e) && air_util::ty_bits(e) == 8 && !air_util::ty_is_signed(e);
+}
 
 
 
 // ── untagged unions ───────────────────────────────────────────────────────
 fn AirTyp* Low.union_ty(Low* lw, Node* decl)
 {
+    /*
+     Mark BEFORE the memo check, exactly as enum_for does. This function EMITS a
+     `data` declaration for the union on first sight, so the declaration is
+     lowered by definition; without the mark the audit reports every emitted
+     union as UNLOWERED, which is an instrument that lies about the thing it
+     exists to measure.
+    */
+    if (lw.audit && decl != null) { air_audit::mark_tree(decl); }
     for (usz i = 0; i < lw.nuni; i++) { if (lw.unis[i].decl == decl) { return lw.unis[i].ty; } }
     if (lw.nuni >= 64) { lw.unsup(decl, "more than 64 union types"); return null; }
     UniI* u = &lw.unis[lw.nuni]; lw.nuni++;
@@ -2178,6 +2249,21 @@ fn AirTyp* Low.alloc_elem(Low* lw, Node* n, Node** count)
     }
     if (pfront_core::is_type(t.kind)) { return lw.ty(t); }
     if (t.kind == Nk.N_EXPR_IDENT && t.resolved != null && t.resolved.kind == Nk.N_DECL_STRUCT) { return lw.struct_ty(t.resolved); }   // `alloc Grid`
+    // `alloc i32`: a bare builtin scalar name. The resolver binds it in the
+    // TYPE namespace, but builtins carry no declaration node, so `resolved` is
+    // null and only `sym` says what the ident is -- the struct rule above
+    // cannot see it, and it fell through to `return null` ("not lowered yet").
+    // Check FIRST, convert second: the bound symbol must be a builtin type and
+    // its name must land in the primitive table (the same table `lw.ty` uses
+    // for N_TY_NAME, so type-naming stays in one place). Anything else keeps
+    // this refusal -- handing a wrong guess to `lw.ty` would trade it for
+    // `lw.unsup("type")`, a different and less useful error.
+    if (t.kind == Nk.N_EXPR_IDENT && t.sym != null && t.sym.kind == pfront_core::SymKind.SYM_BUILTIN_TYPE)
+    {
+        char* nm = air_types::air_node_text(t, lw.it);
+        AirTyp* pr = nm != null ? air_types::air_prim_ty(lw.m, nm) : null;
+        if (pr != null && pr.tag != ATYP_STR && pr.tag != ATYP_BYTES) { return pr; }   // scalars only; `str`/`bytes` are fat and stay refused
+    }
     return null;
 }
 
@@ -2455,7 +2541,8 @@ fn Node* Low.resolve_tpath(Low* lw, Node* t)
     for (usz i = 0; i < root.child_count; i++)
     {
         Node* d = root.children[i]; if (d == null) { continue; }
-        if (d.kind != Nk.N_DECL_STRUCT && d.kind != Nk.N_DECL_UNION && d.kind != Nk.N_DECL_ENUM && d.kind != Nk.N_DECL_TYPE) { continue; }
+        if (d.kind != Nk.N_DECL_STRUCT && d.kind != Nk.N_DECL_UNION && d.kind != Nk.N_DECL_ENUM
+            && d.kind != Nk.N_DECL_TYPE && d.kind != Nk.N_DECL_NEWTYPE) { continue; }
         char* dn = lw.dname(d); if (dn != null && seq(dn, ln)) { return d; }
     }
     return null;
@@ -2463,6 +2550,53 @@ fn Node* Low.resolve_tpath(Low* lw, Node* t)
 fn void Low.queue(Low* lw, FnInfo* f) { if (!f.seen) { f.seen = true; f.queued = true; } }
 
 // places: an address plus the type stored there
+// ── value receivers ────────────────────────────────────────────────────────
+// `recv.method(args)` desugars to `method(recv, args)` (UFCS), and the receiver
+// takes the method's FIRST PARAMETER. A call argument must be a typed value,
+// while `place()` -- the structural path to an address -- accepts just
+// ident / field / index / deref of something addressable. So a receiver that IS
+// a place takes the place reading, and every other receiver SHAPE is lowered
+// once into a temporary slot and read back through it. Anything unknown refuses.
+//
+// The slot is keyed by the SOURCE node, not by a synthesised node: the receiver
+// may be an arbitrary expression (`mk(6).area()`, `(if c then a else b).area()`)
+// and lowering it twice would evaluate it twice.
+fn bool Low.recv_slot(Low* lw, Node* n, Pl* out)
+{
+    switch (n.kind)
+    {
+        // A place reading succeeds where the value has an address: a mutable
+        // local's slot, a global, a field/index/deref of one. It FAILS for an
+        // immutable local, which is an SSA name with no address -- the slot
+        // reading below materialises one. Both readings must compose: an
+        // early `return` here made every immutable receiver refuse with
+        // "not lowered yet (method call)".
+        case Nk.N_EXPR_IDENT:
+        case Nk.N_EXPR_FIELD:
+        case Nk.N_EXPR_INDEX:
+        case Nk.N_EXPR_DEREF:
+        case Nk.N_EXPR_VOLATILE:
+            if (lw.place(n, out)) { return true; }
+            break;
+        default: break;
+    }
+    AirTyp* t = lw.hint(n);
+    if (t == null || t.tag == ATYP_UNIT || t.tag == ATYP_BOTTOM) { return false; }
+    for (usz i = 0; i < lw.ntmps; i++)
+    {
+        if (lw.tmps[i].src == n) { out.ptr = air_ir::air_mk_var(lw.a, lw.tmps[i].name); out.t = lw.tmps[i].t; return true; }
+    }
+    if (lw.ntmps >= 256) { lw.unsup(n, "more than 256 value receivers in one function"); return false; }
+    Vx v = lw.expr(n, t);
+    if (!lw.live() || v.t == null) { return false; }
+    Vx sl = lw.alloca_(v.t);
+    lw.store(sl.p, v);
+    lw.tmps[lw.ntmps].src = n; lw.tmps[lw.ntmps].name = lw.fresh("_recv"); lw.tmps[lw.ntmps].t = v.t;
+    out.ptr = sl.p; out.t = v.t;
+    lw.ntmps++;
+    return true;
+}
+
 fn bool Low.place(Low* lw, Node* n, Pl* out)
 {
     // A place is resolved structurally (ident / field-access / index / deref) by
@@ -2506,8 +2640,14 @@ fn bool Low.place(Low* lw, Node* n, Pl* out)
                     bp.ptr = sl.p; bp.t = bt;
                 }
                 Vx z = lw.lit_int(0, lw.m.t_i64); Vx[2] ix; ix[0] = z; ix[1] = lw.coerce(i, lw.m.t_i64);
-                if (!(i.p != null && i.p.tag == APRD_INT && i.p.ival >= 0 && i.p.ival < bt.ival)) { lw.bounds_n(n.children[1], ix[1], lw.lit_int(bt.ival, lw.m.t_i64)); }
-                Vx g = lw.gep(bp.ptr, bp.t, &ix[0], 2, bt.args[0]);
+                // Attach the certificate to this access, not to the enclosing
+                // declaration or to an index expression that may itself index.
+                bool proven = lw.unchecked == 0 && (n.flags & pfront_core::NF_BOUNDS_PROVEN) != 0 &&
+                    bp.t != null && bp.t.tag == ATYP_ARRAY && bp.t.ival == bt.ival && ix[1].p != null && ix[1].p.tag == APRD_INT && ix[1].p.ival >= 0 && ix[1].p.ival < bt.ival;
+                lw.bounds_n(proven ? n : null, ix[1], lw.lit_int(bt.ival, lw.m.t_i64));
+                AirPrd* gp = air_ir::air_new_AirPrd(lw.a); gp.tag = APRD_GEP; gp.ty_arg = bp.t; gp.bval = proven;
+                gp.add_sub(bp.ptr); gp.add_sub(ix[0].p); gp.add_sub(ix[1].p);
+                Vx g = lw.let_(gp, lw.ptr(bt.args[0]), "_g");
                 out.ptr = g.p; out.t = bt.args[0]; return true;
             }
             AirTyp* se = lw.fat_elem(bt);
@@ -2516,7 +2656,7 @@ fn bool Low.place(Low* lw, Node* n, Pl* out)
                 Vx sv = lw.expr(n.children[0], null);
                 Vx sp = lw.field_of(sv, "ptr", 0, lw.ptr(se)); Vx sn = lw.coerce(lw.field_of(sv, "len", 1, lw.m.t_usz), lw.m.t_i64);
                 Vx ii = lw.coerce(i, lw.m.t_i64);
-                lw.bounds_n(n.children[1], ii, sn);
+                lw.bounds_n(n, ii, sn);
                 Vx[1] ix1; ix1[0] = ii;
                 Vx g = lw.gep(sp.p, se, &ix1[0], 1, se);
                 out.ptr = g.p; out.t = se; return true;
@@ -2787,7 +2927,8 @@ fn Node* Low.type_in_root(Low* lw, Node* root, char* nm)
     {
         Node* c = root.children[i];
         if (c == null) { continue; }
-        if (c.kind != Nk.N_DECL_STRUCT && c.kind != Nk.N_DECL_UNION && c.kind != Nk.N_DECL_ENUM && c.kind != Nk.N_DECL_TYPE) { continue; }
+        if (c.kind != Nk.N_DECL_STRUCT && c.kind != Nk.N_DECL_UNION && c.kind != Nk.N_DECL_ENUM
+            && c.kind != Nk.N_DECL_TYPE && c.kind != Nk.N_DECL_NEWTYPE) { continue; }
         char* cn = lw.text(c);
         if (cn != null && seq(cn, nm)) { return c; }
     }
@@ -2956,7 +3097,7 @@ fn FnInfo* Low.dyn_thunk(Low* lw, Node* iface, Node* m, AirTyp* t, Node* at)
 fn void Low.lower_dynthunk(Low* lw, FnInfo* f)
 {
     lw.cur_fn = f.name; lw.fn_errors = 0; lw.cur_node = null;
-    lw.nb = 0; lw.nvars = 0; lw.nloops = 0; lw.nhx = 0; lw.arm.on = false; lw.nnames = 0; lw.tmpn = 0; lw.nlexh = 0;
+    lw.nb = 0; lw.nvars = 0; lw.ntmps = 0; lw.nloops = 0; lw.nhx = 0; lw.arm.on = false; lw.nnames = 0; lw.tmpn = 0; lw.nlexh = 0;
     lw.ret_ty = f.ret; lw.ndefer = 0; lw.in_replay = false;
     usz entry = lw.blk("entry"); lw.cur = entry;
     AirBinder*[MAXA] pb; Vx[MAXA] pv;
@@ -3093,7 +3234,8 @@ fn Node* Low.impl_method(Low* lw, AirTyp* self_t, char* mname)
         {
             Node* im = root.children[i];
             if (im == null || im.kind != Nk.N_DECL_IMPL) { continue; }
-            Node*[MAXTP] itp; if (lw.typarams(im, &itp[0]) > 0) { continue; }
+            Node*[MAXTP] itp; usz n_itp = lw.typarams(im, &itp[0]);
+            if (n_itp > 0) { continue; }
             Node* tg = lw.impl_target(im); if (tg == null) { continue; }
             int se = lw.errors; int sfe = lw.fn_errors;
             AirTyp* it = lw.ty(tg);
@@ -3270,6 +3412,44 @@ fn Vx Low.coerce_arg(Low* lw, Node* at, Vx a, AirTyp* want)
     {
         pfront_core::g_st_match = pfront_core::g_st_match + 1;
         return lw.coerce(a, want);   // zero-cost: air_c re-types through the address, no conversion
+    }
+    /*
+     THE RULE: a parameter (or declared type) of type `T` accepts an argument of
+     type `p.T`, because the value crossed the boundary by reference; it is
+     unwrapped with a LOAD from the reference, never ignored and never merely
+     re-typed (a wrapper read as a value would verify and then be wrong).
+     The untyped pointer `p.u8` (`ptr`) is also accepted where a 64-bit integer
+     is wanted: AIR holds `ptr/ref/refmut` as 64-bit integers, so that
+     conversion is the same-width reinterpret `as` would perform. Both cases
+     only fire where the old comparison produced its hard error, so every
+     conversion already accepted above keeps its own rule.
+
+     THE SECOND RULE: a parameter of type `*T` accepts an argument of type
+     `p.ptr`, because `ptr` and `*T` are the same 64-bit address and the
+     argument is a REFERENCE TO THE SLOT that holds it: the slot is loaded as
+     `ptr` and the loaded address re-tagged as `*T`. A typed `p.*U` is still
+     refused, because that slot really holds a `*U` and reading it as a `*T`
+     would be a different address, not the same one under another name.
+    */
+    if (a.t.tag == ATYP_PTR && a.p != null && a.p.tag != APRD_NULL && a.t.args[0] != null)
+    {
+        if (air_util::ty_eq(a.t.args[0], want)) { return lw.load(a.p, want); }
+        if (air_util::ty_is_int(want) && air_util::ty_bits(want) == 64
+            && air_util::ty_is_int(a.t.args[0]) && !air_util::ty_is_signed(a.t.args[0])
+            && air_util::ty_bits(a.t.args[0]) == 8)
+        {
+            return lw.cast(a, want);   // the untyped `ptr` as its 64-bit integer value
+        }
+        // `p.ptr` where `*T` is wanted: read the untyped slot (a real load,
+        // annotated with the slot's own type `ptr`), then re-tag the same
+        // address as the `*T` the callee declared. Only the UNTYPED pointer
+        // qualifies; `p.*U` for a typed `U` stays a refusal, because the slot
+        // really does hold a `*U` and handing it back as a `*T` would be wrong.
+        if (want.tag == ATYP_PTR && lw.is_untyped_ptr(a.t.args[0]))
+        {
+            Vx raw = lw.load(a.p, a.t.args[0]);
+            return lw.coerce(raw, want);
+        }
     }
     { char[200] lb; usz ln = mang(a.t, &lb[0], 0, 90); lb[ln] = 0; char[100] rb; usz rn = mang(want, &rb[0], 0, 90); rb[rn] = 0; char[320] mb; snprintf(&mb[0], 320, "%s given, %s wanted", &lb[0], &rb[0]); lw.err(at, "argument type differs from the parameter type", lw.dup(&mb[0])); }
     return a;
@@ -3540,7 +3720,13 @@ fn Vx Low.expr(Low* lw, Node* n, AirTyp* want)
                 // `Type.method(inst)` is `method(inst)` -- a receiver whose
                 // decl lives in the TYPE namespace is disambiguation, not a
                 // value, so it is dropped from the argument list.
-                bool ty_recv = n.children[0].resolved != null
+                // ... and only the NAME spelling can be a type. A struct LITERAL
+                // receiver (`Sq { side: 5 }.area()`) resolves to the very same
+                // struct declaration, so testing `resolved.kind` alone dropped it
+                // from the argument list and every literal receiver died with
+                // "wrong number of arguments".
+                bool ty_recv = n.children[0].kind == Nk.N_EXPR_IDENT
+                    && n.children[0].resolved != null
                     && (n.children[0].resolved.kind == Nk.N_DECL_STRUCT
                      || n.children[0].resolved.kind == Nk.N_DECL_TYPE
                      || n.children[0].resolved.kind == Nk.N_DECL_ENUM
@@ -3574,7 +3760,9 @@ fn Vx Low.expr(Low* lw, Node* n, AirTyp* want)
                     else
                     {
                         Pl bp2;
-                        if (!lw.place(n.children[0], &bp2)) { lw.unsup(n, "method call"); return lw.unit(); }
+                        // The receiver is a VALUE: a structural place reads in place, any other
+                        // shape is materialised once into a slot (recv_slot) and read there.
+                        if (!lw.recv_slot(n.children[0], &bp2)) { lw.unsup(n, "method call"); return lw.unit(); }
                         Vx[2] fx; fx[0] = lw.lit_int(0, lw.m.t_i64); fx[1] = lw.lit_int(fk, lw.m.t_i32);
                         Vx g = lw.gep(bp2.ptr, rt, &fx[0], 2, ft);
                         fp = lw.load(g.p, ft);
@@ -3618,6 +3806,39 @@ fn Vx Low.expr(Low* lw, Node* n, AirTyp* want)
             if (t == null) { return lw.unit(); }
             return lw.sizeof_(t);
         }
+        case Nk.N_EXPR_OFFSETOF:
+        {
+            // `offsetof(T, field)` -- AIR carries APRD_OFFSETOF since 3.1 and the
+            // writer prints it, but NOTHING produced one, so the construct fell
+            // through to the default arm and refused with "not lowered yet
+            // (expression): offsetof".
+            //
+            // The parser does NOT put the type or the field in children:
+            //   n.type_ann = the parsed type;  n.name_id / n.p.sptr = the field
+            // (see parse offset_of). Reading children here silently missed both
+            // and made the case reject valid input.
+            AirTyp* t = lw.ty(n.type_ann);
+            if (t == null) { lw.unsup(n, "offsetof without a type"); return lw.unit(); }
+            char* f = lw.text(n);
+            if (f == null) { lw.err(n, "offsetof without a field name", null); return lw.unit(); }
+            long idx = -1;
+            if (lw.field_ty(t, f, &idx) == null || idx < 0)
+            {
+                lw.err(n, "offsetof of a field that is not declared", f);
+                return lw.unit();   // refuse: a bad offset would be a silent 0
+            }
+            AirPrd* op = air_ir::air_new_AirPrd(lw.a);
+            if (op == null) { return lw.unit(); }
+            op.tag = APRD_OFFSETOF; op.ty = t; op.name = f;
+            // NOT lw.let_(op, ...): let_ assigns p.ty = <the RESULT type>, which
+            // would overwrite the struct type the writer prints as offsetof's
+            // first argument and emit `offsetof(usz, y)`. Push the binding
+            // directly, like sizeof_ does, so op.ty stays the struct.
+            Ins* oi = lw.push(I_LET);
+            if (oi == null) { return lw.unit(); }
+            oi.name = lw.fresh("_off"); oi.a = op;
+            return lw.vref(oi.name, lw.m.t_usz);
+        }
         case Nk.N_EXPR_SYSCALL:
         {
             if (n.child_count == 0 || n.child_count > 7) { lw.err(n, "syscall needs 1 to 7 operands", null); return lw.unit(); }
@@ -3641,6 +3862,35 @@ fn Vx Low.expr(Low* lw, Node* n, AirTyp* want)
             Vx uv = n.child_count > 0 ? lw.expr(n.children[n.child_count - 1], want) : lw.unit();
             if (n.kind == Nk.N_EXPR_UNCHECKED) { lw.unchecked--; }
             return uv;
+        }
+        /*
+         `with name = resource` ...body...
+
+         The value of the construct is the value of the body. The resource is
+         evaluated first and bound to the name as a value in the environment,
+         so the body's references to it resolve to it; there is no destructor
+         to run at the boundary because Pride has no implicit Drop (a resource
+         that must be released does so through its own effect, which the
+         body -- not the binder -- performs).
+
+         Order matters and is the whole point of the form: the resource
+         expression is lowered BEFORE the body, and the binding is pushed
+         before the body is lowered, then popped.
+        */
+        case Nk.N_EXPR_WITH:
+        {
+            if (n.child_count < 2) { lw.unsup(n, "with without a resource"); return lw.unit(); }
+            Node* bind = n.child(0);
+            usz saved_vars = lw.nvars;              // the binder is scoped to the body
+            Vx res = lw.expr(n.child(1), null);
+            if (bind != null && bind.kind == Nk.N_PAT_IDENT && bind.name_id != 0)
+            {
+                AirTyp* bt = bind.type_ann != null ? lw.ty(bind.type_ann) : res.t;
+                if (bt != null) { lw.bind_var(bind, res.p, bt, true); }
+            }
+            Vx wv = lw.expr(n.children[n.child_count - 1], want);
+            lw.nvars = saved_vars;
+            return wv;
         }
         default:
             lw.unsup(n, "expression"); return lw.unit();
@@ -4238,6 +4488,7 @@ fn Vx Low.while_(Low* lw, Node* n)
     bool post = (n.flags & pfront_core::NF_POSTTEST) != 0;
     if (post)
     {
+        lw.posttest_count++;
         // `do body while cond`: the body runs once before the first test.
         // Shape: entry -> body -> head(cond ? body : exit). `continue`
         // targets head (the TEST), not the body -- re-running the body
@@ -5582,13 +5833,17 @@ fn Vx Low.lambda(Low* lw, Node* n, AirTyp* want)
     lw.queue(f);
     return lw.mk_clo(cty, air_ir::air_mk_var(lw.a, f.name), env.p);
 }
-fn Vx Low.call_clo(Low* lw, Node* n, Vx c, CloI* ci)
+fn Vx Low.call_clo(Low* lw, Node* n, Vx c, CloI* ci) { return lw.call_clo_a(n, 1, c, ci); }
+// `c(args)` where the closure value is `c`: the arguments are children[from..].
+// `from` is 1 for a call node (`f(a)`), and 1 for a method node too
+// (`v.f(a)`: children[0] is the receiver, children[1..] the arguments).
+fn Vx Low.call_clo_a(Low* lw, Node* n, usz from, Vx c, CloI* ci)
 {
-    usz na = n.child_count - 1;
+    usz na = n.child_count > from ? n.child_count - from : 0;
     if (na == 1 && ci.np == 0) { na = 0; }
     if (na != ci.np) { lw.err(n, "wrong number of arguments for a function value", null); return lw.unit(); }
     Vx[MAXA] av;
-    for (usz i = 0; i < na; i++) { av[i] = lw.expr(n.children[i + 1], ci.ps[i]); av[i] = lw.coerce_arg(n.children[i + 1], av[i], ci.ps[i]); }
+    for (usz i = 0; i < na; i++) { av[i] = lw.expr(n.children[from + i], ci.ps[i]); av[i] = lw.coerce_arg(n.children[from + i], av[i], ci.ps[i]); }
     if (!lw.live()) { return lw.unit(); }
     Vx fp = lw.field_of(c, "fn", 0, ci.fnty); Vx ep = lw.field_of(c, "env", 1, lw.ptr(lw.m.t_u8));
     Ins* ins = lw.push(I_CALL); if (ins == null) { return lw.unit(); }
@@ -5602,7 +5857,7 @@ fn void Low.lower_lambda(Low* lw, FnInfo* f)
 {
     Node* n = f.decl;
     lw.cur_fn = f.name; lw.fn_errors = 0; lw.cur_node = n;
-    lw.nb = 0; lw.nvars = 0; lw.nloops = 0; lw.nhx = 0; lw.arm.on = false; lw.nnames = 0; lw.tmpn = 0; lw.nlexh = 0; lw.unchecked = 0;
+    lw.nb = 0; lw.nvars = 0; lw.ntmps = 0; lw.nloops = 0; lw.nhx = 0; lw.arm.on = false; lw.nnames = 0; lw.tmpn = 0; lw.nlexh = 0; lw.unchecked = 0;
     lw.ret_ty = f.ret; lw.ndefer = 0; lw.in_replay = false;
     usz entry = lw.blk("entry"); lw.cur = entry;
     lw.scan_defers(n, n);
@@ -5674,7 +5929,7 @@ fn Vx Low.raw_clo(Low* lw, Vx code, AirTyp* want)
 fn void Low.lower_ind(Low* lw, FnInfo* f)
 {
     lw.cur_fn = f.name; lw.fn_errors = 0; lw.cur_node = null;
-    lw.nb = 0; lw.nvars = 0; lw.nloops = 0; lw.nhx = 0; lw.arm.on = false; lw.nnames = 0; lw.tmpn = 0; lw.nlexh = 0;
+    lw.nb = 0; lw.nvars = 0; lw.ntmps = 0; lw.nloops = 0; lw.nhx = 0; lw.arm.on = false; lw.nnames = 0; lw.tmpn = 0; lw.nlexh = 0;
     lw.ret_ty = f.ret; lw.ndefer = 0; lw.in_replay = false;
     usz entry = lw.blk("entry"); lw.cur = entry;
     AirBinder*[MAXA] pb; Vx[MAXA] pv;
@@ -5700,7 +5955,7 @@ fn void Low.lower_ind(Low* lw, FnInfo* f)
 fn void Low.lower_adapter(Low* lw, FnInfo* f)
 {
     lw.cur_fn = f.name; lw.fn_errors = 0; lw.cur_node = null;
-    lw.nb = 0; lw.nvars = 0; lw.nloops = 0; lw.nhx = 0; lw.arm.on = false; lw.nnames = 0; lw.tmpn = 0; lw.nlexh = 0;
+    lw.nb = 0; lw.nvars = 0; lw.ntmps = 0; lw.nloops = 0; lw.nhx = 0; lw.arm.on = false; lw.nnames = 0; lw.tmpn = 0; lw.nlexh = 0;
     lw.ret_ty = f.ret; lw.ndefer = 0; lw.in_replay = false;
     usz entry = lw.blk("entry"); lw.cur = entry;
     AirBinder*[MAXA] pb; Vx[MAXA] pv;
@@ -6578,7 +6833,7 @@ fn Vx Low.load_genv(Low* lw, FnInfo* f, HndI* h, Vx envp)
 fn void Low.gfn_begin(Low* lw, FnInfo* f, Node* at)
 {
     lw.cur_fn = f.name; lw.fn_errors = 0; lw.cur_node = at;
-    lw.nb = 0; lw.nvars = 0; lw.nloops = 0; lw.nnames = 0; lw.tmpn = 0; lw.unchecked = 0; lw.nhx = 0; lw.arm.on = false;
+    lw.nb = 0; lw.nvars = 0; lw.ntmps = 0; lw.nloops = 0; lw.nnames = 0; lw.tmpn = 0; lw.unchecked = 0; lw.nhx = 0; lw.arm.on = false;
     lw.ret_ty = f.ret; lw.ndefer = 0; lw.in_replay = false;
     usz entry = lw.blk("entry"); lw.cur = entry;
 }
@@ -6920,7 +7175,7 @@ fn void Low.lower_arm(Low* lw, FnInfo* f)
 {
     Node* arm = f.decl; HndI* h = &lw.hnds[f.hnd];
     lw.cur_fn = f.name; lw.fn_errors = 0; lw.cur_node = arm;
-    lw.nb = 0; lw.nvars = 0; lw.nloops = 0; lw.nnames = 0; lw.tmpn = 0; lw.unchecked = 0; lw.nhx = 0;
+    lw.nb = 0; lw.nvars = 0; lw.ntmps = 0; lw.nloops = 0; lw.nnames = 0; lw.tmpn = 0; lw.unchecked = 0; lw.nhx = 0;
     lw.ret_ty = f.ret; lw.ndefer = 0; lw.in_replay = false;
     usz entry = lw.blk("entry"); lw.cur = entry;
     AirBinder*[MAXA] pb; Vx[MAXA] pv;
@@ -7013,7 +7268,7 @@ fn void Low.lower_const(Low* lw, FnInfo* f)
     // Per-function state must be reset exactly as lower_fn does it. Without the
     // block list reset, a const lowered after another function reused that
     // function's blocks and emitted a body calling itself.
-    lw.nb = 0; lw.nvars = 0; lw.nloops = 0; lw.nhx = 0; lw.arm.on = false; lw.nnames = 0; lw.tmpn = 0; lw.nlexh = 0; lw.unchecked = 0;
+    lw.nb = 0; lw.nvars = 0; lw.ntmps = 0; lw.nloops = 0; lw.nhx = 0; lw.arm.on = false; lw.nnames = 0; lw.tmpn = 0; lw.nlexh = 0; lw.unchecked = 0;
     usz b = lw.blk("entry");
     lw.cur = b; lw.cur_fn = f.name;
     lw.fn_errors = 0; lw.ret_ty = f.ret; lw.ndefer = 0; lw.in_replay = false;
@@ -7035,6 +7290,7 @@ fn void Low.lower_fn(Low* lw, FnInfo* f)
     // value: `fn K : u64 = 7u64` becomes `def K() : u64 = ret 7`. Callers refer to
     // it by name through fn_by_name, so no special call-site handling is needed.
     if (f.is_const) { lw.lower_const(f); return; }
+    usz decl_start = lw.m.decl_count;
     lw.nlit = 0; lw.lit_final = false;
     for (int att = 0; att < 6; att++)
     {
@@ -7045,10 +7301,23 @@ fn void Low.lower_fn(Low* lw, FnInfo* f)
         lw.fail_fn = fb; lw.errors = e0;   // the discarded attempt is no failure; the lambdas / arms it created are rebuilt by the next one
         for (usz k = nfn0; k < lw.nfn; k++) { if (lw.fns[k].is_lam) { lw.fns[k].queued = false; } }
     }
+    if (lw.posttest_count > 0)
+    {
+        for (usz di = lw.m.decl_count; di > decl_start; di--)
+        {
+            AirDecl* ad = lw.m.decls[di - 1];
+            if (ad != null && ad.tag == ADECL_DEF && seq(ad.name, f.name))
+            {
+                air_ir::air_add_attr(ad, lw.dup("posttest"), null, (long)lw.posttest_count, true);
+                break;
+            }
+        }
+    }
     lw.lit_final = false;
 }
 fn void Low.lower_fn1(Low* lw, FnInfo* f)
 {
+    lw.posttest_count = 0;
     if (f.is_thk) { lw.lower_thunk(f); return; }
     if (f.is_yld) { lw.lower_yielder(f); return; }
     if (f.is_drv) { lw.lower_drive(f); return; }
@@ -7061,7 +7330,7 @@ fn void Low.lower_fn1(Low* lw, FnInfo* f)
     Node* d = f.decl;
     lw.ntsub = 0; for (usz j = 0; j < f.nts; j++) { lw.tsub_push(f.ts[j].tp, f.ts[j].t); }
     lw.cur_fn = f.name; lw.fn_errors = 0; lw.cur_node = d;
-    lw.nb = 0; lw.nvars = 0; lw.nloops = 0; lw.nhx = 0; lw.arm.on = false; lw.nnames = 0; lw.tmpn = 0; lw.nlexh = 0;
+    lw.nb = 0; lw.nvars = 0; lw.ntmps = 0; lw.nloops = 0; lw.nhx = 0; lw.arm.on = false; lw.nnames = 0; lw.tmpn = 0; lw.nlexh = 0;
     lw.ret_ty = f.ret; lw.ndefer = 0; lw.in_replay = false;
     usz entry = lw.blk("entry");
     lw.cur = entry;
@@ -7302,6 +7571,7 @@ fn int emit_low_program(Node** roots, usz root_count, Node* entry_root, pfront_c
     lw.gls = (GlInfo*)calloc(MAXGL, (usz)(GlInfo::size) ); lw.ngl = 0;
     lw.blks = (Blk*)calloc(MAXBLK, (usz)(Blk::size) ); lw.nb = 0;
     lw.vars = (VarB*)calloc(MAXVAR, (usz)(VarB::size) ); lw.nvars = 0;
+    lw.ntmps = 0;
     lw.names = (char**)calloc(MAXNM, 8); lw.nnames = 0;
     lw.nfat = 0; lw.unchecked = 0; lw.nuni = 0;
     lw.ens = (Enm*)calloc(256, (usz)(Enm::size) ); lw.nen = 0;
