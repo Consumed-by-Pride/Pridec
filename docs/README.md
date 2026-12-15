@@ -54,13 +54,16 @@ docs/
 
 ## One front end, one boundary
 
-`pfront/` is the compiler. It parses, resolves, checks, runs its theory passes
-and emits a typed **AIR 3.0 low profile** module. Everything below that line —
-the C emitter, the C3 emitter, the LLVM text printer, the native backend — was
-**deleted** in round 15 of the frontend campaign and is slated to be rebuilt
-against the `.air` contract, not against the old code.
+`pfront/` is the compiler. It parses and resolves Pride's untyped PNode AST,
+runs its advisory analyses, and retains the AIR 3.0 low-profile path as the
+legacy baseline. The separate `./pieparser FILE.pie` command uses that same
+Pfront lexer/parser/resolver and opts into the experimental Pfront → AIR 4.0
+subset, writing a distinct `.air4` file. It is not a second or full-language
+parser: unsupported source is refused, and AIR 3 remains available during
+migration.
 
-`pfrontc --emit-air-low` is the whole output surface. `airtool` is the reference
+`pfrontc --emit-air-low` selects the AIR 3.0 low profile; `./pieparser`
+selects the checked AIR 4.0 source-to-IR path. `airtool` is the AIR 3 reference
 consumer: `verify-low`, `verify`, `lint`.
 
 ---

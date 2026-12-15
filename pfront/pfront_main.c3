@@ -49,6 +49,7 @@ import air;
 import air_audit;
 import air_low;
 import air_ir;
+import air4_emit;
 
 // --emit-air-pretty selects the legacy human-oriented AIR dump (diagnostic only).
 bool g_air_pretty = false;
@@ -382,7 +383,7 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
                          bool report_dead, bool strict_vis, bool run_theory,
                          bool lint, bool optimize, int opt_level,
                          bool emit_ast, bool emit_sexp, bool time_passes,
-                         bool dump_cfg, bool emit_air, bool emit_cps, bool emit_dtree,
+                         bool dump_cfg, bool emit_air, bool emit_air4, bool emit_cps, bool emit_dtree,
                          bool fmt_out, bool print_src, char* out_path,
                          bool deny_leaks)
 {
@@ -833,6 +834,45 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
         // dumps below stay unconditional: they are diagnostics, and they are
         // most useful on input that failed.
         bool emit_ok = (diags.error_count == 0);
+        if (emit_air4)
+        {
+            if (emit_ok)
+            {
+                // AIR 4 is deliberately a distinct artifact and opt-in while
+                // the checked fragment grows. Never overwrite the frozen .air.
+                char[4096] air4p;
+                usz pl = 0; usz dot = 0; bool has_dot = false;
+                while (path[pl] != 0 && pl < 4000)
+                {
+                    if (path[pl] == '.') { dot = pl; has_dot = true; }
+                    if (path[pl] == '/') { has_dot = false; }
+                    pl++;
+                }
+                if (pl == 4000 && path[pl] != 0)
+                {
+                    if (remove_stale_artifact(path, (char*)".air4"))
+                        { printf("air4: removed the stale .air4 left by an earlier run\n"); }
+                    printf("air4: source path is too long to form a .air4 path\n");
+                    g_air_failed = true;
+                }
+                else
+                {
+                    usz stem = has_dot ? dot : pl;
+                    for (usz i = 0; i < stem; i++) { air4p[i] = path[i]; }
+                    char* suf4 = ".air4";
+                    for (usz i = 0; i < 6; i++) { air4p[stem + i] = suf4[i]; }
+                    int a4errs = air4_emit::emit(entry.ast, it, path, &air4p[0]);
+                    if (a4errs != 0) { g_air_failed = true; }
+                }
+            }
+            else
+            {
+                if (remove_stale_artifact(path, (char*)".air4"))
+                    { printf("air4: removed the stale .air4 left by an earlier run\n"); }
+                printf("air4: %d error(s) -- refusing to emit AIR 4; no .air4 written\n", (int)diags.error_count);
+                g_air_failed = true;
+            }
+        }
         if (emit_air && !g_air_pretty)
         {
             // The canonical `.air` is a contract artifact like an executable: it
@@ -1072,6 +1112,7 @@ fn void print_usage()
     printf("  --no-opt          disable the optimiser (same as -O0 for the middle end)\n");
     printf("  --emit-air        write the whole program as AIR 2.0 text next to the source (FILE.air)\n");
     printf("  --emit-air-low    write the AIR 3.0 LOW-profile lowering (typed, reachable from main) as FILE.low.air; diagnostics instead of a file when a construct is not lowered yet\n");
+    printf("  --emit-air4       opt-in AIR 4.0 subset as FILE.air4; unsupported constructs are refused, legacy AIR output is unchanged\n");
     printf("  --air-audit       with --emit-air: list source constructs the AIR lowering never consumed\n");
     printf("  --emit-air-pretty print the entry module in the old human-oriented, lossy AIR notation\n");
     printf("  --emit-ast        print the annotated AST with pass flags (pure, readonly, reduction, indep, ...)\n");
@@ -1146,6 +1187,7 @@ fn int main(String[] args)
     bool print_src = false;
     char* out_path = null;
     bool emit_air = false;
+    bool emit_air4 = false;
     bool fmt_out = false;
     bool time_passes = false;
     bool subtype_selftest = false;
@@ -1204,6 +1246,7 @@ fn int main(String[] args)
             else { printf("error: -o requires a path\n"); return 2; }
         }
         else if (streq(a, "--emit-air"))     { emit_air = true; }
+        else if (streq(a, "--emit-air4"))    { emit_air4 = true; }
         else if (streq(a, "--fmt"))          { fmt_out = true; quiet = true; }
         else if (streq(a, "--emit-air-low")) { g_air_low = true; }
         else if (streq(a, "--air-roundtrip")) { g_air_roundtrip = true; }
@@ -1301,7 +1344,7 @@ fn int main(String[] args)
     RunResult rr = compile_one(input, roots[..], root_count, exe_dir,
                                dump_ast, dump_mods, verify, quiet,
                                rich, context_lines, strict_types, report_dead, strict_vis, run_theory,
-                               lint, optimize, opt_level, emit_ast, emit_sexp, time_passes, dump_cfg, emit_air, emit_cps, emit_dtree, fmt_out, print_src, out_path,
+                               lint, optimize, opt_level, emit_ast, emit_sexp, time_passes, dump_cfg, emit_air, emit_air4, emit_cps, emit_dtree, fmt_out, print_src, out_path,
                                deny_leaks);
 
     if (!fmt_out)

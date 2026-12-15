@@ -1,0 +1,2 @@
+pub fn add_one : u32 -> u32
+  | x -> x +% 1u32

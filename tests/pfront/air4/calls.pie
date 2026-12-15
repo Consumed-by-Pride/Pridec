@@ -1,0 +1,5 @@
+pub fn apply_one : u32 -> u32
+  | x -> increment(x)
+
+fn increment : u32 -> u32
+  | x -> x +% 1u32

@@ -1,0 +1,2 @@
+fn clamp : u32 -> u32
+  | x -> if x < 10u32 { x } else { 10u32 }

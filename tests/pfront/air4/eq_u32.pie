@@ -1,0 +1,2 @@
+fn is_zero : u32 -> bool
+  | x -> x == 0u32

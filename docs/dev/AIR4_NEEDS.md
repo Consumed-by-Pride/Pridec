@@ -1,0 +1,16 @@
+# Pfront capabilities to map during AIR 4.0 migration
+
+This is an investigation list, not a request to add every source construct to AIR 4.0. A feature is a real AIR requirement only after an example establishes that the checked AIR 4 language cannot express its meaning. Existing source tests show Pfront can understand the construct; they do not prove that AIR must preserve the same surface form.
+
+| Pfront feature family | Existing source regression | Migration question / next test |
+|---|---|---|
+| Integer widths and arithmetic | `tests/pfront/114_width128.pie`, `tests/pfront/130_float_literal_adapts.pie` | Map supported integer widths, signed/unsigned operations, overflow policy, and conversions. AIR 4's current kernel lists `add`, `sub`, `mul`, `eq`, and `ult`; test each exact source operation against the AIR 4 verifier and semantics before advertising support. |
+| Branches, loops, and pattern dispatch | `tests/pfront/128_match_binds_typed.pie`, `tests/pfront/140_for_iterable.pie` | Establish a behavior-preserving mapping of branch/match/loop constructs (including any explicit source annotations) into AIR 4 `if`/`join`/`jump`; test backedges, pattern payload binding, and divergence. |
+| Functions, values, closures, and modules | `tests/pfront/112_fn_value_hint.pie`, `tests/pfront/120_lambda_typed.pie`, `tests/pfront/116_generic_instantiation.pie` | Decide when functions can be direct AIR calls and what representation is needed for function values, captures, imports, and monomorphized instances. Preserve module and visibility boundaries. |
+| Aggregates and memory | `tests/pfront/119_field_init_and_repeat.pie`, `tests/pfront/135_array_length.pie`, `tests/pfront/139_index_base.pie` | Define layout, address, aliasing, bounds, and lifetime information before mapping records, arrays, slices, pointers, or mutable globals. Do not serialize these as opaque integers. |
+| Effects and machine operations | `tests/pfront/123_perform_handle_typed.pie`, `tests/pfront/126_machine_ops_typed.pie` | Specify which observable effects AIR 4 represents and how ordered operations, handlers, syscalls, atomics, volatile access, and inline assembly are preserved. |
+| Types, diagnostics, and refusal policy | `tests/pfront/144_air_refusal_not_published.pie` | Keep inference/type errors separate from “valid source, not yet representable”; either outcome must leave no stale or partial AIR 4 artifact. |
+
+## Initial implementation boundary
+
+Pride is untyped by design; the current `./pieparser FILE.pie` command narrowly accepts functions with explicit `u32`/`i32` input/output annotations and recognized bodies using wrapping `+%`, `-%`, `*%`, `==`, `<`, one bounded `if` with a comparison condition and single-value branches, or one direct call to a function in the same source module. These lower to AIR 4 `add`, `sub`, `mul`, `eq`, `ult`, `if`, or `call`. It currently refuses other widths, nested calls, and unsupported body/branch forms; for valid source these are unresolved coverage gaps, not an acceptable final behavior. Signed `i32` less-than is lowered by biasing both operands by `2^31` and using AIR 4 unsigned comparison. Every emitted output is checked by `air4 check`; the corpus gate must reach 100% of clean inputs before this path is considered complete.

@@ -89,6 +89,8 @@ AIR_EMIT  := pfront/pear_ir/air_low.c3 pfront/pear_ir/air_lower.c3 pfront/pear_i
              pfront/pear_ir/air_fold.c3 pfront/pear_ir/air_write.c3 pfront/pear_ir/air.c3
 AIR_USE   := pfront/pear_ir/air_read.c3 pfront/pear_ir/air_verify.c3 \
              pfront/pear_ir/air_lint.c3 pfront/pear_ir/air_vlow.c3
+# Independent, opt-in AIR 4.0 text emitter. It does not import the AIR 3.1 IR.
+AIR4_EMIT := pfront/pear_ir/air4_emit.c3
 # MID is neither side: it reads a module, rewrites it, and writes it back, so it
 # needs both. It splits into three kinds, and the difference matters:
 #
@@ -104,7 +106,7 @@ AIR_USE   := pfront/pear_ir/air_read.c3 pfront/pear_ir/air_verify.c3 \
 # PFRONT_SRC deliberately. That is the point of the list being explicit.
 AIR_MID   := pfront/pear_ir/air_pass.c3 pfront/pear_ir/air_facts.c3 \
              pfront/pear_ir/air_roundtrip.c3
-PEAR_IR   := $(AIR_CORE) $(AIR_EMIT) $(AIR_MID) $(AIR_USE)
+PEAR_IR   := $(AIR_CORE) $(AIR_EMIT) $(AIR_MID) $(AIR_USE) $(AIR4_EMIT)
 # The theory layer is core: its modules (theory_*.c3) live directly in pfront/
 # and are picked up by PFRONT's wildcard. There is no separate theory source
 # list any more -- TheoryPipeline is wired in pfront_main.c3 like any other
@@ -120,7 +122,7 @@ AIR_READ_CORE := pfront/pfront_core.c3 pfront/pear_ir/air_ir.c3 pfront/pear_ir/a
              pfront/pear_ir/air_read.c3 pfront/pear_ir/air_facts.c3
 
 # ── Top-level targets ───────────────────────────────────────────────────
-.PHONY: test-modules all c3c air-boundary air-pass lint-pride test test-pfront test-conform test-fmt test-bounty test-grown test-tokei test-harness test-experiments test-subtype test-type-store test-air-contracts test-air test-air3 test-lowering airtool clean \
+.PHONY: test-modules all c3c air-boundary air-pass lint-pride test test-pfront test-conform test-fmt test-bounty test-grown test-tokei test-harness test-experiments test-subtype test-type-store test-air-contracts test-air test-air3 test-lowering airtool pieparser clean \
         air-everything
 
 all: $(BINARY)
@@ -134,7 +136,7 @@ all: $(BINARY)
 # own output back.
 # pfrontc ends at the .air emission: no C/C3/LLVM transpiler is linked, so
 # nothing below the .air boundary exists in the compiler binary.
-PFRONT_SRC := $(PFRONT) $(THEORY) $(AIR_CORE) $(AIR_EMIT) pfront/pear_ir/air_facts.c3
+PFRONT_SRC := $(PFRONT) $(THEORY) $(AIR_CORE) $(AIR_EMIT) $(AIR4_EMIT) pfront/pear_ir/air_facts.c3
 $(BINARY): $(PFRONT_SRC) | c3c
 	$(C3_RUNTIME_ENV) $(C3C) compile --stdlib $(C3C_LIB) $(PFRONT_SRC) --max-stack-object-size 262144 -o $(BINARY)
 
@@ -187,6 +189,22 @@ test-pfront: $(BINARY)
 	bash tests/pfront/audit.sh
 	@echo "==> tests/pfront regression"
 	bash tests/pfront/run.sh
+
+# `pieparser` is the focused source-to-AIR4 command. It delegates parsing,
+# resolution and diagnostics to Pfront; there is deliberately no second parser.
+pieparser: $(BINARY)
+	@test -x ./pieparser || { echo "pieparser launcher is missing or not executable" >&2; exit 1; }
+
+# Optional AIR 4 vertical slice; requires the independent AIR/air4 checker.
+.PHONY: test-pfront-air4
+test-pfront-air4: pieparser
+	PIEPARSER=./pieparser PFRONTC=./$(BINARY) AIR4=$${AIR4:-./AIR/build/air4} bash tests/pfront/air4/run.sh
+
+# Full corpus gate. This is deliberately separate from the passing slice tests
+# until every clean source in Pfront/conformance lowers and verifies as AIR 4.
+.PHONY: test-pfront-air4-coverage
+test-pfront-air4-coverage: pieparser
+	PIEPARSER=./pieparser PFRONTC=./$(BINARY) AIR4=$${AIR4:-./AIR/build/air4} python3 tests/pfront/air4/coverage.py
 
 test-conform: $(BINARY)
 	@echo "==> conformance"
