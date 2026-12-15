@@ -37,7 +37,10 @@
 
 module pfront_types;
 
+
+
 import pfront_lex;
+import pfront_typetrail;
 import pfront_core;
 
 alias Tk   = pfront_lex::TokenType;
@@ -45,13 +48,22 @@ alias Node = pfront_core::PNode;
 alias Nk   = pfront_core::NodeKind;
 
 extern fn void* malloc(usz size);
+extern fn void* calloc(usz count, usz size);
 extern fn void  free(void* ptr);
 extern fn int   printf(char* fmt, ...);
 
 const usz MAX_TYPES      = 65536;
+const usz MAX_TYPARAM_VARS = 256;
 const usz MAX_TYPE_ARGS  = 32;
 const usz TYPE_HASH_SIZE = 16384;
 const int NO_TYPE        = 0;
+// Declared as builtin TYPES by the resolver, but compile-time-only or an alias
+// with no representation of its own. Each gets a synthetic declaration so the
+// type is a NAMED type rather than an unconstrained variable.
+const usz OPAQUE_DECL_COUNT = 3;
+const int OPAQUE_REWRITE    = 0;
+const int OPAQUE_RULE       = 1;
+const int OPAQUE_RUNE       = 2;
 
 // ── Type universe ───────────────────────────────────────────────────────────
 enum TyKind : int
@@ -96,6 +108,7 @@ struct TyNode
     int    link;         // union-find parent (NO_TYPE if this is a root)
     int    level;        // binding level, for generalisation
     bool   is_numeric;   // constrained to integers (literal defaulting)
+    bool   is_tparam;    // a generic type parameter (`T` in `fn f<T>`) mapped here
     uint   var_id;
 }
 
@@ -116,9 +129,45 @@ struct TypeTable
     int t_string;
     int t_never;
     int t_top;
+    // The type `null` names: the null pointer, i.e. ptr(never) -- a pointer
+    // that contains no addressable value. `null` is registered as a builtin
+    // TYPE in the resolver (spec 13.1: `T ∩ ¬null`), but primitive_of never
+    // mapped it, so `T ∩ ¬null` became `T ∩ ¬?t` and nothing could prove
+    // disjointness. ptr(never) needs no new TyKind: TY_PTR, TY_NEVER,
+    // disjoint and subtype all already handle it correctly.
+    int t_null;
     int t_i8; int t_i16; int t_i32; int t_i64;
     int t_u8; int t_u16; int t_u32; int t_u64;
+    int t_i128; int t_u128;
+    /*
+     Names the resolver declares as builtin TYPES but that denote
+     compile-time-only things with no runtime representation: Rewrite, Rule
+     (spec 16) and rune (a u32 codepoint, intended as an alias).
+
+     Mapping them to a fresh unification variable made them WILDCARDS:
+     `let r : Rewrite = 42` was accepted with ZERO mismatches, and nothing
+     could prove disjointness against them. They get a synthetic declaration so
+     TY_NAMED can name them -- `decl` is never null for a named type, which four
+     other modules rely on -- while staying distinct from every concrete type,
+     so `Rewrite` no longer accepts an i64.
+
+     Storage is a calloc'd table, created on first use and never freed: exactly
+     one such table exists per process, and it is the same lifetime as the
+     interned type universe that points into it. DO NOT use a stack frame here;
+     the whole point of this bug class is that a buffer died while a type still
+     pointed at it.
+    */
+    Node* opaque_decls;   // OPAQUE_DECL_COUNT entries, or null until first use
     int t_f32; int t_f64;
+
+    /*
+     The undo log, when one is attached. pfront_typetrail.c3 records the writes
+     below so a failed or speculative unification can be rewound; without it the
+     table only moves forward, which leaves a type bound by an obligation that
+     was REPORTED AS FAILED. Null means no trail is attached and nothing is
+     recorded -- the table stays usable, it just cannot be rolled back.
+    */
+    void* trail;
 
     uint next_var_id;
     int  current_level;
@@ -156,10 +205,13 @@ fn void TypeTable.init(TypeTable* t)
     t.t_string = t.mk_simple(TyKind.TY_STRING);
     t.t_never  = t.mk_simple(TyKind.TY_NEVER);
     t.t_top    = t.mk_simple(TyKind.TY_TOP);
+    t.t_null   = t.mk_ptr(t.t_never, false);   // the null pointer: no addressable value
     t.t_i8  = t.mk_int(8, true);   t.t_u8  = t.mk_int(8, false);
     t.t_i16 = t.mk_int(16, true);  t.t_u16 = t.mk_int(16, false);
     t.t_i32 = t.mk_int(32, true);  t.t_u32 = t.mk_int(32, false);
     t.t_i64 = t.mk_int(64, true);  t.t_u64 = t.mk_int(64, false);
+    t.t_i128 = t.mk_int(128, true); t.t_u128 = t.mk_int(128, false);
+    t.opaque_decls = null;   // allocated on first use by TypeTable.opaque_decl
     t.t_f32 = t.mk_float(32);      t.t_f64 = t.mk_float(64);
 }
 
@@ -198,6 +250,7 @@ fn int TypeTable.intern(TypeTable* t, TyKind k, int bits, bool sg, bool mut_,
     nn.link = NO_TYPE;
     nn.level = 0;
     nn.is_numeric = false;
+    nn.is_tparam = false;
     nn.var_id = 0;
     t.next_in_bucket[id] = t.buckets[b];
     t.buckets[b] = id;
@@ -388,11 +441,93 @@ fn int TypeTable.fresh_var(TypeTable* t, bool numeric)
     n.link = NO_TYPE;
     n.level = t.current_level;
     n.is_numeric = numeric;
+    n.is_tparam = false;
     n.var_id = t.next_var_id;
     t.next_var_id = t.next_var_id + 1;
     t.vars_created = t.vars_created + 1;
     t.next_in_bucket[id] = 0;
     return id;
+}
+
+// ── Instantiating a polymorphic type per call ───────────────────────────────
+//
+// `TypeMapper.map` maps a type-parameter node (`T` in `fn id<T>`) to a fresh
+// variable ONCE and caches it per node, so every call site of `id` compares
+// against the same variable: the first call binds T = i64 and `id("hi")` is
+// then reported as "i64 is not str". A type parameter is a schema, not a type;
+// each call must get its own copy. `subst_tparams` walks a type and replaces
+// every variable marked `is_tparam` with a fresh one, preserving the shape.
+// The `from`/`to` pairs are supplied by the caller so a parameter recurring in
+// both argument and result position (`T -> T`) maps to ONE variable per call.
+fn int TypeTable.subst_tparams(TypeTable* t, int id, int* from, int* to,
+                               usz* n, int depth)
+{
+    if (depth > 64 || id == NO_TYPE) { return id; }
+    /*
+     A type parameter must be recognised BEFORE `find` follows its link: once
+     any family member is checked (`fn add1<T> : T -> T | x -> x + 1` binds
+     T to i64), `find` returns i64 and the parameter has vanished -- the
+     signature is then instantiated to a concrete `(i64) -> i64` shared by
+     every call, which is the same leak this function exists to stop.
+     The raw node keeps its TY_VAR kind and is_tparam flag after binding, so
+     test it first; only non-parameters get union-find resolution.
+    */
+    TyNode* raw = &t.nodes[id];
+    if (raw.kind == TyKind.TY_VAR && raw.is_tparam)
+    {
+        for (usz i = 0; i < *n; i++) { if (from[i] == id) { return to[i]; } }
+        int nv = t.fresh_var(raw.is_numeric);
+        if (nv == NO_TYPE) { return t.t_error; }
+        if (*n < MAX_TYPE_ARGS)
+        {
+            from[*n] = id;
+            to[*n] = nv;
+            *n = *n + 1;
+        }
+        return nv;
+    }
+    int r = t.find(id);
+    TyNode* n0 = &t.nodes[r];
+    if (n0.kind == TyKind.TY_VAR) { return r; }
+    if (n0.arg_count == 0) { return r; }
+    int[MAX_TYPE_ARGS] a;
+    usz ac = n0.arg_count < MAX_TYPE_ARGS ? n0.arg_count : MAX_TYPE_ARGS;
+    for (usz i = 0; i < ac; i++)
+    {
+        a[i] = t.subst_tparams(n0.args[i], from, to, n, depth + 1);
+    }
+    return t.intern(n0.kind, n0.bits, n0.is_signed, n0.is_mut, n0.length,
+                    n0.decl, n0.name_id, &a[0], ac);
+}
+
+// Fresh copy of a callee signature for one call: no type parameter survives,
+// sharing becomes per-call.
+fn int TypeTable.instantiate_fn(TypeTable* t, int fn_ty, int depth)
+{
+    int[MAX_TYPE_ARGS] from;
+    int[MAX_TYPE_ARGS] to;
+    usz n = 0;
+    return t.subst_tparams(fn_ty, &from[0], &to[0], &n, depth);
+}
+
+// ── The single write point for `link` ───────────────────────────────────────
+//
+// Every union-find write goes through here, including path compression. There
+// were five separate `link = ` assignments before this; a trail that hooks only
+// some of them rewinds to a state the table never had, which is worse than not
+// rewinding at all.
+fn void TypeTable.set_link(TypeTable* t, int ty, int new_link)
+{
+    if (ty <= 0 || (usz)ty >= t.count) { return; }
+    int old = t.nodes[(usz)ty].link;
+    if (old == new_link) { return; }
+    if (t.trail != null)
+    {
+        void* vp0 = t.trail;
+        pfront_typetrail::TypeTrail* tr = (pfront_typetrail::TypeTrail*)vp0;
+        tr.note_link(ty, old);
+    }
+    t.nodes[(usz)ty].link = new_link;
 }
 
 // ── Union-find with path compression ────────────────────────────────────────
@@ -415,7 +550,7 @@ fn int TypeTable.find(TypeTable* t, int id)
         && cur != root)
     {
         int nxt = t.nodes[cur].link;
-        t.nodes[cur].link = root;
+        t.set_link(cur, root);
         cur = nxt;
     }
     return root;
@@ -474,16 +609,53 @@ fn UnifyResult TypeTable.unify(TypeTable* t, int a, int b, int depth)
     // Errors absorb: never cascade a second diagnostic from a bad type.
     if (na.kind == TyKind.TY_ERROR || nb.kind == TyKind.TY_ERROR) { return UnifyResult.UNIFY_OK; }
 
-    // `never` is a subtype of everything (an expression that diverges).
-    if (na.kind == TyKind.TY_NEVER || nb.kind == TyKind.TY_NEVER) { return UnifyResult.UNIFY_OK; }
+    /*
+     `never` is a SUBTYPE of everything -- an expression that diverges may sit
+     where any type is expected. That is a one-directional fact, but this is
+     UNIFY, which is symmetric: treating `never` as an equivalence made
+     `i64 <: never` succeed, so a function declared to return the empty type
+     accepted a body that returns an i64. The obligation solver tries unify
+     before subtype, so its wrong yes overrode the algebra's correct no, and the
+     mismatch was then suppressed rather than reported.
+
+     `never` binds only to a VARIABLE (it may be what the variable is). Against
+     a concrete type it must fall through to subtype(), where `never <: T` is
+     handled on the left and `T <: never` is correctly refused.
+    */
+    if (na.kind == TyKind.TY_NEVER)
+    {
+        return nb.kind == TyKind.TY_VAR ? UnifyResult.UNIFY_OK : UnifyResult.UNIFY_MISMATCH;
+    }
+    if (nb.kind == TyKind.TY_NEVER)
+    {
+        return na.kind == TyKind.TY_VAR ? UnifyResult.UNIFY_OK : UnifyResult.UNIFY_MISMATCH;
+    }
 
     if (na.kind == TyKind.TY_VAR && nb.kind == TyKind.TY_VAR)
     {
         // Numeric-ness is contagious; keep the lower level.
-        if (na.is_numeric) { nb.is_numeric = true; }
-        if (nb.is_numeric) { na.is_numeric = true; }
+        if (na.is_numeric)
+        {
+            if (t.trail != null && !nb.is_numeric)
+            {
+                void* vpn1 = t.trail;
+                pfront_typetrail::TypeTrail* trn1 = (pfront_typetrail::TypeTrail*)vpn1;
+                trn1.note_numeric(rb, nb.is_numeric);
+            }
+            nb.is_numeric = true;
+        }
+        if (nb.is_numeric)
+        {
+            if (t.trail != null && !na.is_numeric)
+            {
+                void* vpn2 = t.trail;
+                pfront_typetrail::TypeTrail* trn2 = (pfront_typetrail::TypeTrail*)vpn2;
+                trn2.note_numeric(ra, na.is_numeric);
+            }
+            na.is_numeric = true;
+        }
         if (na.level < nb.level) { nb.level = na.level; } else { na.level = nb.level; }
-        na.link = rb;
+        t.set_link(ra, rb);
         return UnifyResult.UNIFY_OK;
     }
 
@@ -491,14 +663,14 @@ fn UnifyResult TypeTable.unify(TypeTable* t, int a, int b, int depth)
     {
         if (t.occurs(ra, rb, 0)) { t.occurs_failures = t.occurs_failures + 1; return UnifyResult.UNIFY_OCCURS; }
         if (na.is_numeric && !t.is_numeric_type(rb)) { return UnifyResult.UNIFY_MISMATCH; }
-        na.link = rb;
+        t.set_link(ra, rb);
         return UnifyResult.UNIFY_OK;
     }
     if (nb.kind == TyKind.TY_VAR)
     {
         if (t.occurs(rb, ra, 0)) { t.occurs_failures = t.occurs_failures + 1; return UnifyResult.UNIFY_OCCURS; }
         if (nb.is_numeric && !t.is_numeric_type(ra)) { return UnifyResult.UNIFY_MISMATCH; }
-        nb.link = ra;
+        t.set_link(rb, ra);
         return UnifyResult.UNIFY_OK;
     }
 
@@ -625,6 +797,19 @@ fn bool TypeTable.disjoint(TypeTable* t, int a, int b, int depth)
     {
         case TyKind.TY_NAMED:
             return na.decl != nb.decl;
+        case TyKind.TY_PTR:
+            // ptr(never) is the null pointer: no addressable value, so it
+            // shares no value with a pointer into a real type. This is what
+            // makes `i32 <: ¬null` and `*T <: ¬null` provable.
+            if (na.arg_count == 1 && nb.arg_count == 1)
+            {
+                int ca = t.find(na.args[0]); int cb = t.find(nb.args[0]);
+                if (t.nodes[ca].kind == TyKind.TY_NEVER || t.nodes[cb].kind == TyKind.TY_NEVER)
+                {
+                    return t.nodes[ca].kind != t.nodes[cb].kind;
+                }
+            }
+            return false;
         case TyKind.TY_TUPLE:
         {
             if (na.arg_count != nb.arg_count) { return true; }
@@ -664,14 +849,24 @@ fn bool TypeTable.subtype(TypeTable* t, int a, int b, int depth)
     }
     if (na.kind == TyKind.TY_INTERSECT && t.is_empty(ra, depth + 1)) return true;
 
-    if (nb.kind == TyKind.TY_UNION)
-    {
-        for (usz i = 0; i < nb.arg_count; i++)
-        {
-            if (t.subtype(ra, nb.args[i], depth + 1)) return true;
-        }
-        return false;
-    }
+    /*
+     Set kinds are handled before scalar kinds, and the left union is tested
+     before the right one, because the two questions are not interchangeable.
+
+     `a ≤ (b|c)` asks whether `a` lies inside the union: one member suffices.
+     `(a|b) ≤ c` asks whether the union lies inside `c`: every member must.
+     When BOTH sides are unions neither rule alone is enough -- `(a|b) ≤ (c|d)`
+     needs every left member to sit inside SOME right member -- so the left
+     rule has to run first and recurse per member against the whole right side.
+
+     Ordering the right-hand split first, as this function used to, asks
+     `(bool|char) ≤ bool` for `(bool|char) ≤ (bool|char|string)`; that is
+     false, and the function returned false before the left-union rule could
+     run. So `(bool|char) ≤ (bool|char|string)` was reported as NOT a subtype
+     while the reflexively larger union was reported as one. The left rule is
+     checked first here, and each member is dispatched against `rb` itself so
+     the ordinary right-union split still applies one level down.
+    */
     if (na.kind == TyKind.TY_UNION)
     {
         for (usz i = 0; i < na.arg_count; i++)
@@ -679,6 +874,14 @@ fn bool TypeTable.subtype(TypeTable* t, int a, int b, int depth)
             if (!t.subtype(na.args[i], rb, depth + 1)) return false;
         }
         return true;
+    }
+    if (nb.kind == TyKind.TY_UNION)
+    {
+        for (usz i = 0; i < nb.arg_count; i++)
+        {
+            if (t.subtype(ra, nb.args[i], depth + 1)) return true;
+        }
+        return false;
     }
     if (nb.kind == TyKind.TY_INTERSECT)
     {
@@ -700,6 +903,17 @@ fn bool TypeTable.subtype(TypeTable* t, int a, int b, int depth)
     {
         if (nb.arg_count != 1) { return false; }
         return t.disjoint(ra, nb.args[0], depth + 1);
+    }
+    /*
+     A fixed array decays to a slice of the same element type
+     (CoercionRules CO_ARRAY_TO_SLICE, pfront_check.c3:215). Without this,
+     `g([1i64, 2i64])` for `g : [i64] -> i64` and every
+     `let arr : [i64; 4] = ...; sum(arr)` warned "[i64; 4] is not [i64]".
+    */
+    if (na.kind == TyKind.TY_ARRAY && nb.kind == TyKind.TY_SLICE)
+    {
+        return na.arg_count == 1 && nb.arg_count == 1
+            && t.subtype(na.args[0], nb.args[0], depth + 1);
     }
     if (na.kind != nb.kind) { return false; }
 
@@ -872,8 +1086,15 @@ fn void TypeTable.write(TypeTable* t, int id, char* buf, usz cap, usz* pos, int 
         }
         case TY_PTR:
         {
-            append(buf, cap, pos, n.is_mut ? "*mut " : "*");
-            if (n.arg_count > 0) { t.write(n.args[0], buf, cap, pos, depth + 1); }
+            if (n.arg_count == 1 && t.find(n.args[0]) == t.find(t.t_never))
+            {
+                append(buf, cap, pos, "null");   // the null pointer, not `*never`
+            }
+            else
+            {
+                append(buf, cap, pos, n.is_mut ? "*mut " : "*");
+                if (n.arg_count > 0) { t.write(n.args[0], buf, cap, pos, depth + 1); }
+            }
         }
         case TY_REF:
         {
@@ -983,6 +1204,27 @@ struct TypeMapper
     pfront_core::Interner* interner;
     usz                    mapped;
     usz                    unknown_names;
+    /*
+     The first name that resolved but had no type, recorded so the summary can
+     print it. `unknown_names: 1` is a number; `unknown type name 'Rewrite' at
+     no position` is a defect. Counting without naming is how five builtin type
+     names sat unmapped and became wildcards (see FINDINGS_NULL_TYPE.md).
+     The buffer lives HERE, not on a stack frame -- DiagBag keeps the char*.
+    */
+    char[64]               first_unknown;
+    /*
+     A type parameter (`T` in `fn id<T> : T -> T`) is a SCHEMA, not a type.
+     Every occurrence of `T` in a signature resolves to the same
+     N_DECL_TYPEPARAM declaration, but they are separate annotation nodes --
+     mapping per node gave the argument `T` and the result `T` two distinct
+     variables, so `T -> T` was `?t4 -> ?t9`. The variable is keyed by
+     DECLARATION here; call sites still get a fresh copy each via
+     TypeTable.instantiate_fn. Two different functions' `T` are two different
+     declarations and stay independent.
+    */
+    Node*[MAX_TYPARAM_VARS] tparam_decl;
+    int[MAX_TYPARAM_VARS]   tparam_var;
+    usz                     tparam_count;
 }
 
 fn void TypeMapper.init(TypeMapper* m, TypeTable* tt, pfront_core::Interner* it)
@@ -991,9 +1233,61 @@ fn void TypeMapper.init(TypeMapper* m, TypeTable* tt, pfront_core::Interner* it)
     m.interner = it;
     m.mapped = 0;
     m.unknown_names = 0;
+    m.first_unknown[0] = 0;
+    m.tparam_count = 0;
+}
+
+// The variable representing a generic type parameter, one per declaration.
+fn int TypeMapper.tparam_var_for(TypeMapper* m, Node* decl)
+{
+    for (usz i = 0; i < m.tparam_count; i++)
+    {
+        if (m.tparam_decl[i] == decl) { return m.tparam_var[i]; }
+    }
+    int tv = m.tt.fresh_var(false);
+    if (tv == NO_TYPE) { return tv; }
+    m.tt.nodes[tv].is_tparam = true;
+    if (m.tparam_count < MAX_TYPARAM_VARS)
+    {
+        m.tparam_decl[m.tparam_count] = decl;
+        m.tparam_var[m.tparam_count] = tv;
+        m.tparam_count = m.tparam_count + 1;
+    }
+    return tv;
 }
 
 // Recognise the primitive spellings by their interned text.
+// A stable, per-table synthetic declaration for a compile-time-only type.
+// `decl` is never null for a TY_NAMED type -- four modules dereference it -- so
+// these cannot be represented by leaving the field empty.
+fn Node* TypeTable.opaque_decl(TypeTable* t, int which)
+{
+    if (which < 0 || which >= (int)OPAQUE_DECL_COUNT) { return null; }
+    if (t.opaque_decls == null)
+    {
+        t.opaque_decls = (Node*)calloc(OPAQUE_DECL_COUNT, @sizeof(t.opaque_decls[0]));
+        if (t.opaque_decls == null) { return null; }
+    }
+    Node* d = &t.opaque_decls[which];
+    d.kind = Nk.N_DECL_STRUCT;   // a nominal declaration with no fields
+    d.id = (uint)(70000 + which);
+    return d;
+}
+
+// Which synthetic declaration, if any, this builtin type name denotes.
+// Returns -1 for every name that is not one of the compile-time-only types.
+fn int TypeMapper.opaque_of(TypeMapper* m, uint name_id)
+{
+    char* s = m.interner.text(name_id);
+    usz n = m.interner.text_len(name_id);
+    if (s == null) { return -1; }
+    if (n == 7 && s[0] == 'R' && s[1] == 'e' && s[2] == 'w' && s[3] == 'r'
+        && s[4] == 'i' && s[5] == 't' && s[6] == 'e') { return OPAQUE_REWRITE; }
+    if (n == 4 && s[0] == 'R' && s[1] == 'u' && s[2] == 'l' && s[3] == 'e') { return OPAQUE_RULE; }
+    if (n == 4 && s[0] == 'r' && s[1] == 'u' && s[2] == 'n' && s[3] == 'e') { return OPAQUE_RUNE; }
+    return -1;
+}
+
 fn int TypeMapper.primitive_of(TypeMapper* m, uint name_id)
 {
     char* s = m.interner.text(name_id);
@@ -1003,6 +1297,12 @@ fn int TypeMapper.primitive_of(TypeMapper* m, uint name_id)
     if (n == 3 && s[0] == 'i' && s[1] == '3' && s[2] == '2') { return m.tt.t_i32; }
     if (n == 3 && s[0] == 'i' && s[1] == '1' && s[2] == '6') { return m.tt.t_i16; }
     if (n == 2 && s[0] == 'i' && s[1] == '8') { return m.tt.t_i8; }
+    // The resolver declares i128/u128 and AIR accepts the width, but the
+    // reference spec (section 4) lists only i8..i64/u8..u64. Map them anyway:
+    // an unmapped name becomes a fresh variable, which makes disjointness
+    // unprovable AND accepts assignments of anything (see t_last_unknown).
+    if (n == 4 && s[0] == 'i' && s[1] == '1' && s[2] == '2' && s[3] == '8') { return m.tt.t_i128; }
+    if (n == 4 && s[0] == 'u' && s[1] == '1' && s[2] == '2' && s[3] == '8') { return m.tt.t_u128; }
     if (n == 3 && s[0] == 'u' && s[1] == '6' && s[2] == '4') { return m.tt.t_u64; }
     if (n == 3 && s[0] == 'u' && s[1] == '3' && s[2] == '2') { return m.tt.t_u32; }
     if (n == 3 && s[0] == 'u' && s[1] == '1' && s[2] == '6') { return m.tt.t_u16; }
@@ -1023,6 +1323,9 @@ fn int TypeMapper.primitive_of(TypeMapper* m, uint name_id)
     if (n == 3 && s[0] == 'a' && s[1] == 'n' && s[2] == 'y') { return m.tt.t_top; }
     if (n == 5 && s[0] == 'n' && s[1] == 'e' && s[2] == 'v') { return m.tt.t_never; }
     if (n == 4 && s[0] == 'b' && s[1] == 'y' && s[2] == 't' && s[3] == 'e') { return m.tt.t_u8; }
+    if (n == 4 && s[0] == 'n' && s[1] == 'u' && s[2] == 'l' && s[3] == 'l') { return m.tt.t_null; }
+    if (n == 8 && s[0] == 'n' && s[1] == 'u' && s[2] == 'l' && s[3] == 'l'
+        && s[4] == 'p' && s[5] == 't' && s[6] == 'r') { return m.tt.t_null; }   // C23 spelling
     return NO_TYPE;
 }
 
@@ -1054,9 +1357,41 @@ fn int TypeMapper.map(TypeMapper* m, Node* ty, int depth)
                 {
                     return m.map(d.type_ann, depth + 1);
                 }
-                if (d.kind == Nk.N_DECL_TYPEPARAM) { return m.tt.fresh_var(false); }
+                if (d.kind == Nk.N_DECL_TYPEPARAM) { return m.tparam_var_for(d); }
+            }
+            /*
+             No declaration and not a primitive. Two names the resolver registers
+             as builtin TYPES have no runtime representation; give them a nominal
+             identity instead of a wildcard variable, or `let r : Rewrite = 42`
+             typechecks (it did).
+
+             `rune` is also registered, but it is NOT opaque in practice: the
+             auto-injected prelude declares `type rune = i32`, and the
+             N_DECL_TYPE arm above resolves it to i32 before control reaches
+             here. OPAQUE_RUNE therefore matches nothing today. It is kept as the
+             fallback for a program that resolves `rune` with no prelude, where
+             the alternative is a wildcard -- and NOT as a claim that rune is a
+             distinct type. Verified: `rune -> i32` is accepted and
+             `rune -> char` is rejected, both before and after this change.
+            */
+            int opaque = m.opaque_of(ty.name_id);
+            if (opaque >= 0)
+            {
+                Node* od = m.tt.opaque_decl(opaque);
+                if (od != null) { return m.tt.mk_named(od, ty.name_id); }
             }
             m.unknown_names = m.unknown_names + 1;
+            if (m.first_unknown[0] == 0)
+            {
+                char* u = m.interner.text(ty.name_id);
+                usz un = m.interner.text_len(ty.name_id);
+                if (u != null)
+                {
+                    usz k = 0;
+                    for (usz i = 0; i < un && k + 1 < 64; i++) { m.first_unknown[k] = u[i]; k = k + 1; }
+                    m.first_unknown[k] = 0;
+                }
+            }
             return m.tt.fresh_var(false);
         }
         case N_TY_PTR:

@@ -61,6 +61,7 @@ const usz MAX_RULES_PER_OP = 8;
 const int LOWER_FUEL     = 100000;
 const int LOWER_MAX_DEPTH = 400;
 const int IRDL_VARIADIC_AUX_T = 7; // must equal pfront_ext::IRDL_VARIADIC_AUX
+const int IRDL_GRAPH_MAX_DEPTH = 64;
 const int IRDL_BLOCK_AUX  = 3;     // parse_irdl_decl marks `irdl` lowering blocks with aux 3
 const usz TPL_EVENTS_MAX  = 64;
 const usz MAX_GLOBALS     = 8192;
@@ -100,6 +101,65 @@ struct Dialect
     usz   opcode_count;
 }
 
+/*
+ Standalone graph descriptions.
+
+ A `graph NAME` block that describes nodes and edges is IR data, not a
+ construct the dialect table validates -- there is no opcode to check. It is
+ still counted, because the report is how a reader confirms the compiler saw
+ the shape they wrote, and because a node or edge that names something
+ outside the graph is a real mistake in a description (the whole point of
+ writing the endpoints down is that they connect).
+
+ Edges are checked here for that reason: every endpoint must name a node
+ declared in the same graph, or a node of a nested graph. An edge to nothing
+ is a dangling reference, and the description is wrong even though it
+ compiles.
+*/
+fn void DialectTable.scan_graphs(DialectTable* t, Node* n, int depth)
+{
+    if (n == null || depth > IRDL_GRAPH_MAX_DEPTH) { return; }
+    if (n.kind == Nk.N_DECL_GRAPH)
+    {
+        t.graph_count = t.graph_count + 1;
+        for (usz i = 0; i < n.child_count; i++)
+        {
+            Node* m = n.children[i];
+            if (m == null) { continue; }
+            if (m.kind == Nk.N_DECL_GRAPH_NODE) { t.graph_node_count = t.graph_node_count + 1; }
+            if (m.kind == Nk.N_DECL_GRAPH_EDGE) { t.graph_edge_count = t.graph_edge_count + 1; }
+        }
+        // Endpoint references: every one must be a node of THIS graph.
+        for (usz i = 0; i < n.child_count; i++)
+        {
+            Node* e = n.children[i];
+            if (e == null || e.kind != Nk.N_DECL_GRAPH_EDGE) { continue; }
+            for (usz k = 0; k < e.child_count; k++)   // every child is an endpoint name
+            {
+                Node* seg = e.children[k];
+                if (seg == null || seg.name_id == 0) { continue; }
+                bool found = false;
+                for (usz j = 0; j < n.child_count && !found; j++)
+                {
+                    Node* cand = n.children[j];
+                    if (cand != null && cand.kind == Nk.N_DECL_GRAPH_NODE
+                        && cand.name_id == seg.name_id) { found = true; }
+                }
+                if (!found)
+                {
+                    t.diags.warn(pfront_core::Phase.PH_RESOLVE, 3225, seg.line, seg.col,
+                                  "graph edge names a node this graph does not declare", t.file);
+                    t.unknown_opcode = t.unknown_opcode + 1;
+                }
+            }
+        }
+    }
+    for (usz i = 0; i < n.child_count; i++)
+    {
+        t.scan_graphs(n.children[i], depth + 1);
+    }
+}
+
 struct DialectTable
 {
     Dialect[MAX_DIALECTS] dialects;
@@ -122,6 +182,9 @@ struct DialectTable
     usz unlowered;
     usz guard_blocked;
     usz asm_templates;
+    usz graph_count;         // standalone `graph` descriptions
+    usz graph_node_count;    // `node` members across them
+    usz graph_edge_count;    // `edge`/`hyperedge` members across them
     usz guarded_rules;       // rules carrying a statically decidable guard
     usz variadic_rules;      // rules with a trailing `..rest` operand
     usz guard_evals_false;   // rule evaluations whose guard decided false at a use site
@@ -161,6 +224,9 @@ fn void DialectTable.init(DialectTable* dt, Arena* a, pfront_core::DiagBag* d,
     dt.guard_evals_undef = 0;
     dt.guard_no_fire = 0;
     dt.rest_spliced = 0;
+    dt.graph_count = 0;
+    dt.graph_node_count = 0;
+    dt.graph_edge_count = 0;
     dt.global_count = 0;
     dt.local_count = 0;
     dt.locals_unknown = false;
@@ -1249,6 +1315,11 @@ fn void DialectTable.report(DialectTable* dt)
 {
     printf("  irdl dialects    : %d dialects, %d opcodes, %d uses validated\n",
            (int)dt.dialect_count, (int)dt.opcode_count, (int)dt.uses_validated);
+    if (dt.graph_count > 0)
+    {
+        printf("  irdl graphs      : %d graph(s), %d nodes, %d edges\n",
+               (int)dt.graph_count, (int)dt.graph_node_count, (int)dt.graph_edge_count);
+    }
     if (dt.unknown_dialect > 0)
     {
         printf("  irdl unknown-dia : %d reference(s) to a dialect that is not declared\n",
@@ -1710,6 +1781,25 @@ fn int PgenCompiler.build_from_clauses(PgenCompiler* c, Node* owner)
         Node* pat = cl.child(0);
         if (pat != null && pat.kind == Nk.N_PAT_LITERAL && pat.child_count > 0
             && pat.children[0] != null && pat.children[0].kind == Nk.N_EXPR_STRING) { return -1; }
+        /*
+         A GUARDED clause (`| n, n > 0 -> …`) matches only when the guard
+         holds, which the key/arity protocol cannot express: the tree sees the
+         bare pattern, decides an earlier row "always succeeds", and reports the
+         remaining clauses W4040 "can never match". For
+
+             | n, n > 0 -> 1
+             | n, n < 0 -> -1
+             | _        -> 0
+
+         that condemned two perfectly reachable clauses. Same decision as the
+         string-literal case above: refuse the tree. No tree means no redundancy
+         verdict, which is the honest answer -- the tree cannot know.
+         */
+        for (usz j = 1; j < cl.child_count; j++)
+        {
+            Node* g = cl.children[j];
+            if (g != null && g.kind == Nk.N_GUARD) { return -1; }
+        }
     }
     PgMatrix* m = (PgMatrix*)malloc(PgMatrix::size);
     if (m == null) { return -1; }

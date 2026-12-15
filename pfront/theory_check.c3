@@ -73,6 +73,7 @@ import theory_nbe;
 import theory_crdt;
 import theory_ssa;
 import theory_linearity;
+import theory_gate;
 import theory_symexe;
 import theory_quals;
 import theory_session;
@@ -285,8 +286,13 @@ fn Sort GradualChecker.sort_of(GradualChecker* g, Node* e, int depth)
                 return Sort.SORT_CALLABLE;
             }
             if (d.kind == Nk.N_DECL_EFFECT_OP) { return Sort.SORT_EFFECT; }
+            // A newtype is a type AND a value constructor (`Meters(n)`), exactly
+            // like a struct literal `P { .. }`, so calling it is fine. It was
+            // missing from this list, so the gradual checker fell through to
+            // "this value is called but is not a function" (W4060) on every
+            // newtype construction -- a warning about correct code.
             if (d.kind == Nk.N_DECL_STRUCT || d.kind == Nk.N_DECL_ENUM
-             || d.kind == Nk.N_DECL_UNION) { return Sort.SORT_TYPE; }
+             || d.kind == Nk.N_DECL_UNION || d.kind == Nk.N_DECL_NEWTYPE) { return Sort.SORT_TYPE; }
             if (d.kind == Nk.N_DECL_VARIANT) { return Sort.SORT_AGGREGATE; }
             if (d.type_ann != null) { return sort_of_type(d.type_ann, 0); }
             return Sort.SORT_UNKNOWN;
@@ -374,6 +380,24 @@ fn Sort GradualChecker.sort_of(GradualChecker* g, Node* e, int depth)
     }
 }
 
+// The precise inferencer may already have reported a known call/index shape
+// mismatch as W3100. Do not emit a second, coarser W4060 for the same node; the
+// sort pass still counts the contradiction in its summary.
+fn bool GradualChecker.has_type_mismatch_at(GradualChecker* g, Node* at,
+                                           int code, char* prefix)
+{
+    if (g.diags == null || at == null || prefix == null) { return false; }
+    for (usz i = 0; i < g.diags.count; i++)
+    {
+        pfront_core::Diag* d = &g.diags.items[i];
+        if (d.code != code || d.line != at.line || d.col != at.col || d.msg == null) { continue; }
+        usz j = 0;
+        while (prefix[j] != 0 && d.msg[j] == prefix[j]) { j = j + 1; }
+        if (prefix[j] == 0) { return true; }
+    }
+    return false;
+}
+
 // Check for sort-level contradictions: things wrong under ANY typing.
 fn void GradualChecker.walk(GradualChecker* g, Node* n, int depth)
 {
@@ -394,7 +418,10 @@ fn void GradualChecker.walk(GradualChecker* g, Node* n, int depth)
                     && cs != Sort.SORT_EFFECT && cs != Sort.SORT_NEVER)
                 {
                     g.sort_errors = g.sort_errors + 1;
-                    g.report(n, "this value is called but is not a function", cs);
+                    if (!g.has_type_mismatch_at(callee, 3100, (char*)"call target is not callable"))
+                    {
+                        g.report(n, "this value is called but is not a function", cs);
+                    }
                 }
             }
         }
@@ -410,7 +437,10 @@ fn void GradualChecker.walk(GradualChecker* g, Node* n, int depth)
                  || bs == Sort.SORT_UNIT)
                 {
                     g.sort_errors = g.sort_errors + 1;
-                    g.report(n, "this value is indexed but is not a container", bs);
+                    if (!g.has_type_mismatch_at(base, 3100, (char*)"index base is not indexable"))
+                    {
+                        g.report(n, "this value is indexed but is not a container", bs);
+                    }
                 }
             }
         }
@@ -542,6 +572,7 @@ struct TheoryPipeline
     theory_crdt::CrdtAnalysis*      crdt;
     theory_ssa::SsaBuilder*         ssa;
     theory_linearity::LinAnalysis*  lin;
+    theory_gate::Gate* tgate;
     theory_symexe::SymState*        sym;
     theory_quals::QualAnalysis*     qual;
     theory_session::SessionCheck*   sess;
@@ -688,6 +719,7 @@ fn bool TheoryPipeline.init(TheoryPipeline* tp, Arena* a, pfront_core::DiagBag* 
     tp.crdt = (theory_crdt::CrdtAnalysis*)malloc(theory_crdt::CrdtAnalysis::size);
     tp.ssa = (theory_ssa::SsaBuilder*)malloc(theory_ssa::SsaBuilder::size);
     tp.lin = (theory_linearity::LinAnalysis*)malloc(theory_linearity::LinAnalysis::size);
+    tp.tgate = (theory_gate::Gate*)malloc(theory_gate::Gate::size);
     // sizes come from the types: a hard-coded byte count silently truncates
     // the struct the moment a pass grows (QualAnalysis was 256 bytes here).
     tp.sym = (theory_symexe::SymState*)malloc(theory_symexe::SymState::size);
@@ -706,6 +738,7 @@ fn bool TheoryPipeline.init(TheoryPipeline* tp, Arena* a, pfront_core::DiagBag* 
     if (tp.crdt != null) { tp.crdt.init(a); tp.crdt.attach(d, it, file); }
     if (tp.ssa != null) tp.ssa.init(a, null);
     if (tp.lin != null) { tp.lin.init(a); tp.lin.attach(d, it, file); }
+    if (tp.tgate != null) { tp.tgate.init(); tp.tgate.attach(d); }
     if (tp.sym != null) { tp.sym.init(a); tp.sym.attach(d, it, file); }
     if (tp.qual != null) { tp.qual.init(a); tp.qual.attach(d, it, file); }
     if (tp.sess != null) { tp.sess.init(a); tp.sess.attach(d, it, file); }
@@ -770,6 +803,7 @@ fn void TheoryPipeline.destroy(TheoryPipeline* tp)
     if (tp.crdt != null) { tp.crdt.destroy(); free((void*)tp.crdt); }
     if (tp.ssa != null) { tp.ssa.destroy(); free((void*)tp.ssa); }
     if (tp.lin != null) { tp.lin.destroy(); free((void*)tp.lin); }
+    if (tp.tgate != null) { free((void*)tp.tgate); }
     if (tp.sym != null) { tp.sym.destroy(); free((void*)tp.sym); }
     if (tp.qual != null) { tp.qual.destroy(); free((void*)tp.qual); }
     if (tp.sess != null) { tp.sess.destroy(); free((void*)tp.sess); }
@@ -816,6 +850,9 @@ fn Node* TheoryPipeline.run(TheoryPipeline* tp, Node* root)
      here, before any rewriting, and runs identically under --no-theory (see
      the driver). Lowered code then flows through rewriting/optimization.
     */
+    // Standalone `graph` descriptions are IR data, not dialects: census them
+    // (and check their edge endpoints) alongside registration.
+    tp.dialects.scan_graphs(root, 0);
     root = tp.dialects.elaborate(root);
     tp.effects.register_effects(root, 0);
     t0 = tp.tick("register", t0);

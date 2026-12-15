@@ -1,13 +1,13 @@
 -- EXPECT-CLEAN
-fn sqrt   #[extern("sqrt")]   : f64 -> f64
-fn fabs   #[extern("fabs")]   : f64 -> f64
-fn floor  #[extern("floor")]  : f64 -> f64
-fn ceil   #[extern("ceil")]   : f64 -> f64
-fn sin    #[extern("sin")]    : f64 -> f64
-fn cos    #[extern("cos")]    : f64 -> f64
-fn exp    #[extern("exp")]    : f64 -> f64
-fn log    #[extern("log")]    : f64 -> f64
-fn pow    #[extern("pow")]    : (f64, f64) -> f64
+fn sqrt : f64 -> f64 #[extern("sqrt")]
+fn fabs : f64 -> f64 #[extern("fabs")]
+fn floor : f64 -> f64 #[extern("floor")]
+fn ceil : f64 -> f64 #[extern("ceil")]
+fn sin : f64 -> f64 #[extern("sin")]
+fn cos : f64 -> f64 #[extern("cos")]
+fn exp : f64 -> f64 #[extern("exp")]
+fn log : f64 -> f64 #[extern("log")]
+fn pow : (f64, f64) -> f64 #[extern("pow")]
 
 fn hypotenuse : (f64, f64) -> f64
   | (a, b) -> sqrt(a * a + b * b)

@@ -1,0 +1,34 @@
+-- Five expression kinds the lowerer already types via Low.hint had no arm in
+-- infer_inner and fell to the default walker, so each returned an unconstrained
+-- VARIABLE -- `fn f : () -> str | () -> syscall(1)` and `... | () -> fence()`
+-- were accepted with 0 mismatches, and atomic operands were never inferred:
+--
+--   syscall(...)  -> i64, operands CHECKED as i64 (Low lowers each with want i64)
+--   fence(...)    -> unit
+--   atomic_store  -> unit; every other atomic op -> pointee of arg 0 (*T)
+--   volatile e    -> e's type
+--   asm { ... }   -> an output constraint's operand type, else unit
+--
+-- Also: "anything may be discarded in statement position" (CoercionRules CO_TO_UNIT)
+-- was never applied by check_type_in, so a unit-returning block ending in a
+-- valued expression reported "i64 is not ()" -- a warning about a difference
+-- the language explicitly allows and Low.finish_ret ignores.
+fn syscall_ok : () -> ()
+  | () ->
+      syscall(231, if true then 0 else 1)
+
+fn syscall_bad : () -> str
+  | () -> syscall(1)
+
+fn fence_bad : () -> str
+  | () -> fence()
+
+fn atomic_ok : () -> i64
+  | () ->
+      let cell : *i64 = alloc [i64; 1]
+      atomic_add(cell, 5i64)
+
+fn atomic_bad : () -> str
+  | () ->
+      let cell : *i64 = alloc [i64; 1]
+      atomic_load(cell)

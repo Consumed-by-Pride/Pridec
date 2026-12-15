@@ -42,6 +42,18 @@ extern fn void* realloc(void* p, usz size_);
 // partially-formed node on a bad input, and every caller here has to survive it
 // rather than crash on the way to reporting the real error.
 
+// A bounds certificate is intentionally limited to a proof independently
+// checkable from the GEP itself; dynamic interval claims are not yet carried.
+fn bool bounds_proven_valid(AirModule* m, AirPrd* p)
+{
+    if (m == null || !m.low || p == null || p.tag != APRD_GEP || p.ty_arg == null ||
+        p.ty_arg.tag != ATYP_ARRAY || p.sub_count != 3 || p.subs == null) { return false; }
+    return p.subs[0] != null && p.subs[1] != null && p.subs[1].tag == APRD_INT && p.subs[1].ival == 0 &&
+           p.subs[1].ty != null && p.subs[1].ty.tag == ATYP_I64 &&
+           p.subs[2] != null && p.subs[2].tag == APRD_INT && p.subs[2].ty != null && p.subs[2].ty.tag == ATYP_I64 &&
+           p.subs[2].ival >= 0 && p.subs[2].ival < p.ty_arg.ival;
+}
+
 fn bool ty_is_int(AirTyp* t)
 {
     if (t == null) { return false; }

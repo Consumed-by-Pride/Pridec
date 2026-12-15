@@ -1,0 +1,58 @@
+-- The ownership gate: what the theory layer is allowed to REFUSE.
+--
+-- Three files, one question each. 98a is undefined (freed twice); 98b leaks
+-- (defined, wasteful); 98c is the same leak with `--deny-leaks`, so it is
+-- refused. The pairing of 98b and 98c is the whole point: the SAME source, the
+-- same finding, the same code, and opposite verdicts because the owner asked
+-- for one and not the other. A gate that rejected both would be refusing
+-- working programs; a gate that rejected neither would be advice.
+
+extern fn sink : i64 -> () ! [IO]
+
+-- 1. undefined: double free. Rejected without being asked.
+fn twice : () -> () ! [Alloc]
+  | () ->
+      let p : *u8 = alloc [u8; 8]
+      free p
+      free p
+
+-- 2. defined but wasteful: the block is never freed.
+fn leaky : () -> () ! [Alloc]
+  | () ->
+      let p : *u8 = alloc [u8; 8]
+      p[0] = 1u8
+
+-- 3. a path-dependent leak: freed on one branch only. This is a note, and notes
+--    are never promoted -- "may leak if n <= 0" is a claim about an input the
+--    gate does not have.
+fn maybe : i64 -> () ! [IO, Alloc]
+  | n ->
+      let p : *u8 = alloc [u8; 8]
+      if n > 0
+        free p
+      sink(n)
+
+fn main : () -> () ! [Alloc]
+  | () ->
+      twice()
+      leaky()
+      maybe(1)
+      sink(zero_div())
+
+-- 4. The same gate, reached from a DIFFERENT theory module. Symbolic execution
+--    proves the divisor is zero on the only path that arrives, and the same
+--    class table promotes it -- without the symexe pass knowing the gate
+--    exists. The gate reads the finished bag, so a new analysis joins by
+--    naming a code, not by calling into the policy.
+fn zero_div : () -> i64
+  | () ->
+      let z : i64 = 0i64
+      1i64 / z
+
+-- 5. A THIRD theory module joins the same table: μ-types prove this enum has no
+--    finite value (every constructor embeds another copy by value), so the type
+--    is empty and any code that builds one is dead. Structural proof, same
+--    strength as the ownership ones, so no flag.
+enum NoBase
+  | A(NoBase)
+  | B(NoBase, i64)

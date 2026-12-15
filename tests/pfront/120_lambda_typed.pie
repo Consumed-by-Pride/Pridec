@@ -1,0 +1,27 @@
+-- The N_EXPR_LAMBDA arm walked children for side effects and returned a FRESH
+-- variable: a lambda carried no type and nothing checked its body. A closure
+-- declared `() -> i64` returning `"s"` produced 0 diagnostics, and a lambda
+-- argument with the wrong parameter type was accepted by the callee.
+--
+-- A lambda now gets the fn type it declares (N_DECL_PARAM annotations +
+-- type_ann), its parameters are bound, and the body is CHECKED against the
+-- result -- the shape of check_fn, per expression.
+--
+-- Valid closures must stay clean; the two bad ones must be reported.
+extern fn take : fn(i64) -> i64 -> i64
+
+fn good : () -> i64
+  | () ->
+      let g = fn (x: i64) -> i64 { x + 1i64 }
+      g(1i64)
+
+fn good_arg : () -> i64
+  | () -> take(fn (x: i64) -> i64 { x })
+
+fn bad_result : () -> i64
+  | () ->
+      let g = fn () -> i64 { "not an i64" }
+      g()
+
+fn bad_param : () -> i64
+  | () -> take(fn (x: str) -> i64 { 1i64 })

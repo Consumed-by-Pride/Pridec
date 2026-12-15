@@ -1,0 +1,674 @@
+#include "optimize.hpp"
+#include "syntax/witness.hpp"
+#include <algorithm>
+#include <array>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <random>
+#include <regex>
+namespace {
+using namespace air4;
+Module lower(const std::string& source) {
+    auto m = read(source);
+    verify(m);
+    if (!m.low)
+        lower(m);
+    verify(m);
+    return m;
+}
+// Independent oracle copied from the behavioral test: no optimizer code is
+// shared with this evaluator. Step exhaustion is a harness failure, not trap.
+struct Oracle {
+    const Module& module;
+    size_t fuel = 200000;
+    uint64_t run(const Function& f, const vector<uint64_t>& input, unsigned depth) {
+        if (depth > 64)
+            throw std::runtime_error("recursion budget");
+        std::map<std::string, uint64_t> vars;
+        auto bind = [&](const Params& p, const vector<uint64_t>& v) {
+            for (size_t i = 0; i < p.size(); ++i)
+                vars.at(p[i].name) = v.at(i);
+        };
+        bind(f.params, input);
+        auto get = [&](const Value& v) {
+            return v.text.starts_with('%') ? vars.at(v.text) : std::stoull(v.text);
+        };
+        auto args = [&](const vector<Value>& a) {
+            vector<uint64_t> out;
+            for (auto& v : a)
+                out.push_back(get(v));
+            return out;
+        };
+        auto compute = [&](const Binding& b) {
+            auto a = args(b.args);
+            if (b.op.starts_with('@'))
+                for (auto& callee : module.functions)
+                    if (callee.name == b.op)
+                        return run(callee, a, depth + 1);
+            if (b.op == "eq")
+                return uint64_t(a[0] == a[1]);
+            if (b.op == "ult")
+                return uint64_t(a[0] < a[1]);
+            uint64_t w = b.args[0].text.starts_with('%') ? b.width : b.width;
+            uint64_t mask = w == 64 ? ~uint64_t{0} : ((uint64_t{1} << w) - 1);
+            if (b.op == "add")
+                return (a[0] + a[1]) & mask;
+            if (b.op == "sub")
+                return (a[0] - a[1]) & mask;
+            if (b.op == "mul")
+                return (a[0] * a[1]) & mask;
+            throw std::runtime_error("unknown primitive");
+        };
+        std::map<std::string, std::pair<size_t, const Params*>> targets;
+        if (module.low)
+            for (size_t i = 0; i < f.blocks.size(); ++i)
+                targets[f.blocks[i].label] = {i, &f.blocks[i].params};
+        size_t pc = 0;
+        auto jump = [&](const std::string& label, const vector<uint64_t>& a) {
+            auto t = targets.at(label);
+            pc = t.first;
+            bind(*t.second, a);
+        };
+        while (fuel--) {
+            auto& b = f.blocks.at(pc);
+            for (auto& inst : b.bindings)
+                vars[inst.name] = compute(inst);
+            auto& e = b.end;
+            if (e.kind == Kind::Branch) {
+                auto& edge = e.edges.at(get(e.value) ? 0 : 1);
+                jump(edge.label, args(edge.args));
+            } else if (e.kind == Kind::Jump) {
+                jump(e.edges.at(0).label, args(e.edges.at(0).args));
+            } else if (e.kind == Kind::If)
+                pc = get(e.value) ? e.first : e.second;
+            else if (e.kind == Kind::Join) {
+                targets[e.dest] = {e.first, &e.params};
+                pc = e.second;
+            } else if (e.kind == Kind::Cut && e.dest == f.exit)
+                return get(e.value);
+            else if (e.kind == Kind::Return)
+                return get(e.value);
+            else if (e.kind == Kind::Trap)
+                throw std::out_of_range("trap");
+        }
+        throw std::runtime_error("step budget");
+    }
+};
+std::optional<uint64_t> result(const Module& m, const std::vector<uint64_t>& args,
+                               const std::string& name = "@f") {
+    Oracle o{m};
+    for (const auto& f : m.functions)
+        if (f.name == name)
+            try {
+                return o.run(f, args, 0);
+            } catch (const std::out_of_range&) {
+                return {};
+            }
+    throw std::runtime_error("missing function " + name);
+}
+std::string module_text(const std::string& body, bool low = true) {
+    if (low)
+        return "lair 4.0;module @m{fn @f(%x:i8)->i8{^entry:" + body + "}}";
+    return "air 4.0;module @m{def @f(%x:i8)->i8 as ^r{" + body + "}}";
+}
+std::string function_text(const std::string& f, bool low = true) {
+    if (low)
+        return "lair 4.0;module @m{" + f + "}";
+    return "air 4.0;module @m{" + f + "}";
+}
+size_t cases = 0, checks = 0;
+void invariant(const std::string& source) {
+    auto optimized = lower(source);
+    auto baseline = optimized;
+    auto report = optimize(optimized, {10000000, 1000000});
+    auto again = write(optimized);
+    auto round = read(again);
+    verify(round);
+    if (write(round) != again)
+        throw std::runtime_error("unstable optimized print: " + again);
+    for (uint64_t x = 0; x < 256; ++x) {
+        auto a = result(baseline, {x});
+        auto b = result(optimized, {x});
+        if (a != b)
+            throw std::runtime_error("optimizer changed result at " + std::to_string(x) + ": " +
+                                     source + "\n" + again);
+        ++checks;
+    }
+    if (report.work > 10000000 ||
+        report.changed != (report.folded || report.propagated || report.removed ||
+                           report.branches || report.reused || report.reassociated))
+        throw std::runtime_error("bad optimize report");
+    ++cases;
+}
+} // namespace
+int main() {
+    try {
+        // AIR stays structured through its first optimization pass. Constant
+        // propagation and commutative CSE are observed against the independent
+        // AIR evaluator before any lowering takes place.
+        for (const auto& body : {
+                 "let %a = add(200:i8, 100:i8); let %b = mul(%a, 3:i8); <%b | ^r>",
+                 "let %a = add(%x, 0:i8); let %b = add(%x, 1:i8); "
+                 "let %c = add(%a, 1:i8); let %d = add(%x, 1:i8); "
+                 "let %e = mul(%c, %d); <%e | ^r>",
+                 "let %c = eq(%x, 0:i8); if %c {let %a = add(0:i8, 4:i8); "
+                 "<%a | ^r>} else {let %b = mul(1:i8, 5:i8); <%b | ^r>}",
+                 "let %one = add(0:i8, 1:i8); join ^k(%v:i8) {<%v | ^r>} "
+                 "in {<%one | ^k>}"}) {
+            auto source = function_text(std::string("def @f(%x:i8)->i8 as ^r{") + body + "}", false);
+            auto original = read(source);
+            verify(original);
+            auto optimized = original;
+            auto report = optimize_air(optimized);
+            verify(optimized);
+            if (!report.changed || report.exhausted)
+                throw std::runtime_error("AIR optimization did not complete");
+            for (uint64_t x = 0; x < 256; ++x) {
+                if (result(original, {x}) != result(optimized, {x}))
+                    throw std::runtime_error("AIR optimization changed an observation");
+                ++checks;
+            }
+            auto low = optimized;
+            lower(low);
+            verify(low);
+            ++cases;
+        }
+        // Deterministic generated AIR expression DAGs exercise combinations
+        // beyond the hand-written fold/CSE/reassociation cases above.
+        {
+            std::mt19937_64 random(0xA14F04);
+            const std::array<std::string, 3> operations = {"add", "sub", "mul"};
+            for (size_t sample = 0; sample < 48; ++sample) {
+                std::string body;
+                for (size_t i = 0; i < 10; ++i) {
+                    auto operand = [&]() {
+                        auto choice = random() % (i + 2);
+                        if (choice == 0)
+                            return std::string("%x");
+                        if (choice <= i)
+                            return "%v" + std::to_string(choice - 1);
+                        return std::to_string(random() & 255) + ":i8";
+                    };
+                    body += "let %v" + std::to_string(i) + "=" +
+                            operations[random() % operations.size()] + "(" + operand() + "," +
+                            operand() + ");";
+                }
+                body += "<%v9|^r>";
+                auto source = function_text("def @f(%x:i8)->i8 as ^r{" + body + "}", false);
+                auto original = read(source);
+                verify(original);
+                auto optimized = original;
+                auto report = optimize_air(optimized);
+                if (report.exhausted)
+                    throw std::runtime_error("generated AIR optimization exhausted default budget");
+                verify(optimized);
+                for (uint64_t x = 0; x < 256; ++x) {
+                    if (result(original, {x}) != result(optimized, {x}))
+                        throw std::runtime_error("generated AIR optimization changed result");
+                    ++checks;
+                }
+                ++cases;
+            }
+        }
+        {
+            auto source = function_text(
+                "def @f(%x:i8,%c:i1)->i8 as ^r{let %outer=add(%x,1:i8); "
+                "if %c{<%outer|^r>} else {<%outer|^r>}}", false);
+            auto original = read(source);
+            verify(original);
+            auto optimized = original;
+            optimize_air(optimized);
+            verify(optimized);
+            auto text = write(optimized);
+            if (text.find("%outer") == std::string::npos)
+                throw std::runtime_error("AIR optimizer removed a binding captured by child scopes");
+            for (uint64_t x = 0; x < 256; ++x)
+                for (uint64_t c = 0; c < 2; ++c) {
+                    if (result(original, {x, c}) != result(optimized, {x, c}))
+                        throw std::runtime_error("AIR child-scope optimization changed a result");
+                    ++checks;
+                }
+            ++cases;
+        }
+        {
+            auto source = function_text(
+                "def @f(%x:i8)->i8 as ^r{let %a=add(%x,250:i8); "
+                "let %b=add(20:i8,%a); <%b|^r>}", false);
+            auto original = read(source);
+            verify(original);
+            auto optimized = original;
+            auto report = optimize_air(optimized);
+            if (!report.reassociated)
+                throw std::runtime_error("AIR wrapping addition did not reassociate");
+            for (uint64_t x = 0; x < 256; ++x) {
+                if (result(original, {x}) != result(optimized, {x}))
+                    throw std::runtime_error("AIR reassociation changed an observation");
+                ++checks;
+            }
+            ++cases;
+        }
+        {
+            auto source = function_text(
+                "def @g(%y:i8)->i8 as ^gr{let %z=add(%y,1:i8);<%z|^gr>} "
+                "def @f(%x:i8)->i8 as ^r{let %call=call @g(%x); "
+                "let %dead=add(%x,%x); let %chain=mul(%dead,3:i8); <%call|^r>}", false);
+            auto original = read(source);
+            verify(original);
+            auto optimized = original;
+            optimize_air(optimized);
+            auto optimized_text = write(optimized);
+            if (optimized_text.find("call @g") == std::string::npos)
+                throw std::runtime_error("AIR optimizer removed a potentially effectful call");
+            if (optimized_text.find("%dead") != std::string::npos ||
+                optimized_text.find("%chain") != std::string::npos)
+                throw std::runtime_error("AIR optimizer kept an unused pure chain");
+            for (uint64_t x = 0; x < 256; ++x) {
+                if (result(original, {x}, "@f") != result(optimized, {x}, "@f"))
+                    throw std::runtime_error("AIR call-preserving optimization changed result");
+                ++checks;
+            }
+            ++cases;
+        }
+        {
+            auto source = function_text("def @f(%x:i8)->i8 as ^r{let %a=add(1:i8,2:i8); "
+                                        "let %b=add(%x,0:i8); < %b | ^r >}", false);
+            auto untouched = read(source);
+            verify(untouched);
+            auto original = write(untouched);
+            auto exhausted = optimize_air(untouched, {0, 100000});
+            if (!exhausted.exhausted || exhausted.meter != "work" ||
+                write(untouched) != original)
+                throw std::runtime_error("AIR optimizer work exhaustion was not atomic");
+            exhausted = optimize_air(untouched, {100000, 1});
+            if (!exhausted.exhausted || exhausted.meter != "space" ||
+                write(untouched) != original)
+                throw std::runtime_error("AIR optimizer space exhaustion was not atomic");
+            ++cases;
+        }
+        // Exact folds, algebraic identities, repeated operands and dead pure
+        // instructions. Every input is observed at all 256 i8 values.
+        invariant(
+            module_text("let %a = add(3:i8, 4:i8); let %b = mul(%a, 255:i8); <%b | ^r>", false));
+        invariant(module_text("let %a = add(%x, 0:i8); let %b = sub(%a, 0:i8); <%b | ^r>", false));
+        invariant(module_text("let %a = mul(%x, 1:i8); let %b = mul(%a, %x); <%b | ^r>", false));
+        invariant(
+            module_text("%a = add %x, 0 : i8; %b = eq %x, %x : i8; %c = ult %b, %b : i1; ret %a;"));
+        invariant(
+            module_text("%z = mul %x, 0 : i8; %eq = eq %z, 0 : i8; %v = add %x, 1 : i8; ret %v;"));
+        invariant(module_text("%u = sub 0, 1 : i8; %v = add %x, %u : i8; ret %v;"));
+        invariant(module_text("%a = add 255, 1 : i8; %b = mul %a, 3 : i8; ret %b;"));
+        invariant(module_text("%v = add %x, 255 : i8; %w = ult %v, 10 : i8; ret %v;"));
+        invariant(module_text("%dot = mul 16, 16 : i8; ret %dot;"));
+        // i1 and i64 boundaries.
+        invariant("lair 4.0;module @m{fn @f(%x:i1)->i1{^entry:%a = add %x, 1 : i1; %b = eq %a, %x "
+                  ": i1; ret %b;}}");
+        invariant("lair 4.0;module @m{fn @f(%x:i64)->i64{^entry:%a = mul 4294967296, 4294967295 : "
+                  "i64; %b = add %a, %x : i64; ret %b;}}");
+        invariant("lair 4.0;module @m{fn @f(%x:i16)->i16{^entry:%a = sub 0, 1 : i16; %b = mul %a, "
+                  "%x : i16; ret %b;}}");
+        // A branch becomes a jump only after the equality is known. The
+        // untaken arm traps, so this also tests that observations agree.
+        invariant(
+            module_text("%c = eq 1, 1 : i8; br %c, ^yes(), ^no(); ^yes(): ret %x; ^no(): trap;"));
+        invariant(
+            module_text("%c = ult 2, 1 : i8; br %c, ^no(), ^yes(); ^yes(): ret 7; ^no(): trap;"));
+        invariant(
+            module_text("%c = eq 0, 0 : i8; br %c, ^no(), ^yes(); ^yes(): ret 7; ^no(): trap;"));
+        // A call is never deleted, even with an unused result. Its arguments
+        // and result feed later code but are not folded across the call.
+        auto call_mod =
+            lower(function_text("fn @g(%y:i8)->i8{^entry:ret %y;} fn @f(%x:i8)->i8{^entry:%call = "
+                                "call @g(0) : i8; %dead = add %x, 0 : i8; ret %x;}"));
+        auto call_before = write(call_mod);
+        auto call_report = optimize(call_mod);
+        auto call_after = write(call_mod);
+        if (call_after.find("call @g") == std::string::npos)
+            throw std::runtime_error("deleted a call with unused result");
+        if (call_before == call_after || !call_report.changed)
+            throw std::runtime_error("unexpected call optimization");
+        // A trapping call keeps trapping after cleanup of an unused result.
+        auto trap_mod =
+            lower(function_text("fn @g()->i8{^entry:trap;} fn @f(%x:i8)->i8{^entry:%call = call "
+                                "@g() : i8; %dead = add %x, 0 : i8; ret %x;}"));
+        if (result(trap_mod, {1}, "@f") != std::nullopt)
+            throw std::runtime_error("oracle did not trap before cleanup");
+        optimize(trap_mod);
+        if (result(trap_mod, {1}, "@f") != std::nullopt)
+            throw std::runtime_error("deleted trapping call");
+        // Literal i8 wrap, mixed-width error in input, and AIR rejection.
+        auto wrap = lower(module_text("%a = add 255, 1 : i8; ret %a;"));
+        auto wrap_report = optimize(wrap);
+        if (!wrap_report.changed || !write(wrap).contains("ret 0;"))
+            throw std::runtime_error("expected wrap fold to zero");
+        bool rejected = false;
+        try {
+            auto air = read(module_text("trap;", false));
+            optimize(air);
+        } catch (const std::invalid_argument& e) {
+            rejected = std::string_view(e.what()).find("LAIR") != std::string_view::npos;
+        }
+        if (!rejected)
+            throw std::runtime_error("AIR accepted by LAIR optimizer");
+        // Budget exhaustion is deterministic, leaves input intact, and is
+        // distinct from an invalid transformation.
+        auto budget_source = module_text("%a = add 1, 2 : i8; %b = mul %a, 4 : i8; %c = sub %b, 1 "
+                                         ": i8; %d = add %c, 0 : i8; %e = mul %d, 1 : i8; ret %e;");
+        auto budget_mod = lower(budget_source);
+        auto original = write(budget_mod);
+        OptimizeReport tiny;
+        for (size_t limit = 0; limit < 80; ++limit) {
+            auto copy = lower(budget_source);
+            tiny = optimize(copy, {limit, 1000});
+            if (tiny.exhausted) {
+                if (tiny.meter != "work" || tiny.changed || write(copy) != original)
+                    throw std::runtime_error("partial optimization escaped");
+                // Retrying with ample fuel starts from the same verified graph.
+                auto retry = optimize(copy, {1000000, 1000000});
+                if (retry.exhausted || !retry.changed)
+                    throw std::runtime_error("retry after exhaustion failed");
+                break;
+            }
+            if (limit == 79)
+                throw std::runtime_error("tiny work budget never exhausted");
+        }
+        auto small = lower(budget_source);
+        auto spaced = optimize(small, {100000, 2});
+        if (!spaced.exhausted || spaced.meter != "space" || write(small) != original)
+            throw std::runtime_error("space exhaustion damaged input");
+        // Optimized -> written -> reparsed is idempotent.
+        auto idem = lower(module_text("%a = add %x,0 : i8; %b = add %a,2 : i8; ret %b;"));
+        optimize(idem);
+        auto once = write(idem);
+        auto twice = read(once);
+        verify(twice);
+        auto r2 = optimize(twice);
+        if (r2.changed || write(twice) != once)
+            throw std::runtime_error("second optimization changed output");
+        // Random small straight-line programs, fixed seed, compared with the
+        // independent oracle at all 256 inputs. Constants use every boundary.
+        std::mt19937 rng(712);
+        const char* ops[] = {"add", "sub", "mul", "eq", "ult"};
+        const char* consts[] = {"0", "1", "2", "3", "127", "128", "255"};
+        for (unsigned trial = 0; trial < 300; ++trial) {
+            std::string body;
+            std::vector<std::string> wide{"%x"}, narrow;
+            unsigned n = 1 + rng() % 7;
+            for (unsigned i = 0; i < n; ++i) {
+                std::string name = "%v" + std::to_string(i);
+                bool predicate = rng() % 4 == 0;
+                auto& pool = predicate ? narrow : wide;
+                auto arg = [&]() {
+                    if (!pool.empty() && rng() % 4 == 0)
+                        return pool[rng() % pool.size()];
+                    if (predicate)
+                        return std::string(rng() % 2 ? "0" : "1");
+                    return std::string(consts[rng() % std::size(consts)]);
+                };
+                std::string op = predicate ? (rng() % 2 ? "eq" : "ult") : ops[rng() % 3];
+                body += name + " = " + op + " " + arg() + ", " + arg() + " : " +
+                        (predicate ? "i1" : "i8") + "; ";
+                pool.push_back(name);
+            }
+            body += "ret " + wide.back() + ";";
+            invariant(module_text(body));
+        }
+        // A value used in a dominated block must survive local folding and
+        // dead-result removal. Both instructions are in ^entry; only the
+        // child block observes them.
+        {
+            auto dominated = lower(
+                function_text("fn @f(%x:i8)->i8{^entry:%a = add %x, 0 : i8; jump ^child(); "
+                              "^child(): %b = add %a, 1 : i8; %u = sub %x, %x : i8; ret %b;}"));
+            auto original = write(dominated);
+            auto r = optimize(dominated);
+            auto changed = write(dominated);
+            if (changed.find("%a = add %x, 0") == std::string::npos)
+                throw std::runtime_error("folded a value used in another block");
+            if (changed.find("%u = sub %x, %x") != std::string::npos || !r.changed)
+                throw std::runtime_error("missed local cleanup in CFG");
+            for (uint64_t x = 0; x < 256; ++x)
+                if (result(read(original), {x}) != result(dominated, {x}))
+                    throw std::runtime_error("dominated-block optimization changed result");
+        }
+        {
+            auto dominated =
+                lower(function_text("fn @f(%x:i8)->i8{^entry:%y = add %x, 1 : i8; jump ^child(); "
+                                    "^child(): %a = add %y, 0 : i8; ret %a;}"));
+            auto before = write(dominated);
+            auto r = optimize(dominated);
+            auto text = write(dominated);
+            if (text.find("%y = add %x, 1") == std::string::npos || !r.changed ||
+                text.find("%a = add %y, 0") != std::string::npos)
+                throw std::runtime_error("dominated-block value handling changed");
+            for (uint64_t x = 0; x < 256; ++x)
+                if (result(read(before), {x}) != result(dominated, {x}))
+                    throw std::runtime_error("dominated child folding changed result");
+        }
+        // Two predecessor blocks cannot observe each other's locals. Each
+        // fold stays within its own block.
+        {
+            auto branches = lower(
+                function_text("fn @f(%x:i1)->i8{^entry:%c = eq %x, 0 : i1; br %c, ^a(), ^b(); "
+                              "^a(): %v = add 1, 2 : i8; ret %v; "
+                              "^b(): %w = mul 2, 3 : i8; ret %w;}"));
+            auto r = optimize(branches);
+            auto text = write(branches);
+            if (text.find("add 1, 2") != std::string::npos ||
+                text.find("mul 2, 3") != std::string::npos || !r.changed)
+                throw std::runtime_error("missed per-block folding");
+            for (uint64_t x = 0; x < 2; ++x)
+                if (result(read(text), {x}) != result(branches, {x}))
+                    throw std::runtime_error("branch block result changed");
+        }
+        // A duplicated comparison that a dominating branch already decided
+        // folds to the proven bit, and its branch collapses to a jump. The
+        // probe graph matches LAIR/regions.md: input 16 must still trap in
+        // the original and the optimized program alike.
+        {
+            std::string text = "lair 4.0;module @m{pub fn @f(%x:i8)->i8{"
+                               "^entry: %fits = ult %x, 16 : i8; br %fits, ^pass(%x), ^fail(); "
+                               "^pass(%y:i8): %again = ult %y, 16 : i8; br %again, ^yes(), ^no(); "
+                               "^yes(): ret %y; ^no(): trap; ^fail(): ret 255;}}";
+            auto original = lower(text);
+            auto mod = lower(text);
+            auto report = optimize(mod);
+            auto after = write(mod);
+            if (after.find("%again") != std::string::npos || !report.changed)
+                throw std::runtime_error("dominating branch fact did not fold");
+            if (after.find("jump ^yes();") == std::string::npos)
+                throw std::runtime_error("proven branch did not become a jump");
+            // The trap arm is kept as an unreachable block; behavior agrees
+            // on every i8 input including 16 and 255.
+            for (uint64_t x = 0; x < 256; ++x)
+                if (result(original, {x}) != result(mod, {x}))
+                    throw std::runtime_error("fact folding changed result at " + std::to_string(x));
+            ++cases;
+        }
+        // A branch fact must not leak across the merge: both edges carrying
+        // different narrowings to one block yield a wide hull, so the test
+        // there is not folded.
+        {
+            std::string text = "lair 4.0;module @m{pub fn @f(%x:i8)->i8{"
+                               "^entry: %fits = ult %x, 16 : i8; br %fits, ^k(%x), ^k2(%x); "
+                               "^k(%a:i8): jump ^join(%a); ^k2(%b:i8): jump ^join(%b); "
+                               "^join(%v:i8): %test = ult %v, 16 : i8; br %test, ^t(), ^f(); "
+                               "^t(): ret 1; ^f(): ret 0;}}";
+            auto original = lower(text);
+            auto mod = lower(text);
+            optimize(mod);
+            auto after = write(mod);
+            if (after.find("%test = ult %v, 16") == std::string::npos)
+                throw std::runtime_error("merge hull incorrectly refined a test");
+            for (uint64_t x = 0; x < 256; ++x)
+                if (result(original, {x}) != result(mod, {x}))
+                    throw std::runtime_error("merge fact changed result");
+            ++cases;
+        }
+        // A loop-carried value must not be folded from its first-iteration
+        // bound; sum(3) remains 6 after the fact-aware pass.
+        {
+            std::ifstream in("LAIR/examples/sum.lair");
+            std::string text((std::istreambuf_iterator<char>(in)), {});
+            auto mod = read(text);
+            verify(mod);
+            optimize(mod);
+            for (uint64_t n : {0u, 1u, 3u, 10u})
+                if (result(read(text), {n}, "@sum") != result(mod, {n}, "@sum"))
+                    throw std::runtime_error("loop fact changed sum result");
+            ++cases;
+        }
+        // Adjacent additions combine their constants modulo the result
+        // width. The inner result may die if it has no other consumer.
+        {
+            auto chain = lower(function_text(
+                "fn @f(%x:i8)->i8{^entry:%a = add %x, 250 : i8; "
+                "%b = add 20, %a : i8; ret %b;}"));
+            auto original = write(chain);
+            auto mod = lower(original);
+            auto report = optimize(mod);
+            auto after = write(mod);
+            if (!report.reassociated || after.find("add 14, %x") == std::string::npos ||
+                after.find("%a = add") != std::string::npos)
+                throw std::runtime_error("wrapping addition was not reassociated (count=" + std::to_string(report.reassociated) + ")\n" + after);
+            for (uint64_t x = 0; x < 256; ++x)
+                if (result(read(original), {x}) != result(mod, {x}))
+                    throw std::runtime_error("addition reassociation changed result");
+            ++cases;
+        }
+        // Multiplication and subtraction chains combine constants with the
+        // same modular-width discipline as addition.
+        for (auto [body, expected] : {
+                 std::pair{"%a = mul %x, 250 : i8; %b = mul 20, %a : i8; ret %b;",
+                           "mul 136, %x"},
+                 std::pair{"%a = sub %x, 250 : i8; %b = sub %a, 20 : i8; ret %b;",
+                           "sub %x, 14"}}) {
+            auto source = function_text(std::string("fn @f(%x:i8)->i8{^entry:") + body + "}");
+            auto original = lower(source);
+            auto mod = lower(source);
+            auto report = optimize(mod);
+            auto after = write(mod);
+            if (!report.reassociated || after.find(expected) == std::string::npos)
+                throw std::runtime_error("modular constant reassociation failed: " + after);
+            for (uint64_t x = 0; x < 256; ++x)
+                if (result(original, {x}) != result(mod, {x}))
+                    throw std::runtime_error("modular reassociation changed result");
+            ++cases;
+        }
+        // Exact duplicate pure expressions in one block reuse the first
+        // result; two calls with identical text are never merged.
+        {
+            auto dup =
+                lower(function_text("fn @g(%a:i8)->i8{^entry:ret %a;} fn @f(%x:i8)->i8{^entry:"
+                                    "%a = mul %x, 3 : i8; %b = mul %x, 3 : i8; "
+                                    "%c = add %a, %b : i8; %d = call @g(%x) : i8; "
+                                    "%e = call @g(%x) : i8; %s = add %c, %e : i8; ret %s;}"));
+            auto original = write(dup);
+            auto mod = lower(original);
+            auto report = optimize(mod);
+            auto after = write(mod);
+            if (after.find("%b = mul") != std::string::npos || !report.changed || report.reused < 1)
+                throw std::runtime_error("duplicate expression not reused");
+            if (after.find("%d = call @g(%x)") == std::string::npos ||
+                after.find("%e = call @g(%x)") == std::string::npos)
+                throw std::runtime_error("merged two calls as common subexpression");
+            for (uint64_t x = 0; x < 256; ++x)
+                if (result(read(original), {x}) != result(mod, {x}))
+                    throw std::runtime_error("CSE changed result");
+            ++cases;
+        }
+        // Commutative operands share one exact expression key for add, mul
+        // and eq; ordered comparisons deliberately remain directional.
+        {
+            auto source = function_text(
+                "fn @sum(%x:i8,%y:i8)->i8{^entry:%a = add %x, %y : i8; "
+                "%b = add %y, %x : i8; %s = add %a, %b : i8; ret %s;} "
+                "fn @same(%x:i1,%y:i1)->i1{^entry:%a = eq %x, %y : i1; "
+                "%b = eq %y, %x : i1; %s = add %a, %b : i1; ret %s;}");
+            auto original = lower(source);
+            auto mod = lower(source);
+            auto report = optimize(mod);
+            auto after = write(mod);
+            if (report.reused < 2 || after.find("%b = add %y, %x") != std::string::npos ||
+                after.find("%b = eq %y, %x") != std::string::npos)
+                throw std::runtime_error("commutative common expression was not reused");
+            for (uint64_t x : {0u, 1u, 127u, 255u})
+                for (uint64_t y : {0u, 1u, 127u, 255u})
+                    if (result(original, {x, y}, "@sum") != result(mod, {x, y}, "@sum"))
+                        throw std::runtime_error("commutative add CSE changed result");
+            for (uint64_t x : {0u, 1u})
+                for (uint64_t y : {0u, 1u})
+                    if (result(original, {x, y}, "@same") != result(mod, {x, y}, "@same"))
+                        throw std::runtime_error("commutative eq CSE changed result");
+            ++cases;
+        }
+        // A duplicate in another block is not reused: the name from the first
+        // block may not dominate there. Both blocks keep their own result.
+        {
+            auto split =
+                lower(function_text("fn @f(%x:i8)->i8{^entry:%a = add %x, 5 : i8; jump ^c(); "
+                                    "^c(): %b = add %x, 5 : i8; %s = add %a, %b : i8; ret %s;}"));
+            auto mod = lower(write(split));
+            optimize(mod);
+            auto after = write(mod);
+            if (after.find("%a = add %x, 5") == std::string::npos ||
+                after.find("%b = add %x, 5") == std::string::npos)
+                throw std::runtime_error("reused an expression across blocks");
+            for (uint64_t x = 0; x < 256; ++x)
+                if (result(split, {x}) != result(mod, {x}))
+                    throw std::runtime_error("cross-block CSE changed result");
+            ++cases;
+        }
+        // An expression whose first copy is also observed in a dominated
+        // block may still supply an identical copy later in this block.
+        {
+            auto kept = lower(function_text("fn @f(%x:i8)->i8{^entry:%a = add %x, 1 : i8; "
+                                            "%b = add %x, 1 : i8; jump ^c(); ^c(): ret %a;}"));
+            auto mod = lower(write(kept));
+            optimize(mod);
+            auto after = write(mod);
+            if (after.find("%b = add") != std::string::npos ||
+                after.find("%a = add %x, 1") == std::string::npos)
+                throw std::runtime_error("in-block reuse blocked by outer use");
+            for (uint64_t x = 0; x < 256; ++x)
+                if (result(kept, {x}) != result(mod, {x}))
+                    throw std::runtime_error("outer-use CSE changed result");
+            ++cases;
+        }
+        // Reuse after a chain of substitutions: %c folds to %a, then the two
+        // identical %add results collapse to one.
+        {
+            auto chain = lower(function_text("fn @f(%x:i8)->i8{^entry:%a = add %x, 4 : i8; "
+                                             "%c = add %a, 0 : i8; %d = add %a, 0 : i8; "
+                                             "%s = add %c, %d : i8; ret %s;}"));
+            auto mod = lower(write(chain));
+            optimize(mod);
+            auto after = write(mod);
+            if (after.find("%d = add") != std::string::npos)
+                throw std::runtime_error("chained duplicate not reused");
+            for (uint64_t x = 0; x < 256; ++x)
+                if (result(chain, {x}) != result(mod, {x}))
+                    throw std::runtime_error("chained CSE changed result");
+            ++cases;
+        }
+        // The reference examples survive the pass.
+        for (std::string name : {"tick", "guard", "sum"}) {
+            std::ifstream in("LAIR/examples/" + name + ".lair");
+            std::string text((std::istreambuf_iterator<char>(in)), {});
+            auto l = lower(text);
+            auto r = optimize(l);
+            std::string entry = name == "guard" ? "@checked_square" : "@" + name;
+            auto before = result(read(text), {3}, entry);
+            auto after = result(l, {3}, entry);
+            if (before != after)
+                throw std::runtime_error("example changed " + name);
+            if (r.exhausted)
+                throw std::runtime_error("example exhausted budget");
+        }
+        std::cout << cases << " programs, " << checks
+                  << " oracle observations + budget and call checks: PASS\n";
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << '\n';
+        return 1;
+    }
+}

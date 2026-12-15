@@ -1,0 +1,32 @@
+-- `with` evaluates the resource first, binds it only for the body, and has
+-- the type of that body's value.
+fn bad_with_literal : () -> str
+  | () ->
+      with r = 1i64
+        r
+
+fn bad_with_parameter : (i64, str) -> str
+  | (n, _) ->
+      with r = n
+        r
+
+fn good_with_value : () -> i64
+  | () ->
+      with r = 1i64
+        r
+
+fn good_with_float_context : () -> f32
+  | () ->
+      with r = 1i64
+        if r == 1i64 then 1.5 else 2.5
+
+fn bad_with_outer_shadow : str -> i64
+  | r ->
+      with r = r
+        r
+
+fn bad_with_scope_leak : () -> i64
+  | () ->
+      with local = 1i64
+        local
+      local

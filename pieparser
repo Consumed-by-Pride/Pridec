@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Focused .pie -> AIR 4.0 entry point. Pfront remains the one lexer, parser,
+# and resolver; this selects its experimental AIR 4 emitter without changing
+# the legacy AIR 3 commands.
+set -euo pipefail
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+usage() {
+  cat <<'USAGE'
+usage: pieparser [Pfront options] FILE.pie
+
+Parse and resolve FILE.pie with Pfront, then write FILE.air4 when the source
+falls within the currently supported AIR 4 subset. Unsupported constructs are
+reported and refused; AIR 3 output remains available through pfrontc.
+
+Options such as -I, --quiet, --no-theory and --dump-ast are passed to Pfront.
+USAGE
+}
+if [[ $# -eq 0 ]]; then
+  usage >&2
+  exit 2
+fi
+for arg in "$@"; do
+  if [[ "$arg" == --help || "$arg" == -h ]]; then
+    usage
+    exit 0
+  fi
+done
+exec "$root/pfrontc" --emit-air4 "$@"

@@ -19,9 +19,21 @@
 #   make legacy       build the legacy pride1 compiler under legacy/pride1/
 # ============================================================================
 
-C3C       ?= $(if $(wildcard $(HOME)/.cache/c3src/build-llvm23-clang/c3c),$(HOME)/.cache/c3src/build-llvm23-clang/c3c,$(HOME)/c3bin/c3c)
-C3C_LIB   ?= $(if $(wildcard $(HOME)/.cache/c3src/src/lib/std),$(HOME)/.cache/c3src/src/lib,$(HOME)/c3lib)
-C3C_VER   := v0.8.4
+# Toolchain resolution, in order of preference. Every agent wasted real effort
+# here, so the rule is: a toolchain that is already on disk wins, and the
+# workspace tarball (committed at google_drive/c3-binaries.tar.gz, 0.8.7) is the
+# fallback. Downloading is the LAST resort and needs network access this sandbox
+# usually does not have.
+#
+#   make pfrontc              # 0.8.7 from the workspace tarball, no network
+#   make pfrontc C3C=... C3C_LIB=...   # explicit, still supported
+C3C_LOCAL_CANDIDATES := $(HOME)/.cache/c3tool/c3c087 $(HOME)/.cache/c3tool/c3c086 $(HOME)/c3bin/c3c $(HOME)/.cache/c3src/build-llvm23-clang/c3c
+C3C_LOCAL   := $(firstword $(foreach f,$(C3C_LOCAL_CANDIDATES),$(if $(wildcard $(f)),$(f))))
+C3C       ?= $(if $(C3C_LOCAL),$(C3C_LOCAL),$(HOME)/.cache/c3tool/c3c087)
+C3C_LIB_LOCAL := $(firstword $(foreach d,$(HOME)/c3lib087 $(HOME)/c3lib086 $(HOME)/.cache/c3src/src/lib $(HOME)/c3lib,$(if $(wildcard $(d)/std),$(d))))
+C3C_LIB   ?= $(if $(C3C_LIB_LOCAL),$(C3C_LIB_LOCAL),$(HOME)/c3lib087)
+C3_TARBALL := google_drive/c3-binaries.tar.gz
+C3C_VER   := v0.8.7
 C3C_URL   := https://github.com/c3lang/c3c/releases/download/$(C3C_VER)/c3-linux-static.tar.gz
 
 BINARY    := pfrontc
@@ -77,6 +89,8 @@ AIR_EMIT  := pfront/pear_ir/air_low.c3 pfront/pear_ir/air_lower.c3 pfront/pear_i
              pfront/pear_ir/air_fold.c3 pfront/pear_ir/air_write.c3 pfront/pear_ir/air.c3
 AIR_USE   := pfront/pear_ir/air_read.c3 pfront/pear_ir/air_verify.c3 \
              pfront/pear_ir/air_lint.c3 pfront/pear_ir/air_vlow.c3
+# Independent, opt-in AIR 4.0 text emitter. It does not import the AIR 3.1 IR.
+AIR4_EMIT := pfront/pear_ir/air4_emit.c3
 # MID is neither side: it reads a module, rewrites it, and writes it back, so it
 # needs both. It splits into three kinds, and the difference matters:
 #
@@ -92,7 +106,7 @@ AIR_USE   := pfront/pear_ir/air_read.c3 pfront/pear_ir/air_verify.c3 \
 # PFRONT_SRC deliberately. That is the point of the list being explicit.
 AIR_MID   := pfront/pear_ir/air_pass.c3 pfront/pear_ir/air_facts.c3 \
              pfront/pear_ir/air_roundtrip.c3
-PEAR_IR   := $(AIR_CORE) $(AIR_EMIT) $(AIR_MID) $(AIR_USE)
+PEAR_IR   := $(AIR_CORE) $(AIR_EMIT) $(AIR_MID) $(AIR_USE) $(AIR4_EMIT)
 # The theory layer is core: its modules (theory_*.c3) live directly in pfront/
 # and are picked up by PFRONT's wildcard. There is no separate theory source
 # list any more -- TheoryPipeline is wired in pfront_main.c3 like any other
@@ -108,7 +122,7 @@ AIR_READ_CORE := pfront/pfront_core.c3 pfront/pear_ir/air_ir.c3 pfront/pear_ir/a
              pfront/pear_ir/air_read.c3 pfront/pear_ir/air_facts.c3
 
 # ── Top-level targets ───────────────────────────────────────────────────
-.PHONY: test-modules all c3c air-boundary air-pass lint-pride test test-pfront test-conform test-fmt test-bounty test-grown test-tokei test-harness test-experiments test-subtype test-type-store test-air-contracts test-air test-air3 test-lowering airtool clean \
+.PHONY: test-modules all c3c air-boundary air-pass lint-pride test test-pfront test-conform test-fmt test-bounty test-grown test-tokei test-harness test-experiments test-subtype test-type-store test-air-contracts test-air test-air3 test-lowering airtool air4-checker pieparser clean \
         air-everything
 
 all: $(BINARY)
@@ -122,7 +136,7 @@ all: $(BINARY)
 # own output back.
 # pfrontc ends at the .air emission: no C/C3/LLVM transpiler is linked, so
 # nothing below the .air boundary exists in the compiler binary.
-PFRONT_SRC := $(PFRONT) $(THEORY) $(AIR_CORE) $(AIR_EMIT) pfront/pear_ir/air_facts.c3
+PFRONT_SRC := $(PFRONT) $(THEORY) $(AIR_CORE) $(AIR_EMIT) $(AIR4_EMIT) pfront/pear_ir/air_facts.c3
 $(BINARY): $(PFRONT_SRC) | c3c
 	$(C3_RUNTIME_ENV) $(C3C) compile --stdlib $(C3C_LIB) $(PFRONT_SRC) --max-stack-object-size 262144 -o $(BINARY)
 
@@ -130,21 +144,36 @@ $(BINARY): $(PFRONT_SRC) | c3c
 c3c:
 	@set -eu; \
 	if [ ! -x "$(C3C)" ] || [ ! -d "$(C3C_LIB)/std" ]; then \
-	  echo "==> fetching c3c $(C3C_VER)"; \
+	  if [ -f "$(C3_TARBALL)" ]; then \
+	    echo "==> installing c3c from workspace tarball $(C3_TARBALL) (no network needed)"; \
+	    rm -rf /tmp/c3tb; mkdir -p /tmp/c3tb; \
+	    tar xzf "$(C3_TARBALL)" -C /tmp/c3tb; \
+	    mkdir -p "$$(dirname $(C3C))" "$(C3C_LIB)"; \
+	    cp /tmp/c3tb/c3/c3c "$(C3C)"; chmod +x "$(C3C)"; \
+	    rm -rf "$(C3C_LIB)/std"; cp -r /tmp/c3tb/c3/lib/std "$(C3C_LIB)/std"; \
+	    rm -rf /tmp/c3tb; \
+	    echo "==> installed c3c -> $(C3C) and stdlib -> $(C3C_LIB)/std"; \
+	  else \
+	  echo "==> fetching c3c $(C3C_VER) (network required)"; \
 	  mkdir -p $$(dirname $(C3C)) $(C3C_LIB) /tmp/c3i; \
 	  (cd /tmp/c3i && curl -fsSL $(C3C_URL) -o c3.tgz && tar -xzf c3.tgz) || { echo "failed to download/extract c3c $(C3C_VER)" >&2; exit 1; }; \
-	  cp /tmp/c3i/c3/c3c $$(dirname $(C3C))/c3c; \
-	  cp /tmp/c3i/c3/c3fmt $$(dirname $(C3C))/cfmt 2>/dev/null || true; \
-	  chmod +x $$(dirname $(C3C))/c3c; \
-	  rm -rf $(C3C_LIB)/std; \
-	  cp -r /tmp/c3i/c3/lib/std $(C3C_LIB)/std; \
-	  rm -f $(C3C_LIB)/std/std; \
+	  cp /tmp/c3i/c3/c3c $(C3C); chmod +x $(C3C); \
+	  rm -rf $(C3C_LIB)/std; cp -r /tmp/c3i/c3/lib/std $(C3C_LIB)/std; \
 	  rm -rf /tmp/c3i; \
+	  fi; \
 	fi
 	@$(C3C) --version >/dev/null && echo "c3c available: $(C3C)"
 
 # ── Tests ───────────────────────────────────────────────────────────────
-test: test-pfront test-conform test-fmt test-modules test-harness test-experiments test-subtype test-type-store test-air-contracts test-air test-air3 test-lowering test-bounty test-grown test-tokei
+test: test-vision test-pfront test-conform test-fmt test-modules test-harness test-experiments test-subtype test-type-store test-air-contracts test-air test-air3 test-lowering test-bounty test-grown test-tokei
+
+# The goal sentence exists in exactly one place -- the owner's words -- and is
+# quoted in the four files a new agent is told to read. This checks it is still
+# there, verbatim and correctly punctuated, because unmeasured text drifts.
+.PHONY: test-vision
+test-vision:
+	@echo "==> the goal is still the goal"
+	bash tests/vision/run.sh
 
 # Test the test infrastructure too: missing/crashing compilers must never
 # produce a false EXPECT-CLEAN pass.
@@ -160,6 +189,27 @@ test-pfront: $(BINARY)
 	bash tests/pfront/audit.sh
 	@echo "==> tests/pfront regression"
 	bash tests/pfront/run.sh
+
+# `pieparser` is the focused source-to-AIR4 command. It delegates parsing,
+# resolution and diagnostics to Pfront; there is deliberately no second parser.
+pieparser: $(BINARY)
+	@test -x ./pieparser || { echo "pieparser launcher is missing or not executable" >&2; exit 1; }
+
+# Build the independent AIR4 verifier from the checked-in AIR source tree.
+air4-checker:
+	$(MAKE) -C AIR build/air4
+
+# Optional AIR 4 vertical slice. The checker is built here, not assumed to
+# exist as an ignored workspace artifact or user-provided executable.
+.PHONY: test-pfront-air4
+test-pfront-air4: pieparser air4-checker
+	PIEPARSER=./pieparser PFRONTC=./$(BINARY) AIR4=$${AIR4:-./AIR/build/air4} bash tests/pfront/air4/run.sh
+
+# Full corpus gate. This is deliberately separate from the passing slice tests
+# until every clean source in Pfront/conformance lowers and verifies as AIR 4.
+.PHONY: test-pfront-air4-coverage
+test-pfront-air4-coverage: pieparser air4-checker
+	PIEPARSER=./pieparser PFRONTC=./$(BINARY) AIR4=$${AIR4:-./AIR/build/air4} python3 tests/pfront/air4/coverage.py
 
 test-conform: $(BINARY)
 	@echo "==> conformance"
@@ -224,9 +274,13 @@ air-boundary:
 air-pass: $(AIRTOOL)
 	bash tests/air/pass.sh
 
+.PHONY: test-air-syntax
+test-air-syntax: $(AIRTOOL)
+	bash tests/air/syntax31.sh $(AIRTOOL)
+
 # AIR 3.1 text contract: hand-written good/bad .air, the corpus emitted by pfrontc
 # (canonical re-print, validity ledger) and the write->read round trip.
-test-air: $(BINARY) $(AIRTOOL)
+test-air: $(BINARY) $(AIRTOOL) test-air-syntax
 	@echo "==> AST->AIR dispatch coverage (source only; runs before anything is built)"
 	python3 tests/air/test_kind_coverage.py
 	python3 tests/air/test_pattern_fail_closed.py
@@ -255,6 +309,8 @@ test-air3: $(BINARY) $(AIRTOOL)
 test-lowering: $(BINARY) $(AIRTOOL)
 	@echo "==> AIR lowering table (audit, verify)"
 	bash tests/lowering/run.sh ./$(BINARY)
+	@echo "==> bounds proof contract"
+	bash tests/air/bounds/run.sh ./$(BINARY) ./$(AIRTOOL)
 
 # Quick smoke: build + emit AIR for everything.pie kitchen sink
 air-everything: $(BINARY)

@@ -1,0 +1,103 @@
+#pragma once
+#include "../ir.hpp"
+#include <optional>
+
+namespace air4::syntax {
+using std::string_view;
+
+// Half-open byte offsets into the original buffer, including CRLF and UTF-8.
+struct Span {
+    size_t begin = 0;
+    size_t end = 0;
+    size_t size() const { return end - begin; }
+    bool empty() const { return begin == end; }
+    string_view slice(string_view input) const { return input.substr(begin, size()); }
+};
+
+enum class Tag {
+    Eof,
+    Bad,
+    Space,
+    Newline,
+    Comment,
+    Word,
+    Global,
+    Local,
+    Destination,
+    Integer,
+    Version,
+    Type,
+    LeftBrace,
+    RightBrace,
+    LeftParen,
+    RightParen,
+    CutOpen,
+    CutClose,
+    Comma,
+    Colon,
+    Semicolon,
+    Equal,
+    Bar,
+    Arrow,
+    Air,
+    Lair,
+    Module,
+    Public,
+    Def,
+    Fn,
+    As,
+    Let,
+    Join,
+    In,
+    If,
+    Else,
+    Jump,
+    Trap,
+    Return,
+    Branch,
+    Call,
+    Add,
+    Sub,
+    Mul,
+    Eq,
+    Ult
+};
+
+struct Token {
+    Tag tag;
+    Span span;
+};
+
+struct Keyword {
+    string_view spelling;
+    Tag tag;
+};
+
+inline constexpr Keyword keywords[] = {
+    {"air", Tag::Air},   {"lair", Tag::Lair}, {"module", Tag::Module}, {"pub", Tag::Public},
+    {"def", Tag::Def},   {"fn", Tag::Fn},     {"as", Tag::As},         {"let", Tag::Let},
+    {"join", Tag::Join}, {"in", Tag::In},     {"if", Tag::If},         {"else", Tag::Else},
+    {"jump", Tag::Jump}, {"trap", Tag::Trap}, {"ret", Tag::Return},    {"br", Tag::Branch},
+    {"call", Tag::Call}, {"add", Tag::Add},   {"sub", Tag::Sub},       {"mul", Tag::Mul},
+    {"eq", Tag::Eq},     {"ult", Tag::Ult}};
+
+inline constexpr Keyword punctuation[] = {
+    {"{", Tag::LeftBrace}, {"}", Tag::RightBrace}, {"(", Tag::LeftParen}, {")", Tag::RightParen},
+    {"⟨", Tag::CutOpen},   {"⟩", Tag::CutClose},   {"<", Tag::CutOpen},   {">", Tag::CutClose},
+    {",", Tag::Comma},     {":", Tag::Colon},      {";", Tag::Semicolon}, {"=", Tag::Equal},
+    {"|", Tag::Bar},       {"->", Tag::Arrow}};
+
+inline constexpr std::pair<string_view, unsigned> widths[] = {
+    {"i1", 1}, {"i8", 8}, {"i16", 16}, {"i32", 32}, {"i64", 64}};
+
+unsigned width_of(string_view text);
+Tag classify(string_view word);
+string_view spelling(Tag tag);
+string_view category(Tag tag);
+string describe(Tag tag);
+bool trivia(Tag tag);
+bool primitive(Tag tag);
+bool function_start(Tag tag);
+bool air_end(Tag tag);
+bool lair_end(Tag tag);
+} // namespace air4::syntax

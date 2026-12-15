@@ -1,0 +1,18 @@
+-- A one-line clause body is the bare STATEMENT node, not a block
+-- (`| () -> return "s"` -- the AST shows `clause -> return -> string`).
+-- infer_inner had no statement arm, so that node fell to the default walker,
+-- which merely inferred the child expression and returned a FRESH variable:
+-- the return value was never checked against the function's result type.
+--
+-- Measured before: `fn f : () -> i64 | () -> return "s"` -> 0 mismatches.
+-- (The same program with `return` on its own indented line was reported,
+-- because that form wraps the return in an N_BLOCK.)
+fn bad_one_line : () -> i64
+  | () -> return "s"
+
+fn bad_block : () -> i64
+  | () ->
+      return "s"
+
+fn good_one_line : () -> i64
+  | () -> return 1i64

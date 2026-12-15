@@ -1,0 +1,2 @@
+fn signed_below : i32 -> bool
+  | x -> x < 10i32

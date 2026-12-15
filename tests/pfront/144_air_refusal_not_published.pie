@@ -1,0 +1,7 @@
+-- Proven theory-gate failures must refuse both AIR profiles. A clean emitter
+-- result is not a valid artifact when the final compiler verdict is an error.
+fn main : () -> () ! [Alloc]
+  | () ->
+      let p : *u8 = alloc [u8; 8]
+      free p
+      free p

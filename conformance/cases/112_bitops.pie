@@ -6,7 +6,7 @@ fn bits_clear : (i64, i64) -> i64
   | (val, mask) -> val & ~mask
 
 fn bits_toggle : (i64, i64) -> i64
-  | (val, mask) -> val xor mask
+  | (val, mask) -> val ^ mask
 
 fn bits_count : i64 -> i64
   | n ->

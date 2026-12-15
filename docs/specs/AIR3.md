@@ -1,21 +1,11 @@
-# AIR 3.0 — the low profile (what PEAR 2 consumes)
+# AIR 3.1 — the low profile
 
-> **Version note.** The profile keeps the name **AIR 3.0** because that is when it was introduced, and the
-> reader tests the MAJOR version only (`ver_major >= 3` is what makes `alloca`/`load`/`gep`/`store`/`global`
-> legal; the minor number is used for the 2.x spellings like `to continuation`). The writer currently stamps
-> `AIR_TEXT_MINOR = 1`, so a file on disk reads `air 3.1 low …`. That minor number is not a second profile:
-> nothing in the reader branches on the low profile's minor version, and every example below parses unchanged
-> whether the header says 3.0 or 3.1. If a future change ever *does* make the low profile's minor version
-> meaningful, this note is where the two numbers must be reconciled.
->
-> The profile is marked by the **`low` keyword** (`air 3.0 low M "src";`), not by the major version. The reader
-> used to infer it from `ver_major == 3` as well, which mislabelled the emitter's own non-low output — every
-> 3.x module without the keyword was verified as low-profile, and a hand-written `air 3.0` header on that same
-> text produced 16 bogus V5 "codata in the low profile" violations. Forms that the profile enables
-> (`alloca`/`load`/`gep`/`store`/`global`) still test `ver_major >= 3` per form; deciding which RULES to apply
-> is the keyword's job alone.
+[The AIR 3.1 syntax freeze and grammar](AIR.md#syntax-freeze-air-31) apply here. This profile was
+introduced in 3.0. Its canonical header is `air 3.1 low Main "src";`. The explicit `low` token
+selects the profile. The reader also accepts legacy 3.0 files; a bare `air 3.0` does not set the
+profile flag even though the legacy reader enables memory forms for that version.
 
-AIR 3.0 is AIR 2.x restricted to a **low profile** and extended with explicit memory, so that a consumer can
+Low AIR restricts the general calculus and adds explicit memory, so that a consumer can
 translate it to LLVM IR (or any SSA/CFG machine IR) *one form at a time, with no type inference and no
 evaluation*. It is the level of LLVM's `.ll`: typed values, explicit `alloca`/`load`/`store`/`gep`, basic-block
 structure, calls through pointers, `syscall`, atomics.
@@ -30,14 +20,14 @@ Everything a consumer needs to agree on is stated in this document and enforced 
 `verify` and `lint`; a consumer is correct when its output matches those rules on `tests/air3/`,
 `tests/exec/` and the corpus. The rebuilt backend re-implements this document one form at a time.
 
-Header: `air 3.0 Main "src";`. A file is a list of declarations; the syntax is that of `docs/specs/AIR.md` plus:
+A file is a header followed by declarations. Selected low forms from [the grammar](AIR.md#4-grammar):
 
 | form | meaning |
 |---|---|
 | `alloca(T) : ptr(T)` | one stack slot of type `T` for the activation |
-| `load(p) : T` | read through `p : ptr(T)` |
-| `store(p, v)` | write `v : T` through `p : ptr(T)` |
-| `gep[T](p, i, …) : ptr(U)` | address arithmetic over `T` (struct field index / array index) |
+| `load(p) : T`, `load volatile(p) : T` | read through `p : ptr(T)` |
+| `store(p, v)`, `store volatile(p, v)` | write `v : T` through `p : ptr(T)` |
+| `gep[T](p, i, …) : ptr(U)`, `gep bounds_proven[T](p, i, j) : ptr(U)` | address arithmetic over `T` (struct field index / array index) |
 | `[pub] [extern] global [mut] NAME : T [= c];` | module storage; `c` is a constant tree: int/float/bool/char/null, string, record, tuple, array, zero-array |
 | `declare` / `extern declare f(..) : R` | an external symbol (a name `llvm.*` is an LLVM intrinsic) |
 

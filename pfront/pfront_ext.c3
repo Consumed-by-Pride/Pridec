@@ -572,6 +572,106 @@ fn Node* Parser.parse_pgen_decl(Parser* p)
 const int IRDL_VARIADIC_AUX = 7;   // marks a `..rest` operand in an irdl rule
 
 // `irdl` block: lowering rules of the form `Dialect.op [a, b] ↦ action`.
+/*
+ Standalone graph-IR declarations.
+
+ `graph`, `node`, `edge` and `hyperedge` are IR keywords (reference v.md
+ §"IRDL keywords"), and the language has always accepted a top-level graph
+ description -- the legacy front end parsed it into NODE_GRAPH /
+ NODE_NODE_DECL / NODE_EDGE_DECL and the IRDL table counted it, so a file
+ that only DESCRIBES a graph (no function, no dialect) is a legal program.
+
+ This front end never had the form at all: `graph cfg` parsed as the keyword
+ `graph` in declaration position, which nothing dispatched on, so every
+ following line became an unresolved name. Nine errors for five words.
+
+ The shapes are deliberately the ones the legacy parser accepted, with one
+ addition -- pfront's reader is layout-based, so a member is either an
+ indented line or a braced entry:
+
+     graph cfg
+       node entry
+       node exit
+       edge entry exit
+
+ `edge`/`hyperedge` take endpoint NAMES rather than expressions: they refer
+ to nodes declared in the same graph, which is what makes the description a
+ graph and not three unrelated statements.
+*/
+fn Node* Parser.parse_graph_decl(Parser* p)
+{
+    Tok t = p.advance();                       // `graph`
+    Node* n = p.mk_at(Nk.N_DECL_GRAPH, t);
+    if (pfront_parse::tok_is_member_name(p.ct()) && !p.check(Tk.TOKEN_NEWLINE))
+    {
+        Tok nm = p.advance();
+        n.name_id = p.interner.intern(nm.start, nm.len);
+        n.p.sptr = nm.start;
+        n.p.slen = nm.len;
+    }
+    p.skip_newlines();
+    bool braced = p.accept(Tk.TOKEN_LBRACE);
+    bool indented = false;
+    if (!braced) { indented = p.accept(Tk.TOKEN_INDENT); }
+    p.skip_newlines();
+    while (!p.at_end())
+    {
+        if (braced && p.check(Tk.TOKEN_RBRACE)) { break; }
+        if (indented && p.check(Tk.TOKEN_DEDENT)) { break; }
+        if (!braced && !indented) { break; }
+        if (p.check(Tk.TOKEN_NEWLINE)) { p.advance(); continue; }
+        if (starts_declaration(p.ct()) && !p.check(Tk.TOKEN_KW_NODE)
+            && !p.check(Tk.TOKEN_KW_EDGE) && !p.check(Tk.TOKEN_KW_HYPEREDGE)) { break; }
+        Node* m = p.parse_graph_member();
+        if (m == null) { break; }
+        p.add(n, m);
+        if (!braced) { p.skip_newlines(); }
+        else { p.skip_layout(); }
+    }
+    if (indented) { while (p.accept(Tk.TOKEN_DEDENT)) {} }
+    if (braced) { p.expect(Tk.TOKEN_RBRACE, 1264, "expected '}' to close graph body"); }
+    return n;
+}
+
+// `node NAME` / `edge a b` / `hyperedge a b c`. An edge records the endpoint
+// names it connects; a node records its name. Both are resolved by name
+// against the enclosing graph, so a typo is a diagnostic rather than a
+// silently disconnected node.
+fn Node* Parser.parse_graph_member(Parser* p)
+{
+    Tok t = p.advance();
+    NodeKind k = t.type == Tk.TOKEN_KW_NODE ? Nk.N_DECL_GRAPH_NODE : Nk.N_DECL_GRAPH_EDGE;
+    Node* m = p.mk_at(k, t);
+    bool first = true;
+    // Endpoint names are ordinary identifiers here, including the ones the
+    // lexer keywordised (`exit`, `block`, `region`): in graph-member position
+    // they name a node, they do not start a construct.
+    while (pfront_parse::tok_is_member_name(p.ct()) && !p.check(Tk.TOKEN_NEWLINE))
+    {
+        Tok id = p.advance();
+        Node* seg = p.mk_at(Nk.N_PATH_SEG, id);
+        seg.name_id = p.interner.intern(id.start, id.len);
+        seg.p.sptr = id.start;
+        seg.p.slen = id.len;
+        m.p.aux = m.p.aux + 1;
+        if (first)
+        {
+            m.name_id = seg.name_id;
+            m.p.sptr = seg.p.sptr;
+            m.p.slen = seg.p.slen;
+            first = false;
+        }
+        p.add(m, seg);
+        // An optional `: Type` annotation, as in `node entry : Block*`.
+        if (p.accept(Tk.TOKEN_COLON)) { m.type_ann = p.parse_type(); }
+        // Endpoints are whitespace-separated (`edge entry exit`); a comma is
+        // optional, not required. Requiring one silently kept only the first
+        // endpoint and produced a one-ended edge.
+        p.accept(Tk.TOKEN_COMMA);
+    }
+    return m;
+}
+
 fn Node* Parser.parse_irdl_decl(Parser* p)
 {
     Tok t = p.advance();
@@ -718,6 +818,23 @@ fn Node* Parser.parse_irdl_decl(Parser* p)
 }
 
 // dialect Name { opcode ... }
+// Ordinal of an IRDL member keyword, stored in N_DECL_FIELD.aux so the
+// printer can reproduce the word the source used.
+fn int ir_kw_index(Tk k)
+{
+    switch (k)
+    {
+        case Tk.TOKEN_KW_OPCODE:   return 0;
+        case Tk.TOKEN_KW_NODE:     return 1;
+        case Tk.TOKEN_KW_EDGE:     return 2;
+        case Tk.TOKEN_KW_BLOCK:    return 3;
+        case Tk.TOKEN_KW_REGION:   return 4;
+        case Tk.TOKEN_KW_HYPEREDGE: return 5;
+        case Tk.TOKEN_KW_GRAPH:    return 6;
+        default:                   return 0;
+    }
+}
+
 fn Node* Parser.parse_dialect_decl(Parser* p)
 {
     Tok t = p.advance();
@@ -753,6 +870,16 @@ fn Node* Parser.parse_dialect_decl(Parser* p)
         {
             Tok ok = p.advance();
             Node* op = p.mk_at(Nk.N_DECL_FIELD, ok);
+            /*
+             Which keyword introduced the member. The seven IRDL member kinds
+             are interchangeable to the parser -- `opcode x` and `node x` both
+             become an untyped N_DECL_FIELD -- but they are NOT interchangeable
+             to a reader, and discarding the keyword meant no printer could put
+             the original word back. The formatter in pfront_fmt.c3 works around
+             this by always writing "opcode ", which is lossy; a round-trip
+             printer cannot work around it, so the keyword is kept here.
+            */
+            op.member_kw = ir_kw_index(ok.type);
             if (pfront_parse::tok_is_member_name(p.ct()))
             {
                 Tok nm2 = p.advance();
@@ -949,6 +1076,43 @@ fn void Linter.walk(Linter* l, Node* n, int depth)
     {
         bool used = (n.flags & pfront_core::NF_USED) != 0;
         if (n.sym != null && n.sym.used) { used = true; }
+        /*
+         A MODULE-SCOPE `let`/`const` is used by a different function than the one
+         that declares it: the read links the IDENT to the binding declaration
+         (`ident 'g' -> let 'g'`), and the resolver marks the SYMBOL used, but the
+         pattern that owns the name is inspected here and its flag was never
+         touched. So every module global -- read-only ones included -- reported
+         W4001 "unused binding", which is why 255_mutable_globals saw three
+         warnings for three globals that `bump` and `main` both use.
+        */
+        if (!used && n.parent != null)
+        {
+            Node* decl = n.parent;
+            if (decl.kind == Nk.N_DECL_LET || decl.kind == Nk.N_DECL_CONST
+                || decl.kind == Nk.N_DECL_STATIC)
+            {
+                if ((decl.flags & pfront_core::NF_USED) != 0) { used = true; }
+                if (decl.kind == Nk.N_DECL_STATIC && (decl.flags & pfront_core::NF_MUT) == 0) { used = true; }
+            }
+        }
+        /*
+         Handler arms name the operation they intercept, not a binding:
+         `| Ask.ask() -> …` and `| return(x) -> …` both put a pattern ident where
+         the syntax requires one, and neither binds anything the body can read.
+         They are not "unused bindings" and cannot be written with a leading '_'
+         (the parser needs the keyword / operation name), so they are exempt.
+        */
+        if (!used && n.parent != null && n.parent.kind == Nk.N_HANDLER_ARM) { used = true; }
+        /*
+         Shorthand field patterns. `{ B }` inside a pattern means "this field is
+         present"; when the field's name is also a binder the parser synthesises
+         one at the FIELD's own position. Nobody wrote a binding there, so
+         "unused binding (prefix with '_')" is advice that cannot be acted on --
+         there is no identifier in the source to prefix. Recognised by position
+         coincidence, which is exactly how the synthesised node is built.
+        */
+        if (!used && n.parent != null && n.parent.kind == Nk.N_PAT_FIELD
+            && n.parent.line == n.line && n.parent.col == n.col) { used = true; }
         if (!used && !name_is_ignored(n))
         {
             l.unused_bindings = l.unused_bindings + 1;

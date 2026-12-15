@@ -501,6 +501,8 @@ fn Val Ll.aggregate(Ll* l, AirPrd* p)
 fn Val Ll.gep(Ll* l, AirPrd* p)
 {
     Val v; v.op = "undef"; v.ty = null;
+    if (p.bval && !air_util::bounds_proven_valid(l.m, p))
+    { l.err("bounds_proven requires a literal in-range i64 array index:", null); return v; }
     Val b = l.prd(p.subs[0]);
     if (b.ty == null || b.ty.tag != ATYP_PTR) { l.err("gep base is not a pointer", null); return v; }
     AirTyp* cur = p.ty_arg;

@@ -1,0 +1,108 @@
+-- Known-good Pride skeleton. Verified to emit on 2026-12-14 (c3c 0.8.7 build).
+--
+-- LAWS learned by measurement. Break one and the program will not emit:
+--   1. MULTI-PARAMETER functions need BOTH a tuple type and a tuple pattern:
+--        fn f : (i64, i64) -> i64
+--          | (a, b) -> a + b            <-- correct
+--        fn f : i64, i64 -> i64
+--          | a, b -> a + b              <-- parses WRONG, twice over
+--      A bare comma list is accepted by neither side. The failure surfaces on
+--      the `|` line as "expected an expression", so it looks like the body is
+--      broken when the signature is.
+--   2. Enum payloads are i64-valued: a scalar, a pointer, or the enum itself.
+--      A struct payload is illegal (E3353 "enum payload field must be a single
+--      word"). Box a struct behind *T.
+--   3. Higher-order code passes a function by NAME (apply_fn(add5, x)). A
+--      `|x| expr` closure literal inside a `let` is a parse error.
+--   4. `.len` needs a named alias (`type Str = str`); it is refused on a raw
+--      `str` local ("field is not declared: len").
+
+type Str = str
+
+struct Point
+  x : i64
+  y : i64
+
+struct Rect
+  origin : Point
+  w : i64
+  h : i64
+
+enum Cmd
+  | Move(*Point)
+  | Scale(i64)
+  | Stop
+
+effect Log
+  write : Str -> i64
+
+fn area : Rect -> i64
+  | r -> r.w * r.h
+
+fn apply : (Rect, Cmd) -> Rect
+  | (r, c) ->
+      match c
+        | Move(p) -> Rect { origin: *p, w: r.w, h: r.h }
+        | Scale(k) -> Rect { origin: r.origin, w: r.w * k, h: r.h * k }
+        | Stop -> r
+
+fn bump : *i64 -> i64
+  | p ->
+      *p = *p + 1i64
+      *p
+
+fn sum_to : i64 -> i64
+  | n ->
+      let mut s = 0i64
+      for i in 0i64..n do
+        s = s + i
+      s
+
+fn countdown : i64 -> i64
+  | n ->
+      let mut k = n
+      let mut steps = 0i64
+      do
+        k = k - 1i64
+        steps = steps + 1i64
+      while k > 0i64
+      steps
+
+fn slen : Str -> i64
+  | s -> s.len
+
+-- higher-order: a function is passed BY NAME. A `|x| expr` literal in a `let`
+-- does not parse (error 1, on the `let` line). Declare the fn, pass its name.
+fn add5 : i64 -> i64
+  | x -> x + 5
+
+fn apply_fn : (i64 -> i64, i64) -> i64
+  | (f, x) -> f(x)
+
+fn twice : i64 -> i64
+  | n -> apply_fn(add5, n) + apply_fn(add5, n) - 10i64
+
+struct Box<T>
+  v : T
+
+fn unbox_i : Box<i64> -> i64
+  | b -> b.v
+
+fn clamp : (i64, i64, i64) -> i64
+  | (v, lo, hi) ->
+      if v < lo then lo else if v > hi then hi else v
+
+fn main : () -> i64
+  | () ->
+      let mut counter = 0i64
+      let r = Rect { origin: Point { x: 0i64, y: 0i64 }, w: 3i64, h: 4i64 }
+      let r2 = apply(r, Cmd.Scale(2i64))
+      let a = area(r2)
+      let c = bump(&counter)
+      let s = sum_to(4i64)
+      let d = countdown(3i64)
+      let n = slen("hello")
+      let t = twice(5i64)
+      let b = unbox_i(Box { v: 7i64 })
+      let cl = clamp(a, 0i64, 100i64)
+      c + s + d + n + t + b + cl

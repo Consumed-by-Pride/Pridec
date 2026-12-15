@@ -1,0 +1,16 @@
+lair 4.0;
+module @Series {
+  pub fn @sum(%n: i32) -> i32 {
+  ^entry:
+    jump ^loop(%n, 0);
+  ^loop(%i: i32, %acc: i32):
+    %stop = eq %i, 0 : i32;
+    br %stop, ^done(), ^step();
+  ^done():
+    ret %acc;
+  ^step():
+    %next = sub %i, 1 : i32;
+    %total = add %acc, %i : i32;
+    jump ^loop(%next, %total);
+  }
+}

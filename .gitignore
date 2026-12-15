@@ -24,7 +24,6 @@
 !/tests/air3/**/*.air
 *.low.air
 # ── Editor / tool detritus ──────────────────────────────────────────────
-.understand-anything/
 .vscode/
 .cache/
 redteam/

@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/../../.."
+PIEPARSER=${PIEPARSER:-./pieparser}
+PFRONTC=${PFRONTC:-./pfrontc}
+AIR4=${AIR4:-./AIR/build/air4}
+for tool in "$PFRONTC" "$AIR4"; do
+  [[ -x "$tool" ]] || { echo "missing executable: $tool" >&2; exit 2; }
+done
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+for source in add_u32 sub_u32 mul_u32 eq_u32 ult_u32 signed_lt_i32 calls temp_collision if_u32; do
+  result_name=air4_tmp_0
+  case "$source" in
+    add_u32) operation='add(' ;;
+    sub_u32) operation='sub(' ;;
+    mul_u32) operation='mul(' ;;
+    eq_u32) operation='eq(' ;;
+    ult_u32) operation='ult(' ;;
+    signed_lt_i32) operation='ult('; result_name=air4_tmp_0 ;;
+    calls) operation='call @increment(' ;;
+    temp_collision) operation='add('; result_name=air4_tmp_1 ;;
+    if_u32) operation='if %air4_cond_0 {'; result_name=air4_tmp_0 ;;
+  esac
+  cp "tests/pfront/air4/$source.pie" "$tmp/$source.pie"
+  "$PIEPARSER" --quiet --no-theory "$tmp/$source.pie" >"$tmp/$source.log" 2>&1
+  grep -F 'air 4.0;' "$tmp/$source.air4" >/dev/null
+  if [[ "$source" == if_u32 ]]; then
+    grep -F "if %air4_cond_0 {" "$tmp/$source.air4" >/dev/null
+  else
+    grep -F "let %$result_name = $operation" "$tmp/$source.air4" >/dev/null
+  fi
+  if [[ "$source" == signed_lt_i32 ]]; then
+    grep -F '2147483648:i32' "$tmp/$source.air4" >/dev/null
+    grep -F 'let %air4_tmp_0 = ult(' "$tmp/$source.air4" >/dev/null
+  fi
+  "$AIR4" check "$tmp/$source.air4"
+done
+
+# The old artifact path remains an independent, working baseline.
+"$PFRONTC" --quiet --no-theory --emit-air "$tmp/add_u32.pie" >"$tmp/legacy.log" 2>&1
+test -s "$tmp/add_u32.air"
+
+cp tests/pfront/air4/refuse_undefined.pie "$tmp/refuse_undefined.pie"
+printf 'stale artifact\n' > "$tmp/refuse_undefined.air4"
+set +e
+"$PIEPARSER" --quiet --no-theory "$tmp/refuse_undefined.pie" >"$tmp/refusal.log" 2>&1
+status=$?
+set -e
+[[ $status -eq 2 ]] || { cat "$tmp/refusal.log" >&2; echo "expected source-error exit 2, got $status" >&2; exit 1; }
+grep -F 'refusing to emit AIR 4' "$tmp/refusal.log" >/dev/null
+test ! -e "$tmp/refuse_undefined.air4"
+
+echo 'Pfront -> AIR 4.0 lowering + legacy baseline + invalid-source stale-output checks: PASS'

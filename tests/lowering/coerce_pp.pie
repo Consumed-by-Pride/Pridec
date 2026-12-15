@@ -1,0 +1,28 @@
+-- EXIT: 0
+-- The minimal reproduction of the nested-wrapper case left over by the
+-- round-01 fix: a `ptr` slot reached by reference arrives at a parameter
+-- declared `*T`.
+--
+-- `take` wants `*Continuation`; it is handed `&raw`, whose type is `p.p.u8`
+-- (AIR spells the untyped pointer `ptr` as `p.u8`). The argument is therefore
+-- a REFERENCE TO THE UNTYPED POINTER SLOT, and `ptr` and `*T` are the same
+-- 64-bit address. The conversion is a real load of the slot followed by the
+-- pointer re-tag -- never a bare re-type of the reference, which would pass
+-- the ADDRESS OF THE SLOT where the address STORED IN the slot was wanted.
+--
+-- This is the shape `effects.cont_verify_fusion_law(&cont, 1)` has in
+-- examples/hybrid_scoped_effects_showcase.pie (the parameter there is
+-- `*effects.Continuation`, a newtype over `ptr`).
+mod t
+
+struct Continuation
+  raw : ptr
+
+fn take : *Continuation -> i64
+  | c -> c.raw as i64
+
+fn main : () -> i32
+  | () ->
+      let raw : ptr = null
+      let got : i64 = take(&raw)
+      if got == 0i64 then 0 else 1
