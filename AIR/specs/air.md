@@ -10,8 +10,10 @@ function = ["pub"], "def", global, params, "->", type, "as", dest, body ;
 body     = "{", command, "}" ;
 command  = {binding}, end ;
 binding  = "let", local, "=", operation, ";" ;
-operation = op, "(", value, ",", value, ")" | "call", global, args ;
+operation = op, "(", value, ",", value, ")" | cvt, "(", value, ")", ":", type
+         | "call", global, args ;
 op       = "add" | "sub" | "mul" | "eq" | "ult" ;
+cvt      = "trunc" | "zext" | "sext" ;
 value    = local | natural, ":", type ;
 args     = "(", [value, {",", value}], ")" ;
 end      = "⟨", value, "|", dest, "⟩"
@@ -32,6 +34,7 @@ A body has exactly one final command. No fallthrough after a cut, implicit retur
 - `join ^k(params) { K } in { C }` defines a local continuation and starts with **C**, not K. `^k` is in scope in both bodies, so K may loop. Its parameters are in scope only in K. K sees the surrounding lexical environment, not new names bound inside C. No continuation escapes its function.
 - `jump ^k(args);` transfers control to a local join, binding all arguments simultaneously, with exact arity and types. There is no return to the jump site. `⟨v | ^k⟩` transfers one value to a unary join or to the function's return consumer. `jump` is not a second spelling for function return.
 - `trap;` ends the entire computation abnormally. It has no successor, no fabricated return value and cannot be optimized into arbitrary behavior. An infinite sequence of transfers diverges; it is not a trap.
+- A conversion binding `let %r = sext(%x) : i64;` is the only binding whose result type is written: the operand carries its own width and the annotation names the result. `trunc` requires a narrower result, `zext` and `sext` a wider one; a same-width conversion is rejected. The conversion operators and their exact meanings are defined in the [shared value model](text.md).
 
 ## How the calculus fits
 

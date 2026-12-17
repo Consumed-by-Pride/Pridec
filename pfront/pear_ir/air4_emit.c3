@@ -3108,8 +3108,29 @@ fn Val lower_val(Ctx* c, Node* e, char* preferred, TyInfo* exp)
                 if (!lit0) { v.ty = to; return v; }
                 return lower_val(c, c0, preferred, &to);
             }
-            fail(c, e, (char*)"cast between different AIR 4 types is not yet lowered (the AIR 4 kernel has no conversion operations)");
-            return val_lit(0, ty_default(), false);
+            // Width change: AIR 4 has explicit conversions. The AIR type is
+            // an iN bitvector with no signedness, so the source type picks
+            // sign vs zero extension; narrowing keeps the low bits.
+            if (!v.ty.set || v.ty.width == to.width) { v.ty = to; return v; }
+            char[16] cop;
+            if (to.width < v.ty.width) { copy_str(&cop[0], 16, "trunc"); }
+            else if (v.ty.sg) { copy_str(&cop[0], 16, "sext"); }
+            else { copy_str(&cop[0], 16, "zext"); }
+            char* rname = fresh(c, preferred);
+            if (c.err != null) { return val_lit(0, ty_default(), false); }
+            char[160] vs;
+            val_str(&v, &vs[0], 160);
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, rname);
+            emit_s(c, " = ");
+            emit_s(c, &cop[0]);
+            emit_s(c, "(");
+            emit_s(c, &vs[0]);
+            emit_s(c, ") : ");
+            emit_s(c, &to.air[0]);
+            emit_s(c, ";\n");
+            return val_name(rname, to);
         }
         case Nk.N_EXPR_ASSUME:
         {

@@ -14,8 +14,10 @@ function = ["pub"], "fn", global, params, "->", type, "{", entry, {block}, "}" ;
 entry    = "^entry", ":", {binding}, term ;
 block    = dest, params, ":", {binding}, term ;
 binding  = local, "=", instr, ";" ;
-instr    = op, arg, ",", arg, ":", type | "call", global, args, ":", type ;
+instr    = op, arg, ",", arg, ":", type | cvt, arg, ":", type
+         | "call", global, args, ":", type ;
 op       = "add" | "sub" | "mul" | "eq" | "ult" ;
+cvt      = "trunc" | "zext" | "sext" ;
 arg      = local | natural ;
 args     = "(", [arg, {",", arg}], ")" ;
 edge     = dest, args ;
@@ -29,6 +31,7 @@ term     = "ret", arg, ";" | "trap", ";" | "jump", edge, ";"
 |---|---|
 | `%v = sub %x, 1 : i32;` | Both operands and result are `i32`. |
 | `%b = ult %x, 8 : i32;` | Both operands are `i32`; the result is `i1`. |
+| `%v = sext %x : i64;` | `%x` is `i32`; the result is `i64`. For a conversion the annotation is the result, not the operand width. |
 | `%v = call @f(%x) : i8;` | Result is `i8`, which must match `@f`. Arguments are typed by its signature. |
 | `br %b, ^yes(), ^no();` | The condition is `i1`. Transfer to the first edge for 1, second for 0. |
 | `jump ^next(2, %v);` | Destination parameters determine operand types, including literals. |

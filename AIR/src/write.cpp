@@ -37,7 +37,8 @@ struct Writer {
             out << inst.op;
             if (low && !call) out << ' ';
             args(inst.args, !low || call);
-            if (low) out << " : i" << inst.width;
+            bool cvt = inst.op == "trunc" || inst.op == "zext" || inst.op == "sext";
+            if (low || cvt) out << " : i" << inst.width;
             out << ";\n";
         }
         const auto& e = block.end;

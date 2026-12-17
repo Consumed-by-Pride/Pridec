@@ -57,7 +57,7 @@ string_view role(Tag tag, string_view owner) {
     case Tag::Call:
         return "opcode";
     default:
-        return primitive(tag) ? "opcode" : "";
+        return primitive(tag) || conversion(tag) ? "opcode" : "";
     }
 }
 
@@ -68,6 +68,8 @@ string_view field(string_view parent, string_view child, size_t ordinal) {
         return child;
     if (parent == "binary")
         return ordinal ? "rhs" : "lhs";
+    if (parent == "conversion")
+        return "operand";
     if (parent == "if") {
         if (ordinal == 0)
             return "condition";

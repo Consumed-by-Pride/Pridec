@@ -93,7 +93,7 @@ void Parser::separator(Tag t, string_view context) {
         insert = at(Tag::Type) || (low && (at(Tag::Local) || lair_end(tag())));
         break;
     case Tag::Equal:
-        insert = primitive(tag()) || at(Tag::Call);
+        insert = primitive(tag()) || conversion(tag()) || at(Tag::Call);
         break;
     case Tag::Bar:
         insert = at(Tag::Destination);

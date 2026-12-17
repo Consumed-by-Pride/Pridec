@@ -108,6 +108,17 @@ bool primitive(Tag tag) {
     }
 }
 
+bool conversion(Tag tag) {
+    switch (tag) {
+    case Tag::Trunc:
+    case Tag::Zext:
+    case Tag::Sext:
+        return true;
+    default:
+        return false;
+    }
+}
+
 bool function_start(Tag tag) { return tag == Tag::Public || tag == Tag::Def || tag == Tag::Fn; }
 
 bool air_end(Tag tag) {

@@ -29,6 +29,8 @@ string_view title(RuleId id) {
         return "additional parameters";
     case RuleId::Primitive:
         return "binary operator";
+    case RuleId::Conversion:
+        return "conversion operator";
     case RuleId::AirBody:
         return "AIR body";
     case RuleId::AirCommand:
