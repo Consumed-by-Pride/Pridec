@@ -60,7 +60,10 @@ enum class Tag {
     Sub,
     Mul,
     Eq,
-    Ult
+    Ult,
+    Trunc,
+    Zext,
+    Sext
 };
 
 struct Token {
@@ -79,7 +82,8 @@ inline constexpr Keyword keywords[] = {
     {"join", Tag::Join}, {"in", Tag::In},     {"if", Tag::If},         {"else", Tag::Else},
     {"jump", Tag::Jump}, {"trap", Tag::Trap}, {"ret", Tag::Return},    {"br", Tag::Branch},
     {"call", Tag::Call}, {"add", Tag::Add},   {"sub", Tag::Sub},       {"mul", Tag::Mul},
-    {"eq", Tag::Eq},     {"ult", Tag::Ult}};
+    {"eq", Tag::Eq},     {"ult", Tag::Ult},    {"trunc", Tag::Trunc},    {"zext", Tag::Zext},
+    {"sext", Tag::Sext}};
 
 inline constexpr Keyword punctuation[] = {
     {"{", Tag::LeftBrace}, {"}", Tag::RightBrace}, {"(", Tag::LeftParen}, {")", Tag::RightParen},
@@ -97,6 +101,7 @@ string_view category(Tag tag);
 string describe(Tag tag);
 bool trivia(Tag tag);
 bool primitive(Tag tag);
+bool conversion(Tag tag);
 bool function_start(Tag tag);
 bool air_end(Tag tag);
 bool lair_end(Tag tag);

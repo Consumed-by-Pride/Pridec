@@ -165,7 +165,7 @@ c3c:
 	@$(C3C) --version >/dev/null && echo "c3c available: $(C3C)"
 
 # ── Tests ───────────────────────────────────────────────────────────────
-test: test-vision test-pfront test-conform test-fmt test-modules test-harness test-experiments test-subtype test-type-store test-air-contracts test-air test-air3 test-lowering test-bounty test-grown test-tokei
+test: test-vision test-pfront test-conform test-fmt test-modules test-harness test-experiments test-subtype test-type-store test-air-contracts test-air test-air3 test-lowering test-bounty test-grown test-tokei test-runtime
 
 # The goal sentence exists in exactly one place -- the owner's words -- and is
 # quoted in the four files a new agent is told to read. This checks it is still
@@ -339,6 +339,15 @@ clean:
 test-tokei: pfrontc
 	python3 tests/tokei/test_fixtures.py
 	./tests/tokei/run.sh
+
+# P1 substrate (data stacks + B2n2 page policy): docs/design/MEMORY_MODEL_V0.md
+# step 3. Page policy derived from Goose (Apache-2.0), see runtime/pride_rt.h.
+.PHONY: test-runtime
+CC ?= gcc
+test-runtime:
+	$(CC) -O2 -std=c11 -Wall -Wextra -Iruntime -o /tmp/pride_rt_test \
+		tests/runtime/test_data_stack.c runtime/pride_rt.c
+	/tmp/pride_rt_test
 
 # examples/tokei/stress.pie is generated: its value is the number of functions,
 # not their content. Regenerate and diff to prove the checked-in file is current

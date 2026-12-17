@@ -22,7 +22,7 @@ bool word_like(Tag tag) {
     case Tag::Bad:
         return true;
     default:
-        return category(tag) == "keyword" || primitive(tag);
+        return category(tag) == "keyword" || primitive(tag) || conversion(tag);
     }
 }
 

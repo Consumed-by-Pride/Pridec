@@ -25,6 +25,8 @@ void Grammar::common() {
     for (auto [word, tag] : keywords) {
         if (primitive(tag))
             add(R::Primitive, {tag});
+        if (conversion(tag))
+            add(R::Conversion, {tag});
     }
 }
 
@@ -49,6 +51,8 @@ void Grammar::air() {
     add(R::AirCommand, {T::Trap, T::Semicolon});
     add(R::AirOperation,
         {R::Primitive, T::LeftParen, R::AirValue, T::Comma, R::AirValue, T::RightParen});
+    add(R::AirOperation,
+        {R::Conversion, T::LeftParen, R::AirValue, T::RightParen, T::Colon, T::Type});
     add(R::AirOperation, {T::Call, {T::Global, U::Callee}, R::AirArguments});
     add(R::AirValue, {{T::Local, U::Operand}});
     add(R::AirValue, {T::Integer, T::Colon, T::Type});
@@ -84,6 +88,7 @@ void Grammar::lair() {
     add(R::LairCommand,
         {T::Branch, R::LairValue, T::Comma, R::Edge, T::Comma, R::Edge, T::Semicolon});
     add(R::LairOperation, {R::Primitive, R::LairValue, T::Comma, R::LairValue});
+    add(R::LairOperation, {R::Conversion, R::LairValue});
     add(R::LairOperation, {T::Call, {T::Global, U::Callee}, R::LairArguments});
     add(R::LairValue, {{T::Local, U::Operand}});
     add(R::LairValue, {T::Integer});

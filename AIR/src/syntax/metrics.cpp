@@ -28,7 +28,7 @@ struct Walker {
         }
         if (kind == "call")
             ++value.calls;
-        else if (kind == "binary")
+        else if (kind == "binary" || kind == "conversion")
             ++value.primitives;
         if (kind == "lair.entry" || kind == "lair.block")
             ++value.blocks;

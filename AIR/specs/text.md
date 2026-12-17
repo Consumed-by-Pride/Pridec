@@ -33,6 +33,16 @@ Spaces, tabs, CR and LF separate tokens. CRLF counts as one newline, as do lone 
 
 Both inputs must have the same width. All five operators are pure and total. No implicit overflow assumptions, poison, traps or host-language signed overflow. This is a small defined baseline, not a choice of arithmetic for every source language.
 
+Three conversion operators change the width. Each takes one input and names its result type where the language grammar annotates an instruction (`let %r = sext(%x) : i64;` in AIR, `%r = sext %x : i64;` in LAIR):
+
+| Operator | Input | Result | Exact meaning |
+|---|---|---|---|
+| `trunc` | `iN` | `iM`, M < N | the low M bits of the input |
+| `zext` | `iN` | `iM`, M > N | the input in the low N positions, zeros above |
+| `sext` | `iN` | `iM`, M > N | the input with bit N−1 copied into every position at or above N |
+
+A conversion whose result width equals its input width is not a conversion and is rejected. The three conversions are pure and total like the five operators. Signedness is not part of an `iN`: a producer that knows a value is negative chooses `sext`, one that knows it is not chooses `zext`.
+
 ### Text stability goal
 
 Print one header line, one module, declarations and operands in input order, decimal literals in shortest form, one space after `,` and `:` except for AIR literal annotations, LF endings and a final newline. Use the Unicode cut spelling in canonical AIR. Preserve symbol names; omit comments in canonical output. The specimens illustrate preferred layout. Exact byte formatting is not frozen. Future tests must compare parsed structure as well as printer idempotence; a stable printer that drops operands is still wrong.

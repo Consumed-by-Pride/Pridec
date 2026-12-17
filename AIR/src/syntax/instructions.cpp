@@ -56,6 +56,29 @@ void Parser::operation(Binding& inst) {
         auto start = here().span.begin;
         error("P031", "direct invocation requires 'call'", {}, Fix{{start, start}, "call "});
     }
+    if (conversion(tag())) {
+        Rule convert(*this, "conversion");
+        inst.op = take_text();
+        if (build_ir)
+            inst.args.reserve(1);
+        auto operand = [&] {
+            auto arg = value();
+            if (build_ir)
+                inst.args.push_back(std::move(arg));
+        };
+        if (low) {
+            if (at(Tag::LeftParen))
+                wrong_language("parenthesized operand", "cvt operand : type");
+            operand();
+            return;
+        }
+        auto left = need(Tag::LeftParen);
+        operand();
+        expect_close(Tag::RightParen, left);
+        separator(Tag::Colon, "before conversion result type");
+        inst.width = type();
+        return;
+    }
     if (!primitive(tag()))
         unknown_operation();
     Rule binary(*this, "binary");

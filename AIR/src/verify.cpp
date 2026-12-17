@@ -56,6 +56,16 @@ struct Checker {
                 arguments(inst.at, inst.args, callee.params);
                 if (inst.width && inst.width != callee.result) inst.at.fail("wrong call result width");
                 inst.width = callee.result;
+            } else if (inst.op == "trunc" || inst.op == "zext" || inst.op == "sext") {
+                if (inst.args.size() != 1) inst.at.fail("conversion takes exactly one operand");
+                if (!inst.width) inst.at.fail("conversion needs a result type");
+                unsigned in = value(inst.args[0]);
+                bool narrower = inst.op == "trunc";
+                if (narrower ? !(inst.width < in) : !(inst.width > in))
+                    inst.at.fail(inst.op + " result i" + std::to_string(inst.width) +
+                                 " does not differ from operand i" + std::to_string(in) +
+                                 (narrower ? " in the narrowing direction"
+                                           : " in the widening direction"));
             } else {
                 inst.width = value(inst.args[0], inst.width);
                 value(inst.args[1], inst.width);
