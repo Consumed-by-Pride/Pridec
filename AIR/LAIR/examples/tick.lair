@@ -1,0 +1,13 @@
+lair 4.0;
+module @Counter {
+  pub fn @tick(%x: i8) -> i8 {
+  ^entry:
+    %full = eq %x, 255 : i8;
+    br %full, ^full(), ^step();
+  ^full():
+    ret %x;
+  ^step():
+    %next = add %x, 1 : i8;
+    ret %next;
+  }
+}

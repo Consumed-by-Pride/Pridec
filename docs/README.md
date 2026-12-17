@@ -14,7 +14,7 @@ that boundary is built yet.
 | Learn the language | [`reference/v.md`](reference/v.md) — the language spec; [`pride/SYNTAX.md`](pride/SYNTAX.md) — the syntax as implemented |
 | Work on the front end | [`pfront/README.md`](pfront/README.md) |
 | Understand the analyses | [`pfront/THEORY.md`](pfront/THEORY.md) |
-| Read the `.air` contract | [`specs/AIR.md`](specs/AIR.md) and [`specs/AIR3.md`](specs/AIR3.md) |
+| Read the AIR contracts | [`specs/AIR.md`](specs/AIR.md), [`specs/AIR3.md`](specs/AIR3.md), and the independent AIR 4.0 draft at [`../AIR/specs/air.md`](../AIR/specs/air.md) |
 | Track the frontend campaign | [`design/FRONTEND_150K.md`](design/FRONTEND_150K.md) |
 
 ---
@@ -63,8 +63,11 @@ parser: unsupported source is refused, and AIR 3 remains available during
 migration.
 
 `pfrontc --emit-air-low` selects the AIR 3.0 low profile; `./pieparser`
-selects the checked AIR 4.0 source-to-IR path. `airtool` is the AIR 3 reference
-consumer: `verify-low`, `verify`, `lint`.
+selects the checked AIR 4.0 source-to-IR path. The independent AIR 4 grammar,
+specification, and verifier sources are checked in under `AIR/`; build the
+checker manually with `make -C AIR build/air4`, or let `make test-pfront-air4`
+build it automatically. `airtool` is the AIR 3 reference consumer:
+`verify-low`, `verify`, `lint`.
 
 ---
 

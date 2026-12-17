@@ -1,0 +1,21 @@
+lair 4.0;
+module @Guard {
+  pub fn @checked_square(%x: i8) -> i8 {
+  ^entry:
+    %fits = ult %x, 16 : i8;
+    br %fits, ^pass(), ^fail();
+  ^pass():
+    jump ^accept(%x);
+  ^fail():
+    trap;
+  ^accept(%y: i8):
+    %result = call @square(%y) : i8;
+    ret %result;
+  }
+
+  fn @square(%v: i8) -> i8 {
+  ^entry:
+    %product = mul %v, %v : i8;
+    ret %product;
+  }
+}

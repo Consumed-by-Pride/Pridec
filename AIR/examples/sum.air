@@ -1,0 +1,17 @@
+air 4.0;
+module @Series {
+  pub def @sum(%n: i32) -> i32 as ^done {
+    join ^loop(%i: i32, %acc: i32) {
+      let %stop = eq(%i, 0:i32);
+      if %stop {
+        ⟨%acc | ^done⟩
+      } else {
+        let %next = sub(%i, 1:i32);
+        let %total = add(%acc, %i);
+        jump ^loop(%next, %total);
+      }
+    } in {
+      jump ^loop(%n, 0:i32);
+    }
+  }
+}

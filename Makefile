@@ -122,7 +122,7 @@ AIR_READ_CORE := pfront/pfront_core.c3 pfront/pear_ir/air_ir.c3 pfront/pear_ir/a
              pfront/pear_ir/air_read.c3 pfront/pear_ir/air_facts.c3
 
 # ── Top-level targets ───────────────────────────────────────────────────
-.PHONY: test-modules all c3c air-boundary air-pass lint-pride test test-pfront test-conform test-fmt test-bounty test-grown test-tokei test-harness test-experiments test-subtype test-type-store test-air-contracts test-air test-air3 test-lowering airtool pieparser clean \
+.PHONY: test-modules all c3c air-boundary air-pass lint-pride test test-pfront test-conform test-fmt test-bounty test-grown test-tokei test-harness test-experiments test-subtype test-type-store test-air-contracts test-air test-air3 test-lowering airtool air4-checker pieparser clean \
         air-everything
 
 all: $(BINARY)
@@ -195,15 +195,20 @@ test-pfront: $(BINARY)
 pieparser: $(BINARY)
 	@test -x ./pieparser || { echo "pieparser launcher is missing or not executable" >&2; exit 1; }
 
-# Optional AIR 4 vertical slice; requires the independent AIR/air4 checker.
+# Build the independent AIR4 verifier from the checked-in AIR source tree.
+air4-checker:
+	$(MAKE) -C AIR build/air4
+
+# Optional AIR 4 vertical slice. The checker is built here, not assumed to
+# exist as an ignored workspace artifact or user-provided executable.
 .PHONY: test-pfront-air4
-test-pfront-air4: pieparser
+test-pfront-air4: pieparser air4-checker
 	PIEPARSER=./pieparser PFRONTC=./$(BINARY) AIR4=$${AIR4:-./AIR/build/air4} bash tests/pfront/air4/run.sh
 
 # Full corpus gate. This is deliberately separate from the passing slice tests
 # until every clean source in Pfront/conformance lowers and verifies as AIR 4.
 .PHONY: test-pfront-air4-coverage
-test-pfront-air4-coverage: pieparser
+test-pfront-air4-coverage: pieparser air4-checker
 	PIEPARSER=./pieparser PFRONTC=./$(BINARY) AIR4=$${AIR4:-./AIR/build/air4} python3 tests/pfront/air4/coverage.py
 
 test-conform: $(BINARY)

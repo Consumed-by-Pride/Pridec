@@ -80,3 +80,6 @@ tests/air3/prog/*.air
 
 # Vendored third-party checkouts (benchmark harness input, not our source).
 /vendor/
+
+# Python venvs (cmake/ninja bootstrap).
+/.venv/

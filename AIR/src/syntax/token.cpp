@@ -1,0 +1,121 @@
+#include "token.hpp"
+
+namespace air4::syntax {
+unsigned width_of(string_view text) {
+    for (auto [name, width] : widths) {
+        if (name == text)
+            return width;
+    }
+    return 0;
+}
+
+Tag classify(string_view word) {
+    if (width_of(word))
+        return Tag::Type;
+    for (auto [text, kind] : keywords) {
+        if (word == text)
+            return kind;
+    }
+    return Tag::Word;
+}
+
+string_view spelling(Tag tag) {
+    for (auto [text, kind] : punctuation) {
+        if (kind == tag)
+            return text;
+    }
+    for (auto [text, kind] : keywords) {
+        if (kind == tag)
+            return text;
+    }
+    return {};
+}
+
+string_view category(Tag tag) {
+    switch (tag) {
+    case Tag::Eof:
+        return "eof";
+    case Tag::Bad:
+        return "invalid";
+    case Tag::Space:
+        return "space";
+    case Tag::Newline:
+        return "newline";
+    case Tag::Comment:
+        return "comment";
+    case Tag::Word:
+        return "word";
+    case Tag::Global:
+        return "global";
+    case Tag::Local:
+        return "local";
+    case Tag::Destination:
+        return "destination";
+    case Tag::Integer:
+        return "integer";
+    case Tag::Version:
+        return "version";
+    case Tag::Type:
+        return "type";
+    case Tag::CutOpen:
+        return "cut-open";
+    case Tag::CutClose:
+        return "cut-close";
+    default:
+        if (primitive(tag))
+            return "primitive";
+        for (auto symbol : punctuation)
+            if (symbol.tag == tag)
+                return "punctuation";
+        return "keyword";
+    }
+}
+
+string describe(Tag tag) {
+    switch (tag) {
+    case Tag::Eof:
+        return "end of file";
+    case Tag::Local:
+        return "%local";
+    case Tag::Destination:
+        return "^destination";
+    case Tag::Global:
+        return "@global";
+    case Tag::Type:
+        return "i1, i8, i16, i32 or i64";
+    case Tag::Integer:
+        return "unsigned decimal literal";
+    default:
+        auto literal = spelling(tag);
+        if (!literal.empty())
+            return "'" + string(literal) + "'";
+        return string(category(tag));
+    }
+}
+
+bool trivia(Tag tag) { return tag == Tag::Space || tag == Tag::Newline || tag == Tag::Comment; }
+
+bool primitive(Tag tag) {
+    switch (tag) {
+    case Tag::Add:
+    case Tag::Sub:
+    case Tag::Mul:
+    case Tag::Eq:
+    case Tag::Ult:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool function_start(Tag tag) { return tag == Tag::Public || tag == Tag::Def || tag == Tag::Fn; }
+
+bool air_end(Tag tag) {
+    return tag == Tag::Join || tag == Tag::If || tag == Tag::Jump || tag == Tag::Trap ||
+           tag == Tag::CutOpen;
+}
+
+bool lair_end(Tag tag) {
+    return tag == Tag::Return || tag == Tag::Branch || tag == Tag::Jump || tag == Tag::Trap;
+}
+} // namespace air4::syntax
