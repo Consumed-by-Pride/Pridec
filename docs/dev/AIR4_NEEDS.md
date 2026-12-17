@@ -14,3 +14,44 @@ This is an investigation list, not a request to add every source construct to AI
 ## Initial implementation boundary
 
 Pride is untyped by design; the current `./pieparser FILE.pie` command narrowly accepts functions with explicit `u32`/`i32` input/output annotations and recognized bodies using wrapping `+%`, `-%`, `*%`, `==`, `<`, one bounded `if` with a comparison condition and single-value branches, or one direct call to a function in the same source module. These lower to AIR 4 `add`, `sub`, `mul`, `eq`, `ult`, `if`, or `call`. It currently refuses other widths, nested calls, and unsupported body/branch forms; for valid source these are unresolved coverage gaps, not an acceptable final behavior. Signed `i32` less-than is lowered by biasing both operands by `2^31` and using AIR 4 unsigned comparison. Every emitted output is checked by `air4 check`; the corpus gate must reach 100% of clean inputs before this path is considered complete.
+
+## Representation questions from the coverage census (2026-12-17, 270/494)
+
+At 270/494 the remaining 224 refused sources split into two groups. This
+section records the first: families whose refusal is an **AIR 4 language
+decision** (a type or operation the checked language cannot express), not an
+emitter bug. Per the policy above, none of these are guessed around — each
+needs a spec answer before lowering work starts. Counts are gap instances
+(one per source file's first refusal); examples are the refusing sources.
+
+### Needs an AIR 4 decision
+
+| Family | Gaps | Evidence (first refusal) | The decision AIR must make |
+|---|---|---|---|
+| Pointers & memory | 73 | `ty-ptr`/`ptr` in signatures (`92_ptr_arith.pie`, `88_alloc_free.pie`, `37_deref_pointer_ok.pie`, `93_address_of.pie`); `deref`, `sizeof` expressions | A pointer type (provenance? one `ty-ptr` or per-pointee?), load/store ops, `addr`/`deref`/`sizeof` lowering, alloc/free story. Ties directly to the P1 data-stack runtime (arena pointers into data stacks) and to AIR 3.1, which already has pointers — diff against `docs/specs/AIR.md` before proposing 4.x. |
+| First-class function values | 16 | `ty-fn` results/params (`90_cps.pie`, `89_closures.pie`, `65_fn_param_call_clean.pie`), `100_closure_zero_capture.pie` (`fn double : (i64 -> i64)`) | Closure representation (code ptr + env?), indirect-call operation, capture layout; how `lambda` (3 gaps) differs from named fn references. |
+| Named aggregates (structs, unions, enums-as-values) | ~45 | `type:Vec2/Opt/Shape/...` in signatures (`94_struct_update.pie`, `63_union_exhaustive_clean.pie`, `91_matching.pie`), `struct-lit` (`25_qualified_struct_lit.pie`), `IntOrBool` union result (`102_semantic_types.pie`) | Layout + tag rules for records/union/enum payloads; whether aggregates are by-value AIR types or lowered to data-stack slots; `struct-lit` and field access. |
+| Strings | 14 | `str` results (`60_str_primitive.pie`, `71_irdl_dialect_clean.pie`) | String type (ptr+len? data-stack object?), literals, and which runtime ops exist. |
+| Floats | 14 | `f64`/`f32` (`38_shift_float.pie`, `89_transmute.pie`, `x07_meta_attrs.pie`) | Float types + IEEE ops in the kernel (or a soft-float helper library like the existing udiv ladder). |
+| Effects | 11 | `perform`/`handle`/`resume` (`26_effects_perform.pie`, `88_handlers.pie`, `53_resume_juxtapose.pie`) | What an effect row means operationally in AIR: signature already parses `! [UB]`; perform/handle lowering needs an answer (delimited continuations? runtime handler stack?). |
+| Tuples | ~13 | `(i64, i64)` results/params (`57_mut_tuple_pat.pie`, `x04_clauses_patterns.pie`) | Tuple as a value type (arity, layout) or forced product-of-slots lowering. |
+| Arrays & slices | 9 | `ty-array` (`68_rank3_tensor.pie`), `expr:array`, index ops (`135_array_length.pie`) | Array type + length + indexing ops; slice = ptr+len over data stack? |
+| Type conversions | 5 | `cast between different AIR 4 types is not yet lowered (the AIR 4 kernel has no conversion operations)` (`40_cast_ok.pie`) | Conversion ops (trunc/ext/bitcast) — currently the kernel is `add sub mul eq ult` only. |
+
+### Not an AIR decision (emitter ladder / permanent)
+
+- **Control-flow depth** (3): `control flow nests too deeply` — `c.braces`
+  budget (236) vs deeply nested fuzz/torture sources; raise or restructure.
+- **Generic signatures with `forall` inside `type_ann`** (2):
+  `x10_graph_compiler.pie` — `fn graph_id : ∀ A . A -> A`; `decl_is_generic`
+  only sees `N_DECL_TYPEPARAM` children, and `instantiate_generic` wants a
+  full ty-fn. Monomorphization work, not a spec gap.
+- **Metaprogramming** (2): `quote` expressions (`s02_metaprog.pie`).
+- **Operators/misc** (5): `in-set` operator, `defer`, enum payload patterns,
+  plain-`let` restriction, one `i32`/`i64` operand mismatch.
+- **Permanent refusals** (3): mixed-width operands (`x01_precedence_matrix.pie`
+  chained `a < b < c`, `08`, `137`) — strict first-operand-wins / exact-match
+  call typing is frozen behavior, documented in the migration log.
+- **Known crash**: `fuzz/grammar/s02_0700.pie` panics in
+  `air4_emit.lower_call` (air4_emit.c3:1822) instead of refusing — must
+  become a located refusal.
