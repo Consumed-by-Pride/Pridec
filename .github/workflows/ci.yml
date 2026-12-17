@@ -1,0 +1,100 @@
+name: CI
+
+# Every push to main and every pull request builds the toolchain and runs the
+# full gate set. A green main run then tags the next bare x.x.x (see
+# ci/nightly.sh); that tag push is what triggers release.yml, so every pass
+# produces a nightly build.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  gates:
+    name: Build + gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain versions
+        run: |
+          g++ --version | head -1
+          gcc --version | head -1
+          python3 --version
+          make --version | head -1
+
+      - name: Fetch c3c bootstrap
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash ci/bootstrap.sh
+
+      - name: Build pfrontc
+        run: make pfrontc
+
+      - name: Build AIR 4 checker
+        run: make air4-checker
+
+      - name: Pfront -> AIR 4 fixtures
+        run: make test-pfront-air4
+
+      - name: Pfront regression (incl. hardening + audit)
+        run: make test-pfront
+
+      - name: AIR checker test suite
+        run: make -C AIR test
+
+      - name: Roundtrip
+        run: bash tests/pfront/roundtrip.sh
+
+      - name: Runtime (P1 data stack)
+        run: make test-runtime
+
+      # Informational while the ladder is still climbing to 495/495: never
+      # blocks a pass, but the number lands in the run summary and artifact.
+      - name: AIR 4 coverage report
+        continue-on-error: true
+        run: |
+          set +e
+          python3 tests/pfront/air4/coverage.py > coverage.txt 2>&1
+          set -e
+          {
+            echo '## AIR 4 coverage'
+            echo '```'
+            grep -E 'AIR4 source coverage|coverage incomplete' coverage.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: air4-coverage
+          path: coverage.txt
+          if-no-files-found: ignore
+
+  nightly-tag:
+    name: Tag nightly x.x.x
+    needs: gates
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Tag the next x.x.x
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash ci/nightly.sh

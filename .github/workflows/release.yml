@@ -1,0 +1,82 @@
+name: Release
+
+# Any tag whose name starts with a digit (the nightly x.x.x series) or with
+# `v` gets a full rebuild + gates, and on success a GitHub Release carrying
+# the linux-x86_64 binaries with a sha256 manifest. ci.yml pushes the next
+# x.x.x automatically after every green main pass; manual tags work too:
+#
+#   git tag 0.2.0 && git push origin 0.2.0
+
+on:
+  push:
+    tags: ['v*', '[0-9]*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build, gate, publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch c3c bootstrap
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash ci/bootstrap.sh
+
+      - name: Build
+        run: |
+          make pfrontc
+          make air4-checker
+
+      - name: Gates
+        run: |
+          make test-pfront-air4
+          make test-pfront
+          make -C AIR test
+          bash tests/pfront/roundtrip.sh
+          make test-runtime
+
+      - name: Stage artifacts
+        run: |
+          mkdir -p dist
+          cp pfrontc dist/pfrontc
+          cp AIR/build/air4 dist/air4
+          cp pieparser dist/pieparser
+          chmod +x dist/pfrontc dist/air4 dist/pieparser
+          {
+            echo "tag:     ${GITHUB_REF_NAME}"
+            echo "commit:  ${GITHUB_SHA}"
+            echo "runner:  ${RUNNER_OS}-${RUNNER_ARCH}"
+            date -u +'built:   %Y-%m-%dT%H:%M:%SZ'
+          } > dist/BUILD_INFO.txt
+          set +e
+          python3 tests/pfront/air4/coverage.py > dist/coverage.txt 2>&1
+          set -e
+          tar -C dist -czf "pridec-${GITHUB_REF_NAME}-linux-x86_64.tar.gz" .
+          sha256sum "pridec-${GITHUB_REF_NAME}-linux-x86_64.tar.gz" \
+            > "pridec-${GITHUB_REF_NAME}-linux-x86_64.tar.gz.sha256"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          notes="Nightly build ${tag} from ${GITHUB_SHA}. Binaries: pfrontc (front end), air4 (AIR 4 checker), pieparser (AIR 4 launcher). See coverage.txt inside the archive for the lowering number at build time."
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" \
+              "pridec-${tag}-linux-x86_64.tar.gz" \
+              "pridec-${tag}-linux-x86_64.tar.gz.sha256" --clobber
+          else
+            gh release create "$tag" \
+              "pridec-${tag}-linux-x86_64.tar.gz" \
+              "pridec-${tag}-linux-x86_64.tar.gz.sha256" \
+              --title "$tag" --notes "$notes"
+          fi
