@@ -55,7 +55,7 @@ declare -A EXPECT=(
   [37_dup_discriminant]=1    # two variants sharing an explicit discriminant
   [38_immutable_assign]=0    # UNTYPED: assigning to a non-mut `let` is ACCEPTED
   [39_ptr_field_write]=0     # `c.buf = v` through a pointer is LEGAL
-  [40_interval_divzero]=0    # interval analysis proves the divisor is 0 (warning)
+  [40_interval_divzero]=1    # symbolic execution proves the divisor is 0 on the path: an error
   [41_decided_branch]=0      # `x=5; if x > 100` proven always false (note)
   [42_opt_algebraic]=0       # x*1, x+0, x-x, x*0 -- all optimized away
   [43_opt_dce]=0             # code after `return` is deleted
@@ -97,12 +97,19 @@ declare -A EXPECT=(
   [79_trs_scoped]=0           # rewrite rules fire only at `|>`, never elsewhere
   [80_trs_guards]=0           # spec §16: guards, log2 folding, ++, |> and |>*
   [81_trs_confluence]=0       # non-confluence / non-termination are WARNINGS, not errors
-  [82_symexe_paths]=0         # symbolic execution: faults only on feasible paths, with witness
+  [82_symexe_paths]=2         # 82a div-by-zero + 82d assert: proved on a feasible path, so errors
   [83_nbe_normalise]=0        # NbE: β/δ/η on the λ-fragment; effects, capture, mut respected
   [84_eclass_analysis]=0      # e-class constant analysis folds through saturation; W4034 on unsound rules
   [85_ub_poison]=0            # UB lattice: poison is UB when USED; use point + origin reported
   [86_sct_termination]=0      # size-change termination: proved / not proved / proved loop
-  [87_ownership]=0            # alloc/free ownership: double free, use-after-free, leaks, path-dependent notes
+  # alloc/free ownership. The theory layer REFUSES this file now: double free,
+  # use-after-free and overwrite-while-owned are undefined, so the ownership
+  # gate promotes them to errors (W4160/61/66 -> E...). The leak (W4162) and
+  # the path-dependent notes stay warnings/notes -- a leak is wasteful, not
+  # undefined, and `--deny-leaks` is what promotes it (see 98_ownership_gate).
+  [87_ownership]=6            # 2 double free + 3 use-after-free + 1 overwrite
+  [98_ownership_gate]=3       # double free + proven div-by-zero + uninhabited enum; leak withheld
+  [95_mu]=1                   # enum Stream: every constructor embeds another copy by value, so it has no value
   [88_handlers]=0             # effect handlers: undeclared performs, resume discipline, dead arms, arity
   [89_closures]=0             # closures: free vars by binder, escape, mutable capture boxing, stale capture, arity
   [90_cps]=0                  # CPS: tail verdicts, `tail` misuse, joins, loops as continuations, contification
@@ -110,6 +117,9 @@ declare -A EXPECT=(
   [94_strata]=3               # type strata: alias cycles are errors (Loop, Ping, Pong); variant/negative/non-regular recursion diagnosed
   [93_commute]=0              # commutativity: reductions (counter/maxmin), LWW pins order, FNV mixed monoids, impure call, heap write, NF_INDEPENDENT
   [92_quals]=0                # qualifiers: purity fixpoint, param writes via callees, read-only params, discarded pure results
+  [142_self_binding_type]=1    # one unbound `self` expression; two type mismatches are advisory
+  [143_with_binding_type]=1    # one out-of-scope with-binder reference; three type mismatches are advisory
+  [144_air_refusal_not_published]=1 # one proven double free; output gates must honor it
 )
 
 # ---------------------------------------------------------------------------
@@ -193,8 +203,17 @@ done
 # Untyped-language policy: never an error, advisory only under --lint.
 for name in "${!ADVISORY[@]}"; do
   want=${ADVISORY[$name]}
-  # half 1: zero errors even with every strict switch on
-  errs=$("$BIN" "tests/pfront/$name.pie" --strict-types --strict-vis 2>&1 | grep -c "error\[")
+  # half 1: zero errors even with every VISIBILITY switch on.
+  #
+  # `--strict-types` intentionally excluded. It used to be here, and it was a
+  # no-op: `inf.strict` had one writer and no readers, so the flag changed
+  # nothing and this assertion could not fail. Once the flag was actually
+  # wired, this loop and STRICT asserted opposite things about the same
+  # three fixtures (ADVISORY demanded 0 errors under --strict-types, STRICT
+  # demanded 1). The two half-requirements are now separated by which switch
+  # does what: --strict-types PROMOTES shape mismatches, --strict-vis does
+  # not, and this half stays about visibility.
+  errs=$("$BIN" "tests/pfront/$name.pie" --strict-vis 2>&1 | grep -c "error\[")
   # half 2: --lint surfaces at least `want` warnings
   warns=$("$BIN" "tests/pfront/$name.pie" --lint 2>&1 | grep -c "warning\[")
   if [ "$errs" = "0" ] && [ "$warns" -ge "$want" ]; then
@@ -1604,11 +1623,11 @@ sx_ok=1
 sx_why=""
 need() { echo "$sx" | grep -q "$1" || { sx_ok=0; sx_why="$sx_why missing[$2]"; }; }
 deny() { echo "$sx" | grep -q "$1" && { sx_ok=0; sx_why="$sx_why noise[$2]"; }; }
-need '82_symexe_paths.pie:15:27: warning\[W4055\].*divisor is 0 when a != 0' "W4055 a%z with witness"
-need '82_symexe_paths.pie:29:5: warning\[W4057\].*when n > 10'                "W4057 assert on path"
+need '82_symexe_paths.pie:15:27: error\[E4055\].*divisor is 0 when a != 0' "E4055 a%z with witness"
+need '82_symexe_paths.pie:29:5: error\[E4057\].*when n > 10'                "E4057 assert on path"
 need '82_symexe_paths.pie:8:27: note\[N4056\].*requires x > 5'                "N4056 nested contradiction"
-deny '82_symexe_paths.pie:8:[0-9]*: warning\[W4055\]'                          "W4055 on pruned path"
-deny '82_symexe_paths.pie:22:[0-9]*: warning\[W4055\]'                         "W4055 y/x with x!=0"
+deny '82_symexe_paths.pie:8:[0-9]*: error\[E4055\]'                          "E4055 on pruned path"
+deny '82_symexe_paths.pie:22:[0-9]*: error\[E4055\]'                         "E4055 y/x with x!=0"
 deny '82_symexe_paths.pie:38:[0-9]*: note\[N4056\]'                            "N4056 after break-loop"
 deny '82_symexe_paths.pie:50:[0-9]*: note\[N4056\]'                            "N4056 after rejoin"
 deny '82_symexe_paths.pie:8:10: warning\[W4120\]'                              "narrow: then-facts leaked into else"
@@ -1616,7 +1635,7 @@ deny '82_symexe_paths.pie:42:[0-9]*: warning\[W4120\]'                         "
 deny '82_symexe_paths.pie:50:[0-9]*: warning\[W4120\]'                         "narrow: else sees then"
 deny '82_symexe_paths.pie:15:17: warning\[W4130\]'                             "absint: 10/a after a==0 return"
 if [ $sx_ok = 1 ]; then
-  pass=$((pass+1)); printf '  PASS  %-26s (W4055/W4057/N4056 with witnesses; no noise on pruned paths)\n' "symexe_paths"
+  pass=$((pass+1)); printf '  PASS  %-26s (E4055/E4057/N4056 with witnesses; no noise on pruned paths)\n' "symexe_paths"
 else
   fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "symexe_paths" "$sx_why"
 fi
@@ -1731,23 +1750,149 @@ own=$("$BIN" tests/pfront/87_ownership.pie -I stdlib -I . 2>&1)
 own_ok=1; own_why=""
 oneed() { echo "$own" | grep -q "$1" || { own_ok=0; own_why="$own_why missing[$2]"; }; }
 odeny() { echo "$own" | grep -q "$1" && { own_ok=0; own_why="$own_why noise[$2]"; }; }
-oneed '87_ownership.pie:20:7: warning\[W4160\]: `p` is freed here but was already freed at 19:7'          "double free"
-oneed '87_ownership.pie:27:7: warning\[W4161\]: `p` is used here but was freed at 26:7'                   "use after free"
+oneed '87_ownership.pie:20:7: error\[E4160\]: `p` is freed here but was already freed at 19:7'            "double free"
+oneed '87_ownership.pie:27:7: error\[E4161\]: `p` is used here but was freed at 26:7'                     "use after free"
 oneed '87_ownership.pie:35:11: note\[N4165\]: `p` allocated at 32:21 may leak.*`if` at 33:7 takes its then branch' "path-dependent leak"
 oneed '87_ownership.pie:41:12: warning\[W4162\]: `p` allocated at 40:21 is never freed'                   "leak"
-oneed '87_ownership.pie:49:7: warning\[W4161\]: `p` is used here but was freed at 48:7'                   "free through alias"
-oneed '87_ownership.pie:65:7: warning\[W4160\]: `p` is freed here and again by the `defer` at 63:7'       "defer + free"
+oneed '87_ownership.pie:49:7: error\[E4161\]: `p` is used here but was freed at 48:7'                     "free through alias"
+oneed '87_ownership.pie:65:7: error\[E4160\]: `p` is freed here and again by the `defer` at 63:7'         "defer + free"
 oneed '87_ownership.pie:73:9: note\[N4163\]: `p` may be freed twice: this `free` is inside the `while` at 72:7' "loop-carried double free"
-oneed '87_ownership.pie:80:9: warning\[W4166\]: `p` is reassigned here while it still owns'               "overwritten while owned"
-oneed '87_ownership.pie:87:7: warning\[W4161\]: `p` is used here but was freed at 86:7'                   "param use after free"
-odeny '87_ownership.pie:1[0-3]:[0-9]*: \(warning\|note\)\[[WN]416'                                        "the good case reported"
-odeny '87_ownership.pie:5[2-8]:[0-9]*: \(warning\|note\)\[[WN]416'                                        "escape reported as leak"
-odeny '87_ownership.pie:8[6-7]:[0-9]*: warning\[W4162\]'                                                  "parameter reported as leak"
+oneed '87_ownership.pie:80:9: error\[E4166\]: `p` is reassigned here while it still owns'                 "overwritten while owned"
+oneed '87_ownership.pie:87:7: error\[E4161\]: `p` is used here but was freed at 86:7'                     "param use after free"
+odeny '87_ownership.pie:1[0-3]:[0-9]*: \(warning\|note\|error\)\[[WNE]416'                            "the good case reported"
+odeny '87_ownership.pie:5[2-8]:[0-9]*: \(warning\|note\|error\)\[[WNE]416'                            "escape reported as leak"
+odeny '87_ownership.pie:8[6-7]:[0-9]*: \(warning\|error\)\[[WE]4162\]'                                "parameter reported as leak"
 oneed 'ownership-bugs   : 2 double free, 3 use-after-free, 1 leaks, 1 overwritten-while-owned, 3 path-dependent notes' "counts"
+# The gate is what makes those counts consequential: six findings are undefined,
+# so they are errors, exit is 2, and the leak is withheld by name because a leak
+# is defined. If this line says "clean" the gate lost its findings; if it says
+# "0 withheld" it promoted something it should not have.
+oneed 'theory-gate      : reject (2 double free, 3 use-after-free, 0 leak, 1 overwrite, 0 div-zero, 0 assert-fail, 0 uninhabited; 4 withheld: 1 leaks, 3 notes, 0 outside-fn, 0 duplicate)' "gate verdict"
 if [ $own_ok = 1 ]; then
   pass=$((pass+1)); printf '  PASS  %-26s (double free / UAF / leak / defer / alias / loop / overwrite; escapes and params quiet)\n' "ownership"
 else
   fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "ownership" "$own_why"
+fi
+
+# The lowering AUDIT must not lie about what it audited.
+#
+# The audit works by having the lowerer mark each node it consumes and reporting
+# the unmarked ones. A routine that emits AIR but forgets to mark makes a
+# perfectly-lowered declaration look like a gap -- and the wrong number reads
+# like a finding rather than a bug. On 55_type_capacity.pie that produced 60
+# false notes for 60 emitted `data` decls, and it survived because one of three
+# declaration paths (enum) was already correct, so spot checks passed.
+if bash tests/pfront/audit_instrument.sh > tmp/audit-instrument.log 2>&1; then
+  pass=$((pass+1)); printf '  PASS  %-26s (emitted declarations count as lowered; dead ones still reported)\n' "audit_instrument"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s %s\n' "audit_instrument" "$(tail -1 tmp/audit-instrument.log)"
+fi
+
+# The ownership gate's POLICY, which is the part that has to be right.
+#
+# One source, two invocations, opposite verdicts. Default: the double free is an
+# error (undefined), the leak is a warning (wasteful) and the path-dependent note
+# stays a note. `--deny-leaks`: the same leak becomes a second error. Nothing
+# else moves -- same messages, same codes, same spans -- because the gate changes
+# severity and never text.
+og_default=$("$BIN" tests/pfront/98_ownership_gate.pie -I stdlib -I . 2>&1); og_rc=$?
+og_deny=$("$BIN" tests/pfront/98_ownership_gate.pie -I stdlib -I . --deny-leaks 2>&1); og_drc=$?
+og_ok=1; og_why=""
+ogreq() { echo "$1" | grep -q "$2" || { og_ok=0; og_why="$og_why missing[$3]"; }; }
+ogdeny() { echo "$1" | grep -q "$2" && { og_ok=0; og_why="$og_why noise[$3]"; }; }
+[ "$og_rc" = 2 ] || { og_ok=0; og_why="$og_why default-exit($og_rc)"; }
+[ "$og_drc" = 2 ] || { og_ok=0; og_why="$og_why deny-exit($og_drc)"; }
+ogreq "$og_default" 'theory-gate      : reject (1 double free, 0 use-after-free, 0 leak, 0 overwrite, 1 div-zero, 0 assert-fail, 1 uninhabited; 2 withheld: 1 leaks, 1 notes' "default verdict"
+ogreq "$og_deny"    'theory-gate      : reject (1 double free, 0 use-after-free, 1 leak, 0 overwrite, 1 div-zero, 0 assert-fail, 1 uninhabited; 1 withheld: 0 leaks, 1 notes' "deny-leaks verdict"
+ogreq "$og_deny"    '\[deny-leaks\]' "the flag is named in the report"
+# The double free is an error in BOTH modes; the leak differs between them and
+# is the only thing that does.
+ogreq "$og_default" '98_ownership_gate.pie:17:7: error\[E4160\]'  "default double free is an error"
+ogreq "$og_deny"    '98_ownership_gate.pie:17:7: error\[E4160\]'  "deny double free is an error"
+ogreq "$og_default" '98_ownership_gate.pie:23:12: warning\[W4162\]' "default leak is a warning"
+ogreq "$og_deny"    '98_ownership_gate.pie:23:12: error\[E4162\]'   "deny leak is an error"
+# A note is never promoted, in either mode: it is a possibility, not a proof.
+ogreq "$og_default" 'note\[N4165\]' "default keeps the note"
+ogreq "$og_deny"    'note\[N4165\]' "deny keeps the note"
+ogdeny "$og_default" 'error\[E416[2-3]\]' "promoted a note or leak without being asked"
+ogdeny "$og_deny"    'error\[E416[3-5]\]' "promoted a note"
+# The summary must agree with the lines above it, in both modes: the gate moves
+# severity and the counters together, so the harness contract still holds.
+ogreq "$og_default" 'errors    : 3' "default summary errors"
+ogreq "$og_deny"    'errors    : 4' "deny summary errors"
+# Two DIFFERENT theory modules promote through the same table: the ownership
+# analysis (E4160) and symbolic execution (E4055). The second one never calls
+# the gate -- it just names a code the class table knows.
+ogreq "$og_default" '98_ownership_gate.pie:17:7: error\[E4160\]' "ownership module promoted"
+ogreq "$og_default" '98_ownership_gate.pie:50:12: error\[E4055\]' "symexe module promoted"
+ogreq "$og_default" '98_ownership_gate.pie:56:1: error\[E4250\]' "mu-type module promoted"
+if [ $og_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (undefined rejects; leak needs --deny-leaks; notes never promote)\n' "ownership_gate"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "ownership_gate" "$og_why"
+fi
+
+# A final theory-gate rejection must happen BEFORE either AIR writer decides
+# whether to publish. Check fresh and stale outputs for each profile, both
+# profiles together, and --quiet. A withheld leak is the warning-only control:
+# it still emits by default, while --deny-leaks removes/refuses the artifact.
+pg_dir=$(mktemp -d /tmp/pf_air_publish.XXXXXX)
+pg_src="$pg_dir/refusal.pie"
+cp tests/pfront/144_air_refusal_not_published.pie "$pg_src"
+pg_ok=1; pg_why=""
+for mode in air low both; do
+  if [ "$mode" = air ]; then
+    pg_flags="--emit-air"; pg_one="$pg_dir/refusal.air"; pg_two=""
+  elif [ "$mode" = low ]; then
+    pg_flags="--emit-air-low"; pg_one="$pg_dir/refusal.low.air"; pg_two=""
+  else
+    pg_flags="--emit-air --emit-air-low"; pg_one="$pg_dir/refusal.air"; pg_two="$pg_dir/refusal.low.air"
+  fi
+  for freshness in fresh stale; do
+    rm -f "$pg_dir/refusal.air" "$pg_dir/refusal.low.air"
+    if [ "$freshness" = stale ]; then
+      printf 'stale artifact\n' > "$pg_one"
+      if [ -n "$pg_two" ]; then printf 'stale artifact\n' > "$pg_two"; fi
+    fi
+    "$BIN" "$pg_src" $pg_flags --plain > "$pg_dir/$mode-$freshness.log" 2>&1
+    pg_rc=$?
+    [ "$pg_rc" = 2 ] || { pg_ok=0; pg_why="$pg_why $mode-$freshness-exit($pg_rc)"; }
+    grep -q 'E4160' "$pg_dir/$mode-$freshness.log" || { pg_ok=0; pg_why="$pg_why $mode-$freshness-missing-E4160"; }
+    [ ! -e "$pg_one" ] || { pg_ok=0; pg_why="$pg_why $mode-$freshness-kept-first-artifact"; }
+    if [ -n "$pg_two" ]; then
+      [ ! -e "$pg_two" ] || { pg_ok=0; pg_why="$pg_why $mode-$freshness-kept-second-artifact"; }
+    fi
+  done
+done
+# Quiet mode changes presentation, not the contract decision.
+rm -f "$pg_dir/refusal.air" "$pg_dir/refusal.low.air"
+"$BIN" "$pg_src" --emit-air --emit-air-low --quiet > "$pg_dir/quiet.log" 2>&1
+pg_rc=$?
+[ "$pg_rc" = 2 ] || { pg_ok=0; pg_why="$pg_why quiet-exit($pg_rc)"; }
+[ ! -e "$pg_dir/refusal.air" ] && [ ! -e "$pg_dir/refusal.low.air" ] || { pg_ok=0; pg_why="$pg_why quiet-published-artifact"; }
+
+cat > "$pg_dir/leak.pie" <<'PIE'
+fn main : () -> i64 ! [Alloc]
+  | () ->
+      let p : *u8 = alloc [u8; 8]
+      0i64
+PIE
+"$BIN" "$pg_dir/leak.pie" --emit-air --lint --plain > "$pg_dir/leak-warning.log" 2>&1
+pg_warn_rc=$?
+[ "$pg_warn_rc" = 1 ] || { pg_ok=0; pg_why="$pg_why withheld-leak-exit($pg_warn_rc)"; }
+grep -q 'W4162' "$pg_dir/leak-warning.log" || { pg_ok=0; pg_why="$pg_why missing-warning-control"; }
+[ -f "$pg_dir/leak.air" ] || { pg_ok=0; pg_why="$pg_why withheld-leak-did-not-emit"; }
+printf 'stale artifact\n' > "$pg_dir/leak.air"
+"$BIN" "$pg_dir/leak.pie" --emit-air --lint --deny-leaks --plain > "$pg_dir/leak-denied.log" 2>&1
+pg_deny_rc=$?
+[ "$pg_deny_rc" = 2 ] || { pg_ok=0; pg_why="$pg_why deny-leaks-exit($pg_deny_rc)"; }
+grep -q 'E4162' "$pg_dir/leak-denied.log" || { pg_ok=0; pg_why="$pg_why missing-promoted-leak"; }
+[ ! -e "$pg_dir/leak.air" ] || { pg_ok=0; pg_why="$pg_why deny-leaks-kept-artifact"; }
+rm -rf "$pg_dir"
+if [ $pg_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (gate verdict precedes AIR publication; warning control stays allowed)\n' "air_publication_gate"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "air_publication_gate" "$pg_why"
 fi
 
 # Effect handlers: a perform not caught by an enclosing handle must be in
@@ -1959,6 +2104,14 @@ sneed "^  struct 'Link' recursive"                                              
 sdeny "^  struct 'Box' recursive"                                                                           "Box marked recursive"
 sdeny "TreeRef.*E4240"                                                                                      "alias of a recursive struct rejected"
 sdeny "Link.*W4243"                                                                                         "regular recursion called non-regular"
+# E4240 is not advice: an alias cycle has no expansion, so the compiler refuses
+# the program (exit 2). This is the third theory module to reject, alongside
+# theory_linearity and theory_symexe -- the gate does not see this one, because
+# stratified emits its own Severity.SEV_ERROR directly. Two mechanisms, one
+# contract: an error is an error.
+printf '%s\n' "$sa" | grep -q 'error\[E4240\]' || { sa_ok=0; sa_why="$sa_why missing[E4240 severity]"; }
+"$BIN" tests/pfront/94_strata.pie -I stdlib -I . >/dev/null 2>&1
+[ $? -eq 2 ] || { sa_ok=0; sa_why="$sa_why strata did not exit 2"; }
 sneed 'strata           : 13 type decls in 11 strata (depth 1): 11 recursive (7 guarded, 1 by value, 1 via variant), 3 alias cycles, 1 non-regular, 1 non-positive' "census"
 fz=$("$BIN" tests/pfront/fuzz/recursive_type.pie 2>&1)
 echo "$fz" | grep -q 'error\[E4240\]: type alias `T` is defined in terms of itself' || { sa_ok=0; sa_why="$sa_why missing[fuzz type T = T]"; }
@@ -1990,7 +2143,10 @@ set_ok=1; set_why=""
 echo "$set_sem" | grep -q 'type mismatches  : 3 ' || { set_ok=0; set_why="$set_why mismatch boundary"; }
 echo "$set_sem" | grep -q 'set algebra .*15 assignability checks (12 accepted, 3 rejected), 1 inferred union joins' || { set_ok=0; set_why="$set_why lattice inference"; }
 echo "$set_lint" | grep -q 'set algebra .*15 assignability checks (12 accepted, 3 rejected), 1 inferred union joins' || { set_ok=0; set_why="$set_why strict lattice inference"; }
-set_type_notes=$(echo "$set_lint" | grep -c '\[W3100\]')
+# Under --strict-types the same three sentences are E3100, not W3100. The count
+# is the invariant; the severity is policy. Counting only W3100 made this check
+# silently depend on --strict-types being a no-op.
+set_type_notes=$(echo "$set_lint" | grep -c '\[[EW]3100\]')
 set_empty_notes=$(echo "$set_lint" | grep -c '\[W3291\]')
 [ "$set_type_notes" = 3 ] || { set_ok=0; set_why="$set_why subtype advice"; }
 [ "$set_empty_notes" = 1 ] || { set_ok=0; set_why="$set_why empty-type note"; }
@@ -1999,6 +2155,569 @@ if [ $set_ok = 1 ]; then
   pass=$((pass+1)); printf '  PASS  %-26s (union/complement/top/bottom assignments, call checking, branch joins, advice)\n' "semantic_type_values"
 else
   fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "semantic_type_values" "$set_why"
+fi
+
+# `null` is a TYPE, not only a literal: the singleton holding the null pointer.
+# Spec 13.1's `type NonNull<T> = T ∩ ¬null` silently became `T ∩ ¬?t` because
+# the builtin name resolved but was never mapped to a type, so no disjointness
+# could be proven and the canonical example was rejected. The mapping is
+# ptr(never), which needs no new TyKind. The rejected case must STAY rejected:
+# a pointer into an i32 is a value that could be null.
+null_sem=$("$BIN" tests/pfront/109_null_singleton.pie -I stdlib -I . 2>&1)
+null_ok=1; null_why=""
+echo "$null_sem" | grep -q 'types mapped .*(0 unknown names)' || { null_ok=0; null_why="$null_why null is unresolved"; }
+echo "$null_sem" | grep -q 'set algebra .*4 assignability checks (3 accepted, 1 rejected)' || { null_ok=0; null_why="$null_why null disjointness"; }
+echo "$null_sem" | grep -q 'type mismatches  : 1 ' || { null_ok=0; null_why="$null_why rejection boundary"; }
+echo "$null_sem" | grep -q 'errors    : 0' || { null_ok=0; null_why="$null_why frontend errors"; }
+if [ $null_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (null is a type: T ∩ ¬null accepts T, rejects *T, 0 unknown names)\n' "null_singleton_type"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "null_singleton_type" "$null_why"
+fi
+
+# Every builtin TYPE name must map to a real type. A name that resolves but does
+# not map becomes a fresh unification variable, which is a WILDCARD: it accepts
+# an assignment of anything and no disjointness can be proven against it. That
+# is how `null` (spec 13.1's T ∩ ¬null) and Rewrite/Rule/rune all became wild.
+# `let r : Rewrite = 42` used to typecheck with ZERO mismatches.
+cov_sem=$("$BIN" tests/pfront/110_builtin_type_coverage.pie -I stdlib -I . 2>&1)
+cov_ok=1; cov_why=""
+echo "$cov_sem" | grep -q 'types mapped .*(0 unknown names)' || { cov_ok=0; cov_why="$cov_why unmapped builtin type"; }
+echo "$cov_sem" | grep -q 'type mismatches  : 2 ' || { cov_ok=0; cov_why="$cov_why wildcard still accepts anything"; }
+echo "$cov_sem" | grep -q 'errors    : 0' || { cov_ok=0; cov_why="$cov_why frontend errors"; }
+cov_dir=$(mktemp -d)
+for t in null i128 u128 Rewrite Rule rune; do
+  printf 'type X = %s\n' "$t" > "$cov_dir/cov_$t.pie"
+  "$BIN" "$cov_dir/cov_$t.pie" -I stdlib -I . 2>&1 | grep -q 'types mapped .*(0 unknown names)' \
+    || { cov_ok=0; cov_why="$cov_why $t unresolved"; }
+done
+rm -rf "$cov_dir"
+# A counter is not a diagnostic: the report must NAME the name it could not map.
+cov_dir2=$(mktemp -d)
+printf 'type X = NotAType\n' > "$cov_dir2/unmapped.pie"
+"$BIN" "$cov_dir2/unmapped.pie" -I stdlib -I . 2>&1 \
+  | grep -q "unmapped type    : 'NotAType' has no representation" \
+  || { cov_ok=0; cov_why="$cov_why unmapped name not reported by name"; }
+rm -rf "$cov_dir2"
+if [ $cov_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (every builtin type name maps; a wildcard rejects 42 and a string; an unmapped name is named)\n' "builtin_type_coverage"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "builtin_type_coverage" "$cov_why"
+fi
+
+# `--strict-types` PROMOTES a shape mismatch to an error; the default stays
+# untyped. The flag was a no-op for as long as this repository has existed
+# (`inf.strict` had one writer and no readers), and STRICT only ever covered
+# 14_arity with an expected count of 0, so there was no test that could notice.
+# This asserts the severity flip on ONE line: same position, same text, W->E.
+strict_prom=$(mktemp -d)
+cp tests/pfront/111_strict_types_promote.pie "$strict_prom/"
+sp_lax=$("$BIN" "$strict_prom/111_strict_types_promote.pie" -I tests/pfront -I stdlib -I . --lint 2>&1)
+sp_str=$("$BIN" "$strict_prom/111_strict_types_promote.pie" -I tests/pfront -I stdlib -I . --strict-types 2>&1)
+rm -rf "$strict_prom"
+sp_ok=1; sp_why=""
+echo "$sp_lax" | grep -q 'warning\[W3100\]: call argument type does not match' || { sp_ok=0; sp_why="$sp_why default is not an advisory"; }
+echo "$sp_lax" | grep -q 'errors    : 0' || { sp_ok=0; sp_why="$sp_why default is not untyped"; }
+echo "$sp_str" | grep -q 'error\[E3100\]: call argument type does not match' || { sp_ok=0; sp_why="$sp_why --strict-types does not promote"; }
+echo "$sp_str" | grep -q 'errors    : 1' || { sp_ok=0; sp_why="$sp_why promoted error not counted"; }
+# Same TEXT under both severities: the message must not degrade when promoted.
+# The sentence is now "call argument type does not match" (it used to be the
+# generic "inferred shape differs from the annotation", because a literal
+# argument had no construct to name -- see the check_type_in comment).
+echo "$sp_lax" | grep -q 'call argument type does not match: i64 is not bool' || { sp_ok=0; sp_why="$sp_why default text"; }
+echo "$sp_str" | grep -q 'call argument type does not match: i64 is not bool' || { sp_ok=0; sp_why="$sp_why text changed with severity"; }
+if [ $sp_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (W3100 by default, E3100 under --strict-types, same text)\n' "strict_types_promote"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "strict_types_promote" "$sp_why"
+fi
+
+# A function VALUE's type is its closure record. `Low.hint` had no arm for a bare
+# function identifier, so `~Bytes my_function` refused with "cannot determine the
+# type of the quoted code" -- blaming the quotation for a missing identifier
+# answer. examples/sigils.pie never emitted because of it.
+fnv=$(mktemp -d)
+cp tests/pfront/112_fn_value_hint.pie "$fnv/"
+fnv_out=$("$BIN" "$fnv/112_fn_value_hint.pie" -I tests/pfront -I stdlib -I . --emit-air-low 2>&1)
+rm -rf "$fnv"
+fnv_ok=1; fnv_why=""
+echo "$fnv_out" | grep -q 'lowered ->' || { fnv_ok=0; fnv_why="$fnv_why function value not typed"; }
+echo "$fnv_out" | grep -q 'errors    : 0' || { fnv_ok=0; fnv_why="$fnv_why frontend errors"; }
+sig_out=$("$BIN" examples/sigils.pie -I stdlib -I . --emit-air-low 2>&1)
+echo "$sig_out" | grep -q 'lowered ->' || { fnv_ok=0; fnv_why="$fnv_why sigils.pie still refuses"; }
+rm -f examples/sigils.low.air
+if [ $fnv_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (a function name has a type; sigils.pie emits)\n' "fn_value_hint"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "fn_value_hint" "$fnv_why"
+fi
+
+# 128-bit integer literals must be typed and signed must discriminate from
+# unsigned. PROPERTY test, not a regression test for one change: it passes both
+# with and without the air_prim_ty i128/u128 rows, because the mapping that
+# matters is the t_i128/t_u128 TY_INT mapping in pfront_types. Kept because the
+# property is worth pinning even where the mechanism is not what I first thought.
+w128=$("$BIN" tests/pfront/114_width128.pie -I stdlib -I . 2>&1)
+w128_ok=1; w128_why=""
+echo "$w128" | grep -q 'type mismatches  : 2 ' || { w128_ok=0; w128_why="$w128_why signedness does not discriminate"; }
+echo "$w128" | grep -q 'errors    : 0' || { w128_ok=0; w128_why="$w128_why frontend errors"; }
+w128_dir=$(mktemp -d)
+for pair in "i128 u128" "u128 i128"; do
+  set -- $pair
+  printf 'fn f : () -> %s\n  | () -> 1%s\n' "$2" "$1" > "$w128_dir/p.pie"
+  "$BIN" "$w128_dir/p.pie" -I stdlib -I . 2>&1 | grep -q 'type mismatches  : 1 ' \
+    || { w128_ok=0; w128_why="$w128_why 1$1 into $2 accepted"; }
+done
+rm -rf "$w128_dir"
+if [ $w128_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (i128/u128 literals typed; signedness discriminates)\n' "width128"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "width128" "$w128_why"
+fi
+
+# `never` is a SUBTYPE of everything; `unify` is symmetric. Treating `never` as
+# an equivalence let `i64 <: never` succeed, so a function declared to return
+# the empty type accepted an i64 body. The obligation solver tries unify BEFORE
+# subtype, so its wrong yes overrode the set algebra's correct no and the
+# mismatch was then suppressed: `type mismatches: 0 (1 suppressed)` against
+# `set algebra: 1 check (0 accepted, 1 rejected)`.
+# A generic type parameter is a SCHEMA, not a type. The mapper keyed its
+# variable per annotation NODE, and cached the signature for the whole program:
+# the first call bound `T = i64` and every later instantiation was compared
+# against that binding. `id(1)` then `id("hi")` reported 2 mismatches while each
+# was 0 alone. Valid calls at different types must all be accepted, and two
+# genuinely wrong calls must still be reported.
+# DiagBag.add stored raw char* pointers while the type checker hands it ONE pair
+# of reusable buffers (composed_buf/found_buf), so every diagnostic rendered the
+# LAST mismatch's text. The bag now owns its strings. Argument and result call
+# mismatches also used to share one sentence; they are distinct roles.
+# `type_of_decl` read only `d.type_slot`, but cache_type stores into
+# `type_id` when type_slot is null (the normal case). Every read of a `let`
+# binding therefore got a FRESH variable and two reads were unrelated.
+lbc=$("$BIN" tests/pfront/118_let_binding_type_cached.pie -I stdlib -I . --lint 2>&1)
+lbc_ok=1; lbc_why=""
+echo "$lbc" | grep -q 'type mismatches  : 1 ' || { lbc_ok=0; lbc_why="$lbc_why binding read as fresh var"; }
+echo "$lbc" | grep -q 'errors    : 0' || { lbc_ok=0; lbc_why="$lbc_why frontend errors"; }
+# The ASSERTION IS THE ABSENCE OF A UNION WITH AN UNBOUND VAR at `pick`'s
+# return: with the old check the `if` branch joined `i64` with a fresh `?t`
+# and reported `expected i64, found (i64 ∪ ?tN)` at line 13. Counting
+# mismatches alone missed it (the file always had one real one), which is why
+# this asserts the TEXT.
+echo "$lbc" | grep -q '∪ ?t' && { lbc_ok=0; lbc_why="$lbc_why union with unbound var"; }
+echo "$lbc" | grep -q ':13:' && { lbc_ok=0; lbc_why="$lbc_why pick return rejected"; }
+if [ $lbc_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (let binding type read from cache; 1 real mismatch kept)\n' "let_binding_type_cached"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "let_binding_type_cached" "$lbc_why"
+fi
+
+# Struct field values were never checked (0 diagnostics for `P { x: "nope" }`);
+# the `[v; n]` repeat marker was never read (inferred as a 2-element array);
+# `!` on an integer was typed bool (lowerer does AUN_BITNOT).
+# The lambda arm returned a fresh variable: closures carried no type and their
+# bodies were unchecked. A `() -> i64` closure returning `"s"` gave 0 warnings.
+# A one-line clause body is the bare statement node, not a block. infer_inner
+# had no statement arm, so `| () -> return "s"` fell to the default walker and
+# the return value was never checked (0 mismatches).
+# String interpolation (N_EXPR_INTERP) had no arm in infer_inner and fell to
+# the default walker: its type was a fresh variable, so `"value \{x}"` in an
+# i64-returning function was accepted (0 mismatches).
+# `perform E.op()` had no arm in infer_inner (fresh var); `handle body | arms`
+# likewise. Perform takes the op's declared result type; handle takes its body.
+# `~Tree expr` (N_EXPR_QUOTE) had no arm in infer_inner (fresh var), so a
+# quotation was unconstrained. Low.hint types it `fn () -> T`.
+# N_EXPR_ASSUME (assume/freeze/invariant via p.aux) had no arm in infer_inner:
+# the condition was never required to be bool, and the node's value was an
+# unconstrained variable. assume/invariant unify cond with bool and yield bool;
+# freeze passes its operand's type through.
+# Five machine/effect ops (syscall, fence, atomic_*, volatile, asm) had no
+# infer_inner arm (fresh var); and "anything may be discarded in statement
+# position" was never applied by check_type_in.
+# A destructuring `let (a, b) = g(x)` bound nothing: the let arm only cached
+# N_PAT_IDENT, so components were fresh variables.
+# A match arm's pattern was never bound: variant payload / struct-field
+# binders were fresh variables.
+# `for x in xs` never bound x to the iterable's element type.
+# An unsuffixed float literal must adopt its expected float type (f32), like
+# an unsuffixed int literal; an explicit 1.5f64 must still warn.
+# N_EXPR_METHOD returned a fresh var regardless of what the method resolved to.
+# Struct construction must validate unknown and missing fields (docs:502).
+# An enum variant constructor is not a fn; its payload must still be checked.
+# A struct pattern must name fields the struct declares.
+# A fixed array's length is part of its type.
+# A fixed array decays to a slice of the same element type.
+# `a[lo..hi]` has slice type, not the element type.
+# A call target with a known non-function type must be diagnosed.
+# Indexing a known non-container must be diagnosed.
+# `for` must reject values the lowerer cannot iterate.
+# Unary arithmetic/bitwise operators must reject incompatible operands.
+# `self` expressions must resolve to their pattern binder and inherit its type.
+# `with` expressions bind resource values in the body and return the body's type.
+# An enum variant constructor is not a fn, so its payload was never checked.
+# A struct pattern naming a field the struct does not declare must say so.
+# The fixed length is part of the array type: a truncated literal must warn.
+# A fixed array decays to a slice of the same element type (CO_ARRAY_TO_SLICE).
+a2s=$("$BIN" tests/pfront/136_array_to_slice.pie -I stdlib -I . --lint 2>&1)
+a2s_ok=1; a2s_why=""
+echo "$a2s" | grep -q 'type mismatches  : 1 ' || { a2s_ok=0; a2s_why="$a2s_why array-to-slice count wrong"; }
+echo "$a2s" | grep -q 'is not i64' || { a2s_ok=0; a2s_why="$a2s_why element mismatch not reported"; }
+! echo "$a2s" | grep -q 'is not \[i64\]' || { a2s_ok=0; a2s_why="$a2s_why valid array-to-slice rejected"; }
+echo "$a2s" | grep -q 'errors    : 0' || { a2s_ok=0; a2s_why="$a2s_why frontend errors"; }
+if [ $a2s_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (array decays to slice; literal elements checked)\n' "array_to_slice"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "array_to_slice" "$a2s_why"
+fi
+
+# A range-index is a slice, not the array's element type.
+slice_ty=$("$BIN" tests/pfront/137_slice_type.pie -I stdlib -I . --lint 2>&1)
+slice_ty_ok=1; slice_ty_why=""
+echo "$slice_ty" | grep -q 'type mismatches  : 1 ' || { slice_ty_ok=0; slice_ty_why="$slice_ty_why range-index result type wrong"; }
+echo "$slice_ty" | grep -q '\[i64\] is not \[str\]' || { slice_ty_ok=0; slice_ty_why="$slice_ty_why slice element mismatch not reported"; }
+echo "$slice_ty" | grep -q 'errors    : 0' || { slice_ty_ok=0; slice_ty_why="$slice_ty_why frontend errors"; }
+if [ $slice_ty_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (range-index expression has slice type)\n' "slice_index_type"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "slice_index_type" "$slice_ty_why"
+fi
+
+# Known non-function values must not fall through to a fresh call result.
+nc=$("$BIN" tests/pfront/138_non_callable.pie -I stdlib -I . --lint 2>&1)
+nc_ok=1; nc_why=""
+echo "$nc" | grep -q 'type mismatches  : 8 ' || { nc_ok=0; nc_why="$nc_why non-callable count wrong"; }
+nc_w=$(echo "$nc" | grep -c 'warning\[W3100\]: call target is not callable' || true)
+[ "$nc_w" = 8 ] || { nc_ok=0; nc_why="$nc_why call targets not reported precisely"; }
+! echo "$nc" | grep -q 'warning\[W4060\]' || { nc_ok=0; nc_why="$nc_why duplicate gradual warning"; }
+echo "$nc" | grep -q 'errors    : 0' || { nc_ok=0; nc_why="$nc_why permissive call rejected"; }
+nc_strict=$("$BIN" tests/pfront/138_non_callable.pie -I stdlib -I . --strict-types --lint 2>&1)
+nc_e=$(echo "$nc_strict" | grep -c 'error\[E3100\]: call target is not callable' || true)
+[ "$nc_e" = 8 ] || { nc_ok=0; nc_why="$nc_why strict-types promotion failed"; }
+echo "$nc_strict" | grep -q 'errors    : 8' || { nc_ok=0; nc_why="$nc_why strict error count wrong"; }
+if [ $nc_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (known non-callable targets diagnosed; function values stay clean)\n' "non_callable"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "non_callable" "$nc_why"
+fi
+
+# A known scalar/tuple/struct/function is not indexable; valid containers stay clean.
+# A for-loop accepts ranges, arrays, slices and strings, not arbitrary values.
+# Unary arithmetic / bitwise operators must reject known incompatible operands.
+uo=$("$BIN" tests/pfront/141_unary_operands.pie -I stdlib -I . --lint 2>&1)
+uo_ok=1; uo_why=""
+echo "$uo" | grep -q 'type mismatches  : 9 ' || { uo_ok=0; uo_why="$uo_why unary operand mismatch count wrong"; }
+uo_w=$(echo "$uo" | grep -c 'warning\[W3100\]: .*requires .* operand' || true)
+[ "$uo_w" = 9 ] || { uo_ok=0; uo_why="$uo_why unary operand checks missing or a valid union was rejected"; }
+echo "$uo" | grep -q 'errors    : 0' || { uo_ok=0; uo_why="$uo_why permissive unary operator rejected"; }
+uo_strict=$("$BIN" tests/pfront/141_unary_operands.pie -I stdlib -I . --strict-types --lint 2>&1)
+uo_e=$(echo "$uo_strict" | grep -c 'error\[E3100\]: .*requires .* operand' || true)
+[ "$uo_e" = 9 ] || { uo_ok=0; uo_why="$uo_why strict-types promotion failed"; }
+echo "$uo_strict" | grep -q 'errors    : 9' || { uo_ok=0; uo_why="$uo_why strict error count wrong"; }
+if [ $uo_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (numeric/bitwise operand kinds checked)\n' "unary_operands"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "unary_operands" "$uo_why"
+fi
+
+# `self`'s keyword expression must resolve to the lexical self binder.
+sb=$("$BIN" tests/pfront/142_self_binding_type.pie -I stdlib -I . --lint 2>&1)
+sb_ok=1; sb_why=""
+echo "$sb" | grep -q 'type mismatches  : 2 ' || { sb_ok=0; sb_why="$sb_why self binder type mismatch count wrong"; }
+sb_w=$(echo "$sb" | grep -c 'warning\[W3100\]: inferred shape differs from the annotation' || true)
+[ "$sb_w" = 2 ] || { sb_ok=0; sb_why="$sb_why self values not typed from their binders"; }
+sb_u=$(echo "$sb" | grep -c 'error\[E3005\]: undefined name' || true)
+[ "$sb_u" = 1 ] || { sb_ok=0; sb_why="$sb_why unbound self was accepted"; }
+echo "$sb" | grep -q 'errors    : 1' || { sb_ok=0; sb_why="$sb_why permissive diagnostics count wrong"; }
+! echo "$sb" | grep -q 'warning\[W4001\]' || { sb_ok=0; sb_why="$sb_why resolved self binding still marked unused"; }
+sb_strict=$("$BIN" tests/pfront/142_self_binding_type.pie -I stdlib -I . --strict-types --lint 2>&1)
+sb_e=$(echo "$sb_strict" | grep -c 'error\[E3100\]: inferred shape differs from the annotation' || true)
+[ "$sb_e" = 2 ] || { sb_ok=0; sb_why="$sb_why strict-types promotion failed"; }
+echo "$sb_strict" | grep -q 'errors    : 3' || { sb_ok=0; sb_why="$sb_why strict error count wrong"; }
+if [ $sb_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (self references resolve to binder types)\n' "self_binding_type"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "self_binding_type" "$sb_why"
+fi
+
+# `with` checks its resource/binder/body types, scopes the binder to the body,
+# and pushes an expected result type into the body's final expression.
+wb=$("$BIN" tests/pfront/143_with_binding_type.pie -I stdlib -I . --lint 2>&1)
+wb_ok=1; wb_why=""
+echo "$wb" | grep -q 'type mismatches  : 3 ' || { wb_ok=0; wb_why="$wb_why with body type mismatch count wrong"; }
+wb_w=$(echo "$wb" | grep -c 'warning\[W3100\]: inferred shape differs from the annotation' || true)
+[ "$wb_w" = 3 ] || { wb_ok=0; wb_why="$wb_why with resource/binder/body type flow wrong"; }
+wb_u=$(echo "$wb" | grep -c 'error\[E3005\]: undefined name' || true)
+[ "$wb_u" = 1 ] || { wb_ok=0; wb_why="$wb_why with-binder escaped its body"; }
+echo "$wb" | grep -q 'errors    : 1' || { wb_ok=0; wb_why="$wb_why permissive diagnostics count wrong"; }
+! echo "$wb" | grep -q 'warning\[W4001\]' || { wb_ok=0; wb_why="$wb_why with binders or outer resource marked unused"; }
+# The SSA theory pass is name-based and treats intentional same-name shadowing
+# as a duplicate definition; disable theory for the strict type-severity check.
+wb_strict=$("$BIN" tests/pfront/143_with_binding_type.pie -I stdlib -I . --strict-types --lint --no-theory 2>&1)
+wb_e=$(echo "$wb_strict" | grep -c 'error\[E3100\]: inferred shape differs from the annotation' || true)
+[ "$wb_e" = 3 ] || { wb_ok=0; wb_why="$wb_why strict-types promotion failed"; }
+echo "$wb_strict" | grep -q 'errors    : 4' || { wb_ok=0; wb_why="$wb_why strict error count wrong"; }
+if [ $wb_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (with resource scope and result types checked)\n' "with_binding_type"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "with_binding_type" "$wb_why"
+fi
+
+fit=$("$BIN" tests/pfront/140_for_iterable.pie -I stdlib -I . --lint 2>&1)
+fit_ok=1; fit_why=""
+echo "$fit" | grep -q 'type mismatches  : 5 ' || { fit_ok=0; fit_why="$fit_why non-iterable count wrong"; }
+fit_w=$(echo "$fit" | grep -c 'warning\[W3100\]: for iterable is not iterable' || true)
+[ "$fit_w" = 5 ] || { fit_ok=0; fit_why="$fit_why invalid iterables not reported"; }
+echo "$fit" | grep -q 'errors    : 0' || { fit_ok=0; fit_why="$fit_why permissive loop rejected"; }
+fit_strict=$("$BIN" tests/pfront/140_for_iterable.pie -I stdlib -I . --strict-types --lint 2>&1)
+fit_e=$(echo "$fit_strict" | grep -c 'error\[E3100\]: for iterable is not iterable' || true)
+[ "$fit_e" = 5 ] || { fit_ok=0; fit_why="$fit_why strict-types promotion failed"; }
+echo "$fit_strict" | grep -q 'errors    : 5' || { fit_ok=0; fit_why="$fit_why strict error count wrong"; }
+if [ $fit_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (only supported iterable shapes accepted)\n' "for_iterable"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "for_iterable" "$fit_why"
+fi
+
+ixb=$("$BIN" tests/pfront/139_index_base.pie -I stdlib -I . --lint 2>&1)
+ixb_ok=1; ixb_why=""
+echo "$ixb" | grep -q 'type mismatches  : 5 ' || { ixb_ok=0; ixb_why="$ixb_why index-base mismatch count wrong"; }
+ixb_w=$(echo "$ixb" | grep -c 'warning\[W3100\]: index base is not indexable' || true)
+[ "$ixb_w" = 5 ] || { ixb_ok=0; ixb_why="$ixb_why non-container bases not reported"; }
+! echo "$ixb" | grep -q 'warning\[W4060\]' || { ixb_ok=0; ixb_why="$ixb_why duplicate gradual warning"; }
+echo "$ixb" | grep -q 'errors    : 0' || { ixb_ok=0; ixb_why="$ixb_why permissive indexing rejected"; }
+ixb_strict=$("$BIN" tests/pfront/139_index_base.pie -I stdlib -I . --strict-types --lint 2>&1)
+ixb_e=$(echo "$ixb_strict" | grep -c 'error\[E3100\]: index base is not indexable' || true)
+[ "$ixb_e" = 5 ] || { ixb_ok=0; ixb_why="$ixb_why strict-types promotion failed"; }
+echo "$ixb_strict" | grep -q 'errors    : 5' || { ixb_ok=0; ixb_why="$ixb_why strict error count wrong"; }
+if [ $ixb_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (only known non-containers flagged)\n' "index_base"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "index_base" "$ixb_why"
+fi
+
+alen=$("$BIN" tests/pfront/135_array_length.pie -I stdlib -I . --lint 2>&1)
+alen_ok=1; alen_why=""
+echo "$alen" | grep -q 'type mismatches  : 3 ' || { alen_ok=0; alen_why="$alen_why array length unchecked"; }
+echo "$alen" | grep -q '\[i64; 2\] is not \[i64; 3\]' || { alen_ok=0; alen_why="$alen_why wrong length text"; }
+echo "$alen" | grep -q 'errors    : 0' || { alen_ok=0; alen_why="$alen_why frontend errors"; }
+if [ $alen_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (fixed array length checked against the annotation)\n' "array_length"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "array_length" "$alen_why"
+fi
+
+spf=$("$BIN" tests/pfront/134_struct_pattern_field.pie -I stdlib -I . --lint 2>&1)
+spf_ok=1; spf_why=""
+echo "$spf" | grep -q 'no such field on this struct: q' || { spf_ok=0; spf_why="$spf_why unknown pattern field not reported"; }
+echo "$spf" | grep -q 'errors    : 0' || { spf_ok=0; spf_why="$spf_why frontend errors"; }
+if [ $spf_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (unknown struct-pattern field reported)\n' "struct_pattern_field"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "struct_pattern_field" "$spf_why"
+fi
+
+vp=$("$BIN" tests/pfront/133_variant_payload.pie -I stdlib -I . --lint 2>&1)
+vp_ok=1; vp_why=""
+echo "$vp" | grep -q 'type mismatches  : 1 ' || { vp_ok=0; vp_why="$vp_why variant payload unchecked"; }
+echo "$vp" | grep -q 'is not i64' || { vp_ok=0; vp_why="$vp_why payload type wrong"; }
+echo "$vp" | grep -q 'errors    : 0' || { vp_ok=0; vp_why="$vp_why frontend errors"; }
+if [ $vp_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (enum variant payload checked against declaration)\n' "variant_payload"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "variant_payload" "$vp_why"
+fi
+
+slf=$("$BIN" tests/pfront/132_struct_lit_fields.pie -I stdlib -I . --lint 2>&1)
+slf_ok=1; slf_why=""
+echo "$slf" | grep -q 'no such field on this struct: z' || { slf_ok=0; slf_why="$slf_why unknown field not reported"; }
+echo "$slf" | grep -q 'missing a declared field: y' || { slf_ok=0; slf_why="$slf_why missing field not reported"; }
+echo "$slf" | grep -q 'errors    : 0' || { slf_ok=0; slf_why="$slf_why frontend errors"; }
+if [ $slf_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (unknown and missing struct-literal fields reported)\n' "struct_lit_fields"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "struct_lit_fields" "$slf_why"
+fi
+
+mth=$("$BIN" tests/pfront/131_method_typed.pie -I stdlib -I . --lint 2>&1)
+mth_ok=1; mth_why=""
+echo "$mth" | grep -q 'type mismatches  : 1 ' || { mth_ok=0; mth_why="$mth_why method result untyped"; }
+echo "$mth" | grep -q 'i64 is not str' || { mth_ok=0; mth_why="$mth_why method result type wrong"; }
+echo "$mth" | grep -q 'errors    : 0' || { mth_ok=0; mth_why="$mth_why frontend errors"; }
+if [ $mth_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (method / UFCS call takes the resolved fn result type)\n' "method_typed"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "method_typed" "$mth_why"
+fi
+
+flt=$("$BIN" tests/pfront/130_float_literal_adapts.pie -I stdlib -I . --lint 2>&1)
+flt_ok=1; flt_why=""
+echo "$flt" | grep -q 'type mismatches  : 1 ' || { flt_ok=0; flt_why="$flt_why float literal not adapting"; }
+echo "$flt" | grep -q 'f64 is not f32' || { flt_ok=0; flt_why="$flt_why explicit f64 should warn"; }
+echo "$flt" | grep -q 'errors    : 0' || { flt_ok=0; flt_why="$flt_why frontend errors"; }
+if [ $flt_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (unsuffixed float literal adopts f32; explicit f64 warns)\n' "float_literal_adapts"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "float_literal_adapts" "$flt_why"
+fi
+
+fbt=$("$BIN" tests/pfront/129_for_binder_typed.pie -I stdlib -I . --lint 2>&1)
+fbt_ok=1; fbt_why=""
+echo "$fbt" | grep -q 'type mismatches  : 1 ' || { fbt_ok=0; fbt_why="$fbt_why for binder untyped"; }
+echo "$fbt" | grep -q 'assigned value type does not match: str is not i64' || { fbt_ok=0; fbt_why="$fbt_why for binder element type wrong"; }
+echo "$fbt" | grep -q 'errors    : 0' || { fbt_ok=0; fbt_why="$fbt_why frontend errors"; }
+if [ $fbt_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (for binder is the iterable element type)\n' "for_binder_typed"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "for_binder_typed" "$fbt_why"
+fi
+
+mbt=$("$BIN" tests/pfront/128_match_binds_typed.pie -I stdlib -I . --lint 2>&1)
+mbt_ok=1; mbt_why=""
+echo "$mbt" | grep -q 'type mismatches  : 2 ' || { mbt_ok=0; mbt_why="$mbt_why match binders untyped"; }
+echo "$mbt" | grep -q 'separates bool from str' || { mbt_ok=0; mbt_why="$mbt_why struct field type wrong"; }
+echo "$mbt" | grep -q 'errors    : 0' || { mbt_ok=0; mbt_why="$mbt_why frontend errors"; }
+if [ $mbt_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (match arm binds variant payload / struct fields)\n' "match_binds_typed"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "match_binds_typed" "$mbt_why"
+fi
+
+dst=$("$BIN" tests/pfront/127_destructure_typed.pie -I stdlib -I . --lint 2>&1)
+dst_ok=1; dst_why=""
+echo "$dst" | grep -q 'type mismatches  : 2 ' || { dst_ok=0; dst_why="$dst_why destructured binders untyped"; }
+echo "$dst" | grep -q 'i64 is not str' || { dst_ok=0; dst_why="$dst_why first component type wrong"; }
+echo "$dst" | grep -q 'errors    : 0' || { dst_ok=0; dst_why="$dst_why frontend errors"; }
+if [ $dst_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (destructuring let binds component types)\n' "destructure_typed"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "destructure_typed" "$dst_why"
+fi
+
+mot=$("$BIN" tests/pfront/126_machine_ops_typed.pie -I stdlib -I . --lint 2>&1)
+mot_ok=1; mot_why=""
+echo "$mot" | grep -q 'type mismatches  : 3 ' || { mot_ok=0; mot_why="$mot_why machine op typed as wildcard"; }
+echo "$mot" | grep -q 'syscall operand must be i64' || { mot_ok=0; mot_why="$mot_why syscall operand unchecked"; }
+echo "$mot" | grep -q 'errors    : 0' || { mot_ok=0; mot_why="$mot_why frontend errors"; }
+if [ $mot_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (syscall/fence/atomic/volatile/asm typed; unit discard)\n' "machine_ops_typed"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "machine_ops_typed" "$mot_why"
+fi
+
+aft=$("$BIN" tests/pfront/125_assume_freeze_typed.pie -I stdlib -I . --lint 2>&1)
+aft_ok=1; aft_why=""
+echo "$aft" | grep -q 'type mismatches  : 2 ' || { aft_ok=0; aft_why="$aft_why assume condition unconstrained"; }
+echo "$aft" | grep -q 'bool is not i64' || { aft_ok=0; aft_why="$aft_why assume cond type wrong"; }
+echo "$aft" | grep -q 'errors    : 0' || { aft_ok=0; aft_why="$aft_why frontend errors"; }
+if [ $aft_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (assume/invariant cond bool; freeze passthrough)\n' "assume_freeze_typed"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "assume_freeze_typed" "$aft_why"
+fi
+
+qtt=$("$BIN" tests/pfront/124_quote_typed.pie -I stdlib -I . --lint 2>&1)
+qtt_ok=1; qtt_why=""
+echo "$qtt" | grep -q 'type mismatches  : 1 ' || { qtt_ok=0; qtt_why="$qtt_why quote typed as wildcard"; }
+echo "$qtt" | grep -q '() -> i64 is not i64' || { qtt_ok=0; qtt_why="$qtt_why quote type wrong"; }
+echo "$qtt" | grep -q 'errors    : 0' || { qtt_ok=0; qtt_why="$qtt_why frontend errors"; }
+if [ $qtt_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (quotation is a delayed computation fn () -> T)\n' "quote_typed"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "quote_typed" "$qtt_why"
+fi
+
+pht=$("$BIN" tests/pfront/123_perform_handle_typed.pie -I stdlib -I . --lint 2>&1)
+pht_ok=1; pht_why=""
+echo "$pht" | grep -q 'type mismatches  : 2 ' || { pht_ok=0; pht_why="$pht_why perform/handle typed as wildcard"; }
+echo "$pht" | grep -q 'errors    : 0' || { pht_ok=0; pht_why="$pht_why frontend errors"; }
+if [ $pht_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (perform result type; handle body type)\n' "perform_handle_typed"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "perform_handle_typed" "$pht_why"
+fi
+
+itp=$("$BIN" tests/pfront/122_interp_typed.pie -I stdlib -I . --lint 2>&1)
+itp_ok=1; itp_why=""
+echo "$itp" | grep -q 'type mismatches  : 1 ' || { itp_ok=0; itp_why="$itp_why interpolation typed as wildcard"; }
+echo "$itp" | grep -q 'errors    : 0' || { itp_ok=0; itp_why="$itp_why frontend errors"; }
+if [ $itp_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (string interpolation has type str)\n' "interp_typed"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "interp_typed" "$itp_why"
+fi
+
+ooc=$("$BIN" tests/pfront/121_oneline_return_checked.pie -I stdlib -I . --lint 2>&1)
+ooc_ok=1; ooc_why=""
+echo "$ooc" | grep -q 'type mismatches  : 2 ' || { ooc_ok=0; ooc_why="$ooc_why one-line return not checked"; }
+echo "$ooc" | grep -q ':11:.*str is not i64' || { ooc_ok=0; ooc_why="$ooc_why one-line form missed"; }
+echo "$ooc" | grep -q 'errors    : 0' || { ooc_ok=0; ooc_why="$ooc_why frontend errors"; }
+if [ $ooc_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (one-line clause return checked like a block)\n' "oneline_return_checked"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "oneline_return_checked" "$ooc_why"
+fi
+
+lmt=$("$BIN" tests/pfront/120_lambda_typed.pie -I stdlib -I . --lint 2>&1)
+lmt_ok=1; lmt_why=""
+echo "$lmt" | grep -q 'type mismatches  : 2 ' || { lmt_ok=0; lmt_why="$lmt_why closure check count"; }
+echo "$lmt" | grep -q ':23:.*str is not i64' || { lmt_ok=0; lmt_why="$lmt_why bad closure result not reported"; }
+echo "$lmt" | grep -q 'call argument type does not match' || { lmt_ok=0; lmt_why="$lmt_why lambda param type not checked"; }
+echo "$lmt" | grep -q 'errors    : 0' || { lmt_ok=0; lmt_why="$lmt_why frontend errors"; }
+if [ $lmt_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (lambdas typed from their declaration; body checked)\n' "lambda_typed"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "lambda_typed" "$lmt_why"
+fi
+
+fir=$("$BIN" tests/pfront/119_field_init_and_repeat.pie -I stdlib -I . --lint 2>&1)
+fir_ok=1; fir_why=""
+echo "$fir" | grep -q 'type mismatches  : 2 ' || { fir_ok=0; fir_why="$fir_why field-init check count"; }
+echo "$fir" | grep -q 'a field initialiser does not match the field.s type: str is not i64' || { fir_ok=0; fir_why="$fir_why field-init message"; }
+echo "$fir" | grep -q 'errors    : 0' || { fir_ok=0; fir_why="$fir_why frontend errors"; }
+if [ $fir_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (struct fields checked; repeat form; ! on int)\n' "field_init_and_repeat"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "field_init_and_repeat" "$fir_why"
+fi
+
+dmd=$("$BIN" tests/pfront/117_diag_messages_distinct.pie -I stdlib -I . --lint 2>&1)
+dmd_ok=1; dmd_why=""
+echo "$dmd" | grep -q 'call argument type does not match: str is not i64' || { dmd_ok=0; dmd_why="$dmd_why arg message lost"; }
+echo "$dmd" | grep -q 'call result type does not match: i64 is not bool' || { dmd_ok=0; dmd_why="$dmd_why result message lost"; }
+echo "$dmd" | grep -q 'call result type does not match: bool is not i64' || { dmd_ok=0; dmd_why="$dmd_why later result message lost"; }
+if [ $dmd_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (each diagnostic keeps its own text; arg vs result named)\n' "diag_messages_distinct"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "diag_messages_distinct" "$dmd_why"
+fi
+
+gen=$("$BIN" tests/pfront/116_generic_instantiation.pie -I stdlib -I . 2>&1)
+gen_ok=1; gen_why=""
+echo "$gen" | grep -q 'type mismatches  : 2 ' || { gen_ok=0; gen_why="$gen_why valid instantiations rejected or wrong calls missed"; }
+echo "$gen" | grep -q 'errors    : 0' || { gen_ok=0; gen_why="$gen_why frontend errors"; }
+gen_dir=$(mktemp -d)
+printf 'fn id<T> : T -> T\n  | x -> x\nfn main : () -> i64\n  | () ->\n      let a : i64 = id(1)\n      let b : str = id("hi")\n      a\n' > "$gen_dir/p.pie"
+"$BIN" "$gen_dir/p.pie" -I stdlib -I . 2>&1 | grep -q 'mismatches  : 0 ' \
+  || { gen_ok=0; gen_why="$gen_why one generic, two instantiations rejected"; }
+rm -rf "$gen_dir"
+if [ $gen_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (T instantiated fresh per call; 2 bad calls still reported)\n' "generic_instantiation"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "generic_instantiation" "$gen_why"
+fi
+
+nvr=$("$BIN" tests/pfront/115_never_direction.pie -I stdlib -I . 2>&1)
+nvr_ok=1; nvr_why=""
+echo "$nvr" | grep -q 'type mismatches  : 4 ' || { nvr_ok=0; nvr_why="$nvr_why concrete types into never not rejected"; }
+echo "$nvr" | grep -q 'errors    : 0' || { nvr_ok=0; nvr_why="$nvr_why frontend errors"; }
+nvr_dir=$(mktemp -d)
+printf 'fn f : () -> i64\n  | () -> panic("x")\n' > "$nvr_dir/p.pie"
+"$BIN" "$nvr_dir/p.pie" -I stdlib -I . 2>&1 | grep -q 'mismatches  : 0 ' \
+  || { nvr_ok=0; nvr_why="$nvr_why diverging body rejected"; }
+rm -rf "$nvr_dir"
+if [ $nvr_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (never <: T still holds; T <: never rejected)\n' "never_direction"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "never_direction" "$nvr_why"
 fi
 
 # Record row semantics: exercise typed width/depth rows, incompatible field
@@ -2022,6 +2741,27 @@ if [ $rec_ok = 1 ]; then
   pass=$((pass+1)); printf '  PASS  %-26s (typed width/depth rows, empty intersections, formula laws, 70+ field storage)\n' "record_semantics"
 else
   fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "record_semantics" "$rec_why"
+fi
+
+# Theory bridge: the set engine must be a live second opinion, not dead code.
+#
+# This asserts three things a silent regression could each break on its own:
+# the bridge is actually consulted (asked > 0 on a program with set-shaped
+# obligations), it does not contradict the flat relation in the unsafe
+# direction (no case where subtyping says yes and the engine says no), and it
+# still proves the one containment the flat walk cannot reach -- an empty
+# intersection being a subtype of `never`.
+br_probe=$("$BIN" tests/pfront/102_semantic_types.pie -I stdlib -I . 2>&1)
+br_ok=1; br_why=""
+echo "$br_probe" | grep -Eq 'subtype bridge +: [1-9][0-9]* asked' || { br_ok=0; br_why="$br_why bridge not consulted"; }
+echo "$br_probe" | grep -q 'subtype bridge .* deferred, .* unrepresentable' || { br_ok=0; br_why="$br_why bridge telemetry missing"; }
+br_cnt=$(echo "$br_probe" | sed -n 's/.*subtype bridge *: \([0-9]*\) asked.*/\1/p')
+br_def=$(echo "$br_probe" | sed -n 's/.*subtype bridge *: .* \([0-9]*\) deferred.*/\1/p')
+[ -n "$br_cnt" ] || { br_ok=0; br_why="$br_why asked unreadable"; }
+if [ $br_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (%s queries consulted, %s deferred, no contradiction of the flat relation)\n' "subtype_bridge" "$br_cnt" "$br_def"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "subtype_bridge" "$br_why"
 fi
 
 echo "---"

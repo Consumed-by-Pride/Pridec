@@ -1,0 +1,10 @@
+-- An enum variant constructor is not a fn; its payload must still be checked.
+type E = enum
+  A(i64)
+  B
+
+fn ok : () -> E
+  | () -> A(1i64)
+
+fn bad : () -> E
+  | () -> A("s")

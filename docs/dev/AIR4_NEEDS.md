@@ -1,0 +1,107 @@
+# Pfront capabilities to map during AIR 4.0 migration
+
+This is an investigation list, not a request to add every source construct to AIR 4.0. A feature is a real AIR requirement only after an example establishes that the checked AIR 4 language cannot express its meaning. Existing source tests show Pfront can understand the construct; they do not prove that AIR must preserve the same surface form.
+
+| Pfront feature family | Existing source regression | Migration question / next test |
+|---|---|---|
+| Integer widths and arithmetic | `tests/pfront/114_width128.pie`, `tests/pfront/130_float_literal_adapts.pie` | Map supported integer widths, signed/unsigned operations, overflow policy, and conversions. AIR 4's current kernel lists `add`, `sub`, `mul`, `eq`, and `ult`; test each exact source operation against the AIR 4 verifier and semantics before advertising support. |
+| Branches, loops, and pattern dispatch | `tests/pfront/128_match_binds_typed.pie`, `tests/pfront/140_for_iterable.pie` | Establish a behavior-preserving mapping of branch/match/loop constructs (including any explicit source annotations) into AIR 4 `if`/`join`/`jump`; test backedges, pattern payload binding, and divergence. |
+| Functions, values, closures, and modules | `tests/pfront/112_fn_value_hint.pie`, `tests/pfront/120_lambda_typed.pie`, `tests/pfront/116_generic_instantiation.pie` | Decide when functions can be direct AIR calls and what representation is needed for function values, captures, imports, and monomorphized instances. Preserve module and visibility boundaries. |
+| Aggregates and memory | `tests/pfront/119_field_init_and_repeat.pie`, `tests/pfront/135_array_length.pie`, `tests/pfront/139_index_base.pie` | Define layout, address, aliasing, bounds, and lifetime information before mapping records, arrays, slices, pointers, or mutable globals. Do not serialize these as opaque integers. |
+| Effects and machine operations | `tests/pfront/123_perform_handle_typed.pie`, `tests/pfront/126_machine_ops_typed.pie` | Specify which observable effects AIR 4 represents and how ordered operations, handlers, syscalls, atomics, volatile access, and inline assembly are preserved. |
+| Types, diagnostics, and refusal policy | `tests/pfront/144_air_refusal_not_published.pie` | Keep inference/type errors separate from “valid source, not yet representable”; either outcome must leave no stale or partial AIR 4 artifact. |
+
+## Initial implementation boundary
+
+Pride is untyped by design; the current `./pieparser FILE.pie` command narrowly accepts functions with explicit `u32`/`i32` input/output annotations and recognized bodies using wrapping `+%`, `-%`, `*%`, `==`, `<`, one bounded `if` with a comparison condition and single-value branches, or one direct call to a function in the same source module. These lower to AIR 4 `add`, `sub`, `mul`, `eq`, `ult`, `if`, or `call`. It currently refuses other widths, nested calls, and unsupported body/branch forms; for valid source these are unresolved coverage gaps, not an acceptable final behavior. Signed `i32` less-than is lowered by biasing both operands by `2^31` and using AIR 4 unsigned comparison. Every emitted output is checked by `air4 check`; the corpus gate must reach 100% of clean inputs before this path is considered complete.
+
+## Representation questions from the coverage census (2026-12-17, 270/494)
+
+At 270/494 the remaining 224 refused sources split into two groups. This
+section records the first: families whose refusal is an **AIR 4 language
+decision** (a type or operation the checked language cannot express), not an
+emitter bug. Per the policy above, none of these are guessed around — each
+needs a spec answer before lowering work starts. Counts are gap instances
+(one per source file's first refusal); examples are the refusing sources.
+
+### Needs an AIR 4 decision
+
+| Family | Gaps | Evidence (first refusal) | The decision AIR must make |
+|---|---|---|---|
+| Pointers & memory | 73 | `ty-ptr`/`ptr` in signatures (`92_ptr_arith.pie`, `88_alloc_free.pie`, `37_deref_pointer_ok.pie`, `93_address_of.pie`); `deref`, `sizeof` expressions | A pointer type (provenance? one `ty-ptr` or per-pointee?), load/store ops, `addr`/`deref`/`sizeof` lowering, alloc/free story. Ties directly to the P1 data-stack runtime (arena pointers into data stacks) and to AIR 3.1, which already has pointers — diff against `docs/specs/AIR.md` before proposing 4.x. |
+| First-class function values | 16 | `ty-fn` results/params (`90_cps.pie`, `89_closures.pie`, `65_fn_param_call_clean.pie`), `100_closure_zero_capture.pie` (`fn double : (i64 -> i64)`) | Closure representation (code ptr + env?), indirect-call operation, capture layout; how `lambda` (3 gaps) differs from named fn references. |
+| Named aggregates (structs, unions, enums-as-values) | ~45 | `type:Vec2/Opt/Shape/...` in signatures (`94_struct_update.pie`, `63_union_exhaustive_clean.pie`, `91_matching.pie`), `struct-lit` (`25_qualified_struct_lit.pie`), `IntOrBool` union result (`102_semantic_types.pie`) | Layout + tag rules for records/union/enum payloads; whether aggregates are by-value AIR types or lowered to data-stack slots; `struct-lit` and field access. |
+| Strings | 14 | `str` results (`60_str_primitive.pie`, `71_irdl_dialect_clean.pie`) | String type (ptr+len? data-stack object?), literals, and which runtime ops exist. |
+| Floats | 14 | `f64`/`f32` (`38_shift_float.pie`, `89_transmute.pie`, `x07_meta_attrs.pie`) | Float types + IEEE ops in the kernel (or a soft-float helper library like the existing udiv ladder). |
+| Effects | 11 | `perform`/`handle`/`resume` (`26_effects_perform.pie`, `88_handlers.pie`, `53_resume_juxtapose.pie`) | What an effect row means operationally in AIR: signature already parses `! [UB]`; perform/handle lowering needs an answer (delimited continuations? runtime handler stack?). |
+| Tuples | ~13 | `(i64, i64)` results/params (`57_mut_tuple_pat.pie`, `x04_clauses_patterns.pie`) | Tuple as a value type (arity, layout) or forced product-of-slots lowering. |
+| Arrays & slices | 9 | `ty-array` (`68_rank3_tensor.pie`), `expr:array`, index ops (`135_array_length.pie`) | Array type + length + indexing ops; slice = ptr+len over data stack? |
+| Type conversions | 5 | `cast between different AIR 4 types is not yet lowered (the AIR 4 kernel has no conversion operations)` (`40_cast_ok.pie`) | Conversion ops (trunc/ext/bitcast) — currently the kernel is `add sub mul eq ult` only. |
+
+### Not an AIR decision (emitter ladder / permanent)
+
+- **Control-flow depth** (3): `control flow nests too deeply` — `c.braces`
+  budget (236) vs deeply nested fuzz/torture sources; raise or restructure.
+- **Generic signatures with `forall` inside `type_ann`** (2):
+  `x10_graph_compiler.pie` — `fn graph_id : ∀ A . A -> A`; `decl_is_generic`
+  only sees `N_DECL_TYPEPARAM` children, and `instantiate_generic` wants a
+  full ty-fn. Monomorphization work, not a spec gap.
+- **Metaprogramming** (2): `quote` expressions (`s02_metaprog.pie`).
+- **Operators/misc** (5): `in-set` operator, `defer`, enum payload patterns,
+  plain-`let` restriction, one `i32`/`i64` operand mismatch.
+- **Permanent refusals** (3): mixed-width operands (`x01_precedence_matrix.pie`
+  chained `a < b < c`, `08`, `137`) — strict first-operand-wins / exact-match
+  call typing is frozen behavior, documented in the migration log.
+- **Known crash**: `fuzz/grammar/s02_0700.pie` panics in
+  `air4_emit.lower_call` (air4_emit.c3:1822) instead of refusing — must
+  become a located refusal.
+
+## Proposed decisions (design records, 2026-12-17)
+
+Per `AIR/specs/extensions.md` these are design records, not file syntax.
+Adoption order follows the performance goal (1.3–1.5× vs hand-tuned C++):
+
+1. **Conversions — core ops, first.** `trunc`, `zext`, `sext`, `bitcast`
+   are pure and total, so they pass `text.md`'s admission bar directly.
+   Signed comparisons (`slt`/`sle`) follow as a dialect whose core fallback
+   is the existing bias trick (`sub` + `ult`), per extensions.md.
+   **Status: `trunc`/`zext`/`sext` implemented end to end (specs →
+   reference core → emitter → fixture) in `de1fbb1`; `bitcast` waits for
+   floats (decision 3).
+2. **Pointers/memory.** Single opaque `ty-ptr`; `load`/`store`/`addr` as
+   command-position ops on the ordered state chain from optimization.md.
+   Address spaces: data-stack arena / global / extern (provenance for the
+   P1 memory model). Layout types are verifier facts (sizing/alignment
+   only), not values. SROA/mem2reg is the pass between the memory world
+   and the pure calculus — this resolves the MEMORY_MODEL_V0 interlock
+   (aggregates lower to data-stack slots; SROA promotes them to `let`s).
+3. **Floats — in-kernel.** `f32`/`f64` types + IEEE ops: pure and total
+   under the same admission rule as `add`. `feq`/`flt`/`fle` are IEEE
+   (NaN → false); `eq` stays bit-pattern. Soft-float dialect rejected as
+   a performance disaster for the speed goal.
+4. **Aggregates — no first-class value types.** Named layout types for
+   load/store/addr only; values live in data-stack slots. Tuples flatten
+   in signatures (jump/call already take argument lists "without
+   allocating a tuple object"); unions = tag+payload layout; match stays
+   tag `eq` + if-chain.
+5. **Function values.** `ty-fn` as a real value type; closure =
+   code-pointer + env-pointer (env = data-stack pointer when
+   non-escaping); one ordered `calli` op distinct from direct `call`
+   (air.md pins direct calls to module signatures). Capture-free lambdas
+   become top-level fns at lowering.
+6. **Effects.** Effect rows become the verified effect system (empty row +
+   pure = calls become foldable — today calls are never folded because
+   they may trap or diverge; the row is the missing evidence).
+   `perform`/`handle` lower to runtime handler-stack calls (core-expressible
+   → passes the extensions.md portability test). Resumable continuations
+   in the kernel are deferred: lowering.md's join-scope argument does not
+   cover them without a separate argument.
+7. **Strings — not an IR type.** `(ptr, len)` + byte data; `str` is a
+   Pfront type that lowers.
+8. **Arrays/slices.** Layout types + addr arithmetic; bounds checks =
+   compare + `trap` (removable by facts; `unchecked` is the escape hatch).
+   Slice = `(ptr, len)`. SIMD deliberately out of scope (future dialect).
+
+Open calls (not settled): floats in-kernel vs extended-artifact dialect;
+`calli` shape (value pair vs closure-object pointer); address-space count
+in v1 (start with arena/global/extern).

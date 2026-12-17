@@ -1,6 +1,6 @@
 -- EXPECT-CLEAN
-fn raw_entry #[naked] : i64 -> i64
+fn raw_entry : i64 -> i64 #[naked]
   | n -> n
 
-fn naked_noop #[naked] : () -> ()
+fn naked_noop : () -> () #[naked]
   | () -> ()

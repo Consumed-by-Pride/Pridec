@@ -1,7 +1,7 @@
 -- EXPECT-CLEAN
-fn raw_fn #[naked] : () -> ()
+fn raw_fn : () -> () #[naked]
   | () -> ()
-fn g #[cold] : i32 -> i32
+fn g : i32 -> i32 #[cold]
   | n -> n
-fn h #[hot] : i32 -> i32
+fn h : i32 -> i32 #[hot]
   | n -> n

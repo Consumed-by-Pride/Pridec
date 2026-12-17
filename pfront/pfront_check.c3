@@ -975,6 +975,94 @@ fn void Checker.init(Checker* ck, Arena* a, Types* t, pfront_core::DiagBag* d,
     ck.strict = false;
 }
 
+/*
+ Does a variant payload fit Pride's tagged representation?
+
+ The AIR repr of an enum is `{ tag: i64, payload: [N x i64] }` where N is the
+ widest variant's word count (see Low.enum_of_ty in air_low.c3), and a payload
+ field whose type is the enum itself is stored as one heap-pointer word so a
+ recursive declaration stays finite. So a variant may carry SEVERAL payload
+ fields -- `Cons(i64, *List)` is the ordinary algebraic-list idiom and the
+ lowering handles it -- but each field must occupy whole 8-byte words: a Str
+ ({ ptr, len }) or a 128-bit integer spills past its slot.
+
+ This check exists because the alternative is silence. Before it, anything
+ wider than a word was accepted and the layout quietly disagreed with the
+ source. A name we cannot size here (a generic parameter, a type still being
+ resolved) is accepted: refusing `Maybe<T>` outright would make generic enums
+ unwritable, and the instantiation is checked where it is created.
+*/
+fn bool ty_name_fits_cell(Checker* ck, Node* ty)
+{
+    if (ty == null) { return true; }
+    char* t = null;
+    if (ty.name_id != 0) { t = ck.interner.text(ty.name_id); }
+    if (t == null) { return true; }             // cannot judge: stay silent
+    // Str is fat: { ptr, i64 }. Plain `str` spelling is also accepted.
+    if ((t[0] == 'S' && t[1] == 't' && t[2] == 'r' && t[3] == 0)
+        || (t[0] == 's' && t[1] == 't' && t[2] == 'r' && t[3] == 0)) { return false; }
+    // 128-bit integers exceed the 64-bit cell.
+    usz len = 0;
+    while (t[len] != 0) { len++; }
+    if (len == 4 && (t[0] == 'i' || t[0] == 'u') && t[1] == '1' && t[2] == '2' && t[3] == '8')
+    { return false; }
+    return true;
+}
+
+fn bool enum_payload_fits(Checker* ck, Node* ty, Node* owner_enum, int hops)
+{
+    if (ty == null || hops > 8) { return true; }   // unknown: do not guess
+    switch (ty.kind)
+    {
+        case N_TY_NAME:
+        {
+            Node* r = ty.resolved;
+            if (r == null) { return ty_name_fits_cell(ck, ty); }
+            if (r.kind == N_DECL_TYPE || r.kind == N_DECL_NEWTYPE)
+            {
+                if (r.child_count < 1) { return false; }
+                Node* u = r.children[r.child_count - 1];
+                if (u == null || u == r) { return true; }
+                return enum_payload_fits(ck, u, owner_enum, hops + 1);     // one alias level
+            }
+            // A recursive payload -- the enum named inside itself, directly
+            // (`Cons(i64, List)`) or through a pointer -- is stored as one
+            // heap-pointer word by the lowering, so the declaration stays
+            // finite. That is the ordinary algebraic-list idiom and it is
+            // exactly what air_low.enum_of_ty's box[] entry is for.
+            if (r == owner_enum) { return true; }
+            if (r.kind == N_DECL_ENUM)
+            {
+                if (ty.kind == N_TY_NAME && ty.resolved != null) { return true; }
+                return true;
+            }
+            if (r.kind == N_DECL_STRUCT || r.kind == N_DECL_UNION) { return false; }
+            return true;
+        }
+        case N_TY_PATH:
+        case N_TY_PTR:
+        case N_TY_REF:
+        case N_TY_FN:
+            return true;
+        // QUICKREF: "`enum` -- tagged union, payloads are `i64`". A payload
+        // field is ONE word: a scalar, a pointer, or the enum itself (which
+        // the lowering boxes). An aggregate written as a payload --
+        // `A([i64; 3])`, `T((i64, i64))`, a struct -- is a value the source
+        // gives no per-field name for and the repr stores as a formless
+        // array of words, so it is refused with the fix in the message.
+        // Several i64 fields are fine (QUICKREF allows up to 8 variant
+        // fields); it is the formless aggregate that is not.
+        case N_TY_ARRAY:
+        case N_TY_SLICE:
+        case N_TY_TUPLE:
+        case N_TY_STRUCT:
+        case N_TY_UNION:
+            return false;
+        default:
+            return true;
+    }
+}
+
 // Walk declarations checking everything this module knows how to check.
 fn void Checker.check_decl(Checker* ck, Node* d, int depth)
 {
@@ -1046,6 +1134,23 @@ fn void Checker.check_decl(Checker* ck, Node* d, int depth)
                     ck.errors = ck.errors + 1;
                     ck.diags.error(pfront_core::Phase.PH_RESOLVE, 3351, w.line, w.col,
                                    "duplicate variant name in this enum", ck.file);
+                }
+                // The repr truth: every payload field must fit in whole
+                // 8-byte words of the enum's payload array. Several fields
+                // are fine (the layout sizes itself); a field that is not
+                // word-sized is not.
+                for (usz k = 0; k < v.child_count; k++)
+                {
+                    Node* pay = v.children[k];
+                    if (pay == null || !pfront_core::is_type(pay.kind)) { continue; }
+                    if (!enum_payload_fits(ck, pay, d, 0))
+                    {
+                        ck.errors = ck.errors + 1;
+                        ck.diags.error(pfront_core::Phase.PH_RESOLVE, 3353, v.line, v.col,
+                                       "enum payload field must be a single word: enum payloads are i64-valued (a scalar, a pointer, or the enum itself) -- box an array, tuple or struct behind *T",
+                                       ck.file);
+                        break;
+                    }
                 }
                 // Two variants sharing an explicit discriminant collide. The
                 // comparison uses the literal EXPRESSIONS rather than p.ival:

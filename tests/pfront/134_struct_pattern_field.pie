@@ -1,0 +1,11 @@
+-- A struct pattern naming a field the struct does not declare was silently
+-- accepted: `P { q: a }` bound `a` to a fresh variable.
+type P = struct
+  x : i64
+  y : i64
+
+fn ok : P -> i64
+  | P { x } -> x
+
+fn bad : P -> i64
+  | P { q: a } -> a

@@ -1,0 +1,30 @@
+-- A match arm's pattern was never bound: `| A(x) -> x` left x a fresh
+-- variable, so `match e | A(x) -> x | B -> 0` inferred `(i64 ∪ ?t1)` and a
+-- struct pattern `| P { x: a, y: b } -> b` accepted a `str` result with 0
+-- mismatches. N_EXPR_MATCH now binds the arm pattern from the scrutinee's
+-- type, and bind_pattern_type resolves variant payloads and struct fields
+-- against the matched type's declaration.
+type E = enum
+  A(i64, bool)
+  B
+
+fn variant_ok : E -> i64
+  | e ->
+      match e
+        | A(x, y) -> x
+        | B -> 0i64
+
+fn variant_bad : E -> str
+  | e ->
+      match e
+        | A(x, y) -> y
+        | B -> "b"
+
+type P = struct
+  x : i64
+  y : bool
+
+fn struct_bad : P -> str
+  | p ->
+      match p
+        | P { x: a, y: b } -> b

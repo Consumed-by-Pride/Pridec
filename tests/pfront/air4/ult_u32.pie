@@ -1,0 +1,2 @@
+fn below_ten : u32 -> bool
+  | x -> x < 10u32

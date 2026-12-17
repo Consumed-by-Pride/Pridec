@@ -1,0 +1,48 @@
+# Shared text conventions · core draft 0.1
+
+Both languages use UTF-8, are case-sensitive, and have an explicit header. A file is exactly one module. The header is the first non-comment construct. `air 4.0;` and `lair 4.0;` select different grammars. Read `4.0` as an exact version token in that position, never as a floating-point number. Reject `4.00`, `4.1`, `4.0 low`, a second header and trailing non-comment tokens. File extensions are hints, not dispatch authority.
+
+In the grammars quoted words are terminals; `|` chooses alternatives, `[X]` means optional and `{X}` means zero or more. Parentheses outside quotes group grammar expressions. Whitespace is permitted between tokens, not inside one. The common lexical definitions are:
+
+```ebnf
+letter  = "A" … "Z" | "a" … "z" | "_" ;
+digit   = "0" … "9" ;
+name    = letter, {letter | digit | "."} ;
+global  = "@", name ;
+local   = "%", name ;
+dest    = "^", name ;
+natural = "0" | ("1" … "9"), {digit} ;
+type    = "i1" | "i8" | "i16" | "i32" | "i64" ;
+param   = local, ":", type ;
+params  = "(", [param, {",", param}], ")" ;
+```
+
+A sigil and its name are one token: `@f`, not `@ f`. Scan maximal names. `@a.b` is a single symbol, not a field access. Sigils keep names separate from keywords: `%if` is legal. A single module name is not a callable declaration. Function names must be unique within the module, local and destination names within their respective per-function namespaces. No implicit imports, overload resolution, entry point or reserved `@main`. `pub` exports a function; it does not change evaluation.
+
+Spaces, tabs, CR and LF separate tokens. CRLF counts as one newline, as do lone CR and LF. Reject an initial byte-order mark, malformed UTF-8 and embedded NUL, including malformed bytes or NUL inside comments. `//` starts a comment through end of line or EOF. No block comments, strings, escaped names or implicit semicolons in this slice. Recognize `->` as one token. AIR accepts either `⟨` and `⟩` (U+27E8 and U+27E9) or `<` and `>` as cut punctuation. The corresponding left and right tokens have identical meanings in either spelling. No Unicode normalization or visually similar substitutes. LAIR needs only ASCII outside comments.
+
+### Shared value model
+
+`iN` is an N-bit vector. The integer spelling is unsigned decimal in `[0, 2^N)`. `255:i8` is valid in AIR; `256:i8`, `-1:i8` and `01:i8` are not. Negative signed numbers can be represented by their bit patterns. `i1` has values 0 and 1. No implicit widths, coercions or truthiness. LAIR takes a literal's width from the explicit operand context instead of attaching it to the literal.
+
+| Operator | Inputs | Output | Exact meaning |
+|---|---|---|---|
+| `add`, `sub`, `mul` | two `iN` | `iN` | mathematical sum, difference or product modulo `2^N` |
+| `eq` | two `iN` | `i1` | 1 iff bit patterns match |
+| `ult` | two `iN` | `i1` | 1 iff first unsigned value is less than second |
+
+Both inputs must have the same width. All five operators are pure and total. No implicit overflow assumptions, poison, traps or host-language signed overflow. This is a small defined baseline, not a choice of arithmetic for every source language.
+
+Three conversion operators change the width. Each takes one input and names its result type where the language grammar annotates an instruction (`let %r = sext(%x) : i64;` in AIR, `%r = sext %x : i64;` in LAIR):
+
+| Operator | Input | Result | Exact meaning |
+|---|---|---|---|
+| `trunc` | `iN` | `iM`, M < N | the low M bits of the input |
+| `zext` | `iN` | `iM`, M > N | the input in the low N positions, zeros above |
+| `sext` | `iN` | `iM`, M > N | the input with bit N−1 copied into every position at or above N |
+
+A conversion whose result width equals its input width is not a conversion and is rejected. The three conversions are pure and total like the five operators. Signedness is not part of an `iN`: a producer that knows a value is negative chooses `sext`, one that knows it is not chooses `zext`.
+
+### Text stability goal
+
+Print one header line, one module, declarations and operands in input order, decimal literals in shortest form, one space after `,` and `:` except for AIR literal annotations, LF endings and a final newline. Use the Unicode cut spelling in canonical AIR. Preserve symbol names; omit comments in canonical output. The specimens illustrate preferred layout. Exact byte formatting is not frozen. Future tests must compare parsed structure as well as printer idempotence; a stable printer that drops operands is still wrong.

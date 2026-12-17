@@ -1,0 +1,18 @@
+-- CoercionRules.classify has CO_ARRAY_TO_SLICE (pfront_check.c3:215) but
+-- TypeTable.subtype did not: `g([1i64, 2i64])` for `g : [i64] -> i64` and
+-- `sum(arr)` for `arr : [i64; 4]` warned "[i64; 4] is not [i64]".
+-- A literal array argument must also have its elements checked against the
+-- slice element type (sum([9, 1]) previously inferred {integer}).
+fn sum : [i64] -> i64
+  | s -> 0i64
+
+fn ok_lit : () -> i64
+  | () -> sum([9, 1])
+
+fn ok_var : () -> i64
+  | () ->
+      let a : [i64; 4] = [1, 2, 3, 4]
+      sum(a)
+
+fn bad_elem : () -> i64
+  | () -> sum([1i64, "s"])

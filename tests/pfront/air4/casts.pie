@@ -1,0 +1,8 @@
+fn widen_s : i32 -> i64
+  | n -> n as i64
+
+fn widen_u : u32 -> u64
+  | n -> n as u64
+
+fn narrow : i64 -> i8
+  | n -> n as i8

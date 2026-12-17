@@ -792,27 +792,10 @@ fn void PglCertifier.report_certificate(PglCertifier* pc, Node* at,
 
 fn Node* enum_for_scrutinee(Node* scrut)
 {
-    if (scrut == null || scrut.resolved == null) { return null; }
-    Node* d = scrut.resolved;
-    if (d.kind == Nk.N_DECL_ENUM) { return d; }
-    if (d.type_ann != null && d.type_ann.resolved != null
-        && d.type_ann.resolved.kind == Nk.N_DECL_ENUM) { return d.type_ann.resolved; }
-    // A clause binder gets its type from the enclosing signature.
-    Node* cur = d;
-    int hops = 0;
-    while (cur != null && hops < 24)
-    {
-        if (cur.kind == Nk.N_DECL_FN && cur.type_ann != null)
-        {
-            Node* p0 = cur.type_ann.child(0);
-            if (p0 != null && p0.resolved != null
-                && p0.resolved.kind == Nk.N_DECL_ENUM) { return p0.resolved; }
-            return null;
-        }
-        cur = cur.parent;
-        hops = hops + 1;
-    }
-    return null;
+    // Shared with the resolver's usefulness check, so the two layers cannot
+    // disagree about which enum a scrutinee has (they did: `let e = E.A(41)`
+    // was exhaustive to one and non-exhaustive to the other).
+    return pfront_core::enum_of_scrutinee(scrut);
 }
 
 fn void PglCertifier.walk(PglCertifier* pc, Node* n, int depth)

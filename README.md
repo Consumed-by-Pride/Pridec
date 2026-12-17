@@ -7,6 +7,12 @@
 
 > *"The over-engineered systems language. Computation is a cut."*
 
+> **The goal, in the owner's words:** *"The genuinely most complex language of
+> all time which works better than any other language if you could use it"*
+> That sentence is the specification. Read [`VISION.md`](VISION.md) before
+> deciding what to build — it explains why every clause matters, especially the
+> last one.
+
 Pride is a gradually-sorted systems language built on the **classical sequent calculus λ̄μμ̃** (Curien–Herbelin 2000): every term is a producer, every evaluation context a consumer, and computation is a *cut* between them. Multi-stage programming, algebraic effects & handlers, semantic subtyping, IRDL dialects (a là MLIR), and PGL decision-tree pattern matching are all built in rather than bolted on.
 
 This repository ships **pfrontc**, the Pride front end, which emits canonical

@@ -421,7 +421,7 @@ fn void AirW.prd_core(AirW* w, AirPrd* p, int d)
         case APRD_GEP:
         {
             if (p.sub_count < 1) { w.err("gep needs a base pointer"); }
-            w.s("gep["); w.typ(p.ty_arg); w.s("]("); w.prd(p.sub_count > 0 ? p.subs[0] : null, d);
+            w.s(p.bval ? "gep bounds_proven[" : "gep["); w.typ(p.ty_arg); w.s("]("); w.prd(p.sub_count > 0 ? p.subs[0] : null, d);
             for (usz i = 1; i < p.sub_count; i++) { w.s(", "); w.prd(p.subs[i], d); }
             w.c(')'); return;
         }
@@ -898,7 +898,10 @@ fn int write_module(AirModule* m, char* path)
     // silently left one of them behind.
     { char[32] hv; (void)snprintf(&hv[0], 32, "air %d.%d", air_text::AIR_TEXT_MAJOR, air_text::AIR_TEXT_MINOR);
       w.s(&hv[0]); if (m.low) { w.s(" low"); } w.c(' '); }
-    w.name(m.name); w.c(' '); w.opt_str(m.source_path); w.s(";\n\n");
+    // Only here can a bare module name be mistaken for the profile marker.
+    if (!m.low && air_text::streq(m.name, "low")) { w.s("`low`"); }
+    else { w.name(m.name); }
+    w.c(' '); w.opt_str(m.source_path); w.s(";\n\n");
     for (usz i = 0; i < m.decl_count; i++) { w.decl(m.decls[i]); }
     /*
      The return value of fclose/fflush IS the write result.

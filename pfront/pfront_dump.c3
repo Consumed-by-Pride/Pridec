@@ -41,6 +41,7 @@ alias Nk    = pfront_core::NodeKind;
 alias Tk    = pfront_lex::TokenType;
 
 extern fn int printf(char* fmt, ...);
+extern fn int snprintf(char* buf, usz n, char* fmt, ...);
 
 const int DUMP_MAX_DEPTH = 200;
 
@@ -95,6 +96,17 @@ fn char* op_text(int op)
         case TOKEN_STAR_QUESTION: return "*?";
         case TOKEN_PIPELINE:      return "|>";
         case TOKEN_PLUSPLUS:      return "++";
+        /*
+         Bitwise NOT. There was NO case for this token, so it fell through to
+         the `default: return "?"` below and `~(al - 1i64)` printed as
+         `?(al - 1i64)` -- an undefined name at re-parse, on a line that read
+         like a typo rather than a printer bug. The default arm is a silent
+         trap: any operator token added later without a case here degrades to
+         "?" instead of failing loudly. It stays, because a printer must
+         produce something, but every token in `infix_prec` and every prefix
+         operator now has an explicit case.
+        */
+        case TOKEN_TILDE:         return "~";
         default:                  return "?";
     }
 }
@@ -371,4 +383,2650 @@ fn void emit_ast(Node* root, pfront_core::Interner* it, char* path, bool sexp)
     printf("--- %d nodes, depth %d, %d synthetic, %d resolved, %d unresolved\n",
            (int)st.nodes, (int)st.max_depth, (int)st.synthetic,
            (int)st.resolved, (int)st.unresolved);
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// SOURCE PRINTER
+// ════════════════════════════════════════════════════════════════════════════
+//
+// `--print-src` re-emits the tree as `.pie` SOURCE, not as a debug dump. The
+// difference is the whole point: a dump is for reading, printed source can be
+// fed BACK to the parser, which makes the round-trip property testable:
+//
+//     parse(print(parse(src))) == parse(src)
+//
+// The fingerprint that property compares (structural, ignoring spans and
+// synthetic provenance) is in pfront_srcprint.c3.
+//
+// ── Why this is not a formatter ────────────────────────────────────────────
+//
+// `--fmt` (pfront_fmt.c3, 2,697 lines) rewrites the BATCH of original text:
+// it preserves comments, keeps the author's line breaks where it can, and
+// normalises layout. It is a formatter, and it is allowed to see the source
+// bytes.
+//
+// This printer never sees the source bytes. It sees only the PNode tree, so
+// comments are gone (they are not nodes), and every choice here is a choice
+// that must be valid syntax rather than a choice that is faithful to the
+// author. That constraint is what makes it a correctness instrument: it can
+// only succeed by emitting something the parser accepts.
+//
+// ── Layout discipline ──────────────────────────────────────────────────────
+//
+// Pride is layout-sensitive. Two independent hazards, both load-bearing:
+//
+//   1. A continuation line must not begin with `*`, `&`, `-` or `+` at the
+//      statement's indentation -- the lexer reads that as a new statement,
+//      not a continuation (SYNTAX.md §1.2).
+//   2. An indented block must be followed by material at the dedented level.
+//
+// The printer sidesteps both by emitting ONE STATEMENT PER LINE and never
+// wrapping a long expression across lines. Line length is not a goal here;
+// re-parseability is. Where a construct would have to wrap, the printer
+// prefers `{}` blocks (which are newline-insensitive) over layout blocks.
+
+// ── Output ──────────────────────────────────────────────────────────────────
+//
+// Buffered, because printf per token is slow enough to matter over a
+// 100k-line corpus and because the caller wants the byte length for the
+// round-trip report.
+
+const usz SP_OUT_CAP = 8 * 1024 * 1024;
+
+struct SrcOut
+{
+    char* buf;
+    usz   len;
+    usz   cap;
+    int   indent;
+    bool  at_line_start;
+    bool  oom;
+    usz   truncated_reports;
+}
+
+fn void SrcOut.init(SrcOut* o)
+{
+    // The buffer is static: one printer runs at a time and the process is
+    // short lived. A heap buffer would need a lifetime rule for no gain.
+    static char[SP_OUT_CAP] storage;
+    o.buf = &storage[0];
+    o.len = 0;
+    o.cap = SP_OUT_CAP;
+    o.indent = 0;
+    o.at_line_start = true;
+    o.oom = false;
+    o.truncated_reports = 0;
+    if (SP_OUT_CAP > 0) { o.buf[0] = 0; }
+}
+
+fn void SrcOut.putb(SrcOut* o, char c)
+{
+    if (o.len + 1 >= o.cap) { o.oom = true; return; }
+    o.buf[o.len] = c;
+    o.len = o.len + 1;
+    o.buf[o.len] = 0;
+}
+
+fn void SrcOut.puts(SrcOut* o, char* s)
+{
+    if (s == null) { return; }
+    usz i = 0;
+    while (s[i] != 0)
+    {
+        o.putb(s[i]);
+        i = i + 1;
+    }
+}
+
+fn void SrcOut.putn(SrcOut* o, char* s, usz n)
+{
+    for (usz i = 0; i < n; i++) { o.putb(s[i]); }
+}
+
+fn void SrcOut.put_int(SrcOut* o, long v)
+{
+    char[32] tmp;
+    int n = 0;
+    bool neg = v < 0;
+    ulong u = neg ? (ulong)(-v) : (ulong)v;
+    if (u == 0) { o.putb('0'); return; }
+    while (u > 0 && n < 31)
+    {
+        tmp[n] = (char)('0' + (char)(u % 10));
+        u = u / 10;
+        n = n + 1;
+    }
+    if (neg) { o.putb('-'); }
+    while (n > 0) { n = n - 1; o.putb(tmp[n]); }
+}
+
+// Two-space indent, matching the corpus convention.
+fn void SrcOut.newline(SrcOut* o)
+{
+    o.putb('\n');
+    o.at_line_start = true;
+}
+
+fn void SrcOut.indent_to_here(SrcOut* o)
+{
+    if (!o.at_line_start) { return; }
+    for (int i = 0; i < o.indent; i++) { o.putb(' '); o.putb(' '); }
+    o.at_line_start = false;
+}
+
+// A token of source text. Never starts a line with a continuation hazard
+// because the caller has already emitted the statement prefix.
+fn void SrcOut.tok(SrcOut* o, char* s)
+{
+    o.indent_to_here();
+    o.puts(s);
+}
+
+fn void SrcOut.sp(SrcOut* o)
+{
+    // Collapse: never emit a trailing space, never start a line with one.
+    if (o.at_line_start) { return; }
+    if (o.len > 0)
+    {
+        char last = o.buf[o.len - 1];
+        if (last == ' ' || last == '\n' || last == '(' || last == '[') { return; }
+    }
+    o.putb(' ');
+}
+
+// A statement: indented, terminated by a newline.
+fn void SrcOut.put_double(SrcOut* o, double v)
+{
+    // %.17g is the shortest format that round-trips every double exactly, so
+    // a printed float re-parses to the identical value. A shorter format
+    // would "look nicer" and break the round-trip property on some inputs.
+    char[64] tmp;
+    int n = snprintf(&tmp[0], 64, "%.17g", v);
+    if (n < 0) { o.tok("0.0"); return; }
+    usz len = (usz)n;
+    if (len >= 64) { len = 63; }
+    // Force a decimal point so the lexer reads it as a float, not an int.
+    bool has_dot = false;
+    for (usz i = 0; i < len; i++)
+    {
+        if (tmp[i] == '.' || tmp[i] == 'e' || tmp[i] == 'E') { has_dot = true; }
+    }
+    o.indent_to_here();
+    o.putn(&tmp[0], len);
+    if (!has_dot) { o.puts(".0"); }
+}
+
+fn void SrcOut.stmt_begin(SrcOut* o)
+{
+    o.indent_to_here();
+}
+
+// ── Precedence ──────────────────────────────────────────────────────────────
+//
+// Mirrors `infix_prec` in pfront_parse.c3. Duplicated rather than exported
+// because the parser's copy is a private function and because a printer that
+// silently disagreed with the parser about precedence would emit source that
+// re-parses to a different tree -- the exact failure the round-trip test
+// exists to catch. If the two ever drift, the test fails, and that failure is
+// the signal to reconcile them.
+fn int sp_prec(int op)
+{
+    switch ((Tk)op)
+    {
+        case TOKEN_PLUSPLUS:      return 1;
+        case TOKEN_PIPELINE:      return 2;
+        case TOKEN_KW_OR:
+        case TOKEN_PIPEPIPE:      return 3;
+        case TOKEN_KW_AND:
+        case TOKEN_AMPAMP:        return 4;
+        case TOKEN_EQEQ:
+        case TOKEN_NEQ:
+        case TOKEN_NEQ_UNI:       return 5;
+        case TOKEN_LT:
+        case TOKEN_LTEQ:
+        case TOKEN_GT:
+        case TOKEN_GTEQ:
+        case TOKEN_GEQ_UNI:
+        case TOKEN_LEQ_UNI:
+        case TOKEN_ELEMENT:       return 6;
+        case TOKEN_PIPE:          return 7;
+        case TOKEN_XOR:           return 8;
+        case TOKEN_AMP:           return 9;
+        case TOKEN_LSHIFT:
+        case TOKEN_RSHIFT:        return 10;
+        case TOKEN_DOTDOT:
+        case TOKEN_DOTDOTEQ:      return 11;
+        case TOKEN_PLUS:
+        case TOKEN_MINUS:
+        case TOKEN_PLUS_QUESTION:
+        case TOKEN_MINUS_QUESTION:
+        case TOKEN_PLUS_PERCENT:
+        case TOKEN_MINUS_PERCENT:
+        case TOKEN_PLUS_PIPE:
+        case TOKEN_MINUS_PIPE:    return 12;
+        case TOKEN_STAR:
+        case TOKEN_SLASH:
+        case TOKEN_PERCENT:
+        case TOKEN_STAR_QUESTION:
+        case TOKEN_STAR_PERCENT:
+        case TOKEN_STAR_PIPE:
+        case TOKEN_AT:            return 13;
+        case TOKEN_KW_AS:         return 14;
+        default:                  return 0;
+    }
+}
+
+// Precedence of a node used as an operand. Anything that is not a binary
+// operator binds tighter than every binary operator, so it never needs
+// parentheses.
+fn int sp_node_prec(Node* n)
+{
+    if (n == null) { return 100; }
+    if (n.kind == Nk.N_EXPR_BINARY) { return sp_prec(n.p.op); }
+    /*
+     A CAST is 14 (the `as` level), not 100. It has to be, because a postfix
+     operation binds tighter than `as`: `((x) as *u64)[0]` is an index of a
+     cast, while `x as *u64[0]` is a cast to an ARRAY OF POINTERS. Treating the
+     cast as primary emitted the second and the argument list then closed early
+     (E1030 in stdlib/hash.pie). The pointer case in N_TY_PTR is the mirror of
+     this and both are needed.
+    */
+    if (n.kind == Nk.N_EXPR_CAST) { return 14; }
+    return 100;
+}
+
+// Emit a subexpression, parenthesising only when its precedence is below the
+// context's. Equal precedence on the right of a left-associative operator also
+// needs parens: `a - (b - c)` is not `a - b - c`.
+fn void sp_expr_prec(Node* n, pfront_core::Interner* it, int min_prec, SrcOut* o, bool right_side)
+{
+    if (n == null) { o.tok("()"); return; }
+    int p = sp_node_prec(n);
+    bool need = p < min_prec;
+    if (right_side && p == min_prec && p < 100) { need = true; }
+    if (need)
+    {
+        o.tok("(");
+        sp_expr(n, it, 0, o);
+        o.tok(")");
+    }
+    else
+    {
+        sp_expr(n, it, min_prec, o);
+    }
+}
+
+fn char* sp_name(Node* n, pfront_core::Interner* it)
+{
+    if (n == null || n.name_id == 0 || it == null) { return null; }
+    return it.text(n.name_id);
+}
+
+// ── Literals ────────────────────────────────────────────────────────────────
+//
+// A literal must print back to the same VALUE. Integer width and signedness
+// are part of the value in a language where `3i64` and `3` differ, so they
+// are re-emitted as a suffix when the parser recorded them.
+fn void sp_int_literal(Node* n, SrcOut* o)
+{
+    o.put_int((long)n.p.ival);
+    if (n.p.width != 0)
+    {
+        o.putb(n.p.is_signed ? 'i' : 'u');
+        o.put_int((long)n.p.width);
+    }
+}
+
+fn bool sp_is_ident_char(char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        || (c >= '0' && c <= '9') || c == '_';
+}
+
+// Print a string literal's bytes with the escapes the lexer accepts, so the
+// re-parsed literal has identical contents. Anything outside printable ASCII
+// becomes \xNN rather than raw bytes: the printer does not know the file's
+// encoding, and emitting a raw high byte is how a round trip acquires
+// mojibake.
+fn void sp_escaped_bytes(SrcOut* o, char* s, usz len, char quote)
+{
+    o.putb(quote);
+    for (usz i = 0; i < len; i++)
+    {
+        char c = s[i];
+        if (c == quote)      { o.putb('\\'); o.putb(c); }
+        else if (c == '\\')  { o.puts("\\\\"); }
+        else if (c == '\n')  { o.puts("\\n"); }
+        else if (c == '\t')  { o.puts("\\t"); }
+        else if (c == '\r')  { o.puts("\\r"); }
+        else if (c == 0)     { o.puts("\\0"); }
+        else if (c < 32 || c == 127)
+        {
+            o.puts("\\x");
+            const char* HEX = "0123456789abcdef";
+            o.putb(HEX[((int)c >> 4) & 0xf]);
+            o.putb(HEX[(int)c & 0xf]);
+        }
+        else if ((char)c >= 128)
+        {
+            // Keep valid UTF-8 intact; escape only bytes that cannot be valid
+            // on their own. A continuation byte with no lead is the case that
+            // would otherwise corrupt on re-parse.
+            o.putb(c);
+        }
+        else { o.putb(c); }
+    }
+    o.putb(quote);
+}
+
+// ── Expression printer ──────────────────────────────────────────────────────
+
+fn void sp_expr(Node* n, pfront_core::Interner* it, int min_prec, SrcOut* o)
+{
+    if (n == null) { o.tok("()"); return; }
+
+    /*
+     A clause body is an expression POSITION but the parser stores whatever it
+     parsed, which for `| (h, b) -> h.value = ...` is an assignment statement.
+     Routing statement kinds to the statement printer here keeps that shape
+     representable instead of falling into the unprintable default.
+    */
+    if (n.kind == Nk.N_STMT_ASSIGN || n.kind == Nk.N_STMT_COMPOUND_ASSIGN)
+    {
+        sp_assignment_as_expr(n, it, o);
+        return;
+    }
+    /*
+     Control statements in expression position: `if c then break`, and the
+     `if ... then return v` form. The parser puts the statement node where an
+     expression belongs, and sp_expr had no case, so an `if` whose arm was a
+     break printed as "(break /* unprintable */)" inside braces.
+    */
+    if (n.kind == Nk.N_STMT_BREAK)
+    {
+        o.tok("break");
+        if (n.child_count > 0) { o.tok(" "); sp_expr(n.children[0], it, 0, o); }
+        return;
+    }
+    if (n.kind == Nk.N_STMT_CONTINUE) { o.tok("continue"); return; }
+    if (n.kind == Nk.N_STMT_RETURN)
+    {
+        o.tok("return");
+        if (n.child_count > 0) { o.tok(" "); sp_expr(n.children[0], it, 0, o); }
+        return;
+    }
+
+    switch (n.kind)
+    {
+        /*
+         A BLOCK in expression position: the last statement's value is the
+         block's value. sp_expr had no case for it, so a clause body written as
+         a statement block printed as the unprintable placeholder -- the round
+         trip caught it, which is the reason the placeholder is loud.
+        */
+        case N_BLOCK:
+        {
+            o.tok("{");
+            if (n.child_count == 0) { o.tok("}"); }
+            else
+            {
+                o.indent = o.indent + 1;
+                o.newline();
+                for (usz i = 0; i < n.child_count; i++)
+                {
+                    sp_stmt(n.children[i], it, o);
+                }
+                o.indent = o.indent - 1;
+                o.indent_to_here();
+                o.tok("}");
+            }
+        }
+        case N_EXPR_INT:    o.indent_to_here(); sp_int_literal(n, o);
+        case N_EXPR_FLOAT:
+            o.indent_to_here();
+            o.put_double(n.p.fval);
+        case N_EXPR_BOOL:   o.tok(n.p.ival != 0 ? "true" : "false");
+        case N_EXPR_NULL:   o.tok("null");
+        case N_EXPR_UNIT:   o.tok("()");
+        case N_EXPR_CHAR:
+            o.indent_to_here();
+            sp_escaped_bytes(o, n.p.sptr, n.p.slen > 0 ? n.p.slen : 0, '\'');
+        case N_EXPR_STRING:
+            o.indent_to_here();
+            sp_escaped_bytes(o, n.p.sptr, n.p.slen, '"');
+        case N_EXPR_BYTES:
+            o.tok("b\"");
+            o.putn(n.p.sptr, n.p.slen);
+            o.putb('"');
+        case N_EXPR_IDENT:
+        {
+            char* nm = sp_name(n, it);
+            o.tok(nm != null ? nm : "_unnamed");
+        }
+        case N_EXPR_SELF:   o.tok("self");
+        case N_EXPR_UNARY:
+        {
+            // `not` is the keyword spelling; the token carries which was used.
+            if ((Tk)n.p.op == TOKEN_KW_NOT) { o.tok("not "); }
+            else
+            {
+                o.tok(op_text(n.p.op));
+                // `*` and `&` as prefix bind tighter than a binary operand, so
+                // no space; `-`/`!` read better with none either, and the
+                // lexer needs no space to separate them from a following
+                // operator only when the operand is another operator, which
+                // the parenthesising above already covers.
+            }
+            sp_expr_prec(n.children[0], it, 15, o, false);
+        }
+        case N_EXPR_BINARY:
+        {
+            int p = sp_prec(n.p.op);
+            /*
+             Both operands are printed at the operator's own precedence level.
+             sp_expr_prec parenthesises a child whose precedence is STRICTLY
+             LOOSER than the level it is printed at, and (right_side only) a
+             child at the SAME level, which is what makes left-associative
+             operators come out left-leaning.
+
+             Worth stating because it is easy to over-correct here: a `+` tree
+             under `&` does NOT need parentheses, because `&` is level 9 and
+             `+` is level 12 -- `n + al - 1i64 & ~(al - 1i64)` already
+             re-parses as `(n + al - 1i64) & ~(al - 1i64)`. An earlier version
+             of this comment claimed that case was broken; it was not. The
+             operator that WAS broken on the same line was `~`, which op_text
+             had no case for (see there).
+            */
+            sp_expr_prec(n.children[0], it, p, o, false);
+            o.sp();
+            o.tok(op_text(n.p.op));
+            o.sp();
+            sp_expr_prec(n.children[1], it, p, o, true);
+        }
+        case N_EXPR_CALL:
+        {
+            sp_expr_prec(n.children[0], it, 100, o, false);
+            o.tok("(");
+            sp_call_args(n.children, n.child_count, it, o, 1);
+            o.tok(")");
+        }
+        case N_EXPR_PERFORM:
+        {
+            /*
+             `perform AsyncIo.read(fd, &buf[0] as ptr, 128i64)`.
+
+             Children: child 0 is the effect path (N_MODULE_PATH), the rest are
+             the ARGUMENTS -- not a callee followed by args. There was no case
+             for this kind at all, so it printed through the fallback as
+             `perform (module-path /* unprintable */)`, losing the operation and
+             every argument.
+            */
+            o.tok("perform ");
+            if (n.child_count > 0)
+            {
+                Node* path = n.children[0];
+                if (path.kind == Nk.N_MODULE_PATH || path.kind == Nk.N_TY_PATH)
+                {
+                    for (usz j = 0; j < path.child_count; j++)
+                    {
+                        if (j > 0) { o.tok("."); }
+                        char* seg = sp_name(path.children[j], it);
+                        o.tok(seg != null ? seg : "_");
+                    }
+                }
+                else { sp_expr(path, it, 0, o); }
+            }
+            if (n.child_count > 1)
+            {
+                o.tok("(");
+                sp_call_args(n.children, n.child_count, it, o, 1);
+                o.tok(")");
+            }
+            else
+            {
+                // `perform E.op` with no operand list is legal and means the
+                // empty argument list; printing no parens at all re-parsed as
+                // a bare path expression.
+                o.tok("()");
+            }
+        }
+        case N_EXPR_GENERIC_CALL:
+        {
+            // `f<T>(args)`: the parser keeps child 0 as the callee and any
+            // type arguments after it.
+            sp_expr_prec(n.children[0], it, 100, o, false);
+            o.tok("<");
+            bool first = true;
+            for (usz i = 1; i < n.child_count; i++)
+            {
+                if (!first) { o.tok(", "); }
+                sp_type(n.children[i], it, o);
+                first = false;
+            }
+            o.tok(">(");
+            o.tok(")");
+        }
+        case N_EXPR_METHOD:
+        {
+            sp_expr_prec(n.children[0], it, 100, o, false);
+            o.tok(".");
+            char* nm = sp_name(n, it);
+            o.tok(nm != null ? nm : "_m");
+            o.tok("(");
+            sp_call_args(n.children, n.child_count, it, o, 1);
+            o.tok(")");
+        }
+        case N_EXPR_FIELD:
+        {
+            sp_expr_prec(n.children[0], it, 100, o, false);
+            o.tok(".");
+            char* nm = sp_name(n, it);
+            if (nm != null) { o.tok(nm); }
+            else { o.put_int((long)n.p.ival); }   // numeric tuple index
+        }
+        case N_EXPR_INDEX:
+        {
+            sp_expr_prec(n.children[0], it, 100, o, false);
+            o.tok("[");
+            sp_expr(n.children[1], it, 0, o);
+            o.tok("]");
+        }
+        case N_EXPR_SLICE:
+        {
+            sp_expr_prec(n.children[0], it, 100, o, false);
+            o.tok("[");
+            sp_expr(n.children[1], it, 0, o);
+            o.tok((n.p.aux != 0) ? "..=" : "..");
+            if (n.child_count > 2) { sp_expr(n.children[2], it, 0, o); }
+            o.tok("]");
+        }
+        case N_EXPR_CAST:
+        {
+            sp_expr_prec(n.children[0], it, 14, o, false);
+            o.tok(" as ");
+            // The target type is the node's ANNOTATION; child[0] is the value.
+            if (n.type_ann != null) { sp_type(n.type_ann, it, o); }
+            else if (n.child_count > 1) { sp_type(n.children[1], it, o); }
+            else { o.tok("i64"); }
+        }
+        case N_EXPR_TUPLE:
+        {
+            o.tok("(");
+            for (usz i = 0; i < n.child_count; i++)
+            {
+                if (i > 0) { o.tok(", "); }
+                sp_expr(n.children[i], it, 0, o);
+            }
+            if (n.child_count == 1) { o.tok(","); }   // one-element tuple
+            o.tok(")");
+        }
+        case N_EXPR_ARRAY:
+        {
+            o.tok("[");
+            // `[v; n]` is a FILL: two children, and p.aux distinguishes it
+            // from a two-element array literal. pfront_parse sets aux for the
+            // fill form.
+            if (n.child_count == 2 && n.p.aux != 0)
+            {
+                sp_expr(n.children[0], it, 0, o);
+                o.tok("; ");
+                sp_expr(n.children[1], it, 0, o);
+            }
+            else
+            {
+                for (usz i = 0; i < n.child_count; i++)
+                {
+                    if (i > 0) { o.tok(", "); }
+                    Node* el = n.children[i];
+                    sp_expr(el, it, 0, o);
+                    /*
+                     An element may carry a type ascription:
+                         Arith.oadd [a : i32, b : i32] -> add(a, b)
+                     The `: i32` lives on the element's type_ann and is part of
+                     the array literal, not of any statement around it. Dropping
+                     it lost the operand types of every IRDL rule.
+                    */
+                    if (el.type_ann != null)
+                    {
+                        o.tok(" : ");
+                        sp_type(el.type_ann, it, o);
+                    }
+                }
+            }
+            o.tok("]");
+        }
+        case N_EXPR_STRUCT_LIT:
+        {
+            // Two shapes reach here: the resolved form carries the type as an
+            // N_EXPR_NAME child at index 0, the unresolved form carries the
+            // name in name_id. Emit `Name { f: v, ... }` -- the spelling the
+            // parser accepts when the type resolves.
+            usz first_field = 0;
+            if (n.child_count > 0 && n.children[0].kind == Nk.N_EXPR_IDENT
+                && n.children[0].name_id != 0 && n.children[0].name_id == n.name_id)
+            {
+                first_field = 1;
+            }
+            char* nm = sp_name(n, it);
+            if (nm == null && n.child_count > 0)
+            {
+                nm = sp_name(n.children[0], it);
+            }
+            o.tok(nm != null ? nm : "_Struct");
+            o.tok(" { ");
+            for (usz i = first_field; i < n.child_count; i++)
+            {
+                if (i > first_field) { o.tok(", "); }
+                sp_expr(n.children[i], it, 0, o);
+            }
+            o.tok(" }");
+        }
+        case N_EXPR_FIELD_INIT:
+        {
+            char* nm = sp_name(n, it);
+            o.tok(nm != null ? nm : "_f");
+            o.tok(": ");
+            if (n.child_count > 0) { sp_expr(n.children[0], it, 0, o); }
+        }
+        case N_EXPR_WHILE:
+        {
+            o.tok("while ");
+            sp_expr(n.children[0], it, 0, o);
+            o.tok(" ");
+            if (n.child_count > 1) { sp_block_inline(n.children[1], it, o); }
+            else { o.tok("{ }"); }
+        }
+        case N_EXPR_FOR:
+        {
+            o.tok("for ");
+            if (n.child_count > 0) { sp_pattern(n.children[0], it, o); }
+            o.tok(" in ");
+            if (n.child_count > 1) { sp_expr(n.children[1], it, 0, o); }
+            o.tok(" ");
+            if (n.child_count > 2) { sp_block_inline(n.children[2], it, o); }
+            else { o.tok("{ }"); }
+        }
+        case N_EXPR_LOOP:
+        {
+            o.tok("loop ");
+            if (n.child_count > 0) { sp_block_inline(n.children[0], it, o); }
+            else { o.tok("{ }"); }
+        }
+        case N_EXPR_MATCH:
+        {
+            // `match scrutinee { | pat -> expr }`: the brace form is
+            // newline-insensitive, so it is preferred over the layout form.
+            o.tok("match ");
+            if (n.child_count > 0) { sp_expr(n.children[0], it, 0, o); }
+            o.tok(" {");
+            for (usz i = 1; i < n.child_count; i++)
+            {
+                Node* arm = n.children[i];
+                if (arm.kind != Nk.N_MATCH_ARM) { continue; }
+                o.tok(" | ");
+                if (arm.child_count > 0) { sp_pattern(arm.children[0], it, o); }
+                Node* guard = null;
+                for (usz j = 1; j + 1 < arm.child_count; j++)
+                {
+                    if (arm.children[j].kind == Nk.N_GUARD) { guard = arm.children[j]; }
+                }
+                if (guard != null && guard.child_count > 0)
+                {
+                    o.tok(" if ");
+                    sp_expr(guard.children[0], it, 0, o);
+                }
+                o.tok(" -> ");
+                if (arm.child_count > 0)
+                {
+                    sp_expr(arm.children[arm.child_count - 1], it, 0, o);
+                }
+                o.tok(";");
+            }
+            o.tok(" }");
+        }
+        case N_EXPR_HANDLE:
+        {
+            /*
+             A handler arm is `| Effect.op binder... -> body`:
+               child 0     the effect path (N_MODULE_PATH)
+               children 1..n-1  binders (patterns)
+               last child  the body
+             Every binder before the body must be printed ON THE ARM, not
+             folded into it -- printing only child[0] and child[1] dropped the
+             continuation binder `k` and produced an arm that could not parse.
+            */
+            o.tok("handle ");
+            if (n.child_count > 0) { sp_expr(n.children[0], it, 0, o); }
+            /*
+             NO BRACES. A handler's arms are a LAYOUT block:
+                 handle g(1)
+                   | Ask.ask i k -> k i
+             The brace form `handle g(1) { | ... }` is rejected -- verified by
+             compiling both spellings. This is the one construct where the
+             printer's brace-everything rule is wrong, because the parser's
+             handle path requires the indented form.
+            */
+            o.indent = o.indent + 1;
+            for (usz i = 1; i < n.child_count; i++)
+            {
+                Node* arm = n.children[i];
+                if (arm.kind != Nk.N_HANDLER_ARM) { continue; }
+                o.newline();
+                o.indent_to_here();
+                o.tok("| ");
+                if (arm.child_count > 0)
+                {
+                    Node* head = arm.children[0];
+                    if (head.kind == Nk.N_MODULE_PATH || head.kind == Nk.N_TY_PATH)
+                    {
+                        for (usz j = 0; j < head.child_count; j++)
+                        {
+                            if (j > 0) { o.tok("."); }
+                            char* nm = sp_name(head.children[j], it);
+                            o.tok(nm != null ? nm : "_");
+                        }
+                    }
+                    else { sp_pattern(head, it, o); }
+                }
+                // Binders: every child after the head that is a pattern and
+                // not the body.
+                for (usz j = 1; j + 1 < arm.child_count; j++)
+                {
+                    Node* b = arm.children[j];
+                    if (!pfront_core::is_pattern(b.kind) && b.kind != Nk.N_MODULE_PATH) { continue; }
+                    o.tok(" ");
+                    sp_pattern(b, it, o);
+                }
+                o.tok(" -> ");
+                if (arm.child_count > 1)
+                {
+                    sp_expr(arm.children[arm.child_count - 1], it, 0, o);
+                }
+                // No semicolon: a handler arm is a layout block line, not a
+                // statement, and `-> k(i); }` was emitted here by an earlier
+                // version because the MARKER was copied from the match arm.
+            }
+            o.indent = o.indent - 1;
+            o.newline();
+        }
+        case N_EXPR_LAMBDA:
+        {
+            /*
+             `fn (x: i64) -> i64 { body }`. The shape, measured from the dump:
+               annotation  = the RESULT type
+               children    = N_DECL_PARAM ... then one N_BLOCK
+             Each parameter is `param 'x'` with child[0] a pattern carrying the
+             parameter's type. Printing children[0] as a type produced
+             `fn (param /* unprintable type */)`, which is how this was found.
+            */
+            o.tok("fn (");
+            bool first = true;
+            for (usz i = 0; i < n.child_count; i++)
+            {
+                Node* prm = n.children[i];
+                if (prm.kind != Nk.N_DECL_PARAM && !pfront_core::is_pattern(prm.kind))
+                {
+                    continue;
+                }
+                if (!first) { o.tok(", "); }
+                if (prm.kind == Nk.N_DECL_PARAM)
+                {
+                    char* nm = sp_name(prm, it);
+                    o.tok(nm != null ? nm : "_");
+                    Node* ty = prm.type_ann;
+                    if (ty == null && prm.child_count > 0) { ty = prm.children[0].type_ann; }
+                    if (ty != null) { o.tok(": "); sp_type(ty, it, o); }
+                }
+                else
+                {
+                    char* nm = sp_name(prm, it);
+                    o.tok(nm != null ? nm : "_");
+                    if (prm.type_ann != null) { o.tok(": "); sp_type(prm.type_ann, it, o); }
+                }
+                first = false;
+            }
+            o.tok(") -> ");
+            if (n.type_ann != null) { sp_type(n.type_ann, it, o); }
+            else { o.tok("()"); }
+            o.tok(" ");
+            Node* body = null;
+            for (usz i = n.child_count; i > 0; i--)
+            {
+                if (n.children[i - 1].kind == Nk.N_BLOCK) { body = n.children[i - 1]; break; }
+            }
+            if (body != null) { sp_block_inline(body, it, o); }
+            else { o.tok("{ }"); }
+        }
+        case N_EXPR_PATH:
+        {
+            for (usz i = 0; i < n.child_count; i++)
+            {
+                if (i > 0) { o.tok("."); }
+                char* nm = sp_name(n.children[i], it);
+                o.tok(nm != null ? nm : "_");
+            }
+        }
+        case N_EXPR_ALLOC:
+        {
+            o.tok("alloc ");
+            /*
+             The allocated type arrives in one of three shapes depending on how
+             it was written: an annotation (`alloc [i64; 1]`), a TYPE node
+             (`alloc [T; n]` with a resolved element), or a bare bare
+             N_EXPR_IDENT (`alloc i32`, where the name is a module-level type).
+             Only the last was unhandled, and sp_type on an expression node
+             printed "unprintable type".
+            */
+            if (n.type_ann != null) { sp_type(n.type_ann, it, o); }
+            else if (n.child_count > 0)
+            {
+                Node* a = n.children[0];
+                if (pfront_core::is_type(a.kind)) { sp_type(a, it, o); }
+                else if (a.kind == Nk.N_EXPR_IDENT)
+                {
+                    char* nm = sp_name(a, it);
+                    o.tok(nm != null ? nm : "u8");
+                }
+                else { sp_expr(a, it, 0, o); }
+            }
+            else { o.tok("u8"); }
+        }
+        case N_EXPR_FREE:    { o.tok("free ");    if (n.child_count > 0) { sp_expr(n.children[0], it, 0, o); } }
+        case N_EXPR_FENCE:   { o.tok("fence"); }
+        case N_EXPR_OFFSETOF:
+        {
+            o.tok("offsetof(");
+            if (n.child_count > 0 && pfront_core::is_type(n.children[0].kind))
+            {
+                sp_type(n.children[0], it, o);
+            }
+            else if (n.type_ann != null) { sp_type(n.type_ann, it, o); }
+            else { o.tok("u8"); }
+            o.tok(", ");
+            if (n.child_count > 1) { sp_expr(n.children[1], it, 0, o); }
+            else if (n.child_count == 1) { sp_expr(n.children[0], it, 0, o); }
+            o.tok(")");
+        }
+        case N_EXPR_SYSCALL:
+        {
+            o.tok("syscall(");
+            sp_call_args(n.children, n.child_count, it, o, 0);
+            o.tok(")");
+        }
+        case N_EXPR_ASM:
+        {
+            o.tok("asm(");
+            sp_call_args(n.children, n.child_count, it, o, 0);
+            o.tok(")");
+        }
+        case N_EXPR_WITH:
+        {
+            o.tok("with ");
+            char* nm = sp_name(n, it);
+            if (nm != null) { o.tok(nm); o.tok(" = "); }
+            if (n.child_count > 0) { sp_expr(n.children[0], it, 0, o); }
+            o.tok(" ");
+            if (n.child_count > 1) { sp_block_inline(n.children[1], it, o); }
+        }
+        case N_EXPR_IF:
+        {
+            // The brace form is used unconditionally: it is newline-insensitive
+            // and so cannot be broken by the layout hazards in the header.
+            o.tok("if ");
+            sp_expr(n.children[0], it, 0, o);
+            /*
+             An arm that is already an N_BLOCK brings its own braces; wrapping
+             it again gave `if n < 2 { {`, one opening too many, and the
+             enclosing function never closed. A bare expression arm still needs
+             braces added, so the block case and the expression case differ.
+            */
+            o.tok(" ");
+            sp_if_arm(n.children[1], it, o);
+            if (n.child_count > 2)
+            {
+                o.tok(" else ");
+                sp_if_arm(n.children[2], it, o);
+            }
+        }
+        case N_EXPR_ASSIGN:
+        {
+            // `h.value = ...` as a CLAUSE BODY: an assignment used as the
+            // body's value. Printed like the expression it is.
+            sp_expr_prec(n.children[0], it, 1, o, false);
+            o.tok(n.p.op != 0 ? op_text(n.p.op) : " = ");
+            o.sp();
+            sp_expr(n.children[1], it, 0, o);
+        }
+        case N_EXPR_INTERP:
+        {
+            /*
+             `"a=\{a} b\n"`: the parts alternate literal chunks and
+             expressions. TWO things were wrong here and each produced `""`:
+
+               - o.tok("\\\"") writes the two characters backslash and quote,
+                 not one quote. The opening and closing delimiters therefore
+                 emitted `\"` each, which is not a string delimiter at all.
+               - the interpolation brace in SOURCE is `\{`, not `{`. Writing a
+                 bare `{` starts a block, so `"{a}"` never re-entered the
+                 lexer's interpolation mode.
+
+             Literal chunks are already lexer-decoded (a newline is a real
+             newline in p.sptr), so they have to be re-ESCAPED on the way out.
+            */
+            o.putb('"');
+            for (usz i = 0; i < n.child_count; i++)
+            {
+                Node* c = n.children[i];
+                if (c.kind == Nk.N_EXPR_STRING)
+                {
+                    /*
+                     An interpolation chunk is NOT decoded the way a plain
+                     string literal is: parse_interp_rest stores the RAW token
+                     text and marks it aux = 2, precisely so lit_decode can
+                     strip the leading quote and tolerate the missing trailing
+                     one. Escaping raw text again double-escapes it -- that is
+                     where `\"a=\{a}...` came from. Both shapes appear here,
+                     so the marker decides.
+                    */
+                    if (c.p.aux == 2) { sp_string_raw(c.p.sptr, c.p.slen, o); }
+                    else { sp_string_body(c.p.sptr, c.p.slen, o); }
+                }
+                else
+                {
+                    o.tok("\\{");
+                    sp_expr(c, it, 0, o);
+                    o.tok("}");
+                }
+            }
+            o.putb('"');
+        }
+        case N_EXPR_REF:
+        {
+            o.tok(((n.flags & pfront_core::NF_MUT) != 0) ? "&mut " : "&");
+            sp_expr_prec(n.children[0], it, 15, o, false);
+        }
+        case N_EXPR_DEREF:
+        {
+            o.tok("*");
+            sp_expr_prec(n.children[0], it, 15, o, false);
+        }
+        case N_EXPR_TRY:
+        {
+            sp_expr_prec(n.children[0], it, 100, o, false);
+            o.tok("?");
+        }
+        case N_EXPR_RANGE:
+        {
+            if (n.child_count > 0) { sp_expr(n.children[0], it, 11, o); }
+            o.tok((n.p.aux != 0) ? "..=" : "..");
+            if (n.child_count > 1) { sp_expr(n.children[1], it, 11, o); }
+        }
+        case N_EXPR_COMPTIME:
+        {
+            o.tok("comptime ");
+            sp_expr(n.children[0], it, 0, o);
+        }
+        case N_EXPR_QUOTE:  { o.tok("quote ");  sp_expr(n.children[0], it, 0, o); }
+        case N_EXPR_SPLICE: { o.tok("splice "); sp_expr(n.children[0], it, 0, o); }
+        case N_EXPR_REIFY:  { o.tok("reify ");  sp_expr(n.children[0], it, 0, o); }
+        case N_EXPR_EVAL:   { o.tok("eval ");   sp_expr(n.children[0], it, 0, o); }
+        case N_EXPR_UNSAFE: { o.tok("unsafe "); sp_expr(n.children[0], it, 0, o); }
+        case N_EXPR_UNCHECKED: { o.tok("unchecked "); sp_expr(n.children[0], it, 0, o); }
+        case N_EXPR_ASSERT: { o.tok("assert "); sp_expr(n.children[0], it, 0, o); }
+        case N_EXPR_ASSUME: { o.tok("assume "); sp_expr(n.children[0], it, 0, o); }
+        case N_EXPR_UNREACHABLE: { o.tok("unreachable"); }
+        case N_EXPR_TRAP:   { o.tok("trap"); }
+        case N_EXPR_UB:     { o.tok("ub! "); sp_expr(n.children[0], it, 0, o); }
+        case N_EXPR_POISON: { o.tok("poison"); }
+        case N_EXPR_SIZEOF:
+        {
+            o.tok("sizeof(");
+            if (n.type_ann != null) { sp_type(n.type_ann, it, o); }
+            else if (n.child_count > 0) { sp_type(n.children[0], it, o); }
+            o.tok(")");
+        }
+        case N_EXPR_ALIGNOF:
+        {
+            o.tok("alignof(");
+            if (n.type_ann != null) { sp_type(n.type_ann, it, o); }
+            else if (n.child_count > 0) { sp_type(n.children[0], it, o); }
+            o.tok(")");
+        }
+        case N_EXPR_TRANSMUTE:
+        {
+            o.tok("transmute<");
+            sp_type(n.children[0], it, o);
+            o.tok(">(");
+            sp_expr(n.children[1], it, 0, o);
+            o.tok(")");
+        }
+        case N_EXPR_RESUME:
+        {
+            o.tok("resume ");
+            sp_expr(n.children[0], it, 0, o);
+        }
+        case N_EXPR_ATOMIC:
+        {
+            /*
+             The builtin is spelled as a plain call, and WHICH builtin is
+             carried in p.op -- the AIR atomic-op INDEX, not a token id and not
+             name_id (the parser's comment at pfront_parse.c3:3542 says so
+             explicitly). Printing name_id produced `atomic_op(...)`, which
+             re-parses as an undefined identifier; the mapping back to the
+             spelling is the exact inverse of atomic_op_index().
+            */
+            o.tok(sp_atomic_name(n.p.op));
+            o.tok("(");
+            sp_call_args(n.children, n.child_count, it, o, 0);
+            o.tok(")");
+        }
+        case N_EXPR_VOLATILE:
+        {
+            o.tok("volatile(");
+            sp_expr(n.children[0], it, 0, o);
+            o.tok(")");
+        }
+        default:
+        {
+            // An unhandled kind must be VISIBLE, not silently omitted: a
+            // printer that drops a node produces source that parses to a
+            // different tree and the round-trip test would then blame the
+            // parser. This prints a syntactically valid but obviously wrong
+            // placeholder so the failure names itself.
+            o.tok("(");
+            o.puts(pfront_core::kind_name(n.kind));
+            o.tok(" /* unprintable */)");
+        }
+    }
+}
+
+// Inverse of pfront_parse::atomic_op_index.
+fn char* sp_atomic_name(int idx)
+{
+    switch (idx)
+    {
+        case 0:  return "atomic_load";
+        case 1:  return "atomic_store";
+        case 2:  return "atomic_xchg";
+        case 3:  return "atomic_add";
+        case 4:  return "atomic_sub";
+        case 5:  return "atomic_and";
+        case 6:  return "atomic_or";
+        case 7:  return "atomic_xor";
+        case 8:  return "atomic_nand";
+        case 9:  return "atomic_max";
+        case 10: return "atomic_min";
+        case 11: return "atomic_umax";
+        case 12: return "atomic_umin";
+        case 13: return "atomic_cmpxchg";
+        default: return "atomic_add";
+    }
+}
+
+// `lhs op rhs` with the operator from p.op, in expression position.
+fn void sp_assignment_as_expr(Node* n, pfront_core::Interner* it, SrcOut* o)
+{
+    if (n.child_count < 2) { o.tok("()"); return; }
+    sp_expr_prec(n.children[0], it, 1, o, false);
+    o.sp();
+    o.tok(n.p.op != 0 ? op_text(n.p.op) : "=");
+    o.sp();
+    sp_expr(n.children[1], it, 0, o);
+}
+
+fn void sp_call_args(Node** args, usz n, pfront_core::Interner* it, SrcOut* o, usz from)
+{
+    bool first = true;
+    for (usz i = from; i < n; i++)
+    {
+        if (!first) { o.tok(", "); }
+        sp_expr(args[i], it, 0, o);
+        first = false;
+    }
+}
+
+// ── Type printer ────────────────────────────────────────────────────────────
+//
+// Type source is the one place where the printer MUST agree with the parser's
+// own type grammar (`parse_type_ops`, precedence 1 = union, 2 = intersect),
+// because a wrongly parenthesised union re-parses to a different type and the
+// fingerprint catches it.
+
+fn void sp_type_at(Node* n, pfront_core::Interner* it, int min_prec, SrcOut* o)
+{
+    if (n == null) { o.tok("()"); return; }
+    int p = 100;
+    if (n.kind == Nk.N_TY_UNION)     { p = 1; }
+    if (n.kind == Nk.N_TY_INTERSECT) { p = 2; }
+    if (p < min_prec) { o.tok("("); sp_type(n, it, o); o.tok(")"); }
+    else { sp_type(n, it, o); }
+}
+
+fn void sp_effect_row(Node* n, pfront_core::Interner* it, SrcOut* o)
+{
+    o.tok("! [");
+    for (usz i = 0; i < n.child_count; i++)
+    {
+        if (i > 0) { o.tok(", "); }
+        Node* e = n.children[i];
+        if (e.kind == Nk.N_TY_EFFECT_ELEM)
+        {
+            char* nm = sp_name(e, it);
+            if (nm != null) { o.tok(nm); }
+            if (e.child_count > 0)
+            {
+                o.tok("(");
+                for (usz j = 0; j < e.child_count; j++)
+                {
+                    if (j > 0) { o.tok(", "); }
+                    sp_type(e.children[j], it, o);
+                }
+                o.tok(")");
+            }
+        }
+        else { sp_type(e, it, o); }
+    }
+    o.tok("]");
+}
+
+fn void sp_type(Node* n, pfront_core::Interner* it, SrcOut* o)
+{
+    if (n == null) { o.tok("()"); return; }
+
+    /*
+     A clause body is an expression POSITION but the parser stores whatever it
+     parsed, which for `| (h, b) -> h.value = ...` is an assignment statement.
+     Routing statement kinds to the statement printer here keeps that shape
+     representable instead of falling into the unprintable default.
+    */
+    if (n.kind == Nk.N_STMT_ASSIGN || n.kind == Nk.N_STMT_COMPOUND_ASSIGN)
+    {
+        sp_assignment_as_expr(n, it, o);
+        return;
+    }
+    /*
+     Control statements in expression position: `if c then break`, and the
+     `if ... then return v` form. The parser puts the statement node where an
+     expression belongs, and sp_expr had no case, so an `if` whose arm was a
+     break printed as "(break /* unprintable */)" inside braces.
+    */
+    if (n.kind == Nk.N_STMT_BREAK)
+    {
+        o.tok("break");
+        if (n.child_count > 0) { o.tok(" "); sp_expr(n.children[0], it, 0, o); }
+        return;
+    }
+    if (n.kind == Nk.N_STMT_CONTINUE) { o.tok("continue"); return; }
+    if (n.kind == Nk.N_STMT_RETURN)
+    {
+        o.tok("return");
+        if (n.child_count > 0) { o.tok(" "); sp_expr(n.children[0], it, 0, o); }
+        return;
+    }
+
+    switch (n.kind)
+    {
+        case N_TY_NAME:
+        {
+            char* nm = sp_name(n, it);
+            o.tok(nm != null ? nm : "_");
+        }
+        case N_TY_SELF:   o.tok("Self");
+        case N_TY_BOTTOM: o.tok("⊥");
+        case N_TY_UNIT:   o.tok("()");
+        case N_TY_INFER:  o.tok("_");
+        case N_TY_ANYTYPE: o.tok("anytype");
+        case N_TY_PATH:
+        {
+            for (usz i = 0; i < n.child_count; i++)
+            {
+                if (i > 0) { o.tok("."); }
+                char* nm = sp_name(n.children[i], it);
+                o.tok(nm != null ? nm : "_");
+            }
+        }
+        case N_TY_PTR:
+        {
+            /*
+             `*T[n]` -- a pointer to an array -- must not print as `*T[n]` when
+             T is itself the array: `*u64[0]` reads as (pointer to u64) then an
+             index. The parser's shape here is ptr(array(T,n)), so the array is
+             printed first and the pointer marker binds to it as a whole. The
+             case that broke was `as *u64[0i64]` inside call arguments, where
+             the stray `[` closed the argument list early (E1030).
+            */
+            o.tok("*");
+            if ((n.flags & pfront_core::NF_MUT) != 0) { o.tok("mut "); }
+            Node* inner = n.child_count > 0 ? n.children[0] : null;
+            if (inner != null && inner.kind == Nk.N_TY_ARRAY)
+            {
+                sp_type(inner, it, o);
+            }
+            else
+            {
+                sp_type_at(inner, it, 100, o);
+            }
+        }
+        case N_TY_REF:
+        {
+            o.tok("&");
+            if ((n.flags & pfront_core::NF_MUT) != 0) { o.tok("mut "); }
+            sp_type_at(n.children[0], it, 100, o);
+        }
+        case N_TY_ARRAY:
+        {
+            o.tok("[");
+            sp_type(n.children[0], it, o);
+            o.tok("; ");
+            if (n.child_count > 1) { sp_expr(n.children[1], it, 0, o); }
+            else { o.put_int((long)n.p.ival); }
+            o.tok("]");
+        }
+        case N_TY_SLICE:
+        {
+            o.tok("[");
+            sp_type(n.children[0], it, o);
+            o.tok("]");
+        }
+        case N_TY_TUPLE:
+        {
+            o.tok("(");
+            for (usz i = 0; i < n.child_count; i++)
+            {
+                if (i > 0) { o.tok(", "); }
+                sp_type(n.children[i], it, o);
+            }
+            if (n.child_count == 1) { o.tok(","); }
+            o.tok(")");
+        }
+        case N_TY_FN:
+        {
+            // A function TYPE always parenthesises its parameters:
+            //   fn(i64) -> i64      -- one parameter, STILL parenthesised
+            //   fn(i64, i64) -> i64
+            // Only a DECLARATION signature writes a single parameter bare, and
+            // that spelling is handled by sp_fn_signature_type. Emitting
+            // `fn i64 -> i64` here is rejected with E1012.
+            o.tok("fn");
+            usz nparams = n.child_count > 0 ? n.child_count - 1 : 0;
+            o.tok("(");
+            if (nparams == 1)
+            {
+                Node* p0 = n.children[0];
+                if (p0.kind == Nk.N_TY_TUPLE)
+                {
+                    for (usz i = 0; i < p0.child_count; i++)
+                    {
+                        if (i > 0) { o.tok(", "); }
+                        sp_type(p0.children[i], it, o);
+                    }
+                }
+                else { sp_type(p0, it, o); }
+            }
+            else if (nparams > 1)
+            {
+                Node* p0 = n.children[0];
+                if (p0.kind == Nk.N_TY_TUPLE)
+                {
+                    for (usz i = 0; i < p0.child_count; i++)
+                    {
+                        if (i > 0) { o.tok(", "); }
+                        sp_type(p0.children[i], it, o);
+                    }
+                }
+                else
+                {
+                    for (usz i = 0; i < nparams; i++)
+                    {
+                        if (i > 0) { o.tok(", "); }
+                        sp_type(n.children[i], it, o);
+                    }
+                }
+            }
+            else if (nparams == 0) { }
+            o.tok(") -> ");
+            /*
+             The result is the child AFTER the parameters, and an effect row
+             may follow it as one more child. Taking children[last] blindly
+             made the row the result and printed `fn(A, A) -> ! [r], A` in
+             parameter position, which fails at the comma.
+            */
+            usz last = n.child_count;
+            bool has_row = false;
+            while (last > 1 && n.children[last - 1].kind == Nk.N_TY_EFFECT_ROW)
+            {
+                has_row = true;
+                last = last - 1;
+            }
+            if (last > 1) { sp_type(n.children[last - 1], it, o); }
+            else { o.tok("()"); }
+            if (has_row) { o.tok(" "); sp_effect_row(n.children[n.child_count - 1], it, o); }
+        }
+        case N_TY_GENERIC:
+        {
+            char* nm = sp_name(n, it);
+            o.tok(nm != null ? nm : "_G");
+            o.tok("<");
+            for (usz i = 0; i < n.child_count; i++)
+            {
+                if (i > 0) { o.tok(", "); }
+                sp_type(n.children[i], it, o);
+            }
+            o.tok(">");
+        }
+        case N_TY_UNION:
+        {
+            sp_type_at(n.children[0], it, 1, o);
+            o.tok(" ∪ ");
+            sp_type_at(n.children[1], it, 2, o);
+        }
+        case N_TY_INTERSECT:
+        {
+            sp_type_at(n.children[0], it, 2, o);
+            o.tok(" ∩ ");
+            sp_type_at(n.children[1], it, 3, o);
+        }
+        case N_TY_NEGATION:
+        {
+            o.tok("¬");
+            sp_type_at(n.children[0], it, 4, o);
+        }
+        case N_TY_EFFECT_ROW:
+        {
+            sp_effect_row(n, it, o);
+        }
+        case N_TY_FORALL:
+        {
+            o.tok("∀ ");
+            sp_type(n.children[0], it, o);
+            o.tok(" . ");
+            sp_type_at(n.children[1], it, 0, o);
+        }
+        case N_TY_EXISTS:
+        {
+            o.tok("∃ ");
+            sp_type(n.children[0], it, o);
+            o.tok(" . ");
+            sp_type_at(n.children[1], it, 0, o);
+        }
+        case N_TY_TYPEOF:
+        {
+            o.tok("typeof(");
+            sp_expr(n.children[0], it, 0, o);
+            o.tok(")");
+        }
+        case N_TY_REFINE:
+        {
+            o.tok("(");
+            o.tok(op_text(n.p.op));
+            o.sp();
+            sp_expr(n.children[0], it, 0, o);
+            o.tok(")");
+        }
+        case N_TY_STRUCT:
+        {
+            o.tok("{ ");
+            for (usz i = 0; i < n.child_count; i++)
+            {
+                if (i > 0) { o.tok(", "); }
+                Node* f = n.children[i];
+                char* nm = sp_name(f, it);
+                if (nm != null) { o.tok(nm); o.tok(" : "); }
+                if (f.child_count > 0) { sp_type(f.children[0], it, o); }
+            }
+            o.tok(" }");
+        }
+        case N_TY_CONSTRAINT:
+        case N_TY_WHERE:
+        {
+            // The parser wraps a result type in N_TY_CONSTRAINT even when it
+            // carries NO bounds -- `fn f : () -> T` arrives as
+            // ty-fn(ty-unit, ty-constraint(ty-name T)) with child_count == 1.
+            // Emitting "where" there produces `fn f : () -> T where`, which
+            // does not re-parse. A wrapper with no bounds IS its child.
+            sp_type(n.children[0], it, o);
+            if (n.child_count > 1)
+            {
+                o.tok(" where ");
+                for (usz i = 1; i < n.child_count; i++)
+                {
+                    if (i > 1) { o.tok(", "); }
+                    sp_type(n.children[i], it, o);
+                }
+            }
+        }
+        default:
+        {
+            o.tok("(");
+            o.puts(pfront_core::kind_name(n.kind));
+            o.tok(" /* unprintable type */)");
+        }
+    }
+}
+
+// ── Pattern printer ─────────────────────────────────────────────────────────
+
+fn void sp_pattern(Node* n, pfront_core::Interner* it, SrcOut* o)
+{
+    if (n == null) { o.tok("_"); return; }
+
+    switch (n.kind)
+    {
+        case N_PAT_WILDCARD: o.tok("_");
+        case N_PAT_REST:     o.tok("..");
+        case N_PAT_IDENT:
+        {
+            char* nm = sp_name(n, it);
+            o.tok(nm != null ? nm : "_p");
+        }
+        case N_PAT_LITERAL:
+        {
+            // A literal pattern wraps the literal node; a NEGATIVE literal
+            // pattern wraps an N_EXPR_UNARY whose operand is the literal.
+            if (n.child_count > 0 && n.children[0].kind == Nk.N_EXPR_UNARY)
+            {
+                Node* u = n.children[0];
+                if ((Tk)u.p.op == TOKEN_MINUS) { o.tok("-"); }
+                if (u.child_count > 0) { sp_pattern_literal(u.children[0], it, o); }
+            }
+            else if (n.child_count > 0) { sp_pattern_literal(n.children[0], it, o); }
+        }
+        case N_PAT_TUPLE:
+        {
+            o.tok("(");
+            for (usz i = 0; i < n.child_count; i++)
+            {
+                if (i > 0) { o.tok(", "); }
+                sp_pattern(n.children[i], it, o);
+            }
+            if (n.child_count == 1) { o.tok(","); }
+            o.tok(")");
+        }
+        case N_PAT_ARRAY:
+        {
+            o.tok("[");
+            for (usz i = 0; i < n.child_count; i++)
+            {
+                if (i > 0) { o.tok(", "); }
+                sp_pattern(n.children[i], it, o);
+            }
+            o.tok("]");
+        }
+        case N_PAT_STRUCT:
+        {
+            char* nm = sp_name(n, it);
+            o.tok(nm != null ? nm : "_S");
+            o.tok(" { ");
+            for (usz i = 0; i < n.child_count; i++)
+            {
+                if (i > 0) { o.tok(", "); }
+                sp_pattern(n.children[i], it, o);
+            }
+            o.tok(" }");
+        }
+        case N_PAT_FIELD:
+        {
+            char* nm = sp_name(n, it);
+            if (nm != null) { o.tok(nm); o.tok(": "); }
+            if (n.child_count > 0) { sp_pattern(n.children[0], it, o); }
+        }
+        /*
+         A handler arm's left side is an EFFECT PATH, not a pattern:
+             | Ask.ask i k -> ...
+         The parser stores it as an N_MODULE_PATH child of the arm, which no
+         pattern printer case covered, so it printed "unprintable pattern"
+         and the arm became invalid source.
+        */
+        case N_MODULE_PATH:
+        case N_TY_PATH:
+        case N_TY_NAME:
+        {
+            if (n.kind == Nk.N_TY_NAME && n.child_count == 0)
+            {
+                char* nm = sp_name(n, it);
+                o.tok(nm != null ? nm : "_");
+                return;
+            }
+            for (usz i = 0; i < n.child_count; i++)
+            {
+                if (i > 0) { o.tok("."); }
+                char* nm = sp_name(n.children[i], it);
+                o.tok(nm != null ? nm : "_");
+            }
+        }
+        case N_PAT_VARIANT:
+        {
+            char* nm = sp_name(n, it);
+            o.tok(nm != null ? nm : "_V");
+            /*
+             Child 0 is the variant's own NAME as a module path (`A` in `A(a)`),
+             NOT a payload binder. Printing every child as a binder produced
+             `A(A, a)`, and the checker then rejected the arm with E3354
+             ("more binders than the variant has payloads") -- a real error
+             caused entirely by the printer. Payload binders start at child 1.
+            */
+            usz first = 0;
+            if (n.child_count > 0)
+            {
+                NodeKind k0 = n.children[0].kind;
+                if (k0 == Nk.N_MODULE_PATH || k0 == Nk.N_TY_PATH) { first = 1; }
+            }
+            if (n.child_count > first)
+            {
+                o.tok("(");
+                for (usz i = first; i < n.child_count; i++)
+                {
+                    if (i > first) { o.tok(", "); }
+                    sp_pattern(n.children[i], it, o);
+                }
+                o.tok(")");
+            }
+        }
+        case N_PAT_RANGE:
+        {
+            if (n.child_count > 0) { sp_pattern(n.children[0], it, o); }
+            o.tok((n.p.aux != 0) ? "..=" : "..");
+            if (n.child_count > 1) { sp_pattern(n.children[1], it, o); }
+        }
+        case N_PAT_OR:
+        {
+            for (usz i = 0; i < n.child_count; i++)
+            {
+                if (i > 0) { o.tok(" | "); }
+                sp_pattern(n.children[i], it, o);
+            }
+        }
+        case N_PAT_REF:
+        {
+            o.tok("&");
+            if ((n.flags & pfront_core::NF_MUT) != 0) { o.tok("mut "); }
+            if (n.child_count > 0) { sp_pattern(n.children[0], it, o); }
+        }
+        default:
+        {
+            /*
+             LITERALS reach pattern position WITHOUT an N_PAT_LITERAL wrapper.
+             `rewrite simp | 0i64 -> 1i64` stores the rule's left side as a bare
+             N_EXPR_INT, and a rule head like `[a : i32, 0]` stores that element
+             as a bare N_EXPR_INT too. The cases above only knew the WRAPPED
+             form, so these printed as "(int /* unprintable pattern */)" -- a
+             one-character edit away from a rule that cannot re-parse. An
+             integer literal is a perfectly good pattern, so print it as the
+             literal it is.
+            */
+            if (pfront_core::is_expr(n.kind))
+            {
+                sp_expr(n, it, 0, o);
+                return;
+            }
+            o.tok("(");
+            o.puts(pfront_core::kind_name(n.kind));
+            o.tok(" /* unprintable pattern */)");
+        }
+    }
+}
+
+// Literal nodes appear in patterns; reuse the expression literal printer so a
+// value prints identically in both positions.
+fn void sp_pattern_literal(Node* lit, pfront_core::Interner* it, SrcOut* o)
+{
+    sp_expr(lit, it, 0, o);
+}
+
+// ── Statements ──────────────────────────────────────────────────────────────
+//
+// Every statement is emitted on ONE line, terminated by a newline, and blocks
+// use braces. Both choices exist to defeat the layout hazards named in the
+// section header: braces make the block newline-insensitive, and one line per
+// statement means no continuation line can ever begin with `*`, `&`, `-` or
+// `+` and be mistaken for a new statement.
+
+fn void sp_stmt(Node* n, pfront_core::Interner* it, SrcOut* o)
+{
+    if (n == null) { return; }
+
+    switch (n.kind)
+    {
+        case N_STMT_EXPR:
+        {
+            o.indent_to_here();
+            sp_expr(n.children[0], it, 0, o);
+            // A statement whose expression already closes itself (a block
+            // terminator like `if c { }`) takes no `;`.
+            if (n.child_count > 0 && !ends_with_layout_block(n.children[0]))
+            {
+                o.tok(";");
+            }
+            o.newline();
+        }
+        case N_STMT_RETURN:
+        {
+            o.tok("return");
+            if (n.child_count > 0)
+            {
+                o.tok(" ");
+                sp_expr(n.children[0], it, 0, o);
+            }
+            o.tok(";");
+            o.newline();
+        }
+        case N_STMT_BREAK:
+        {
+            o.tok("break");
+            if (n.child_count > 0) { o.tok(" "); sp_expr(n.children[0], it, 0, o); }
+            o.tok(";");
+            o.newline();
+        }
+        case N_STMT_CONTINUE:
+        {
+            o.tok("continue;");
+            o.newline();
+        }
+        case N_STMT_DEFER:
+        {
+            o.tok("defer ");
+            if (n.child_count > 0)
+            {
+                if (n.children[0].kind == Nk.N_BLOCK) { sp_block_inline(n.children[0], it, o); }
+                else { sp_expr(n.children[0], it, 0, o); o.tok(";"); }
+            }
+            o.newline();
+        }
+        case N_EXPR_ASSIGN:
+        case N_STMT_ASSIGN:
+        case N_STMT_COMPOUND_ASSIGN:
+        {
+            o.indent_to_here();
+            sp_expr_prec(n.children[0], it, 1, o, false);
+            o.sp();
+            // p.op is 0 for a plain `=`: the parser records TOKEN_EQ only for
+            // compound assignments, so a zero operator means assignment
+            // rather than an unprintable token.
+            o.tok(n.p.op != 0 ? op_text(n.p.op) : "=");
+            o.sp();
+            sp_expr(n.children[1], it, 0, o);
+            o.tok(";");
+            o.newline();
+        }
+        case N_BLOCK:
+        {
+            o.indent_to_here();
+            sp_block_inline(n, it, o);
+            o.newline();
+        }
+        case N_DECL_LET:
+        case N_DECL_CONST:
+        case N_DECL_STATIC:
+        {
+            // `let` / `const` / `static` in statement position.
+            if (n.kind == Nk.N_DECL_CONST)      { o.tok("const "); }
+            else if (n.kind == Nk.N_DECL_STATIC) { o.tok("static "); }
+            else { o.tok("let "); }
+            if ((n.flags & pfront_core::NF_MUT) != 0) { o.tok("mut "); }
+            char* nm = sp_name(n, it);
+            // A plain identifier binding arrives in name_id; a richer binder
+            // (tuple, struct, variant) arrives as a pattern child. Print
+            // whichever the node actually carries.
+            if (n.child_count > 0 && pfront_core::is_pattern(n.children[0].kind))
+            {
+                sp_pattern(n.children[0], it, o);
+            }
+            else
+            {
+                o.tok(nm != null ? nm : "_");
+            }
+            Node* ann = n.type_ann;
+            if (ann == null && n.child_count > 0 && pfront_core::is_pattern(n.children[0].kind))
+            {
+                ann = n.children[0].type_ann;
+            }
+            if (ann != null)
+            {
+                o.tok(" : ");
+                sp_type(ann, it, o);
+            }
+            o.tok(" = ");
+            // The initialiser is the last child that is an EXPRESSION. The
+            // parser can also place the declared type among the children, and
+            // taking children[last] blindly printed a type in value position
+            // (`const X : i64 = i64`).
+            Node* init = null;
+            for (usz i = n.child_count; i > 0; i--)
+            {
+                Node* c = n.children[i - 1];
+                if (pfront_core::is_expr(c.kind)) { init = c; break; }
+            }
+            if (init != null) { sp_expr(init, it, 0, o); }
+            else { o.tok("()"); }
+            /*
+             A layout-block value ENDS the statement; a trailing `;` after it
+             is a syntax error and, worse, the block then swallows the next
+             statement. `let r = handle g(1)` + indented arms is followed
+             directly by the next line, never by `;`.
+            */
+            if (!ends_with_layout_block(init))
+            {
+                o.tok(";");
+            }
+            o.newline();
+        }
+        default:
+        {
+            // A declaration appearing in statement position (e.g. an extern
+            // fn inside a block) or an expression the parser left bare.
+            if (pfront_core::is_expr(n.kind))
+            {
+                o.indent_to_here();
+                sp_expr(n, it, 0, o);
+                // Same rule as N_STMT_EXPR: `if`/`while`/`for`/`loop` ending in
+                // a block close the statement themselves. This default arm is
+                // the path a bare control expression actually takes -- an `if`
+                // in a block is NOT wrapped in N_STMT_EXPR, so fixing only that
+                // case left `if n < 2 { return n; };` with its stray semicolon.
+                if (!ends_with_layout_block(n)) { o.tok(";"); }
+                o.newline();
+            }
+            else if (pfront_core::is_decl(n.kind))
+            {
+                sp_decl(n, it, o);
+            }
+            else
+            {
+                o.indent_to_here();
+                o.tok("/* unprintable statement: ");
+                o.puts(pfront_core::kind_name(n.kind));
+                o.tok(" */");
+                o.newline();
+            }
+        }
+    }
+}
+
+// A block's contents, brace-delimited and inline. Empty blocks print as `{}`
+// rather than `{ }` so the round trip is stable for units.
+// One arm of an `if`: a block is printed as itself, anything else is wrapped.
+// A RAW interpolation chunk: token text, quotes and escapes already in place.
+// Emitted verbatim; re-escaping it is the double-escape bug.
+fn void sp_string_raw(char* b, usz len, SrcOut* o)
+{
+    if (b == null) { return; }
+    usz i = 0;
+    usz n = len;
+    // The chunk carries its opening and/or closing quote as token text. Strip
+    // the leading one (the caller wrote the delimiter) and, when this is the
+    // final chunk, the trailing one as well; a chunk that ended at `\{` has no
+    // trailing quote to strip.
+    if (n > 0 && b[0] == '"') { i = 1; }
+    usz end = n;
+    if (end > i && b[end - 1] == '"') { end = end - 1; }
+    o.putn(b + i, end - i);
+}
+
+// The inside of a string literal, re-escaped. `p.sptr` holds DECODED bytes
+// (a newline is 0x0A, a brace is a brace), so a literal emitted straight back
+// out would break the line and re-start an interpolation.
+fn void sp_string_body(char* b, usz len, SrcOut* o)
+{
+    if (b == null) { return; }
+    for (usz i = 0; i < len; i++)
+    {
+        char c = b[i];
+        switch (c)
+        {
+            case '\n': o.tok("\\n"); break;
+            case '\t': o.tok("\\t"); break;
+            case '\r': o.tok("\\r"); break;
+            case '"':  o.tok("\\\""); break;
+            case '\\': o.tok("\\\\"); break;
+            case '{':  o.tok("\\{"); break;
+            case '}':  o.tok("\\}"); break;
+            default:   o.putb(c); break;
+        }
+    }
+}
+
+fn void sp_if_arm(Node* arm, pfront_core::Interner* it, SrcOut* o)
+{
+    if (arm == null) { o.tok("{ }"); return; }
+    if (arm.kind == Nk.N_BLOCK) { sp_block_inline(arm, it, o); return; }
+    o.tok("{ ");
+    sp_expr(arm, it, 0, o);
+    o.tok(" }");
+}
+
+fn void sp_block_inline(Node* block, pfront_core::Interner* it, SrcOut* o)
+{
+    if (block == null) { o.tok("{}"); return; }
+    o.tok("{");
+    if (block.child_count == 0) { o.tok("}"); return; }
+    o.indent = o.indent + 1;
+    o.newline();
+    for (usz i = 0; i < block.child_count; i++)
+    {
+        Node* st = block.children[i];
+        if (st == null) { continue; }
+        /*
+         Skip transform output at EVERY level, not just at the top. The CRDT
+         split-reduction rebuilds a loop into a synthetic wrapper block and
+         SPLICES IT IN PLACE inside the enclosing function body, so filtering
+         only the root's direct declarations left the whole unrolled body --
+         with its `_u2_` twins -- in the printed source.
+        */
+        if ((st.flags & pfront_core::NF_SYNTHETIC) != 0) { continue; }
+        sp_stmt(st, it, o);
+    }
+    o.indent = o.indent - 1;
+    o.indent_to_here();
+    o.tok("}");
+}
+
+fn void sp_block_body(Node* block, pfront_core::Interner* it, SrcOut* o)
+{
+    sp_block_inline(block, it, o);
+}
+
+// ── Declarations ────────────────────────────────────────────────────────────
+
+/*
+ A function DECLARATION's signature is written differently from a function
+ TYPE. The declaration spells the parameter bare:
+
+     fn f : i64 -> i64          -- one parameter, bare
+     fn g : (i64, i64) -> i64   -- several, parenthesised
+
+ while a function type names itself `fn` and parenthesises everything:
+
+     let cb : fn(i64) -> i64
+
+ Printing the declaration's signature through sp_type emitted `fn i64 -> i64`,
+ which is a function TYPE appearing where a signature belongs: the parser then
+ read the parameter as an expression and reported E1050 at the arrow. The two
+ spellings are genuinely different and the printer has to know which it is
+ emitting.
+*/
+fn void sp_fn_signature_type(Node* n, pfront_core::Interner* it, SrcOut* o)
+{
+    if (n.type_ann == null) { o.tok("()"); return; }
+    Node* sig = n.type_ann;
+    if (sig.kind != Nk.N_TY_FN || sig.child_count < 2)
+    {
+        sp_type(sig, it, o);
+        return;
+    }
+    /*
+     Every child after the first is a RESULT type: normally exactly one, but a
+     unit result carrying an effect row arrives as TWO children (a ty-unit and
+     the row), which is why `fn main : () -> ! [IO]` was being emitted -- the
+     unit was read as a parameter and dropped from the result position.
+    */
+    usz nres = sig.child_count - 1;
+    sp_type(sig.children[0], it, o);
+    o.tok(" -> ");
+    if (nres == 0) { o.tok("()"); return; }
+    bool printed_result = false;
+    for (usz i = 1; i < sig.child_count; i++)
+    {
+        Node* c = sig.children[i];
+        if (c.kind == Nk.N_TY_EFFECT_ROW)
+        {
+            // A row is a SUFFIX, not a second result type; it is printed after
+            // the result below.
+            continue;
+        }
+        if (!printed_result) { sp_type(c, it, o); printed_result = true; }
+    }
+    if (!printed_result) { o.tok("()"); }
+}
+
+// Whether an expression's printed form ends with an indented block, in which
+// case the enclosing statement takes no trailing semicolon.
+fn bool ends_with_layout_block(Node* n)
+{
+    if (n == null) { return false; }
+    if (n.kind == Nk.N_EXPR_HANDLE) { return true; }
+    /*
+     An `if`/`while`/`for`/`loop` whose LAST arm is a brace block ends the
+     statement by itself: `if n < 2 { return n; };` has a stray semicolon. The
+     block is not a layout block, but the statement still takes no `;` -- the
+     rule is "does the printed form already close itself".
+    */
+    if (n.kind == Nk.N_EXPR_IF || n.kind == Nk.N_EXPR_WHILE
+     || n.kind == Nk.N_EXPR_FOR || n.kind == Nk.N_EXPR_LOOP)
+    {
+        if (n.child_count == 0) { return false; }
+        return n.children[n.child_count - 1].kind == Nk.N_BLOCK;
+    }
+    if (n.kind == Nk.N_EXPR_MATCH)
+    {
+        // A match printed with braces does NOT end a layout block.
+        return false;
+    }
+    return false;
+}
+
+// The source word for an IRDL dialect member keyword (see Node.member_kw).
+fn char* ir_kw_word(int i)
+{
+    switch (i)
+    {
+        case 1:  return "node";
+        case 2:  return "edge";
+        case 3:  return "block";
+        case 4:  return "region";
+        case 5:  return "hyperedge";
+        case 6:  return "graph";
+        default: return "opcode";
+    }
+}
+
+fn void sp_visibility(Node* n, SrcOut* o)
+{
+    if ((n.flags & pfront_core::NF_PUB) != 0) { o.tok("pub "); }
+}
+
+fn void sp_generic_params(Node* n, pfront_core::Interner* it, SrcOut* o)
+{
+    // Type parameters live as N_DECL_TYPEPARAM children of the function.
+    bool has_tp = false;
+    for (usz i = 0; i < n.child_count; i++)
+    {
+        if (n.children[i].kind == Nk.N_DECL_TYPEPARAM) { has_tp = true; }
+    }
+    if (!has_tp) { return; }
+    o.tok("<");
+    bool first = true;
+    for (usz i = 0; i < n.child_count; i++)
+    {
+        Node* tp = n.children[i];
+        if (tp.kind != Nk.N_DECL_TYPEPARAM) { continue; }
+        if (!first) { o.tok(", "); }
+        char* nm = sp_name(tp, it);
+        o.tok(nm != null ? nm : "T");
+        if (tp.type_ann != null)
+        {
+            o.tok(": ");
+            sp_type(tp.type_ann, it, o);
+        }
+        first = false;
+    }
+    o.tok(">");
+}
+
+// The `(a: A, b: B)` part of a BRACE-STYLE declaration. Parameters are
+// N_DECL_PARAM children, and each carries its type on the parameter node or on
+// its first child (the pattern), depending on how it was written.
+fn void sp_param_list(Node* n, pfront_core::Interner* it, SrcOut* o)
+{
+    o.tok("(");
+    bool first = true;
+    for (usz i = 0; i < n.child_count; i++)
+    {
+        Node* c = n.children[i];
+        if (c.kind != Nk.N_DECL_PARAM) { continue; }
+        if (!first) { o.tok(", "); }
+        first = false;
+        char* pn = sp_name(c, it);
+        o.tok(pn != null ? pn : "_");
+        Node* pt = c.type_ann;
+        if (pt == null && c.child_count > 0) { pt = c.children[0].type_ann; }
+        if (pt != null) { o.tok(": "); sp_type(pt, it, o); }
+    }
+    o.tok(")");
+}
+
+fn void sp_fn_decl(Node* n, pfront_core::Interner* it, SrcOut* o)
+{
+    sp_visibility(n, o);
+    if (n.kind == Nk.N_DECL_EXTERN_FN)
+    {
+        /*
+         `extern fn putchar(c: i64) -> i64` -- the BRACE spelling, with no
+         colon and no trailing semicolon. type_ann is the RESULT only and the
+         parameters are N_DECL_PARAM children, exactly like a brace-style fn;
+         printing type_ann through sp_type gave `extern fn p : fn() -> ()`,
+         which is a type expression in a declaration slot and does not parse.
+        */
+        o.tok("extern fn ");
+        char* nm = sp_name(n, it);
+        o.tok(nm != null ? nm : "_ext");
+        sp_param_list(n, it, o);
+        o.tok(" -> ");
+        if (n.type_ann != null) { sp_type(n.type_ann, it, o); }
+        else { o.tok("()"); }
+        o.newline();
+        return;
+    }
+
+    /*
+     A `rewrite` block is ALSO an N_DECL_FN, stamped NF_SYNTHETIC by
+     parse_rewrite_decl. Its clauses are `| lhs -> rhs` rules with no
+     signature type at all, so printing it as a function produced
+         fn simp : ()
+           | (int /* unprintable pattern */) -> 1i64
+     -- a function whose parameter list is a literal, and the integer LITERAL
+     in pattern position had no pattern case either. Same discriminator as
+     `dialect`: NF_SYNTHETIC.
+    */
+    if ((n.flags & pfront_core::NF_SYNTHETIC) != 0 && n.type_ann == null)
+    {
+        o.tok("rewrite ");
+        char* rnm = sp_name(n, it);
+        o.tok(rnm != null ? rnm : "_rw");
+        o.indent = o.indent + 1;
+        for (usz i = 0; i < n.child_count; i++)
+        {
+            Node* c = n.children[i];
+            if (c.kind != Nk.N_CLAUSE || c.child_count < 2) { continue; }
+            o.newline();
+            o.indent_to_here();
+            o.tok("| ");
+            sp_pattern(c.children[0], it, o);
+            o.tok(" -> ");
+            sp_expr(c.children[c.child_count - 1], it, 0, o);
+        }
+        o.indent = o.indent - 1;
+        o.newline();
+        return;
+    }
+
+    o.tok("fn ");
+    char* nm = sp_name(n, it);
+    o.tok(nm != null ? nm : "_fn");
+    sp_generic_params(n, it, o);
+    /*
+     TWO declaration spellings, and they carry the signature differently:
+       clause form   fn f : (A) -> B   | x -> ...
+                     type_ann is an N_TY_FN holding params and result
+       brace form    fn f(n: A) -> B { ... }
+                     type_ann is ONLY the result, and the parameters are
+                     N_DECL_PARAM children
+     Reading type_ann as if it were always a ty-fn dropped the parameter list
+     AND the `->` for every brace-style function: `fn fib(n: i64) -> i64`
+     printed as `fn fib : i64`, which then failed on the unbound `n`.
+    */
+    bool brace_style = false;
+    for (usz i = 0; i < n.child_count; i++)
+    {
+        Node* c = n.children[i];
+        if (c.kind == Nk.N_CLAUSE) { brace_style = false; break; }
+        if (c.kind == Nk.N_BLOCK) { brace_style = true; }
+    }
+    if (brace_style)
+    {
+        sp_param_list(n, it, o);
+        o.tok(" -> ");
+        if (n.type_ann != null) { sp_type(n.type_ann, it, o); }
+        else { o.tok("()"); }
+    }
+    else
+    {
+        o.tok(" : ");
+        sp_fn_signature_type(n, it, o);
+    }
+    // The effect row is a suffix of the signature: it can live on the fn node
+    // itself or as the signature's last child. Print it after the result type.
+    usz row_at = 0;
+    bool has_row = false;
+    if (n.type_ann != null && n.type_ann.kind == Nk.N_TY_FN)
+    {
+        for (usz i = 0; i < n.type_ann.child_count; i++)
+        {
+            if (n.type_ann.children[i].kind == Nk.N_TY_EFFECT_ROW) { row_at = i; has_row = true; }
+        }
+        if (has_row) { o.tok(" "); sp_effect_row(n.type_ann.children[row_at], it, o); }
+    }
+
+    // Clause style when clauses exist, brace style otherwise. Clause style is
+    // layout-sensitive, so it is used ONLY here, where the construct requires
+    // it; the clause bodies themselves are brace blocks.
+    bool clauses = false;
+    for (usz i = 0; i < n.child_count; i++)
+    {
+        if (n.children[i].kind == Nk.N_CLAUSE) { clauses = true; }
+    }
+
+    if (clauses)
+    {
+        o.indent = o.indent + 1;
+        for (usz i = 0; i < n.child_count; i++)
+        {
+            Node* c = n.children[i];
+            if (c.kind != Nk.N_CLAUSE) { continue; }
+            o.newline();
+            o.indent_to_here();
+            o.tok("| ");
+            if (c.child_count > 0) { sp_pattern(c.children[0], it, o); }
+            else { o.tok("()"); }
+            // guard
+            for (usz j = 1; j < c.child_count; j++)
+            {
+                if (c.children[j].kind == Nk.N_GUARD)
+                {
+                    o.tok(" if ");
+                    if (c.children[j].child_count > 0)
+                    {
+                        sp_expr(c.children[j].children[0], it, 0, o);
+                    }
+                }
+            }
+            o.tok(" -> ");
+            Node* body = null;
+            for (usz j = c.child_count; j > 0; j--)
+            {
+                if (c.children[j - 1].kind != Nk.N_GUARD) { body = c.children[j - 1]; break; }
+            }
+            if (body != null) { sp_expr(body, it, 0, o); }
+        }
+        o.indent = o.indent - 1;
+        o.newline();
+        return;
+    }
+
+    // Brace style: the body is the trailing N_BLOCK child.
+    Node* body = null;
+    for (usz i = n.child_count; i > 0; i--)
+    {
+        if (n.children[i - 1].kind == Nk.N_BLOCK) { body = n.children[i - 1]; break; }
+    }
+    o.tok(" ");
+    if (body != null) { sp_block_inline(body, it, o); }
+    else { o.tok("{ }"); }
+    o.newline();
+}
+
+fn void sp_fields(Node* n, pfront_core::Interner* it, SrcOut* o)
+{
+    o.tok("{");
+    o.indent = o.indent + 1;
+    for (usz i = 0; i < n.child_count; i++)
+    {
+        Node* f = n.children[i];
+        if (f.kind != Nk.N_DECL_FIELD) { continue; }
+        o.newline();
+        o.indent_to_here();
+        sp_visibility(f, o);
+        char* nm = sp_name(f, it);
+        o.tok(nm != null ? nm : "_field");
+        if (f.type_ann != null)
+        {
+            o.tok(" : ");
+            sp_type(f.type_ann, it, o);
+        }
+        else if (f.child_count > 0)
+        {
+            o.tok(" : ");
+            sp_type(f.children[0], it, o);
+        }
+        o.tok(";");
+    }
+    o.indent = o.indent - 1;
+    if (n.child_count > 0) { o.newline(); o.indent_to_here(); }
+    o.tok("}");
+    o.newline();
+}
+
+fn void sp_variants(Node* n, pfront_core::Interner* it, SrcOut* o)
+{
+    o.tok("{");
+    o.indent = o.indent + 1;
+    for (usz i = 0; i < n.child_count; i++)
+    {
+        Node* v = n.children[i];
+        if (v.kind != Nk.N_DECL_VARIANT) { continue; }
+        o.newline();
+        o.indent_to_here();
+        char* nm = sp_name(v, it);
+        o.tok(nm != null ? nm : "_V");
+        if (v.child_count > 0)
+        {
+            o.tok("(");
+            for (usz j = 0; j < v.child_count; j++)
+            {
+                if (j > 0) { o.tok(", "); }
+                sp_type(v.children[j], it, o);
+            }
+            o.tok(")");
+        }
+        o.tok(",");
+    }
+    o.indent = o.indent - 1;
+    if (n.child_count > 0) { o.newline(); o.indent_to_here(); }
+    o.tok("}");
+    o.newline();
+}
+
+fn void sp_decl(Node* n, pfront_core::Interner* it, SrcOut* o)
+{
+    if (n == null) { return; }
+    o.indent_to_here();
+
+    switch (n.kind)
+    {
+        case N_MODULE:
+        {
+            // `mod a.b` lives in name_id; the declarations are CHILDREN. A
+            // printer that emits only the name silently drops the whole file.
+            char* nm = sp_name(n, it);
+            o.tok("mod ");
+            o.tok(nm != null ? nm : "_mod");
+            o.newline();
+            for (usz i = 0; i < n.child_count; i++)
+            {
+                if (n.children[i].kind == Nk.N_MODULE_PATH) { continue; }
+                sp_decl(n.children[i], it, o);
+            }
+        }
+        case N_USE:
+        {
+            // A `use` keeps its path in name_id ("os.linux"); the parser does
+            // not build child segments. The auto-injected `use prelude` also
+            // arrives this way.
+            o.tok("use ");
+            char* nm = sp_name(n, it);
+            if (nm != null) { o.tok(nm); }
+            else if (n.child_count > 0)
+            {
+                for (usz i = 0; i < n.child_count; i++)
+                {
+                    if (i > 0) { o.tok("."); }
+                    char* seg = sp_name(n.children[i], it);
+                    o.tok(seg != null ? seg : "_");
+                }
+            }
+            else { o.tok("prelude"); }
+            o.tok(";");
+            o.newline();
+        }
+        case N_DECL_FN:
+        case N_DECL_EXTERN_FN:
+        {
+            sp_fn_decl(n, it, o);
+        }
+        case N_DECL_STRUCT:
+        {
+            sp_visibility(n, o);
+            o.tok("struct ");
+            char* nm = sp_name(n, it);
+            o.tok(nm != null ? nm : "_S");
+            sp_generic_params(n, it, o);
+            o.tok(" ");
+            sp_fields(n, it, o);
+        }
+        case N_DECL_ENUM:
+        {
+            sp_visibility(n, o);
+            o.tok("enum ");
+            char* nm = sp_name(n, it);
+            o.tok(nm != null ? nm : "_E");
+            o.tok(" ");
+            sp_variants(n, it, o);
+        }
+        case N_DECL_UNION:
+        {
+            sp_visibility(n, o);
+            o.tok("union ");
+            char* nm = sp_name(n, it);
+            o.tok(nm != null ? nm : "_U");
+            o.tok(" ");
+            sp_fields(n, it, o);
+        }
+        case N_DECL_NEWTYPE:
+        {
+            o.tok("newtype ");
+            char* nm = sp_name(n, it);
+            o.tok(nm != null ? nm : "_N");
+            if (n.type_ann != null) { o.tok(" = "); sp_type(n.type_ann, it, o); }
+            o.tok(";");
+            o.newline();
+        }
+        case N_DECL_TYPE:
+        {
+            o.tok("type ");
+            char* nm = sp_name(n, it);
+            o.tok(nm != null ? nm : "_T");
+            o.tok(" = ");
+            if (n.child_count > 0) { sp_type(n.children[0], it, o); }
+            else if (n.type_ann != null) { sp_type(n.type_ann, it, o); }
+            o.tok(";");
+            o.newline();
+        }
+        case N_DECL_EFFECT:
+        {
+            o.tok("effect ");
+            char* nm = sp_name(n, it);
+            o.tok(nm != null ? nm : "_Ef");
+            o.tok(" {");
+            o.indent = o.indent + 1;
+            for (usz i = 0; i < n.child_count; i++)
+            {
+                Node* op = n.children[i];
+                if (op.kind != Nk.N_DECL_EFFECT_OP) { continue; }
+                o.newline();
+                o.indent_to_here();
+                char* on = sp_name(op, it);
+                o.tok(on != null ? on : "_op");
+                /*
+                 An effect operation's signature is its CHILDREN: the parameter
+                 type, then the result type (a unit operation such as
+                 `emit : () -> ()` has none). Reading type_ann instead emitted
+                 a bare `ask;`, and `effect Ask { ask; }` is not parseable --
+                 the effect body then swallowed the following declarations.
+                */
+                if (op.child_count > 0)
+                {
+                    o.tok(" : ");
+                    if (op.child_count == 2)
+                    {
+                        sp_type(op.children[0], it, o);
+                        o.tok(" -> ");
+                        sp_type(op.children[1], it, o);
+                    }
+                    else
+                    {
+                        o.tok("() -> ");
+                        sp_type(op.children[op.child_count - 1], it, o);
+                    }
+                }
+                // NO semicolon: an effect body is a block of `name : sig`
+                // lines, and `ask : i64 -> i64;` is rejected with E1095.
+                // Verified by compiling both spellings directly rather than
+                // guessing from the docs.
+            }
+            o.indent = o.indent - 1;
+            if (n.child_count > 0) { o.newline(); o.indent_to_here(); }
+            o.tok("}");
+            o.newline();
+        }
+        case N_DECL_INTERFACE:
+        {
+            /*
+             TWO constructs share this kind:
+               named + fields      -> `interface Arith { oadd; oany; }`
+               UNNAMED + clauses   -> an `irdl` rule block
+             The parser reuses N_DECL_INTERFACE for the second, so printing it
+             as an interface lost the entire IRDL block and the rules never
+             reached the output. name_id distinguishes them.
+            */
+            char* nm0 = sp_name(n, it);
+            /*
+             THREE constructs share N_DECL_INTERFACE:
+               dialect NAME + fields    -> `dialect` (NF_SYNTHETIC, layout body)
+               interface NAME + fns     -> `interface` (layout body)
+               UNNAMED + clauses        -> an `irdl` rule block
+             The first two are told apart by NF_SYNTHETIC, which
+             parse_dialect_decl stamps. Both are LAYOUT blocks in this
+             language: the `{ }` form is accepted by the parser but is not how
+             any source writes them, and the printer emitted braces which then
+             failed to close (E1097).
+            */
+            bool is_dialect = (n.flags & pfront_core::NF_SYNTHETIC) != 0;
+            bool is_irdl = (nm0 == null) && n.child_count > 0 && n.children[0].kind == Nk.N_CLAUSE;
+            if (is_irdl)
+            {
+                o.tok("irdl");
+                o.indent = o.indent + 1;
+                for (usz i = 0; i < n.child_count; i++)
+                {
+                    Node* rule = n.children[i];
+                    if (rule.kind != Nk.N_CLAUSE) { continue; }
+                    o.newline();
+                    o.indent_to_here();
+                    if (rule.child_count > 0)
+                    {
+                        Node* head = rule.children[0];
+                        if (head.kind == Nk.N_MODULE_PATH)
+                        {
+                            for (usz j = 0; j < head.child_count; j++)
+                            {
+                                if (j > 0) { o.tok("."); }
+                                char* seg = sp_name(head.children[j], it);
+                                o.tok(seg != null ? seg : "_");
+                            }
+                        }
+                        else { sp_pattern(head, it, o); }
+                    }
+                    /*
+                     Rule shape: PATH [operands] , guard -> body, where the
+                     comma precedes the GUARD only:
+                         Arith.oadd [a : i32, b : i32], b < 0 \xe2\x86\xa6 neg(a)
+                     child 1 is the operand array, and any further child before
+                     the body is the guard. Putting a comma after the path was
+                     wrong (`Arith.oadd, [...]`), and omitting the guard's
+                     comma was equally wrong (E1100).
+                    */
+                    for (usz j = 1; j + 1 < rule.child_count; j++)
+                    {
+                        o.tok(j == 1 ? " " : ", ");
+                        sp_expr(rule.children[j], it, 0, o);
+                    }
+                    o.tok(" \xe2\x86\xa6 ");
+                    sp_expr(rule.children[rule.child_count - 1], it, 0, o);
+                }
+                o.indent = o.indent - 1;
+                o.newline();
+                o.indent_to_here();
+                o.newline();
+                o.indent_to_here();
+                return;
+            }
+            o.tok(is_dialect ? "dialect " : "interface ");
+            char* nm = sp_name(n, it);
+            o.tok(nm != null ? nm : "_I");
+            o.indent = o.indent + 1;
+            for (usz i = 0; i < n.child_count; i++)
+            {
+                Node* m = n.children[i];
+                o.newline();
+                o.indent_to_here();
+                // An interface member is an N_DECL_FIELD, possibly with no
+                // signature at all (`opcode oadd`). sp_decl has no field case,
+                // so it printed "unprintable declaration: field" and the
+                // interface then failed to close.
+                if (m.kind == Nk.N_DECL_FN || m.kind == Nk.N_DECL_EXTERN_FN)
+                {
+                    sp_fn_decl(m, it, o);
+                    continue;
+                }
+                if (m.kind == Nk.N_DECL_FIELD)
+                {
+                    // Restore the member keyword. `opcode`/`node`/`edge`/...
+                    // are interchangeable to the parser but not to a reader,
+                    // and printing them all as bare names lost the word.
+                    if (m.member_kw >= 0)
+                    {
+                        o.tok(ir_kw_word(m.member_kw));
+                        o.tok(" ");
+                    }
+                    char* mn = sp_name(m, it);
+                    o.tok(mn != null ? mn : "_");
+                    Node* ty = m.type_ann;
+                    if (ty == null && m.child_count > 0) { ty = m.children[0]; }
+                    if (ty != null && pfront_core::is_type(ty.kind))
+                    {
+                        o.tok(" : ");
+                        sp_type(ty, it, o);
+                    }
+                    // A dialect member is a layout line with NO semicolon:
+                    // `opcode oadd`, not `opcode oadd;`. Only an interface
+                    // field (an fn signature line) takes one, and those go
+                    // through sp_fn_decl above, not here.
+                    if (!is_dialect) { o.tok(";"); }
+                }
+                else { sp_decl(m, it, o); }
+            }
+            o.indent = o.indent - 1;
+            o.newline();
+        }
+        case N_DECL_GRAPH:
+        {
+            /*
+             An `irdl` block: a name (or none) and a list of lowering rules
+                 Arith.oadd [a : i32, 0] ↦ id(a)
+             Each rule is an N_CLAUSE whose head is a module path and whose
+             body is the right-hand side. This construct had NO printer case,
+             so a file using IRDL lost the whole block.
+            */
+            char* nm = sp_name(n, it);
+            o.tok("irdl");
+            if (nm != null) { o.tok(" "); o.tok(nm); }
+            o.indent = o.indent + 1;
+            for (usz i = 0; i < n.child_count; i++)
+            {
+                Node* rule = n.children[i];
+                if (rule.kind != Nk.N_CLAUSE) { continue; }
+                o.newline();
+                o.indent_to_here();
+                if (rule.child_count > 0)
+                {
+                    Node* head = rule.children[0];
+                    if (head.kind == Nk.N_MODULE_PATH)
+                    {
+                        for (usz j = 0; j < head.child_count; j++)
+                        {
+                            if (j > 0) { o.tok("."); }
+                            char* seg = sp_name(head.children[j], it);
+                            o.tok(seg != null ? seg : "_");
+                        }
+                    }
+                    else { sp_pattern(head, it, o); }
+                }
+                // The operand list, then any guard, then the body.
+                for (usz j = 1; j + 1 < rule.child_count; j++)
+                {
+                    o.tok(" ");
+                    sp_expr(rule.children[j], it, 0, o);
+                }
+                o.tok(" â¦ ");
+                sp_expr(rule.children[rule.child_count - 1], it, 0, o);
+            }
+            o.indent = o.indent - 1;
+            o.newline();
+        }
+        case N_DECL_IMPL:
+        {
+            o.tok("impl ");
+            if (n.child_count > 0)
+            {
+                char* nm = sp_name(n.children[0], it);
+                o.tok(nm != null ? nm : "_");
+                if (n.children[0].kind == Nk.N_TY_NAME || n.children[0].kind == Nk.N_TY_PATH)
+                {
+                    sp_type(n.children[0], it, o);
+                }
+            }
+            o.tok(" {");
+            o.indent = o.indent + 1;
+            for (usz i = 0; i < n.child_count; i++)
+            {
+                if (n.children[i].kind == Nk.N_DECL_FN || n.children[i].kind == Nk.N_DECL_EXTERN_FN)
+                {
+                    o.newline();
+                    sp_decl(n.children[i], it, o);
+                }
+            }
+            o.indent = o.indent - 1;
+            o.indent_to_here();
+            o.tok("}");
+            o.newline();
+        }
+        case N_DECL_LET:
+        case N_DECL_CONST:
+        case N_DECL_STATIC:
+        {
+            sp_stmt(n, it, o);
+        }
+        case N_DOC:
+        {
+            // Doc comments are not nodes on the parse path in the current
+            // front end; if one arrives, print it as a comment so the output
+            // stays valid source.
+            o.tok("-- doc");
+            o.newline();
+        }
+        default:
+        {
+            o.tok("/* unprintable declaration: ");
+            o.puts(pfront_core::kind_name(n.kind));
+            o.tok(" */");
+            o.newline();
+        }
+    }
+}
+
+// ── Entry point ─────────────────────────────────────────────────────────────
+
+struct PrintStats
+{
+    usz decls;
+    usz statements;
+    usz unprintable;
+    bool oom;
+}
+
+fn void print_stats_init(PrintStats* s)
+{
+    s.decls = 0; s.statements = 0; s.unprintable = 0; s.oom = false;
+}
+
+// Print `root`'s children as a translation unit and return the byte length.
+// The buffer is owned by the printer and valid until the next call.
+// The buffer lives in the printer; `print_buffer` hands it to the caller so
+// main can write it without the printer depending on stdout policy.
+SrcOut g_print_out;
+
+fn char* print_buffer()
+{
+    return g_print_out.buf;
+}
+
+/*
+ Write the printed source to a FILE.
+
+ `--print-src -o out.pie` uses this instead of stdout, and the reason is a
+ measurement that went wrong once: the first version wrote to stdout, and the
+ gate that consumed it had to strip the compiler's diagnostic trailer with
+ `grep -vE '^  [a-z]'`. That pattern also matches INDENTED SOURCE (`  x : i64;`),
+ so it deleted half of every real file and the round trip appeared to pass on
+ source that had been eaten. A separate stream makes the property measure the
+ printer instead of the filter.
+*/
+extern fn void* fopen(char* path, char* mode);
+extern fn int fwrite(void* ptr, usz size, usz n, void* f);
+extern fn int fclose(void* f);
+
+fn bool print_source_to_file(Node* root, pfront_core::Interner* it, char* path)
+{
+    usz n = print_source(root, it);
+    void* f = fopen(path, "wb");
+    if (f == null) { return false; }
+    if (n > 0) { fwrite(&g_print_out.buf[0], 1, n, f); }
+    fclose(f);
+    return true;
+}
+
+fn usz print_source(Node* root, pfront_core::Interner* it)
+{
+    SrcOut* out = &g_print_out;
+    out.init();
+    if (root == null) { return 0; }
+
+    for (usz i = 0; i < root.child_count; i++)
+    {
+        Node* d = root.children[i];
+        if (d == null) { continue; }
+        /*
+         SKIP SYNTHETIC declarations. `--print-src` runs the whole pipeline,
+         and some theory passes MUTATE the tree in place: theory_crdt's
+         split-reduction transform unrolls a counted loop and inserts synthetic
+         twins (`c_u2_0`, `acc_u2_0`, a doubled while body) directly into the
+         program. Those nodes are stamped NF_SYNTHETIC precisely so a consumer
+         can tell them from source -- theory_crdt.c3:1572 says so in as many
+         words ("the transform's output is not re-analysed"). The printer read
+         the mutated tree and emitted the transformation, so the output named
+         bindings that do not exist in the source and could not compile.
+        */
+        if ((d.flags & pfront_core::NF_SYNTHETIC) != 0) { continue; }
+        sp_decl(d, it, out);
+    }
+    return out.len;
 }

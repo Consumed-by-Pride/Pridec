@@ -1,10 +1,37 @@
 # AIR 3.1 — the `.air` text format (λμμ̃)
 
-**Status: normative and implemented.** `pfrontc FILE.pie --emit-air` writes it, `airtool` and the legacy
-backend `pear1c` read it, and `tests/air/run.sh` checks it. Where this document and the code disagree the
-**code is wrong or this document is**: open a ticket, do not guess. The executable forms of this spec are
-`pfront/pear_ir/air_text.c3` (vocabulary), `air_write.c3` (the one canonical printer), `air_read.c3` (the
-strict parser) and `air_verify.c3` (validity rules).
+## Syntax freeze: AIR 3.1
+
+**Both textual profiles are frozen at 3.1.** Pfront can keep changing how it lowers a program.
+An independent tool should not have to update its parser for each front-end round.
+
+| Input to your tool | Canonical header | Start with |
+|---|---|---|
+| Whole program (`--emit-air`) | `air 3.1 Main "demo.pie";` | [cuts and calls](../../tests/air/good/min.air), [effects](../../tests/air/good/perform_resume.air) |
+| Low profile (`--emit-air-low`) | `air 3.1 low Main "demo.pie";` | [memory](../../tests/air/syntax31/memory.air), [profile rules](AIR3.md) |
+
+Read the header after comments. **Do not infer the profile from a filename, module name or major
+version.** The third token `low` is contextual: ``air 3.1 `low` nil;`` names an ordinary module
+called `low`. A local variable called `low` does not need quoting. Treat version components as
+version numbers, not an ordered floating-point quantity. New producers write exactly `3.1`.
+
+- **Stable:** tokens, quoting and escaping, keyword positions, operand order and arity, profile
+  marker, attribute payload forms, and canonical spellings (`μ`, `μ̃`, `?`, `·`, `to`). Keep
+  reading existing 3.1 files. Legacy spellings are compatibility inputs, not new output choices.
+- **Not frozen:** which legal constructs Pfront chooses, generated names, label numbering, comments,
+  whitespace, optimization decisions, analysis precision, diagnostic wording and internal C3 layouts.
+  This is not a promise that every `.pie` lowers or a declaration that all semantics are settled.
+  Do not silently repurpose a token or a proof claim.
+- **Changes:** lower new source features to existing forms. A new required keyword, opcode, attribute
+  or operand shape needs an owner-reviewed version proposal, old-reader impact and migration fixtures
+  before emission. Do not silently extend 3.1 or allow an unknown attribute just to keep a tool green.
+  Fixing a writer that produces unreadable text is permitted; include the failing input.
+
+Run `make test-air-syntax` or `bash tests/air/syntax31.sh /path/to/airtool` without compiling any
+Pride program. This samples both profiles, canonical reprinting, legacy inputs and refusals; it is not
+an exhaustive grammar proof. Use `airtool check FILE` for parsing, `verify` for general checks, and
+**also** `verify-low` for low files. Parsing is not verification. The executable references are
+`pfront/pear_ir/air_text.c3`, `air_write.c3`, `air_read.c3`, `air_verify.c3` and `air_vlow.c3`.
 
 AIR is Pride's intermediate representation, a sequent-calculus (λ̄μμ̃) term language. `pfrontc` ends at `.air`;
 everything after it — PEAR 1 (legacy, `legacy/pear1/`), PEAR 2 (new) — is a *backend* that starts from the
@@ -55,7 +82,7 @@ def id_i64(x : ?) : ? = ...;
 Rules:
 
 * The header is mandatory and must be `air 3.1` — or `air 3.1 low` for the low profile (alloca/load/gep/store/global
-  are legal there; the emitter's contract). A reader also accepts the legacy spellings: `air 3.0` (low, rules of 2.2),
+  are legal there; the emitter's contract). A reader also accepts the legacy spellings: `air 3.0` (2.2 result rules; only `low` selects the profile),
   `air 2.2`, `air 2.1` and `air 2.0`, with the old syntax: a 2.0 `syscall P(args)` is not accepted, 2.1 spells the result
   continuation `syscall(P, args) · k`, and in 2.0 (2.0/2.1 for `perform`) a missing continuation is read as discarding —
   see §7a/§7b). Any other version is **rejected** (no best-effort).
@@ -68,12 +95,10 @@ Rules:
   A consumer must do the same, not fail and not take the last.
 * Entry point: the def named `main`. Its result is the process exit status (low 8 bits). Backend 1 links a fixed
   `_start` that calls `main` and exits with the result.
-* Limits (enforced by the reader; exceeding one is an error with file:line:col): 4096 declarations, 16 binders per
-  list, 16 operands per tuple/call/syscall/asm, 64 constructors/destructors/fields, 8 type arguments. **Branches have
-  no separate limit**: a `case { … }` carries as many `pat -> cmd;` arms as the producer writes (the arm list is
-  grown, not a fixed array), because a dispatch has no meaningful width beyond "what the source said" and every
-  fixed ceiling here has at some point silently truncated a legal program. Consumers that cannot take a wide
-  dispatch must reject the file, never lower a prefix of it.
+* Implementation capacity limits are not grammar productions. If a tool cannot represent a wide
+  declaration, operand list or dispatch, it must report the limit rather than accept a prefix.
+
+A low-profile `gep bounds_proven` certifies a fixed-array access with a zero `i64` first index and a literal `i64` second index in `[0, array length)`; the verifier checks this claim, and absence of the marker makes no such claim.
 
 ## 3 Lexical structure
 
@@ -101,17 +126,20 @@ plus the type keywords; the exact list is `air_text::is_reserved`. `nil` stands 
 ## 4 Grammar
 
 `X*` zero or more, `X,*` comma-separated, `[X]` optional. Terminals are in `monospace`. The grammar is the
-language of `air_read`; `air_write` prints exactly it.
+canonical 3.1 surface; legacy reader aliases are described separately in §2. Low-only additions
+are marked below. Parsing a production does not make it legal in every context.
 
 ```
 file      ::= header decl*
-header    ::= air (2.0 | 2.1) NAME (STRING | nil) ;
+header    ::= air 3.1 [low] NAME (STRING | nil) ;
 NAME      ::= identifier | quoted-identifier | nil
 
 decl      ::= module NAME ;
             | import (STRING | nil) [as NAME] [glob] ;
-            | fn
-            | data | codata | effect
+            | attr* (fn | data | global)
+            | codata | effect
+attr      ::= attr NAME [STRING | INT]
+global    ::= [pub] [extern] [link STRING] global [mut] NAME : type [= prd] ;   -- low
 fn        ::= [pub] [extern] [fastcc] [varargs] [link (STRING|nil)] [facts (ast_final|air_checked)] [readonly]
               (def | defco | declare) NAME [ "[" binder,* "]" ] "(" binder,* ")" [: type] [= cmd] ;
               -- `declare` has no body; `def`/`defco` have one (V4)
@@ -143,6 +171,7 @@ cmd       ::= nil
             | (block|unsafe|unchecked|comptime|defer) "{" cmd "}"
             | (assert|assume|ret) "(" prd ")"  |  ub (STRING|nil)  |  trap  |  nop
             | syscall "(" prd,+ ")" result  |  asm [intel|att] (STRING|nil) "(" prd,* ")" result
+            | store [volatile] "(" prd , prd ")"                    -- low command, not the store consumer
             | atomic ATOMICOP ORDER "(" prd,+ ")" result  |  fence ORDER
 result    ::= "to" cns          -- syscall/asm/atomic: required since 2.1 (2.0: absent, discarded); perform: required since 2.2
                                 -- 2.x spelled the continuation `· cns`; the reader still accepts it in every version
@@ -156,10 +185,12 @@ prdcore   ::= NAME                                                  -- variable
             | con NAME [ "(" prd,* ")" ] | tuple "(" prd,* ")" | array "(" prd,* ")"
             | record "{" (NAME = prd),* "}"
             | inl "[" type "]" "(" prd ")"  |  inr "[" type "]" "(" prd ")"
-            | lam "(" binder,* ")" . cmd  |  cometa "(" binder,* ")" . cmd  |  mu NAME . cmd
+            | lam "(" binder,* ")" . cmd  |  cometa "(" binder,* ")" . cmd  |  μ NAME . cmd
             | "(" BINOP prd prd ")"  |  "(" UNOP prd ")"
             | coerce "(" prd , type ")" | sizeof "(" type ")" | alignof "(" type ")" | offsetof "(" type , NAME ")"
             | reify cmd | quote cmd | eval "(" prd ")" | splice "(" prd ")"
+            | alloca "(" type ")" | load [volatile] "(" prd ")"      -- low
+            | gep [bounds_proven] "[" type "]" "(" prd,+ ")"         -- low
             | poison "(" type ")" | unreachable
             -- `: type` is printed inside the form (not as a suffix) for coerce sizeof alignof offsetof poison
 BINOP     ::= add sub mul div mod and or xor shl shr land lor eq neq lt gt le ge pipe
@@ -178,7 +209,9 @@ cns       ::= nil
             | comu NAME . cmd                                       -- bind the delivered value, continue with cmd
 
 pat       ::= nil | _ | bind NAME | INT | true | false | char "(" INT ")" | STRING | FLOAT
-            | tuple "(" pat,* ")" | array "(" pat,* ")" | record "{" NAME,* "}"
+            | tuple "(" pat,* ")" | array "(" pat,* ")"
+            | record "{" NAME,* "}" | record "{" (NAME : pat),* "}"
+            | (range | rangeex) "(" pat , pat ")"
             | ctor NAME [ "(" pat,* ")" ] | as "(" pat , NAME ")" | or "(" pat , pat ")" | ref "(" pat ")" | rest
 ```
 
@@ -317,6 +350,8 @@ counted, not hidden, by `airtool verify`. PEAR 2 must implement them or the prod
 | J2 | `%resume`: implicit resume continuation inside a handler clause. Unsupported (effects). |
 | D1 | **Duplicates**: first definition of a top-level name wins (§2). |
 | E1 | **Externs**: `extern declare` names are resolved by the platform linker (libc); backend 1 links libc dynamically. |
+
+A definition's `attr posttest N` states that its low body contains N post-test loops, each of which evaluates its body once before its first condition test.
 
 ## 9 Claims (`facts`, `readonly`, `nocapture`)
 

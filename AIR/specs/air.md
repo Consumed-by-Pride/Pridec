@@ -1,0 +1,66 @@
+# AIR 4.0 · semantic kernel
+
+**Core draft 0.1.** Read the [shared tokens and arithmetic](text.md) first. The only evaluation strategy in this fragment is strict call by value. The unit of execution is a command, not a list of expressions whose last value is implicitly returned.
+
+## Surface grammar
+
+```ebnf
+file     = "air", "4.0", ";", "module", global, "{", {function}, "}" ;
+function = ["pub"], "def", global, params, "->", type, "as", dest, body ;
+body     = "{", command, "}" ;
+command  = {binding}, end ;
+binding  = "let", local, "=", operation, ";" ;
+operation = op, "(", value, ",", value, ")" | cvt, "(", value, ")", ":", type
+         | "call", global, args ;
+op       = "add" | "sub" | "mul" | "eq" | "ult" ;
+cvt      = "trunc" | "zext" | "sext" ;
+value    = local | natural, ":", type ;
+args     = "(", [value, {",", value}], ")" ;
+end      = "⟨", value, "|", dest, "⟩"
+         | "if", value, body, "else", body
+         | "join", dest, params, body, "in", body
+         | "jump", dest, args, ";"
+         | "trap", ";" ;
+```
+
+A body has exactly one final command. No fallthrough after a cut, implicit return, anonymous discard or side effect inside a value. `let` binds an operation result, not an arbitrary expression. To pass a call's result to another call, bind the first result explicitly. This makes order visible even if future calls perform effects.
+
+## Binding and control
+
+- Collect all module function signatures before checking bodies. Functions may be recursive. Every call must resolve here and supply exactly the declared argument types in order. The result is the declared return type. All functions return a single value on normal completion.
+- Function parameters are in scope throughout the body. `as ^done` binds a distinguished return consumer expecting one value of the declared return type. It does not bind a value named `%done`.
+- `let %v = op; C` evaluates `op` once and binds its result only in `C`. Local names do not escape their lexical scopes. Branches inherit the same environment and cannot see each other's new bindings. No shadowing, even in disjoint branches, in this interchange format; rename source binders during elaboration.
+- `if v { A } else { B }` requires `v : i1`. Execute only `A` for 1 or `B` for 0. A trap or nonterminating call in the unselected arm must not execute.
+- `join ^k(params) { K } in { C }` defines a local continuation and starts with **C**, not K. `^k` is in scope in both bodies, so K may loop. Its parameters are in scope only in K. K sees the surrounding lexical environment, not new names bound inside C. No continuation escapes its function.
+- `jump ^k(args);` transfers control to a local join, binding all arguments simultaneously, with exact arity and types. There is no return to the jump site. `⟨v | ^k⟩` transfers one value to a unary join or to the function's return consumer. `jump` is not a second spelling for function return.
+- `trap;` ends the entire computation abnormally. It has no successor, no fabricated return value and cannot be optimized into arbitrary behavior. An infinite sequence of transfers diverges; it is not a trap.
+- A conversion binding `let %r = sext(%x) : i64;` is the only binding whose result type is written: the operand carries its own width and the annotation names the result. `trunc` requires a narrower result, `zext` and `sext` a wider one; a same-width conversion is rejected. The conversion operators and their exact meanings are defined in the [shared value model](text.md).
+
+## How the calculus fits
+
+Separate the value context `Γ` from the destination context `Δ`. A producer supplies a value of some type; a unary consumer accepts that type. A cut is well formed if both sides agree:
+
+```text
+Γ ⊢ v : T       Δ(^k) = (T)
+──────────────────────────────
+Γ ; Δ ⊢ ⟨v | ^k⟩ command
+```
+
+For a join extend Δ with its parameter types while checking **both** bodies, and extend Γ with its parameter names only while checking the continuation body. A jump generalizes a cut to a tuple of arguments without allocating a tuple object.
+
+In classical notation `μ α.c` binds a **continuation** and produces a term; `μ̃ x.c` binds a **value** and forms a consumer. They are not interchangeable. The following is explanatory metalanguage, **not extra parser syntax**:
+
+```text
+function body with return ^r    ↦  μ r.C
+let %x = P; C                    ↦  ⟨P | μ̃ x.C⟩
+⟨v | μ̃ x.C⟩                     ↦  C[v/x]       when v is a value
+⟨μ r.C | K⟩                     ↦  C[K/r]       for the receiving continuation K
+```
+
+Substitution is capture-avoiding. Evaluate a non-value producer before substituting it for a value variable. Operationally a call saves its caller's remaining command and environment, enters the callee with the evaluated arguments and resumes the saved command once on normal return. Even an unused result cannot justify deleting a possibly trapping or diverging call. The restriction to named joins avoids an ambiguous choice of reduction strategy in the first syntax.
+
+## What a verifier owes
+
+Check every declaration and branch, including statically dead paths. Reject duplicate binders, undefined names, out-of-scope captures, non-`i1` conditions, mismatched argument widths and returning to a destination of the wrong type. Distinguish lexical failure, parse failure, binding failure and type failure. A nonterminating but well-typed loop is legal. No proof of termination or compulsory borrowing policy is implied.
+
+See [the lowering rules](lowering.md) and [negative examples](../examples/README.md) for tests of these distinctions.

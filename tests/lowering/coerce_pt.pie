@@ -1,0 +1,15 @@
+-- EXIT: 0
+-- The minimal reproduction of `p.T given, T wanted` at a call boundary.
+-- `take` wants an `i64`; it is handed `&v`, whose type is `p.i64`. A parameter
+-- of type T accepts an argument of type p.T: the reference is crossed and the
+-- value loaded through it. Before the fix this refused to lower at all.
+mod t
+
+fn take : i64 -> i64
+  | x -> x
+
+fn main : () -> i32
+  | () ->
+      let v : i64 = 41
+      let r : i64 = take(&v)
+      if r == 41 then 0 else 1

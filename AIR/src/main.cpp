@@ -1,0 +1,273 @@
+#include "air4_syntax.h"
+#include "facts.hpp"
+#include "optimize.hpp"
+#include "syntax/witness.hpp"
+#include <array>
+#include <charconv>
+#include <fstream>
+#include <iostream>
+#include <string_view>
+
+int run(int argc, char** argv) {
+    std::string_view command = argc > 1 ? argv[1] : "";
+    if (command == "grammar" && (argc == 3 || argc == 4)) {
+        std::cout << air4::syntax::spec::grammar_report(argv[2], argc == 4 ? argv[3] : "");
+        return std::cout ? 0 : 2;
+    }
+    bool optimize_command = command == "optimize";
+    bool facts_command = command == "facts";
+    bool stream = command == "stream";
+    bool audit = command == "audit";
+    int action = command == "check"         ? AIR4_CHECK
+                 : command == "fmt"         ? AIR4_FORMAT
+                 : command == "lower"       ? AIR4_LOWER
+                 : command == "tokens"      ? AIR4_TOKENS
+                 : command == "tree"        ? AIR4_TREE
+                 : command == "diagnostics" ? AIR4_DIAGNOSTICS
+                 : command == "recover"     ? AIR4_RECOVER
+                                            : -1;
+    int query = command == "outline"    ? AIR4_DOC_OUTLINE
+                : command == "repair"   ? AIR4_DOC_REPAIR
+                : command == "complete" ? AIR4_DOC_COMPLETE
+                : command == "lookup"   ? AIR4_DOC_LOOKUP
+                : command == "explain"  ? AIR4_DOC_EXPLAIN
+                : command == "summary"  ? AIR4_DOC_SUMMARY
+                : command == "metrics"  ? AIR4_DOC_METRICS
+                : command == "semantic" ? AIR4_DOC_SEMANTIC_TOKENS
+                : command == "select"   ? AIR4_DOC_SELECTION_RANGE
+                : command == "calls"    ? AIR4_DOC_CALL_GRAPH
+                : command == "lint"     ? AIR4_DOC_LINT
+                : command == "refs"     ? AIR4_DOC_REFERENCES
+                : command == "unresolved" ? AIR4_DOC_UNRESOLVED_NAMES
+                                           : -1;
+    bool reindent_command = command == "reindent" && (argc == 3 || argc == 4);
+    bool space_command = command == "space" && argc == 3;
+    bool rename_command = command == "rename" && argc == 5;
+    bool pattern = (command == "match" && argc == 5) || (command == "rewrite" && argc == 6);
+    bool diff_command = command == "diff" && argc == 4;
+    bool merge_command = command == "merge" && argc == 5;
+    bool fragment = command == "fragment";
+    bool sized = rename_command && argc == 5;
+    bool point = command == "explain" || command == "lookup" || command == "complete" ||
+                 command == "select" || command == "refs";
+    if (!pattern && !sized && !facts_command && !reindent_command && !space_command &&
+        !diff_command && !merge_command &&
+        ((argc != 3 && !(argc == 4 && (point || fragment || diff_command))) ||
+         (fragment && argc != 4) ||
+         (action < 0 && query < 0 && !stream && !audit && !fragment && !optimize_command &&
+          !rename_command && !facts_command && !diff_command && !merge_command &&
+          !space_command))) {
+        std::cerr
+            << "usage: air4 check|fmt|lower|tokens|tree|diagnostics|recover|outline|repair FILE|-\n"
+               "       air4 complete|lookup|explain FILE|- [BYTE]\n"
+               "       air4 summary|metrics|semantic|calls|lint|unresolved FILE|-\n"
+               "       air4 select|refs FILE|- BYTE\n"
+               "       air4 stream|audit FILE|-\n"
+               "       air4 optimize|facts FILE|-\n"
+               "       air4 grammar air|lair [STATE]\n"
+               "       air4 match FILE|- PRODUCTION PATTERN\n"
+               "       air4 rewrite FILE|- PRODUCTION PATTERN REPLACEMENT\n"
+               "       air4 rename FILE|- BYTE NEWNAME\n"
+               "       air4 reindent FILE|- [WIDTH]\n"
+               "       air4 space FILE|-\n"
+               "       air4 diff FILE|- OTHER\n"
+               "       air4 merge BASE|- OURS THEIRS\n"
+               "       air4 fragment FILE|- PRODUCTION\n";
+        return 2;
+    }
+    std::ifstream file;
+    std::istream* input = &std::cin;
+    if (std::string_view(argv[2]) != "-") {
+        file.open(argv[2], std::ios::binary);
+        if (!file) {
+            std::cerr << argv[2] << ": cannot open file\n";
+            return 2;
+        }
+        input = &file;
+    }
+    std::string text;
+    std::array<char, 8192> buffer;
+    std::optional<air4::syntax::spec::Stream> parser;
+    if (stream)
+        parser.emplace();
+    while (input->read(buffer.data(), buffer.size()) || input->gcount())
+        if (stream)
+            parser->feed({buffer.data(), static_cast<size_t>(input->gcount())});
+        else
+            text.append(buffer.data(), input->gcount());
+    if (input->bad() || !input->eof()) {
+        std::cerr << argv[2] << ": read failed\n";
+        return 2;
+    }
+    if (stream) {
+        parser->finish();
+        std::cout << parser->report();
+        return std::cout ? 0 : 2;
+    }
+    if (audit) {
+        std::cout << air4::syntax::spec::audit(text);
+        return std::cout ? 0 : 2;
+    }
+    char* result = nullptr;
+    int code;
+    if (rename_command) {
+        air4_document* doc = nullptr;
+        code = air4_doc_open(text.data(), text.size(), &doc);
+        if (!code) {
+            size_t byte = 0;
+            std::string_view argument(argv[3]);
+            auto parsed = std::from_chars(argument.data(), argument.data() + argument.size(), byte);
+            if (parsed.ec != std::errc{} || parsed.ptr != argument.data() + argument.size()) {
+                air4_doc_close(doc);
+                std::cerr << "expected a nonnegative byte offset\n";
+                return 2;
+            }
+            code = air4_doc_rename(doc, byte, argv[4], &result);
+        }
+        air4_doc_close(doc);
+        if (code)
+            std::cerr << argv[2] << ':' << (result ? result : "allocation failure") << '\n';
+        else if (result)
+            std::cout << result << std::flush;
+        air4_free(result);
+        return std::cout ? code : 2;
+    }
+    if (reindent_command) {
+        size_t width = 2;
+        if (argc == 4) {
+            std::string_view argument(argv[3]);
+            auto end = argument.data() + argument.size();
+            auto parsed = std::from_chars(argument.data(), end, width);
+            if (parsed.ec != std::errc{} || parsed.ptr != end) {
+                std::cerr << "expected an indent width\n";
+                return 2;
+            }
+        }
+        air4_document* doc = nullptr;
+        code = air4_doc_open(text.data(), text.size(), &doc);
+        if (!code)
+            code = air4_doc_reindent(doc, width, &result);
+        air4_doc_close(doc);
+        if (code)
+            std::cerr << argv[2] << ':' << (result ? result : "allocation failure") << '\n';
+        else if (result)
+            std::cout << result << std::flush;
+        air4_free(result);
+        return std::cout ? code : 2;
+    }
+    if (command == "rename" && argc != 5) {
+        std::cerr << "usage: air4 rename FILE|- BYTE NEWNAME\n";
+        return 2;
+    }
+    if (command == "diff" && argc == 4) {
+        std::ifstream other(argv[3], std::ios::binary);
+        if (!other) {
+            std::cerr << argv[3] << ": cannot open file\n";
+            return 2;
+        }
+        std::string second((std::istreambuf_iterator<char>(other)),
+                           std::istreambuf_iterator<char>());
+        code = air4_diff(text.data(), text.size(), second.data(), second.size(), &result);
+        if (code)
+            std::cerr << argv[2] << ':' << (result ? result : "allocation failure") << '\n';
+        else if (result)
+            std::cout << result << std::flush;
+        air4_free(result);
+        return std::cout ? code : 2;
+    }
+    if (merge_command) {
+        auto load = [](const char* path) {
+            std::ifstream stream(path, std::ios::binary);
+            if (!stream)
+                return std::optional<std::string>{};
+            return std::optional<std::string>{std::string((std::istreambuf_iterator<char>(stream)),
+                                                          std::istreambuf_iterator<char>())};
+        };
+        auto side1 = load(argv[3]);
+        auto side2 = load(argv[4]);
+        if (!side1 || !side2) {
+            std::cerr << (side1 ? argv[4] : argv[3]) << ": cannot open file\n";
+            return 2;
+        }
+        code = air4_merge(text.data(), text.size(), side1->data(), side1->size(), side2->data(),
+                          side2->size(), &result);
+        if (code)
+            std::cerr << argv[2] << ':' << (result ? result : "allocation failure") << '\n';
+        else if (result)
+            std::cout << result << std::flush;
+        air4_free(result);
+        return std::cout ? code : 2;
+    }
+    if (space_command) {
+        air4_document* doc = nullptr;
+        code = air4_doc_open(text.data(), text.size(), &doc);
+        if (!code)
+            code = air4_doc_space(doc, &result);
+        air4_doc_close(doc);
+        if (code)
+            std::cerr << argv[2] << ':' << (result ? result : "allocation failure") << '\n';
+        else if (result)
+            std::cout << result << std::flush;
+        air4_free(result);
+        return std::cout ? code : 2;
+    }
+    if (facts_command) {
+        auto module = air4::read(text);
+        air4::verify(module);
+        if (!module.low)
+            air4::lower(module);
+        std::cout << air4::facts_report(module);
+        return std::cout ? 0 : 2;
+    }
+    if (optimize_command) {
+        auto module = air4::read(text);
+        air4::verify(module);
+        if (!module.low) {
+            air4::optimize_air(module);
+            air4::lower(module);
+        }
+        air4::optimize(module);
+        std::cout << air4::write(module);
+        return std::cout ? 0 : 2;
+    }
+    if (fragment)
+        code = air4_fragment(argv[3], text.data(), text.size(), &result);
+    else if (query >= 0 || pattern) {
+        size_t byte = text.size();
+        if (argc == 4) {
+            std::string_view argument(argv[3]);
+            auto end = argument.data() + argument.size();
+            auto parsed = std::from_chars(argument.data(), end, byte);
+            if (parsed.ec != std::errc{} || parsed.ptr != end) {
+                std::cerr << "expected a nonnegative byte offset\n";
+                return 2;
+            }
+        }
+        air4_document* doc = nullptr;
+        code = air4_doc_open(text.data(), text.size(), &doc);
+        if (!code && pattern)
+            code = air4_doc_pattern(doc, argv[3], argv[4], argc == 6 ? argv[5] : nullptr, &result);
+        else if (!code)
+            code = air4_doc_query(doc, query, byte, &result);
+        air4_doc_close(doc);
+    } else
+        code = air4_process(action, text.data(), text.size(), &result);
+    if (code)
+        std::cerr << argv[2] << ':' << (result ? result : "allocation failure") << '\n';
+    else if (result)
+        std::cout << result << std::flush;
+    air4_free(result);
+    return std::cout ? code : 2;
+}
+
+int main(int argc, char** argv) {
+    try {
+        return run(argc, argv);
+    } catch (const std::invalid_argument& e) {
+        std::cerr << e.what() << '\n';
+        return 1;
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << '\n';
+        return 2;
+    }
+}

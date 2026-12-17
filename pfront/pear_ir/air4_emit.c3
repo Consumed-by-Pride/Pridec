@@ -1,0 +1,4567 @@
+// Pfront -> AIR 4.0 emitter.
+//
+// Pride is untyped by design. This emitter lowers the recognized Pfront AST
+// fragment into checked AIR 4: integer/bool/char scalar values, direct same
+// module calls, and structured control flow (if / while / for / match)
+// expressed with AIR's ANF bindings, cuts, joins and jumps. Output is built
+// in memory and published atomically; a refusal reports a source location,
+// deletes any stale artifact, and writes nothing. This is not a replacement
+// for the AIR 3.0/3.1 paths; support grows here one family at a time.
+module air4_emit;
+import pfront_core;
+import pfront_lex;
+
+extern fn void* fopen(char* path, char* mode);
+extern fn int fputs(char* text, void* stream);
+extern fn int fclose(void* stream);
+extern fn int remove(char* path);
+extern fn int rename(char* old_path, char* new_path);
+extern fn int snprintf(char* buf, usz cap, char* fmt, ...);
+extern fn int printf(char* fmt, ...);
+extern fn void* malloc(usz size);
+extern fn void* calloc(usz count, usz size);
+extern fn void* realloc(void* p, usz size);
+extern fn void free(void* p);
+
+alias Node = pfront_core::PNode;
+alias Nk = pfront_core::NodeKind;
+alias Tk = pfront_lex::TokenType;
+
+// ── small helpers ───────────────────────────────────────────────────────────
+
+fn usz xlen(char* s)
+{
+    usz n = 0;
+    if (s == null) { return 0; }
+    while (s[n] != 0) { n = n + 1; }
+    return n;
+}
+
+fn bool same(char* a, char* b)
+{
+    if (a == null || b == null) { return a == b; }
+    usz i = 0;
+    while (a[i] != 0 && b[i] != 0)
+    {
+        if (a[i] != b[i]) { return false; }
+        i = i + 1;
+    }
+    return a[i] == b[i];
+}
+
+fn bool global_name(char* name)
+{
+    if (name == null || name[0] == 0) { return false; }
+    for (usz i = 0; name[i] != 0; i++)
+    {
+        char c = name[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '_')) { return false; }
+    }
+    return true;
+}
+
+// First clause's pattern — decides tuple-input arity (spread params when the
+// pattern is a tuple pattern, a single tuple parameter otherwise).
+fn Node* first_clause_pat(Node* decl)
+{
+    for (usz i = 0; i < decl.child_count; i++)
+    {
+        Node* cl = decl.children[i];
+        if (cl != null && cl.kind == Nk.N_CLAUSE && cl.child_count >= 1)
+        {
+            return cl.children[0];
+        }
+    }
+    return null;
+}
+
+// AIR identifiers must be ASCII; escape offending bytes as _xHH so unicode
+// source names (utf8_ident) keep a deterministic, unique AIR spelling.
+fn bool san_name(char* dst, usz cap, char* src)
+{
+    if (dst == null || cap == 0) { return false; }
+    if (src == null || src[0] == 0) { dst[0] = 0; return false; }
+    if (global_name(src))
+    {
+        copy_str(dst, cap, src);
+        return true;
+    }
+    usz o = 0;
+    for (usz i = 0; src[i] != 0 && o + 5 < cap; i++)
+    {
+        char ch = src[i];
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+            (ch >= '0' && ch <= '9') || ch == '_')
+        {
+            dst[o] = ch;
+            o = o + 1;
+        }
+        else
+        {
+            int b = (int)ch;
+            char[8] hx;
+            snprintf(&hx[0], 8, "_x%02x", b);
+            for (usz k = 0; k < 4 && o + 1 < cap; k++)
+            {
+                dst[o] = hx[k];
+                o = o + 1;
+            }
+        }
+    }
+    dst[o] = 0;
+    return o > 0;
+}
+
+fn void copy_str(char* dst, usz cap, char* src)
+{
+    if (cap == 0) { return; }
+    usz i = 0;
+    while (src != null && src[i] != 0 && i + 1 < cap) { dst[i] = src[i]; i = i + 1; }
+    dst[i] = 0;
+}
+
+fn void append_str(char* dst, usz cap, char* src)
+{
+    usz i = xlen(dst);
+    usz j = 0;
+    while (src != null && src[j] != 0 && i + 1 < cap) { dst[i] = src[j]; i = i + 1; j = j + 1; }
+    dst[i] = 0;
+}
+
+// ── growable buffer ─────────────────────────────────────────────────────────
+
+struct Buf { char* data; usz len; usz cap; }
+
+fn void buf_init(Buf* b)
+{
+    b.cap = 4096;
+    b.data = (char*)malloc(b.cap);
+    b.len = 0;
+    if (b.data != null) { b.data[0] = 0; }
+}
+
+fn bool buf_room(Buf* b, usz n)
+{
+    if (b.data == null) { return false; }
+    if (b.len + n + 1 <= b.cap) { return true; }
+    usz cap = b.cap;
+    while (b.len + n + 1 > cap) { cap = cap * 2; }
+    char* nd = (char*)realloc(b.data, cap);
+    if (nd == null) { return false; }
+    b.data = nd;
+    b.cap = cap;
+    return true;
+}
+
+fn void buf_add(Buf* b, char* s)
+{
+    if (s == null) { return; }
+    usz n = xlen(s);
+    if (!buf_room(b, n)) { return; }
+    for (usz i = 0; i < n; i++) { b.data[b.len + i] = s[i]; }
+    b.len = b.len + n;
+    b.data[b.len] = 0;
+}
+
+fn void buf_free(Buf* b)
+{
+    if (b.data != null) { free(b.data); }
+    b.data = null;
+    b.len = 0;
+    b.cap = 0;
+}
+
+// ── types ───────────────────────────────────────────────────────────────────
+
+// AIR 4's kernel is i1|i8|i16|i32|i64. Signedness is a Pfront notion kept
+// alongside the bitvector so signed comparisons can be biased onto ult.
+struct TyInfo
+{
+    char[16] air;
+    int width;
+    bool sg;
+    bool set;
+}
+
+fn TyInfo ty_unset()
+{
+    TyInfo t;
+    t.air[0] = 0;
+    t.width = 0;
+    t.sg = true;
+    t.set = false;
+    return t;
+}
+
+fn TyInfo ty_make(char* air, int width, bool sg)
+{
+    TyInfo t;
+    copy_str(&t.air[0], 16, air);
+    t.width = width;
+    t.sg = sg;
+    t.set = true;
+    return t;
+}
+
+fn TyInfo ty_default() { return ty_make((char*)"i64", 64, true); }
+fn TyInfo ty_i1() { return ty_make((char*)"i1", 1, false); }
+fn TyInfo ty_unit() { return ty_make((char*)"i8", 8, false); }
+
+// 0 ok, 1 unset (defaultable), 2 unsupported.
+// Declaration index of a variant inside its enum — the same tag the AIR 3.1
+// lowerer assigns (Low.variant_index).
+fn bool variant_ord(Node* vd, long* out)
+{
+    if (vd == null || vd.kind != Nk.N_DECL_VARIANT) { return false; }
+    Node* en = vd.parent;
+    if (en == null || en.kind != Nk.N_DECL_ENUM) { return false; }
+    long i = 0;
+    for (usz k = 0; k < en.child_count; k++)
+    {
+        Node* v = en.children[k];
+        if (v == null || v.kind != Nk.N_DECL_VARIANT) { continue; }
+        if (v == vd) { *out = i; return true; }
+        i++;
+    }
+    return false;
+}
+
+fn int ty_from_node(Node* type, Ctx* c, TyInfo* out)
+{
+    *out = ty_unset();
+    if (type == null) { return 1; }
+    if (type.kind == Nk.N_TY_CONSTRAINT)
+    {
+        if (type.child_count != 1) { return 2; }
+        return ty_from_node(type.children[0], c, out);
+    }
+    if (type.kind == Nk.N_TY_UNIT) { *out = ty_unit(); return 0; }
+    if (type.kind != Nk.N_TY_NAME) { return 2; }
+    // A generic parameter resolves through the active instantiation.
+    if (c != null && c.tp_n > 0)
+    {
+        char* tnm = c.names.text(type.name_id);
+        if (tnm != null)
+        {
+            for (int i = 0; i < c.tp_n; i++)
+            {
+                if (same(&c.tp_name[i][0], tnm)) { *out = c.tp_ty[i]; return 0; }
+            }
+        }
+    }
+    // Type aliases and newtypes resolve to their underlying type;
+    // refinement intersections keep the representable operand.
+    if (type.resolved != null &&
+        (type.resolved.kind == Nk.N_DECL_TYPE || type.resolved.kind == Nk.N_DECL_NEWTYPE))
+    {
+        Node* base = type.resolved.type_ann;
+        if (base == null && type.resolved.child_count > 0)
+        {
+            base = type.resolved.children[0];
+        }
+        int guard = 0;
+        while (base != null && guard < 8 &&
+               (base.kind == Nk.N_TY_INTERSECT || base.kind == Nk.N_TY_REFINE))
+        {
+            Node* next = null;
+            for (usz i = 0; i < base.child_count; i++)
+            {
+                Node* op = base.children[i];
+                if (op == null) { continue; }
+                TyInfo probe;
+                if (ty_from_node(op, c, &probe) == 0) { next = op; break; }
+            }
+            if (next == null) { return 2; }
+            base = next;
+            guard = guard + 1;
+        }
+        if (base != null && base != type) { return ty_from_node(base, c, out); }
+        return 2;
+    }
+    if (type.kind == Nk.N_TY_PATH)
+    {
+        // `mod.Type`: the resolver binds the path to its declaration.
+        if (type.resolved != null && type.resolved.kind != Nk.N_TY_NAME)
+        {
+            Node* r = type.resolved;
+            Node* base = r.type_ann;
+            if (base == null && r.child_count > 0 && r.kind != Nk.N_DECL_FN) { base = r.children[0]; }
+            if (r.kind == Nk.N_DECL_TYPE || r.kind == Nk.N_DECL_NEWTYPE)
+            {
+                if (base != null) { return ty_from_node(base, c, out); }
+            }
+            if (r.kind == Nk.N_DECL_ENUM)
+            {
+                for (usz i = 0; i < r.child_count; i++)
+                {
+                    Node* v = r.children[i];
+                    if (v == null || v.kind != Nk.N_DECL_VARIANT) { continue; }
+                    for (usz j = 0; j < v.child_count; j++)
+                    {
+                        Node* pc = v.children[j];
+                        if (pc != null && pfront_core::is_type(pc.kind)) { return 2; }
+                    }
+                }
+                *out = ty_make((char*)"i32", 32, true);
+                return 0;
+            }
+        }
+        return 2;
+    }
+    char* nm = c != null ? c.names.text(type.name_id) : null;
+    if (nm == null) { return 2; }
+    if (same(nm, "i8")) { *out = ty_make((char*)"i8", 8, true); return 0; }
+    if (same(nm, "i16")) { *out = ty_make((char*)"i16", 16, true); return 0; }
+    if (same(nm, "i32")) { *out = ty_make((char*)"i32", 32, true); return 0; }
+    if (same(nm, "i64")) { *out = ty_make((char*)"i64", 64, true); return 0; }
+    if (same(nm, "u8")) { *out = ty_make((char*)"i8", 8, false); return 0; }
+    if (same(nm, "u16")) { *out = ty_make((char*)"i16", 16, false); return 0; }
+    if (same(nm, "u32")) { *out = ty_make((char*)"i32", 32, false); return 0; }
+    if (same(nm, "u64")) { *out = ty_make((char*)"i64", 64, false); return 0; }
+    if (same(nm, "usz")) { *out = ty_make((char*)"i64", 64, false); return 0; }
+    if (same(nm, "isz")) { *out = ty_make((char*)"i64", 64, true); return 0; }
+    if (same(nm, "bool")) { *out = ty_i1(); return 0; }
+    if (same(nm, "char")) { *out = ty_make((char*)"i32", 32, false); return 0; }
+    if (same(nm, "unit")) { *out = ty_unit(); return 0; }
+    if (same(nm, "never")) { *out = ty_unit(); return 0; }
+    // Plain enums are integer-backed (tagged by declaration index, like the
+    // AIR 3.1 lowerer); enums with payload variants are aggregates.
+    if (type.resolved != null && type.resolved.kind == Nk.N_DECL_ENUM)
+    {
+        Node* en = type.resolved;
+        for (usz i = 0; i < en.child_count; i++)
+        {
+            Node* v = en.children[i];
+            if (v == null || v.kind != Nk.N_DECL_VARIANT) { continue; }
+            for (usz j = 0; j < v.child_count; j++)
+            {
+                Node* pc = v.children[j];
+                if (pc != null && pfront_core::is_type(pc.kind)) { return 2; }
+            }
+        }
+        *out = ty_make((char*)"i32", 32, true);
+        return 0;
+    }
+    return 2; // f32/f64, i128/u128, str, ptr, void, ... : not representable
+}
+
+fn void cat_str(char* dst, usz cap, char* src)
+{
+    usz i = 0;
+    while (i + 1 < cap && dst[i] != 0) { i = i + 1; }
+    copy_str(&dst[i], cap - i, src);
+}
+
+// Short human-readable text of a type node, for refusal diagnostics.
+fn void ty_desc(Node* t, pfront_core::Interner* names, char* out, usz cap)
+{
+    out[0] = 0;
+    if (t == null) { copy_str(out, cap, (char*)"?"); return; }
+    if (t.kind == Nk.N_TY_CONSTRAINT && t.child_count == 1) { ty_desc(t.children[0], names, out, cap); return; }
+    if (t.kind == Nk.N_TY_UNIT) { copy_str(out, cap, (char*)"unit"); return; }
+    if (t.kind == Nk.N_TY_NAME)
+    {
+        char* nm = names.text(t.name_id);
+        copy_str(out, cap, nm != null ? nm : (char*)"?");
+        return;
+    }
+    if (t.kind == Nk.N_TY_TUPLE)
+    {
+        copy_str(out, cap, (char*)"(");
+        for (usz i = 0; i < t.child_count; i++)
+        {
+            if (i > 0) { cat_str(out, cap, (char*)", "); }
+            char[80] part;
+            ty_desc(t.children[i], names, &part[0], 80);
+            cat_str(out, cap, &part[0]);
+        }
+        cat_str(out, cap, (char*)")");
+        return;
+    }
+    copy_str(out, cap, pfront_core::kind_name(t.kind));
+}
+
+// ── values ──────────────────────────────────────────────────────────────────
+
+struct Val
+{
+    bool lit;
+    bool width_set;
+    ulong ival;
+    char[96] name;
+    TyInfo ty;
+}
+
+fn Val val_name(char* name, TyInfo ty)
+{
+    Val v;
+    v.lit = false;
+    v.width_set = false;
+    v.ival = 0;
+    copy_str(&v.name[0], 96, name);
+    v.ty = ty;
+    return v;
+}
+
+fn Val val_lit(ulong ival, TyInfo ty, bool width_set)
+{
+    Val v;
+    v.lit = true;
+    v.width_set = width_set;
+    v.ival = ival;
+    v.name[0] = 0;
+    v.ty = ty;
+    return v;
+}
+
+fn void val_str(Val* v, char* out, usz cap)
+{
+    if (v.lit)
+    {
+        char[128] tmp;
+        ulong iv = v.ival;
+        if (v.ty.set && v.ty.width > 0 && v.ty.width < 64)
+        {
+            iv = iv & ((1UL << v.ty.width) - 1);
+        }
+        if (v.ty.set) { snprintf(&tmp[0], 128, "%llu:%s", iv, &v.ty.air[0]); }
+        else { snprintf(&tmp[0], 128, "%llu", iv); }
+        copy_str(out, cap, &tmp[0]);
+    }
+    else
+    {
+        out[0] = '%';
+        out[1] = 0;
+        append_str(out, cap, &v.name[0]);
+    }
+}
+
+// ── tables ──────────────────────────────────────────────────────────────────
+
+const usz MAX_FNS = 1024;
+const int MAX_TPS = 8;
+const usz FN_POOL_STRIDE = 96;
+const int MAX_PARAMS = 32;
+
+struct FnEnt
+{
+    Node* decl;
+    char* name;
+    bool pub;
+    TyInfo res;
+    int arity;
+    TyInfo[MAX_PARAMS] param_ty;
+    char*[MAX_PARAMS] param_src;
+    // Monomorphization bindings for a generic declaration.
+    char[MAX_TPS][16] tp_name;
+    TyInfo[MAX_TPS] tp_ty;
+    int tp_n;
+}
+
+struct VarEnt
+{
+    char* src;
+    Val v;
+    int scope;
+    bool alive;
+}
+
+struct Dest
+{
+    bool is_done;
+    int join_idx;   // index into c.joins when >= 0
+    int loop_idx;   // index into c.loops (continue to head) when >= 0
+}
+
+struct JoinEnt
+{
+    char[96] label;
+    bool has_primary;
+    char[96] pri_src;
+    bool has_pri_src;
+    TyInfo pri_ty;
+    int nargs;
+    char*[64] arg_src;
+    bool[64] arg_pri;
+    TyInfo[64] arg_ty;
+    char*[64] arg_name;
+    Buf* prod;
+}
+
+struct LoopEnt
+{
+    char[96] head;
+    Dest exit;
+    int nparams;
+    char*[64] p_src;    // source names, in parameter order
+    TyInfo[64] p_ty;    // parameter types, in parameter order
+    bool has_binder;
+}
+
+struct Region
+{
+    usz var_mark;
+    int join_mark;
+    int loop_mark;
+    int scope;
+    Buf* cur;
+    int depth;
+    bool terminated;
+}
+
+const usz MAX_USED = 65536;
+const int MAX_VARS = 32768;
+const int MAX_JOINS = 4096;
+const int MAX_LOOPS = 1024;
+const int MAX_REGIONS = 2048;
+const usz USED_STRIDE = 96;
+
+struct Ctx
+{
+    int braces;
+
+    pfront_core::Interner* names;
+    char* src_path;
+    Node* fn_decl;
+    Buf out;
+    Buf* cur;
+    int depth;
+    char* err;
+    char[512] err_buf;
+    Node* err_at;
+    bool terminated;
+
+    FnEnt* fns;
+    int fn_n;
+    // Stable storage for mangled instantiation names.
+    char[MAX_FNS * FN_POOL_STRIDE] fn_pool;
+    usz fn_pool_n;
+    // Active generic bindings while emitting one function body.
+    char[MAX_TPS][16] tp_name;
+    TyInfo[MAX_TPS] tp_ty;
+    int tp_n;
+
+    // Bitmask of generated software helpers (see emit_helpers).
+    ulong hlp_mask;
+
+    // per-function state
+    char[MAX_USED * USED_STRIDE] used_buf;
+    int used_n;
+    VarEnt[MAX_VARS] vars;
+    int var_n;
+    int scope;
+    JoinEnt[MAX_JOINS] joins;
+    int join_n;
+    LoopEnt[MAX_LOOPS] loops;
+    int loop_n;
+    Region[MAX_REGIONS] regions;
+    int region_n;
+    int tmp_n;
+    int cond_n;
+    int lhs_n;
+    int rhs_n;
+    int label_n;
+    int v_n;
+    TyInfo res;
+    int arity;
+    char*[MAX_PARAMS] slot_src;
+}
+
+fn void fail(Ctx* c, Node* at, char* msg)
+{
+    if (c.err != null) { return; }
+    copy_str(&c.err_buf[0], 512, msg);
+    c.err = &c.err_buf[0];
+    c.err_at = at;
+}
+
+fn void emit_s(Ctx* c, char* s)
+{
+    buf_add(c.cur, s);
+    usz i = 0;
+    while (s[i] != 0)
+    {
+        if (s[i] == '{')
+        {
+            c.braces = c.braces + 1;
+            if (c.braces >= 240 && c.err == null)
+            {
+                fail(c, c.fn_decl, (char*)"control flow nests too deeply for AIR 4");
+            }
+        }
+        else if (s[i] == '}') { c.braces = c.braces - 1; }
+        i++;
+    }
+}
+
+fn void emit_indent(Ctx* c)
+{
+    for (int i = 0; i < c.depth; i++) { emit_s(c, "  "); }
+}
+
+fn void emit_line(Ctx* c, char* s)
+{
+    emit_indent(c);
+    emit_s(c, s);
+    emit_s(c, "\n");
+}
+
+// ── fresh names ─────────────────────────────────────────────────────────────
+
+fn char* used_at(Ctx* c, int i) { return &c.used_buf[(usz)i * USED_STRIDE]; }
+
+fn bool name_taken(Ctx* c, char* nm)
+{
+    for (int i = 0; i < c.used_n; i++)
+    {
+        if (same(used_at(c, i), nm)) { return true; }
+    }
+    return false;
+}
+
+fn void mark_name(Ctx* c, char* nm)
+{
+    if (c.used_n >= (int)MAX_USED) { fail(c, c.fn_decl, (char*)"too many locals in function"); return; }
+    copy_str(used_at(c, c.used_n), USED_STRIDE, nm);
+    c.used_n++;
+}
+
+fn char* fresh(Ctx* c, char* preferred)
+{
+    char[96] tmp;
+    if (preferred != null && preferred[0] != 0 && global_name(preferred))
+    {
+        copy_str(&tmp[0], 96, preferred);
+        if (!name_taken(c, &tmp[0]))
+        {
+            mark_name(c, &tmp[0]);
+            if (c.err != null) { return (char*)""; }
+            return used_at(c, c.used_n - 1);
+        }
+        for (ulong n = 1; n < 4096; n++)
+        {
+            snprintf(&tmp[0], 96, "%s_%llu", preferred, n);
+            if (!name_taken(c, &tmp[0]))
+            {
+                mark_name(c, &tmp[0]);
+                if (c.err != null) { return (char*)""; }
+                return used_at(c, c.used_n - 1);
+            }
+        }
+    }
+    // Unnamed temporaries get a generated name.
+    return fresh_prefixed(c, "air4_tmp_", &c.tmp_n);
+}
+
+fn char* fresh_prefixed(Ctx* c, char* prefix, int* counter)
+{
+    char[96] tmp;
+    for (;;)
+    {
+        snprintf(&tmp[0], 96, "%s%d", prefix, *counter);
+        *counter = *counter + 1;
+        if (!name_taken(c, &tmp[0]))
+        {
+            mark_name(c, &tmp[0]);
+            if (c.err != null) { return (char*)""; }
+            return used_at(c, c.used_n - 1);
+        }
+    }
+}
+
+// Reserves the next free `prefixN` string WITHOUT marking it taken. The name
+// is only consumed when a later fresh() call adopts it, so a condition that
+// turns out to need no comparison (a plain ident) leaks nothing and the
+// counter still advances.
+fn char* peek_prefixed(Ctx* c, char* prefix, int* counter)
+{
+    if (c.used_n >= (int)MAX_USED) { fail(c, c.fn_decl, (char*)"too many locals in function"); return (char*)""; }
+    char* slot = used_at(c, c.used_n);
+    for (;;)
+    {
+        snprintf(slot, USED_STRIDE, "%s%d", prefix, *counter);
+        *counter = *counter + 1;
+        if (!name_taken(c, slot)) { return slot; }
+    }
+}
+
+// ── variable scope ──────────────────────────────────────────────────────────
+
+fn void reg_var(Ctx* c, char* src, Val v)
+{
+    if (src == null) { return; }
+    if (c.var_n >= MAX_VARS) { fail(c, c.fn_decl, (char*)"too many bindings in function"); return; }
+    c.vars[c.var_n].src = src;
+    c.vars[c.var_n].v = v;
+    c.vars[c.var_n].scope = c.scope;
+    c.vars[c.var_n].alive = true;
+    c.var_n++;
+}
+
+fn Val* lookup_var(Ctx* c, char* src)
+{
+    for (int i = c.var_n - 1; i >= 0; i--)
+    {
+        if (c.vars[i].alive && same(c.vars[i].src, src)) { return &c.vars[i].v; }
+    }
+    return null;
+}
+
+// ── regions ─────────────────────────────────────────────────────────────────
+
+fn void close_open_joins(Ctx* c, int down_to)
+{
+    while (c.join_n > down_to)
+    {
+        c.join_n--;
+        JoinEnt* j = &c.joins[c.join_n];
+        emit_indent(c);
+        emit_s(c, "}\n");
+        emit_indent(c);
+        emit_s(c, "in {\n");
+        if (j.prod != null && j.prod.data != null) { emit_s(c, j.prod.data); }
+        emit_indent(c);
+        emit_s(c, "}\n");
+        if (j.prod != null) { buf_free(j.prod); free(j.prod); j.prod = null; }
+    }
+}
+
+fn void region_push(Ctx* c)
+{
+    if (c.region_n >= MAX_REGIONS) { fail(c, c.fn_decl, (char*)"control flow nested too deeply"); return; }
+    Region* r = &c.regions[c.region_n];
+    r.var_mark = (usz)c.var_n;
+    r.join_mark = c.join_n;
+    r.loop_mark = c.loop_n;
+    r.scope = c.scope;
+    r.cur = c.cur;
+    r.depth = c.depth;
+    r.terminated = c.terminated;
+    c.region_n++;
+    c.scope++;
+    c.terminated = false;
+}
+
+fn void region_pop(Ctx* c)
+{
+    if (c.region_n == 0) { return; }
+    c.region_n--;
+    Region* r = &c.regions[c.region_n];
+    c.cur = r.cur;
+    close_open_joins(c, r.join_mark);
+    c.var_n = (int)r.var_mark;
+    c.scope = r.scope;
+    c.loop_n = r.loop_mark;
+    c.depth = r.depth;
+    c.terminated = r.terminated;
+}
+
+// ── value coercion / unification ────────────────────────────────────────────
+
+fn bool coerce(Ctx* c, Val* v, TyInfo want, Node* at)
+{
+    if (!want.set) { return true; }
+    if (v.lit)
+    {
+        if (!v.width_set) { v.ty = want; return true; }
+        if (!same(&v.ty.air[0], &want.air[0]))
+        {
+            // Pride is untyped: an integer literal in a mismatched context
+            // retags to the context type; val_str masks the value to that
+            // width, which is the wrapping conversion the runtime performs.
+            if (v.ty.set && v.ty.air[0] == 'i' && want.set && want.air[0] == 'i')
+            {
+                v.ty = want;
+                return true;
+            }
+            fail(c, at, (char*)"literal width does not match the AIR 4 value type");
+            return false;
+        }
+        return true;
+    }
+    if (!v.ty.set || !same(&v.ty.air[0], &want.air[0]))
+    {
+        // A wider int in an i1 context converts through truthiness; the
+        // shape mismatch is already reported as a warning by the frontend.
+        if (v.ty.set && v.ty.air[0] == 'i' && v.ty.width > 1 &&
+            want.set && want.air[0] == 'i' && want.width == 1)
+        {
+            *v = emit_ne0(c, *v, null);
+            return c.err == null;
+        }
+        char[240] tm;
+        snprintf(&tm[0], 240, "value type does not match the AIR 4 operand type: have %s want %s",
+                 v.ty.set ? &v.ty.air[0] : (char*)"unset", &want.air[0]);
+        fail(c, at, &tm[0]);
+        return false;
+    }
+    return true;
+}
+
+fn bool unify_vals(Ctx* c, Val* a, Val* b, TyInfo* out, Node* at)
+{
+    if (a.lit && !a.width_set && b.ty.set) { a.ty = b.ty; }
+    if (b.lit && !b.width_set && a.ty.set) { b.ty = a.ty; }
+    // A suffixed integer literal in a mismatched int context retags to the
+    // context type — the same wrapping conversion coerce() performs.
+    if (a.lit && b.ty.set && b.ty.air[0] == 'i' && a.ty.set &&
+        a.ty.air[0] == 'i' && !same(&a.ty.air[0], &b.ty.air[0]))
+    {
+        a.ty = b.ty;
+    }
+    if (b.lit && a.ty.set && a.ty.air[0] == 'i' && b.ty.set &&
+        b.ty.air[0] == 'i' && !same(&b.ty.air[0], &a.ty.air[0]))
+    {
+        b.ty = a.ty;
+    }
+    if (a.ty.set && b.ty.set)
+    {
+        if (!same(&a.ty.air[0], &b.ty.air[0]))
+        {
+            fail(c, at, (char*)"operands have different AIR 4 widths");
+            return false;
+        }
+        if (a.lit && !b.lit) { *out = b.ty; }
+        else { *out = a.ty; }
+        out.set = true;
+        return true;
+    }
+    if (a.ty.set) { b.ty = a.ty; *out = a.ty; return true; }
+    if (b.ty.set) { a.ty = b.ty; *out = b.ty; return true; }
+    a.ty = ty_default();
+    b.ty = a.ty;
+    *out = a.ty;
+    return true;
+}
+
+// ── assigned-variable collection (join / loop carry) ────────────────────────
+
+fn void collect_assigned(Ctx* c, Node* n, char** out, int* count, int cap)
+{
+    if (n == null || c.err != null) { return; }
+    if (n.kind == Nk.N_STMT_ASSIGN || n.kind == Nk.N_STMT_COMPOUND_ASSIGN ||
+        n.kind == Nk.N_EXPR_ASSIGN)
+    {
+        if (n.child_count >= 1 && n.children[0].kind == Nk.N_EXPR_IDENT)
+        {
+            char* src = c.names.text(n.children[0].name_id);
+            if (src != null && lookup_var(c, src) != null)
+            {
+                for (int i = 0; i < *count; i++) { if (same(out[i], src)) { return; } }
+                if (*count < cap) { out[*count] = src; *count = *count + 1; }
+            }
+        }
+    }
+    for (usz i = 0; i < n.child_count; i++) { collect_assigned(c, n.children[i], out, count, cap); }
+}
+
+// ── destinations ────────────────────────────────────────────────────────────
+
+fn Dest dest_done() { Dest d; d.is_done = true; d.join_idx = -1; d.loop_idx = -1; return d; }
+fn Dest dest_join(int idx) { Dest d; d.is_done = false; d.join_idx = idx; d.loop_idx = -1; return d; }
+fn Dest dest_loop(int idx) { Dest d; d.is_done = false; d.join_idx = -1; d.loop_idx = idx; return d; }
+
+fn void emit_edge(Ctx* c, Val v, Dest d, Node* at)
+{
+    if (c.err != null) { return; }
+    char[160] vs;
+    if (d.is_done)
+    {
+        if (!coerce(c, &v, c.res, at)) { return; }
+        val_str(&v, &vs[0], 160);
+        emit_indent(c);
+        emit_s(c, "\xe2\x9f\xa8 ");
+        emit_s(c, &vs[0]);
+        emit_s(c, " | ^done\xe2\x9f\xa9\n");
+        return;
+    }
+    if (d.loop_idx >= 0)
+    {
+        if (d.loop_idx >= c.loop_n) { fail(c, at, (char*)"continue outside a loop"); return; }
+        emit_head_jump(c, &c.loops[d.loop_idx], at);
+        return;
+    }
+    if (d.join_idx < 0 || d.join_idx >= c.join_n) { fail(c, at, (char*)"dangling continuation"); return; }
+    JoinEnt* j = &c.joins[d.join_idx];
+    if (j.nargs == 0)
+    {
+        emit_indent(c);
+        emit_s(c, "jump ^");
+        emit_s(c, &j.label[0]);
+        emit_s(c, "();\n");
+        return;
+    }
+    if (j.has_primary && j.nargs == 1)
+    {
+        if (!coerce(c, &v, j.pri_ty, at)) { return; }
+        val_str(&v, &vs[0], 160);
+        emit_indent(c);
+        emit_s(c, "\xe2\x9f\xa8 ");
+        emit_s(c, &vs[0]);
+        emit_s(c, " | ^");
+        emit_s(c, &j.label[0]);
+        emit_s(c, "\xe2\x9f\xa9\n");
+        return;
+    }
+    emit_indent(c);
+    emit_s(c, "jump ^");
+    emit_s(c, &j.label[0]);
+    emit_s(c, "(");
+    bool first = true;
+    for (int i = 0; i < j.nargs; i++)
+    {
+        char[160] piece;
+        if (j.arg_pri[i])
+        {
+            if (!coerce(c, &v, j.arg_ty[i], at)) { return; }
+            val_str(&v, &piece[0], 160);
+        }
+        else
+        {
+            Val* cv = lookup_var(c, j.arg_src[i]);
+            if (cv == null) { fail(c, at, (char*)"carried variable left scope"); return; }
+            Val tmp = *cv;
+            if (!coerce(c, &tmp, j.arg_ty[i], at)) { return; }
+            val_str(&tmp, &piece[0], 160);
+        }
+        if (!first) { emit_s(c, ", "); }
+        emit_s(c, &piece[0]);
+        first = false;
+    }
+    emit_s(c, ");\n");
+}
+
+fn void emit_unit_to(Ctx* c, Dest d, Node* at)
+{
+    Val u = val_lit(0, ty_unit(), true);
+    emit_edge(c, u, d, at);
+}
+
+// ── join opening ────────────────────────────────────────────────────────────
+
+// `join ^l(params) { <continuation> } in { <producer> }`. The producer is
+// lowered now into a side buffer; the continuation keeps flowing into the
+// current buffer and the join is closed when the enclosing region ends.
+// Parameter type for an edge: an unset-typed value (an uninitialized
+// literal, e.g. `let mut s = 0` before any typed use) takes the function
+// result type, falling back to i64.
+fn TyInfo edge_ty(Ctx* c, TyInfo t)
+{
+    if (t.set) { return t; }
+    if (c.res.set) { return c.res; }
+    return ty_default();
+}
+
+fn int open_join(Ctx* c, Node* producer, char* pri_src, bool has_pri, TyInfo pri_ty)
+{
+    if (c.err != null) { return -1; }
+    if (c.join_n >= MAX_JOINS) { fail(c, c.fn_decl, (char*)"too many joins in function"); return -1; }
+    int idx = c.join_n;
+    JoinEnt* j = &c.joins[idx];
+    c.join_n++;
+    j.prod = null;
+    j.has_primary = has_pri;
+    j.has_pri_src = pri_src != null;
+    j.nargs = 0;
+    j.pri_src[0] = 0;
+    j.pri_ty = pri_ty;
+    if (pri_src != null) { copy_str(&j.pri_src[0], 96, pri_src); }
+
+    char* lbl = fresh_prefixed(c, "air4_j_", &c.label_n);
+    if (c.err != null) { c.join_n--; return -1; }
+    copy_str(&j.label[0], 96, lbl);
+
+    char*[64] carry;
+    int carry_n = 0;
+    collect_assigned(c, producer, &carry[0], &carry_n, 64);
+    if (c.err != null) { c.join_n--; return -1; }
+
+    int slot = 0;
+    if (has_pri)
+    {
+        char* pn = fresh(c, pri_src);
+        if (c.err != null) { c.join_n--; return -1; }
+        j.arg_src[slot] = pri_src;
+        j.arg_pri[slot] = true;
+        j.arg_ty[slot] = edge_ty(c, pri_ty);
+        j.arg_name[slot] = pn;
+        slot++;
+    }
+    for (int i = 0; i < carry_n; i++)
+    {
+        if (has_pri && pri_src != null && same(carry[i], pri_src)) { continue; }
+        Val* cur = lookup_var(c, carry[i]);
+        if (cur == null) { continue; }
+        char* pn = fresh(c, carry[i]);
+        if (c.err != null) { c.join_n--; return -1; }
+        j.arg_src[slot] = carry[i];
+        j.arg_pri[slot] = false;
+        j.arg_ty[slot] = edge_ty(c, cur.ty);
+        j.arg_name[slot] = pn;
+        slot++;
+    }
+    j.nargs = slot;
+
+    // Header into the continuation buffer.
+    emit_indent(c);
+    emit_s(c, "join ^");
+    emit_s(c, &j.label[0]);
+    emit_s(c, "(");
+    for (int i = 0; i < j.nargs; i++)
+    {
+        if (i > 0) { emit_s(c, ", "); }
+        emit_s(c, "%");
+        emit_s(c, j.arg_name[i]);
+        emit_s(c, ": ");
+        emit_s(c, &j.arg_ty[i].air[0]);
+    }
+    emit_s(c, ") {\n");
+    c.depth++;
+
+    // Producer into a side buffer.
+    j.prod = (Buf*)malloc(256);
+    if (j.prod == null) { fail(c, c.fn_decl, (char*)"out of memory"); c.join_n--; return -1; }
+    buf_init(j.prod);
+    Buf* main_buf = c.cur;
+    int main_depth = c.depth;
+    bool was_term = c.terminated;
+    c.cur = j.prod;
+    c.depth = main_depth;
+    c.terminated = false;
+    region_push(c);
+    emit_end(c, producer, dest_join(idx));
+    region_pop(c);
+    c.cur = main_buf;
+    c.depth = main_depth;
+    c.terminated = was_term;
+
+    // Register parameters for the continuation.
+    for (int i = 0; i < j.nargs; i++)
+    {
+        if (j.arg_pri[i] && !j.has_pri_src) { continue; } // synthetic primary
+        Val pv = val_name(j.arg_name[i], j.arg_ty[i]);
+        reg_var(c, j.arg_src[i], pv);
+    }
+    if (c.err != null) { return -1; }
+    return idx;
+}
+
+fn Val join_primary_val(Ctx* c, int idx)
+{
+    JoinEnt* j = &c.joins[idx];
+    return val_name(j.arg_name[0], j.pri_ty);
+}
+
+// ── operator helpers ────────────────────────────────────────────────────────
+
+fn char* air_arith_op(int op, bool* ok)
+{
+    *ok = true;
+    switch ((Tk)op)
+    {
+        case Tk.TOKEN_PLUS:
+        case Tk.TOKEN_PLUS_PERCENT: return (char*)"add";
+        case Tk.TOKEN_MINUS:
+        case Tk.TOKEN_MINUS_PERCENT: return (char*)"sub";
+        case Tk.TOKEN_STAR:
+        case Tk.TOKEN_STAR_PERCENT: return (char*)"mul";
+        default:
+            *ok = false;
+            return (char*)"";
+    }
+}
+
+fn bool is_comparison(int op)
+{
+    Tk t = (Tk)op;
+    return t == Tk.TOKEN_EQEQ || t == Tk.TOKEN_NEQ || t == Tk.TOKEN_LT ||
+           t == Tk.TOKEN_LTEQ || t == Tk.TOKEN_GT || t == Tk.TOKEN_GTEQ ||
+           t == Tk.TOKEN_LEQ_UNI || t == Tk.TOKEN_GEQ_UNI || t == Tk.TOKEN_NEQ_UNI;
+}
+
+fn Val emit_not_i1(Ctx* c, Val v, char* preferred)
+{
+    char* nm = fresh(c, preferred);
+    if (c.err != null) { return v; }
+    char[160] vs;
+    val_str(&v, &vs[0], 160);
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, nm);
+    emit_s(c, " = sub(1:i1, ");
+    emit_s(c, &vs[0]);
+    emit_s(c, ");\n");
+    return val_name(nm, ty_i1());
+}
+
+fn Val emit_ne0(Ctx* c, Val v, char* preferred)
+{
+    if (!v.ty.set) { v.ty = ty_default(); }
+    char* eqn = fresh(c, null);
+    if (c.err != null) { return v; }
+    char[160] vs;
+    val_str(&v, &vs[0], 160);
+    char[64] zero;
+    snprintf(&zero[0], 64, "0:%s", &v.ty.air[0]);
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, eqn);
+    emit_s(c, " = eq(");
+    emit_s(c, &vs[0]);
+    emit_s(c, ", ");
+    emit_s(c, &zero[0]);
+    emit_s(c, ");\n");
+    return emit_not_i1(c, val_name(eqn, ty_i1()), preferred);
+}
+
+fn Val emit_bias(Ctx* c, Val v, char* prefix, int* counter)
+{
+    char* nm = fresh_prefixed(c, prefix, counter);
+    if (c.err != null) { return v; }
+    ulong half = 0;
+    if (v.ty.width == 8) { half = 128; }
+    else if (v.ty.width == 16) { half = 32768; }
+    else if (v.ty.width == 32) { half = 2147483648; }
+    else if (v.ty.width == 64) { half = 9223372036854775808; }
+    char[160] vs;
+    val_str(&v, &vs[0], 160);
+    char[80] bias;
+    snprintf(&bias[0], 80, "%llu:%s", half, &v.ty.air[0]);
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, nm);
+    emit_s(c, " = add(");
+    emit_s(c, &vs[0]);
+    emit_s(c, ", ");
+    emit_s(c, &bias[0]);
+    emit_s(c, ");\n");
+    return val_name(nm, v.ty);
+}
+
+// eq / ne / lt / le / gt / ge over the unified operand type. Signed ordered
+// comparisons bias both operands by 2^(N-1) and use unsigned ult.
+fn Val emit_cmp(Ctx* c, int op, Val l, Val r, char* preferred, Node* at)
+{
+    TyInfo ot;
+    if (!unify_vals(c, &l, &r, &ot, at)) { return val_lit(0, ty_i1(), true); }
+    Tk t = (Tk)op;
+    if (t == Tk.TOKEN_LEQ_UNI) { t = Tk.TOKEN_LTEQ; }
+    else if (t == Tk.TOKEN_GEQ_UNI) { t = Tk.TOKEN_GTEQ; }
+    else if (t == Tk.TOKEN_NEQ_UNI) { t = Tk.TOKEN_NEQ; }
+    bool ordered = t == Tk.TOKEN_LT || t == Tk.TOKEN_LTEQ ||
+                   t == Tk.TOKEN_GT || t == Tk.TOKEN_GTEQ;
+    bool signed_cmp = ordered && ot.sg && ot.width > 1;
+    if (signed_cmp)
+    {
+        l = emit_bias(c, l, "air4_lhs_bias_", &c.lhs_n);
+        r = emit_bias(c, r, "air4_rhs_bias_", &c.rhs_n);
+        if (c.err != null) { return val_lit(0, ty_i1(), true); }
+    }
+    char[160] ls;
+    char[160] rs;
+    val_str(&l, &ls[0], 160);
+    val_str(&r, &rs[0], 160);
+
+    if (t == Tk.TOKEN_EQEQ || t == Tk.TOKEN_NEQ)
+    {
+        char* eqn = fresh(c, t == Tk.TOKEN_EQEQ ? preferred : null);
+        if (c.err != null) { return val_lit(0, ty_i1(), true); }
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, eqn);
+        emit_s(c, " = eq(");
+        emit_s(c, &ls[0]);
+        emit_s(c, ", ");
+        emit_s(c, &rs[0]);
+        emit_s(c, ");\n");
+        Val eqv = val_name(eqn, ty_i1());
+        if (t == Tk.TOKEN_EQEQ) { return eqv; }
+        return emit_not_i1(c, eqv, preferred);
+    }
+
+    char[160] a;
+    char[160] b;
+    bool negated = false;
+    if (t == Tk.TOKEN_LT) { copy_str(&a[0], 160, &ls[0]); copy_str(&b[0], 160, &rs[0]); }
+    else if (t == Tk.TOKEN_GT) { copy_str(&a[0], 160, &rs[0]); copy_str(&b[0], 160, &ls[0]); }
+    else if (t == Tk.TOKEN_LTEQ) { copy_str(&a[0], 160, &rs[0]); copy_str(&b[0], 160, &ls[0]); negated = true; }
+    else { copy_str(&a[0], 160, &ls[0]); copy_str(&b[0], 160, &rs[0]); negated = true; }
+
+    char* ultn = fresh(c, negated ? null : preferred);
+    if (c.err != null) { return val_lit(0, ty_i1(), true); }
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, ultn);
+    emit_s(c, " = ult(");
+    emit_s(c, &a[0]);
+    emit_s(c, ", ");
+    emit_s(c, &b[0]);
+    emit_s(c, ");\n");
+    Val ultv = val_name(ultn, ty_i1());
+    if (!negated) { return ultv; }
+    return emit_not_i1(c, ultv, preferred);
+}
+
+// ── shallow type inference (for unannotated control-flow bindings) ──────────
+
+fn TyInfo infer_ty(Ctx* c, Node* e)
+{
+    if (e == null) { return ty_unset(); }
+    switch (e.kind)
+    {
+        case Nk.N_EXPR_INT:
+        {
+            if (e.p.width != 0)
+            {
+                char[8] w;
+                snprintf(&w[0], 8, "i%d", (int)e.p.width);
+                return ty_make(&w[0], (int)e.p.width, e.p.is_signed);
+            }
+            return ty_unset();
+        }
+        case Nk.N_EXPR_BOOL: return ty_i1();
+        case Nk.N_EXPR_CHAR: return ty_make((char*)"i32", 32, false);
+        case Nk.N_EXPR_UNIT: return ty_unit();
+        case Nk.N_EXPR_IDENT:
+        {
+            char* src = c.names.text(e.name_id);
+            Val* v = src != null ? lookup_var(c, src) : null;
+            if (v != null) { return v.ty; }
+            return ty_unset();
+        }
+        case Nk.N_BLOCK:
+        {
+            if (e.child_count == 0) { return ty_unit(); }
+            return infer_ty(c, e.children[e.child_count - 1]);
+        }
+        case Nk.N_EXPR_IF:
+        {
+            if (e.child_count >= 2) { return infer_ty(c, e.children[1]); }
+            return ty_unset();
+        }
+        case Nk.N_EXPR_MATCH:
+        {
+            if (e.child_count >= 2 && e.children[1].kind == Nk.N_MATCH_ARM)
+            {
+                Node* arm = e.children[1];
+                if (arm.child_count >= 2) { return infer_ty(c, arm.children[arm.child_count - 1]); }
+            }
+            return ty_unset();
+        }
+        case Nk.N_EXPR_WHILE:
+        case Nk.N_EXPR_FOR:
+        case Nk.N_EXPR_LOOP:
+            return ty_unit();
+        case Nk.N_EXPR_CALL:
+        {
+            if (e.child_count >= 1 && e.children[0].kind == Nk.N_EXPR_IDENT)
+            {
+                char* nm = c.names.text(e.children[0].name_id);
+                if (nm != null)
+                {
+                    for (int i = 0; i < c.fn_n; i++)
+                    {
+                        if (same(c.fns[i].name, nm)) { return c.fns[i].res; }
+                    }
+                }
+            }
+            return ty_unset();
+        }
+        case Nk.N_EXPR_BINARY:
+        {
+            if (e.child_count < 1) { return ty_unset(); }
+            int bop = e.p.op;
+            if (bop == (int)Tk.TOKEN_KW_AND) { bop = (int)Tk.TOKEN_AMPAMP; }
+            else if (bop == (int)Tk.TOKEN_KW_OR) { bop = (int)Tk.TOKEN_PIPEPIPE; }
+            if (is_comparison(bop) ||
+                bop == (int)Tk.TOKEN_AMPAMP || bop == (int)Tk.TOKEN_PIPEPIPE)
+            {
+                return ty_i1();
+            }
+            TyInfo t = infer_ty(c, e.children[0]);
+            if (!t.set && e.child_count >= 2) { t = infer_ty(c, e.children[1]); }
+            return t;
+        }
+        case Nk.N_EXPR_UNARY:
+        {
+            if (e.child_count < 1) { return ty_unset(); }
+            if ((Tk)e.p.op == Tk.TOKEN_BANG) { return ty_i1(); }
+            return infer_ty(c, e.children[0]);
+        }
+        case Nk.N_EXPR_CAST:
+        {
+            TyInfo to = ty_unset();
+            if (e.type_ann != null && ty_from_node(e.type_ann, c, &to) == 0) { return to; }
+            return ty_unset();
+        }
+        case Nk.N_EXPR_ASSUME:
+            if (e.p.aux == 1 && e.child_count > 0) { return infer_ty(c, e.children[0]); }
+            return ty_i1();
+        case Nk.N_EXPR_UNCHECKED:
+        case Nk.N_EXPR_UNSAFE:
+            if (e.child_count > 0) { return infer_ty(c, e.children[0]); }
+            return ty_unset();
+        default: return ty_unset();
+    }
+}
+
+// ── expression lowering ─────────────────────────────────────────────────────
+
+fn bool is_pure(Node* n)
+{
+    if (n == null) { return true; }
+    switch (n.kind)
+    {
+        case Nk.N_EXPR_INT:
+        case Nk.N_EXPR_BOOL:
+        case Nk.N_EXPR_CHAR:
+        case Nk.N_EXPR_UNIT:
+        case Nk.N_EXPR_IDENT:
+        case Nk.N_EXPR_UNARY:
+        case Nk.N_EXPR_BINARY:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// Emits an operation AIR's kernel lacks (div, rem, bitwise, variable
+// shifts), lowering through the generated software helpers. `ot` is the
+// unified operand type.
+fn Val emit_ext_binop(Ctx* c, Tk op, Val l, Val r, char* preferred, TyInfo ot, Node* e)
+{
+    if (!ot.set) { ot = ty_default(); }
+    char[96] hname;
+    char[160] ls;
+    char[160] rs;
+    val_str(&l, &ls[0], 160);
+    val_str(&r, &rs[0], 160);
+
+    // i1 bitwise have closed forms in the kernel.
+    if (ot.width == 1 && (op == Tk.TOKEN_AMP || op == Tk.TOKEN_PIPE || op == Tk.TOKEN_XOR))
+    {
+        if (op == Tk.TOKEN_AMP)
+        {
+            char* nm = fresh(c, preferred);
+            if (c.err != null) { return val_lit(0, ot, true); }
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, nm);
+            emit_s(c, " = mul(");
+            emit_s(c, &ls[0]);
+            emit_s(c, ", ");
+            emit_s(c, &rs[0]);
+            emit_s(c, ");\n");
+            return val_name(nm, ot);
+        }
+        if (op == Tk.TOKEN_PIPE)
+        {
+            Val nl = emit_not_i1(c, l, null);
+            Val nr = emit_not_i1(c, r, null);
+            if (c.err != null) { return val_lit(0, ot, true); }
+            char[160] nls;
+            char[160] nrs;
+            val_str(&nl, &nls[0], 160);
+            val_str(&nr, &nrs[0], 160);
+            char* mn = fresh(c, null);
+            if (c.err != null) { return val_lit(0, ot, true); }
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, mn);
+            emit_s(c, " = mul(");
+            emit_s(c, &nls[0]);
+            emit_s(c, ", ");
+            emit_s(c, &nrs[0]);
+            emit_s(c, ");\n");
+            return emit_not_i1(c, val_name(mn, ot), preferred);
+        }
+        // xor on i1 is addition modulo 2.
+        char* nm = fresh(c, preferred);
+        if (c.err != null) { return val_lit(0, ot, true); }
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, nm);
+        emit_s(c, " = add(");
+        emit_s(c, &ls[0]);
+        emit_s(c, ", ");
+        emit_s(c, &rs[0]);
+        emit_s(c, ");\n");
+        return val_name(nm, ot);
+    }
+
+    // A literal shift amount folds to a multiply (left) or a division by a
+    // power of two (right).
+    if ((op == Tk.TOKEN_LSHIFT || op == Tk.TOKEN_RSHIFT) &&
+        e.children[1].kind == Nk.N_EXPR_INT)
+    {
+        ulong k = e.children[1].p.ival;
+        if (k >= (ulong)ot.width)
+        {
+            char* nm = fresh(c, preferred);
+            if (c.err != null) { return val_lit(0, ot, true); }
+            char[48] z;
+            snprintf(&z[0], 48, "0:%s", &ot.air[0]);
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, nm);
+            emit_s(c, " = mul(");
+            emit_s(c, &ls[0]);
+            emit_s(c, ", ");
+            emit_s(c, &z[0]);
+            emit_s(c, ");\n");
+            return val_name(nm, ot);
+        }
+        ulong m = 1UL << k;
+        if (op == Tk.TOKEN_LSHIFT)
+        {
+            char* nm = fresh(c, preferred);
+            if (c.err != null) { return val_lit(0, ot, true); }
+            char[64] mv;
+            snprintf(&mv[0], 64, "%llu:%s", m, &ot.air[0]);
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, nm);
+            emit_s(c, " = mul(");
+            emit_s(c, &ls[0]);
+            emit_s(c, ", ");
+            emit_s(c, &mv[0]);
+            emit_s(c, ");\n");
+            return val_name(nm, ot);
+        }
+        int kind = ot.sg ? HLP_SDIV : HLP_UDIV;
+        hlp_use(c, kind, ot, &hname[0], 96);
+        if (c.err != null) { return val_lit(0, ot, true); }
+        char* nm = fresh(c, preferred);
+        if (c.err != null) { return val_lit(0, ot, true); }
+        char[64] mv;
+        snprintf(&mv[0], 64, "%llu:%s", m, &ot.air[0]);
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, nm);
+        emit_s(c, " = call @");
+        emit_s(c, &hname[0]);
+        emit_s(c, "(");
+        emit_s(c, &ls[0]);
+        emit_s(c, ", ");
+        emit_s(c, &mv[0]);
+        emit_s(c, ");\n");
+        return val_name(nm, ot);
+    }
+
+    int kind = -1;
+    if (op == Tk.TOKEN_SLASH) { kind = ot.sg ? HLP_SDIV : HLP_UDIV; }
+    else if (op == Tk.TOKEN_PERCENT) { kind = ot.sg ? HLP_SMOD : HLP_UMOD; }
+    else if (op == Tk.TOKEN_AMP) { kind = HLP_AND; }
+    else if (op == Tk.TOKEN_PIPE) { kind = HLP_OR; }
+    else if (op == Tk.TOKEN_XOR) { kind = HLP_XOR; }
+    else if (op == Tk.TOKEN_LSHIFT) { kind = HLP_SHL; }
+    else if (op == Tk.TOKEN_RSHIFT) { kind = ot.sg ? HLP_SHRS : HLP_SHRU; }
+    if (kind < 0 || hlp_widx(ot) < 0)
+    {
+        char[200] tm;
+        snprintf(&tm[0], 200, "operator is not yet lowered to AIR 4: %s", pfront_lex::token_type_name(op));
+        fail(c, e, &tm[0]);
+        return val_lit(0, ty_default(), false);
+    }
+    hlp_use(c, kind, ot, &hname[0], 96);
+    if (c.err != null) { return val_lit(0, ot, true); }
+    char* nm = fresh(c, preferred);
+    if (c.err != null) { return val_lit(0, ot, true); }
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, nm);
+    emit_s(c, " = call @");
+    emit_s(c, &hname[0]);
+    emit_s(c, "(");
+    emit_s(c, &ls[0]);
+    emit_s(c, ", ");
+    emit_s(c, &rs[0]);
+    emit_s(c, ");\n");
+    return val_name(nm, ot);
+}
+
+fn Val lower_binary(Ctx* c, Node* e, char* preferred, TyInfo* exp)
+{
+    if (e.child_count != 2) { fail(c, e, (char*)"binary operator arity"); return val_lit(0, ty_default(), false); }
+    int op = e.p.op;
+    if (op == (int)Tk.TOKEN_KW_AND) { op = (int)Tk.TOKEN_AMPAMP; }
+    else if (op == (int)Tk.TOKEN_KW_OR) { op = (int)Tk.TOKEN_PIPEPIPE; }
+    Node* ln = e.children[0];
+    Node* rn = e.children[1];
+
+    // Short-circuit logical operators.
+    if (op == (int)Tk.TOKEN_AMPAMP || op == (int)Tk.TOKEN_PIPEPIPE)
+    {
+        Val l = lower_val(c, ln, null, null);
+        if (c.err != null) { return l; }
+        if (l.ty.set && !same(&l.ty.air[0], "i1")) { l = emit_ne0(c, l, null); }
+        else if (!l.ty.set) { l.ty = ty_i1(); }
+        if (c.err != null) { return l; }
+        if (is_pure(rn))
+        {
+            Val r = lower_val(c, rn, null, null);
+            if (c.err != null) { return r; }
+            if (r.ty.set && !same(&r.ty.air[0], "i1")) { r = emit_ne0(c, r, null); }
+            else if (!r.ty.set) { r.ty = ty_i1(); }
+            if (c.err != null) { return r; }
+            char[160] ls;
+            char[160] rs;
+            val_str(&l, &ls[0], 160);
+            val_str(&r, &rs[0], 160);
+            if (op == (int)Tk.TOKEN_AMPAMP)
+            {
+                char* nm = fresh(c, preferred);
+                if (c.err != null) { return l; }
+                emit_indent(c);
+                emit_s(c, "let %");
+                emit_s(c, nm);
+                emit_s(c, " = mul(");
+                emit_s(c, &ls[0]);
+                emit_s(c, ", ");
+                emit_s(c, &rs[0]);
+                emit_s(c, ");\n");
+                return val_name(nm, ty_i1());
+            }
+            Val nl = emit_not_i1(c, l, null);
+            Val nr = emit_not_i1(c, r, null);
+            if (c.err != null) { return l; }
+            char[160] nls;
+            char[160] nrs;
+            val_str(&nl, &nls[0], 160);
+            val_str(&nr, &nrs[0], 160);
+            char* mn = fresh(c, null);
+            if (c.err != null) { return l; }
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, mn);
+            emit_s(c, " = mul(");
+            emit_s(c, &nls[0]);
+            emit_s(c, ", ");
+            emit_s(c, &nrs[0]);
+            emit_s(c, ");\n");
+            return emit_not_i1(c, val_name(mn, ty_i1()), preferred);
+        }
+        // Impure right operand: the RHS must run conditionally. The join
+        // producer is the whole `l && r` expression: branch on l, evaluate r
+        // on the fall-through path.
+        fail(c, e, (char*)"short-circuit with a call or assignment on the right is not yet lowered to AIR 4");
+        return l;
+    }
+
+    // `a |> f` is `f(a)`.
+    if (op == (int)Tk.TOKEN_PIPELINE)
+    {
+        Node* cn = null;
+        Node** xs = null;
+        cn = (Node*)calloc(1, @sizeof(cn[0]));
+        xs = (Node**)calloc(2, @sizeof(xs[0]));
+        if (cn == null || xs == null) { free(cn); free(xs); fail(c, e, (char*)"out of memory"); return val_lit(0, ty_default(), false); }
+        xs[0] = rn;
+        xs[1] = ln;
+        cn.kind = Nk.N_EXPR_CALL;
+        cn.child_count = 2;
+        cn.children = xs;
+        cn.line = e.line;
+        cn.col = e.col;
+        Val pv = lower_call(c, cn, preferred, exp);
+        free(xs);
+        free(cn);
+        return pv;
+    }
+
+    if (is_comparison(op))
+    {
+        Val l = lower_val(c, ln, null, exp);
+        if (c.err != null) { return l; }
+        Val r = lower_val(c, rn, null, l.ty.set ? &l.ty : exp);
+        if (c.err != null) { return r; }
+        return emit_cmp(c, op, l, r, preferred, e);
+    }
+
+    bool ok;
+    char* aop = air_arith_op(op, &ok);
+    if (!ok)
+    {
+        Val l = lower_val(c, ln, null, exp);
+        if (c.err != null) { return l; }
+        Val r = lower_val(c, rn, null, l.ty.set ? &l.ty : exp);
+        if (c.err != null) { return r; }
+        TyInfo ot;
+        if (!unify_vals(c, &l, &r, &ot, e)) { return l; }
+        return emit_ext_binop(c, (Tk)op, l, r, preferred, ot, e);
+    }
+    Val l = lower_val(c, ln, null, exp);
+    if (c.err != null) { return l; }
+    Val r = lower_val(c, rn, null, l.ty.set ? &l.ty : exp);
+    if (c.err != null) { return r; }
+    TyInfo ot;
+    if (!unify_vals(c, &l, &r, &ot, e)) { return l; }
+    char* nm = fresh(c, preferred);
+    if (c.err != null) { return l; }
+    char[160] ls;
+    char[160] rs;
+    val_str(&l, &ls[0], 160);
+    val_str(&r, &rs[0], 160);
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, nm);
+    emit_s(c, " = ");
+    emit_s(c, aop);
+    emit_s(c, "(");
+    emit_s(c, &ls[0]);
+    emit_s(c, ", ");
+    emit_s(c, &rs[0]);
+    emit_s(c, ");\n");
+    return val_name(nm, ot);
+}
+
+fn Val lower_unary(Ctx* c, Node* e, char* preferred, TyInfo* exp)
+{
+    if (e.child_count != 1) { fail(c, e, (char*)"unary operator arity"); return val_lit(0, ty_default(), false); }
+    Tk op = (Tk)e.p.op;
+    if (op == Tk.TOKEN_PLUS) { return lower_val(c, e.children[0], preferred, exp); }
+    Val v = lower_val(c, e.children[0], null, exp);
+    if (c.err != null) { return v; }
+    if (op == Tk.TOKEN_MINUS)
+    {
+        if (!v.ty.set) { v.ty = ty_default(); }
+        char* nm = fresh(c, preferred);
+        if (c.err != null) { return v; }
+        char[160] vs;
+        val_str(&v, &vs[0], 160);
+        char[64] zero;
+        snprintf(&zero[0], 64, "0:%s", &v.ty.air[0]);
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, nm);
+        emit_s(c, " = sub(");
+        emit_s(c, &zero[0]);
+        emit_s(c, ", ");
+        emit_s(c, &vs[0]);
+        emit_s(c, ");\n");
+        return val_name(nm, v.ty);
+    }
+    if (op == Tk.TOKEN_BANG || op == Tk.TOKEN_NEGATION || op == Tk.TOKEN_KW_NOT)
+    {
+        if (v.ty.set && same(&v.ty.air[0], "i1")) { return emit_not_i1(c, v, preferred); }
+        return emit_ne0(c, v, preferred);
+    }
+    if (op == Tk.TOKEN_TILDE)
+    {
+        if (!v.ty.set) { v.ty = ty_default(); }
+        char* nm = fresh(c, preferred);
+        if (c.err != null) { return v; }
+        ulong mask = 0;
+        if (v.ty.width == 1) { mask = 1; }
+        else if (v.ty.width == 8) { mask = 255; }
+        else if (v.ty.width == 16) { mask = 65535; }
+        else if (v.ty.width == 32) { mask = 4294967295; }
+        else { mask = 18446744073709551615; }
+        char[160] vs;
+        val_str(&v, &vs[0], 160);
+        char[80] mp;
+        snprintf(&mp[0], 80, "%llu:%s", mask, &v.ty.air[0]);
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, nm);
+        emit_s(c, " = sub(");
+        emit_s(c, &mp[0]);
+        emit_s(c, ", ");
+        emit_s(c, &vs[0]);
+        emit_s(c, ");\n");
+        return val_name(nm, v.ty);
+    }
+    {
+        char[200] tm;
+        snprintf(&tm[0], 200, "unary operator is not yet lowered to AIR 4: %s", pfront_lex::token_type_name((Tk)op));
+        fail(c, e, &tm[0]);
+    }
+    return v;
+}
+
+// Model a runtime error (wrong arity, calling a non-function) as a trap
+// that owns the rest of the block: the source after the call continues well
+// formed inside the join's continuation, which is unreachable.
+fn void open_trap(Ctx* c, Node* at)
+{
+    Node* t = null;
+    t = (Node*)calloc(1, @sizeof(t[0]));
+    if (t == null) { fail(c, at, (char*)"out of memory"); return; }
+    t.kind = Nk.N_EXPR_TRAP;
+    t.line = at.line;
+    t.col = at.col;
+    (void)open_join(c, t, null, false, ty_unset());
+    free(t);
+}
+
+// e carries the argument positions; `callee` supplies the name/resolution
+// (the callee ident for a plain call, the method node for a method/UFCS or
+// module-qualified call); `arg0` is the index of the first VALUE argument.
+fn Val lower_call_args(Ctx* c, Node* e, Node* callee, int arg0, char* preferred, TyInfo* exp)
+{
+    if (callee == null || e.child_count < (usz)arg0)
+    {
+        fail(c, e, (char*)"only direct calls to same-module functions are lowered");
+        return val_lit(0, ty_default(), false);
+    }
+    // Calling a literal (`("nope")()`) is a runtime type error — trap.
+    {
+        Nk ck = callee.kind;
+        if (ck == Nk.N_EXPR_INT || ck == Nk.N_EXPR_BOOL || ck == Nk.N_EXPR_CHAR ||
+            ck == Nk.N_EXPR_FLOAT || ck == Nk.N_EXPR_STRING ||
+            ck == Nk.N_EXPR_INTERP || ck == Nk.N_EXPR_BYTES ||
+            ck == Nk.N_EXPR_NULL)
+        {
+            open_trap(c, e);
+            return val_lit(0, ty_default(), true);
+        }
+    }
+    char* nm = c.names.text(callee.name_id);
+    // `Meters(n)` — a newtype constructor is transparent over its payload.
+    if (callee.resolved != null && callee.resolved.kind == Nk.N_DECL_NEWTYPE)
+    {
+        if ((int)e.child_count - arg0 != 1)
+        {
+            fail(c, e, (char*)"newtype constructor takes exactly one argument");
+            return val_lit(0, ty_default(), false);
+        }
+        return lower_val(c, e.children[arg0], preferred, exp);
+    }
+    FnEnt* fe = null;
+    if (nm != null)
+    {
+        for (int i = 0; i < c.fn_n; i++)
+        {
+            if (same(c.fns[i].name, nm)) { fe = &c.fns[i]; break; }
+        }
+    }
+    if (fe == null && callee.resolved != null && callee.resolved.kind == Nk.N_DECL_FN)
+    {
+        if (decl_is_generic(callee.resolved))
+        {
+            fe = instantiate_generic(c, e, callee.resolved, arg0, exp);
+            if (fe == null) { return val_lit(0, ty_default(), false); }
+        }
+        else
+        {
+            // Imported callee: register it now; the emit loop in emit() picks
+            // up every function appended to c.fns as it grows.
+            int nc = register_fn(c, callee.resolved, c.fns, c.fn_n);
+            if (nc >= 0) { c.fn_n = nc; }
+            for (int i = 0; i < c.fn_n; i++)
+            {
+                if (same(c.fns[i].name, nm)) { fe = &c.fns[i]; break; }
+            }
+        }
+    }
+    if (fe == null)
+    {
+        Node* rs = callee.resolved;
+        if (rs != null && rs.kind == Nk.N_DECL_EXTERN_FN)
+        {
+            fail(c, e, (char*)"extern function calls are not yet lowered to AIR 4");
+            return val_lit(0, ty_default(), false);
+        }
+        if (rs != null && (rs.kind == Nk.N_EXPR_LAMBDA ||
+                           (rs.kind == Nk.N_DECL_LET && rs.child_count >= 2 &&
+                            rs.children[1].kind == Nk.N_EXPR_LAMBDA)))
+        {
+            fail(c, e, (char*)"calls through function values are not yet lowered to AIR 4");
+            return val_lit(0, ty_default(), false);
+        }
+        // Known non-function value (or unresolved target): a runtime type
+        // error — trap.
+        open_trap(c, e);
+        return val_lit(0, ty_default(), true);
+    }
+    int nargs = (int)e.child_count - arg0;
+    if (nargs != fe.arity)
+    {
+        // Calling with the wrong arity is a runtime type error in the
+        // untyped model; the frontend already warned.
+        open_trap(c, e);
+        return val_lit(0, fe.res, true);
+    }
+    char[4096] args;
+    args[0] = 0;
+    for (int i = 0; i < nargs; i++)
+    {
+        TyInfo want = fe.param_ty[i];
+        Val a = lower_val(c, e.children[i + arg0], null, want.set ? &want : null);
+        if (c.err != null) { return a; }
+        if (!coerce(c, &a, want, e.children[i + arg0])) { return a; }
+        char[160] piece;
+        val_str(&a, &piece[0], 160);
+        if (i > 0) { append_str(&args[0], 4096, ", "); }
+        append_str(&args[0], 4096, &piece[0]);
+    }
+    if (c.err != null) { return val_lit(0, ty_default(), false); }
+    char* rname = fresh(c, preferred);
+    if (c.err != null) { return val_lit(0, ty_default(), false); }
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, rname);
+    emit_s(c, " = call @");
+    emit_s(c, fe.name);
+    emit_s(c, "(");
+    emit_s(c, &args[0]);
+    emit_s(c, ");\n");
+    return val_name(rname, fe.res);
+}
+
+fn Val lower_call(Ctx* c, Node* e, char* preferred, TyInfo* exp)
+{
+    if (e.child_count < 1)
+    {
+        fail(c, e, (char*)"only direct calls to same-module functions are lowered");
+        return val_lit(0, ty_default(), false);
+    }
+    // The callee shape (literal → trap, ident → fn, path → fn) is decided
+    // inside lower_call_args.
+    return lower_call_args(c, e, e.children[0], 1, preferred, exp);
+}
+
+// ── pattern tests ───────────────────────────────────────────────────────────
+
+// Returns true when a boolean test was emitted into *out; false for
+// unconditional patterns (wildcard / plain ident — the caller binds those).
+fn bool pat_test(Ctx* c, Node* pat, Val sv, Val* out)
+{
+    if (c.err != null) { return false; }
+    switch (pat.kind)
+    {
+        case Nk.N_PAT_WILDCARD:
+            return false;
+        case Nk.N_PAT_IDENT:
+            return false;
+        case Nk.N_PAT_LITERAL:
+        {
+            if (pat.child_count < 1) { fail(c, pat, (char*)"empty literal pattern"); return false; }
+            Node* lit = pat.children[0];
+            Val lv;
+            if (lit.kind == Nk.N_EXPR_INT)
+            {
+                TyInfo t = ty_unset();
+                if (lit.p.width != 0)
+                {
+                    char[8] w;
+                    snprintf(&w[0], 8, "i%d", (int)lit.p.width);
+                    t = ty_make(&w[0], (int)lit.p.width, lit.p.is_signed);
+                }
+                else if (sv.ty.set) { t = sv.ty; }
+                else { t = ty_default(); }
+                lv = val_lit(lit.p.ival, t, lit.p.width != 0);
+            }
+            else if (lit.kind == Nk.N_EXPR_BOOL) { lv = val_lit(lit.p.ival, ty_i1(), true); }
+            else if (lit.kind == Nk.N_EXPR_CHAR) { lv = val_lit(lit.p.ival, ty_make((char*)"i32", 32, false), true); }
+            else { fail(c, pat, (char*)"unsupported literal pattern"); return false; }
+            *out = emit_cmp(c, (int)Tk.TOKEN_EQEQ, sv, lv, null, pat);
+            return !c.err;
+        }
+        case Nk.N_PAT_VARIANT:
+        {
+            if (pat.child_count < 1) { fail(c, pat, (char*)"empty variant pattern"); return false; }
+            Node* pres = pat.resolved;
+            if (pres == null && pat.children[0] != null) { pres = pat.children[0].resolved; }
+            if (pres != null && pres.kind == Nk.N_DECL_NEWTYPE)
+            {
+                // `Meters(d)` over a newtype is irrefutable — it always
+                // matches; the payload binding happens in bind_clause /
+                // bind_pat_idents.
+                return false;
+            }
+            if (pat.child_count > 1)
+            {
+                fail(c, pat, (char*)"enum payload patterns are not yet lowered to AIR 4");
+                return false;
+            }
+            Node* pn = pat.children[0];
+            Node* vd = pn != null ? pn.resolved : null;
+            if (vd == null || vd.kind != Nk.N_DECL_VARIANT) { vd = pat.resolved; }
+            long ord;
+            if (!variant_ord(vd, &ord))
+            {
+                fail(c, pat, (char*)"unresolved variant pattern");
+                return false;
+            }
+            TyInfo vt = sv.ty.set ? sv.ty : ty_make((char*)"i32", 32, true);
+            Val lv = val_lit((ulong)ord, vt, false);
+            *out = emit_cmp(c, (int)Tk.TOKEN_EQEQ, sv, lv, null, pat);
+            return !c.err;
+        }
+        case Nk.N_PAT_RANGE:
+        {
+            if (pat.child_count < 2) { fail(c, pat, (char*)"empty range pattern"); return false; }
+            Node* lo = pat.children[0];
+            Node* hi = pat.children[1];
+            if (lo.kind != Nk.N_PAT_LITERAL || hi.kind != Nk.N_PAT_LITERAL ||
+                lo.child_count < 1 || hi.child_count < 1)
+            {
+                fail(c, pat, (char*)"range pattern bounds must be literals");
+                return false;
+            }
+            Node* lon = lo.children[0];
+            Node* hin = hi.children[0];
+            if (lon.kind != Nk.N_EXPR_INT || hin.kind != Nk.N_EXPR_INT)
+            {
+                fail(c, pat, (char*)"range pattern bounds must be integers");
+                return false;
+            }
+            TyInfo t;
+            if (sv.ty.set) { t = sv.ty; }
+            else { t = ty_default(); }
+            Val lov = val_lit(lon.p.ival, t, lon.p.width != 0);
+            Val hiv = val_lit(hin.p.ival, t, hin.p.width != 0);
+            Val ge = emit_cmp(c, (int)Tk.TOKEN_GTEQ, sv, lov, null, pat);
+            if (c.err != null) { return false; }
+            Val le;
+            if ((pat.flags & pfront_core::NF_INCLUSIVE) != 0)
+            {
+                le = emit_cmp(c, (int)Tk.TOKEN_LTEQ, sv, hiv, null, pat);
+            }
+            else
+            {
+                le = emit_cmp(c, (int)Tk.TOKEN_LT, sv, hiv, null, pat);
+            }
+            if (c.err != null) { return false; }
+            char[160] gs;
+            char[160] ls2;
+            val_str(&ge, &gs[0], 160);
+            val_str(&le, &ls2[0], 160);
+            char* nm = fresh(c, null);
+            if (c.err != null) { return false; }
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, nm);
+            emit_s(c, " = mul(");
+            emit_s(c, &gs[0]);
+            emit_s(c, ", ");
+            emit_s(c, &ls2[0]);
+            emit_s(c, ");\n");
+            *out = val_name(nm, ty_i1());
+            return true;
+        }
+        case Nk.N_PAT_OR:
+        {
+            Val acc;
+            bool have = false;
+            for (usz i = 0; i < pat.child_count; i++)
+            {
+                Node* alt = pat.children[i];
+                if (alt.kind == Nk.N_PAT_IDENT || alt.kind == Nk.N_PAT_WILDCARD)
+                {
+                    fail(c, alt, (char*)"binding or-patterns are not yet lowered to AIR 4");
+                    return false;
+                }
+                Val t;
+                bool had = pat_test(c, alt, sv, &t);
+                if (c.err != null) { return false; }
+                if (!had)
+                {
+                    *out = val_lit(1, ty_i1(), true);
+                    return true;
+                }
+                if (!have) { acc = t; have = true; }
+                else
+                {
+                    Val na = emit_not_i1(c, acc, null);
+                    Val nt = emit_not_i1(c, t, null);
+                    if (c.err != null) { return false; }
+                    char[160] as;
+                    char[160] bs;
+                    val_str(&na, &as[0], 160);
+                    val_str(&nt, &bs[0], 160);
+                    char* mn = fresh(c, null);
+                    if (c.err != null) { return false; }
+                    emit_indent(c);
+                    emit_s(c, "let %");
+                    emit_s(c, mn);
+                    emit_s(c, " = mul(");
+                    emit_s(c, &as[0]);
+                    emit_s(c, ", ");
+                    emit_s(c, &bs[0]);
+                    emit_s(c, ");\n");
+                    acc = emit_not_i1(c, val_name(mn, ty_i1()), null);
+                    if (c.err != null) { return false; }
+                }
+            }
+            if (!have) { fail(c, pat, (char*)"empty or-pattern"); return false; }
+            *out = acc;
+            return true;
+        }
+        default:
+            {
+                char[200] tm;
+                snprintf(&tm[0], 200, "pattern kind is not yet lowered to AIR 4: %s", pfront_core::kind_name(pat.kind));
+                fail(c, pat, &tm[0]);
+            }
+            return false;
+    }
+}
+
+fn void bind_pat_idents(Ctx* c, Node* pat, Val sv)
+{
+    if (pat.kind == Nk.N_PAT_IDENT)
+    {
+        char* src = c.names.text(pat.name_id);
+        reg_var(c, src, sv);
+        return;
+    }
+    // Constructor pattern — the value is already the payload (newtype ctor
+    // lowering unwraps), so bind the payload pattern against it directly.
+    if (pat.kind == Nk.N_PAT_VARIANT)
+    {
+        for (usz i = 1; i < pat.child_count; i++)
+        {
+            Node* k = pat.children[i];
+            if (k != null && k.kind == Nk.N_PAT_IDENT)
+            {
+                bind_pat_idents(c, k, sv);
+            }
+        }
+    }
+}
+
+// ── match ───────────────────────────────────────────────────────────────────
+
+fn void emit_match_arms(Ctx* c, Node* m, int idx, Val sv, Dest d)
+{
+    if (c.err != null) { return; }
+    int count = (int)m.child_count - 1;
+    if (idx >= count)
+    {
+        emit_line(c, "trap;");
+        c.terminated = true;
+        return;
+    }
+    Node* arm = m.children[idx + 1];
+    if (arm.kind != Nk.N_MATCH_ARM || arm.child_count < 2)
+    {
+        fail(c, arm, (char*)"unsupported match arm shape");
+        return;
+    }
+    Node* pat = arm.children[0];
+    Node* guard = null;
+    Node* body = arm.children[arm.child_count - 1];
+    if (arm.child_count >= 3 && arm.children[1].kind == Nk.N_GUARD)
+    {
+        guard = arm.children[1];
+        body = arm.children[2];
+    }
+
+    region_push(c);
+    if (c.err != null) { region_pop(c); return; }
+
+    Val test;
+    bool has_test = pat_test(c, pat, sv, &test);
+    if (c.err != null) { region_pop(c); return; }
+
+    if (!has_test)
+    {
+        bind_pat_idents(c, pat, sv);
+        if (guard == null)
+        {
+            emit_end(c, body, d);
+            region_pop(c);
+            return;
+        }
+        Val g = lower_val(c, guard.children[0], null, null);
+        if (c.err != null) { region_pop(c); return; }
+        if (g.ty.set && !same(&g.ty.air[0], "i1")) { g = emit_ne0(c, g, null); }
+        else if (!g.ty.set) { g.ty = ty_i1(); }
+        if (c.err != null) { region_pop(c); return; }
+        char[160] gs;
+        val_str(&g, &gs[0], 160);
+        emit_indent(c);
+        emit_s(c, "if ");
+        emit_s(c, &gs[0]);
+        emit_s(c, " {\n");
+        c.depth++;
+        {
+            int rn_g = c.region_n;
+            region_push(c);
+            emit_end(c, body, d);
+            if (c.region_n > rn_g) { region_pop(c); }
+        }
+        c.depth--;
+        emit_indent(c);
+        emit_s(c, "} else {\n");
+        c.depth++;
+        emit_match_arms(c, m, idx + 1, sv, d);
+        c.depth--;
+        emit_indent(c);
+        emit_s(c, "}\n");
+        region_pop(c);
+        return;
+    }
+
+    char[160] ts;
+    val_str(&test, &ts[0], 160);
+    emit_indent(c);
+    emit_s(c, "if ");
+    emit_s(c, &ts[0]);
+    emit_s(c, " {\n");
+    c.depth++;
+    {
+    int rn_m = c.region_n;
+    region_push(c);
+    bind_pat_idents(c, pat, sv);
+    if (guard != null)
+    {
+        Val g = lower_val(c, guard.children[0], null, null);
+        if (c.err != null)
+        {
+            c.depth--;
+            emit_indent(c);
+            emit_s(c, "} else {\n");
+            c.depth--;
+            emit_indent(c);
+            emit_s(c, "}\n");
+            region_pop(c);
+            return;
+        }
+        if (g.ty.set && !same(&g.ty.air[0], "i1")) { g = emit_ne0(c, g, null); }
+        else if (!g.ty.set) { g.ty = ty_i1(); }
+        char[160] gs;
+        val_str(&g, &gs[0], 160);
+        emit_indent(c);
+        emit_s(c, "if ");
+        emit_s(c, &gs[0]);
+        emit_s(c, " {\n");
+        c.depth++;
+        {
+            int rn_g = c.region_n;
+            region_push(c);
+            emit_end(c, body, d);
+            if (c.region_n > rn_g) { region_pop(c); }
+        }
+        c.depth--;
+        emit_indent(c);
+        emit_s(c, "} else {\n");
+        c.depth++;
+        emit_match_arms(c, m, idx + 1, sv, d);
+        c.depth--;
+        emit_indent(c);
+        emit_s(c, "}\n");
+        c.depth--;
+        emit_indent(c);
+        emit_s(c, "} else {\n");
+        c.depth++;
+        emit_match_arms(c, m, idx + 1, sv, d);
+        c.depth--;
+        emit_indent(c);
+        emit_s(c, "}\n");
+        region_pop(c);
+        return;
+    }
+    emit_end(c, body, d);
+    if (c.region_n > rn_m) { region_pop(c); }
+    }
+    c.depth--;
+    emit_indent(c);
+    emit_s(c, "} else {\n");
+    c.depth++;
+    emit_match_arms(c, m, idx + 1, sv, d);
+    c.depth--;
+    emit_indent(c);
+    emit_s(c, "}\n");
+    region_pop(c);
+}
+
+// ── loops ───────────────────────────────────────────────────────────────────
+
+// Emit `jump ^head(current values of p_src...)`.
+fn void emit_head_jump(Ctx* c, LoopEnt* lp, Node* at)
+{
+    emit_indent(c);
+    emit_s(c, "jump ^");
+    emit_s(c, &lp.head[0]);
+    emit_s(c, "(");
+    for (int i = 0; i < lp.nparams; i++)
+    {
+        Val* cv = lookup_var(c, lp.p_src[i]);
+        if (cv == null) { fail(c, at, (char*)"loop variable left scope"); return; }
+        if (i > 0) { emit_s(c, ", "); }
+        Val ev = *cv;
+        if (!coerce(c, &ev, lp.p_ty[i], at)) { return; }
+        char[160] piece;
+        val_str(&ev, &piece[0], 160);
+        emit_s(c, &piece[0]);
+    }
+    emit_s(c, ");\n");
+}
+
+// while / do-while. `d` is where the loop exits (break targets it too).
+fn void emit_while(Ctx* c, Node* e, Dest d)
+{
+    if (c.braces >= 236) { fail(c, e, (char*)"control flow nests too deeply for AIR 4"); return; }
+    if (e.child_count < 2) { fail(c, e, (char*)"malformed while"); return; }
+    Node* cond = e.children[0];
+    Node* body = e.children[1];
+    bool posttest = (e.flags & pfront_core::NF_POSTTEST) != 0;
+
+    char*[64] carry;
+    int carry_n = 0;
+    collect_assigned(c, e, &carry[0], &carry_n, 64);
+    if (c.err != null) { return; }
+
+    char* head = fresh_prefixed(c, "air4_loop_", &c.label_n);
+    if (c.err != null) { return; }
+
+    // Allocate carry parameter names up front so header and edges agree.
+    char*[64] pnames;
+    TyInfo[64] ptys;
+    for (int i = 0; i < carry_n; i++)
+    {
+        Val* cv = lookup_var(c, carry[i]);
+        if (cv == null) { fail(c, e, (char*)"loop carry left scope"); return; }
+        ptys[i] = edge_ty(c, cv.ty);
+        pnames[i] = fresh(c, carry[i]);
+        if (c.err != null) { return; }
+    }
+
+    emit_indent(c);
+    emit_s(c, "join ^");
+    emit_s(c, head);
+    emit_s(c, "(");
+    for (int i = 0; i < carry_n; i++)
+    {
+        if (i > 0) { emit_s(c, ", "); }
+        emit_s(c, "%");
+        emit_s(c, pnames[i]);
+        emit_s(c, ": ");
+        emit_s(c, &ptys[i].air[0]);
+    }
+    emit_s(c, ") {\n");
+    c.depth++;
+
+    region_push(c);
+    if (c.err != null) { c.depth--; region_pop(c); return; }
+    for (int i = 0; i < carry_n; i++) { reg_var(c, carry[i], val_name(pnames[i], ptys[i])); }
+    if (c.err != null) { c.depth--; region_pop(c); return; }
+
+    if (c.loop_n >= MAX_LOOPS) { fail(c, e, (char*)"loops nested too deeply"); c.depth--; region_pop(c); return; }
+    int lidx = c.loop_n;
+    c.loop_n++;
+    LoopEnt* lp = &c.loops[lidx];
+    copy_str(&lp.head[0], 96, head);
+    lp.exit = d;
+    lp.nparams = carry_n;
+    lp.has_binder = false;
+    for (int i = 0; i < carry_n; i++)
+    {
+        lp.p_src[i] = carry[i];
+        Val* cv = lookup_var(c, carry[i]);
+        lp.p_ty[i] = edge_ty(c, cv != null ? cv.ty : ty_unset());
+    }
+
+    if (!posttest)
+    {
+        Val cv = lower_val(c, cond, peek_prefixed(c, "air4_cond_", &c.cond_n), null);
+        if (c.err != null) { c.depth--; region_pop(c); return; }
+        if (cv.ty.set && !same(&cv.ty.air[0], "i1")) { cv = emit_ne0(c, cv, null); }
+        else if (!cv.ty.set) { cv.ty = ty_i1(); }
+        if (c.err != null) { c.depth--; region_pop(c); return; }
+        char[160] cs;
+        val_str(&cv, &cs[0], 160);
+        emit_indent(c);
+        emit_s(c, "if ");
+        emit_s(c, &cs[0]);
+        emit_s(c, " {\n");
+        c.depth++;
+        {
+            int rn_w = c.region_n;
+            region_push(c);
+            emit_end(c, body, dest_loop(lidx));
+            if (c.region_n > rn_w) { region_pop(c); }
+        }
+        c.depth--;
+        emit_indent(c);
+        emit_s(c, "} else {\n");
+        c.depth++;
+        emit_unit_to(c, d, e);
+        c.depth--;
+        emit_indent(c);
+        emit_s(c, "}\n");
+    }
+    else
+    {
+        // do-while: body first, then the condition.
+        if (body.kind == Nk.N_BLOCK) { emit_block(c, body, dest_done(), false); }
+        else
+        {
+            int k = classify(body);
+            if (k == 2) { emit_end(c, body, dest_done()); }
+            else if (k == 1) { fail(c, body, (char*)"branch statements in a do-while body are not yet lowered"); }
+            else { emit_stmt(c, body); }
+        }
+        if (c.err != null) { c.depth--; region_pop(c); return; }
+        if (!c.terminated)
+        {
+            Val cv = lower_val(c, cond, peek_prefixed(c, "air4_cond_", &c.cond_n), null);
+            if (c.err != null) { c.depth--; region_pop(c); return; }
+            if (cv.ty.set && !same(&cv.ty.air[0], "i1")) { cv = emit_ne0(c, cv, null); }
+            else if (!cv.ty.set) { cv.ty = ty_i1(); }
+            if (c.err != null) { c.depth--; region_pop(c); return; }
+            char[160] cs;
+            val_str(&cv, &cs[0], 160);
+            emit_indent(c);
+            emit_s(c, "if ");
+            emit_s(c, &cs[0]);
+            emit_s(c, " {\n");
+            c.depth++;
+            emit_head_jump(c, lp, e);
+            c.depth--;
+            emit_indent(c);
+            emit_s(c, "} else {\n");
+            c.depth++;
+            emit_unit_to(c, d, e);
+            c.depth--;
+            emit_indent(c);
+            emit_s(c, "}\n");
+        }
+    }
+
+    region_pop(c);
+    c.depth--;
+    emit_indent(c);
+    emit_s(c, "}\n");
+    emit_indent(c);
+    emit_s(c, "in {\n");
+    c.depth++;
+    // Initial edge: current outer values of the carried variables.
+    emit_indent(c);
+    emit_s(c, "jump ^");
+    emit_s(c, head);
+    emit_s(c, "(");
+    for (int i = 0; i < carry_n; i++)
+    {
+        Val* cv = lookup_var(c, carry[i]);
+        if (cv == null) { fail(c, e, (char*)"loop carry left scope"); return; }
+        if (i > 0) { emit_s(c, ", "); }
+        Val ev = *cv;
+        if (!coerce(c, &ev, lp.p_ty[i], e)) { return; }
+        char[160] piece;
+        val_str(&ev, &piece[0], 160);
+        emit_s(c, &piece[0]);
+    }
+    emit_s(c, ");\n");
+    c.depth--;
+    emit_indent(c);
+    emit_s(c, "}\n");
+}
+
+// for i in lo..hi { body }  (..= inclusive)
+fn void emit_for(Ctx* c, Node* e, Dest d)
+{
+    if (c.braces >= 236) { fail(c, e, (char*)"control flow nests too deeply for AIR 4"); return; }
+    if (e.child_count < 3) { fail(c, e, (char*)"malformed for"); return; }
+    Node* pat = e.children[0];
+    Node* range = e.children[1];
+    Node* body = e.children[2];
+    if (pat.kind != Nk.N_PAT_IDENT) { fail(c, pat, (char*)"for binder must be a plain name"); return; }
+    if (range.kind != Nk.N_EXPR_RANGE || range.child_count < 2) { fail(c, range, (char*)"for requires a range"); return; }
+    char* binder = c.names.text(pat.name_id);
+    if (binder == null || !global_name(binder)) { fail(c, pat, (char*)"unsupported for binder"); return; }
+
+    char*[64] carry;
+    int carry_n = 0;
+    collect_assigned(c, e, &carry[0], &carry_n, 64);
+    if (c.err != null) { return; }
+
+    Val lo = lower_val(c, range.children[0], fresh_prefixed(c, "air4_flo_", &c.label_n), null);
+    if (c.err != null) { return; }
+    TyInfo lo_ty = lo.ty;
+    Val hi = lower_val(c, range.children[1], fresh_prefixed(c, "air4_fhi_", &c.label_n), lo_ty.set ? &lo_ty : null);
+    if (c.err != null) { return; }
+    TyInfo it;
+    if (!unify_vals(c, &lo, &hi, &it, range)) { return; }
+
+    char* head = fresh_prefixed(c, "air4_loop_", &c.label_n);
+    if (c.err != null) { return; }
+
+    char*[64] pnames;
+    TyInfo[64] ptys;
+    char* bp = fresh(c, binder);
+    if (c.err != null) { return; }
+    for (int i = 0; i < carry_n; i++)
+    {
+        Val* cv = lookup_var(c, carry[i]);
+        if (cv == null) { fail(c, e, (char*)"loop carry left scope"); return; }
+        ptys[i] = edge_ty(c, cv.ty);
+        pnames[i] = fresh(c, carry[i]);
+        if (c.err != null) { return; }
+    }
+
+    emit_indent(c);
+    emit_s(c, "join ^");
+    emit_s(c, head);
+    emit_s(c, "(");
+    emit_s(c, "%");
+    emit_s(c, bp);
+    emit_s(c, ": ");
+    emit_s(c, &it.air[0]);
+    for (int i = 0; i < carry_n; i++)
+    {
+        emit_s(c, ", %");
+        emit_s(c, pnames[i]);
+        emit_s(c, ": ");
+        emit_s(c, &ptys[i].air[0]);
+    }
+    emit_s(c, ") {\n");
+    c.depth++;
+
+    region_push(c);
+    if (c.err != null) { c.depth--; region_pop(c); return; }
+    reg_var(c, binder, val_name(bp, it));
+    for (int i = 0; i < carry_n; i++) { reg_var(c, carry[i], val_name(pnames[i], ptys[i])); }
+    if (c.err != null) { c.depth--; region_pop(c); return; }
+
+    if (c.loop_n >= MAX_LOOPS) { fail(c, e, (char*)"loops nested too deeply"); c.depth--; region_pop(c); return; }
+    int lidx = c.loop_n;
+    c.loop_n++;
+    LoopEnt* lp = &c.loops[lidx];
+    copy_str(&lp.head[0], 96, head);
+    lp.exit = d;
+    lp.nparams = carry_n + 1;
+    lp.has_binder = true;
+    lp.p_ty[0] = edge_ty(c, it);
+    lp.p_src[0] = binder;
+    for (int i = 0; i < carry_n; i++)
+    {
+        lp.p_src[i + 1] = carry[i];
+        Val* cv = lookup_var(c, carry[i]);
+        lp.p_ty[i + 1] = edge_ty(c, cv != null ? cv.ty : ty_unset());
+    }
+
+    bool inclusive = (range.flags & pfront_core::NF_INCLUSIVE) != 0;
+    Val bv = val_name(bp, it);
+    Val test = emit_cmp(c, inclusive ? (int)Tk.TOKEN_LTEQ : (int)Tk.TOKEN_LT,
+                        bv, hi, peek_prefixed(c, "air4_cond_", &c.cond_n), e);
+    if (c.err != null) { c.depth--; region_pop(c); return; }
+    char[160] ts;
+    val_str(&test, &ts[0], 160);
+    emit_indent(c);
+    emit_s(c, "if ");
+    emit_s(c, &ts[0]);
+    emit_s(c, " {\n");
+    c.depth++;
+    {
+        int rn_f = c.region_n;
+        region_push(c);
+        emit_end(c, body, dest_loop(lidx));
+        if (c.region_n > rn_f) { region_pop(c); }
+    }
+    c.depth--;
+    emit_indent(c);
+    emit_s(c, "} else {\n");
+    c.depth++;
+    emit_unit_to(c, d, e);
+    c.depth--;
+    emit_indent(c);
+    emit_s(c, "}\n");
+
+    region_pop(c);
+    c.depth--;
+    emit_indent(c);
+    emit_s(c, "}\n");
+    emit_indent(c);
+    emit_s(c, "in {\n");
+    c.depth++;
+    emit_indent(c);
+    emit_s(c, "jump ^");
+    emit_s(c, head);
+    emit_s(c, "(");
+    {
+        Val ev = lo;
+        if (!coerce(c, &ev, lp.p_ty[0], e)) { return; }
+        char[160] piece;
+        val_str(&ev, &piece[0], 160);
+        emit_s(c, &piece[0]);
+    }
+    for (int i = 0; i < carry_n; i++)
+    {
+        Val* cv = lookup_var(c, carry[i]);
+        if (cv == null) { fail(c, e, (char*)"loop carry left scope"); return; }
+        emit_s(c, ", ");
+        Val ev = *cv;
+        if (!coerce(c, &ev, lp.p_ty[i + 1], e)) { return; }
+        char[160] piece;
+        val_str(&ev, &piece[0], 160);
+        emit_s(c, &piece[0]);
+    }
+    emit_s(c, ");\n");
+    c.depth--;
+    emit_indent(c);
+    emit_s(c, "}\n");
+}
+
+// loop { body } — exits only through break.
+fn void emit_loop(Ctx* c, Node* e, Dest d)
+{
+    if (c.braces >= 236) { fail(c, e, (char*)"control flow nests too deeply for AIR 4"); return; }
+    Node* body = e.child_count >= 1 ? e.children[0] : null;
+    if (body == null) { fail(c, e, (char*)"malformed loop"); return; }
+
+    char*[64] carry;
+    int carry_n = 0;
+    collect_assigned(c, e, &carry[0], &carry_n, 64);
+    if (c.err != null) { return; }
+
+    char* head = fresh_prefixed(c, "air4_loop_", &c.label_n);
+    if (c.err != null) { return; }
+
+    char*[64] pnames;
+    TyInfo[64] ptys;
+    for (int i = 0; i < carry_n; i++)
+    {
+        Val* cv = lookup_var(c, carry[i]);
+        if (cv == null) { fail(c, e, (char*)"loop carry left scope"); return; }
+        ptys[i] = edge_ty(c, cv.ty);
+        pnames[i] = fresh(c, carry[i]);
+        if (c.err != null) { return; }
+    }
+
+    emit_indent(c);
+    emit_s(c, "join ^");
+    emit_s(c, head);
+    emit_s(c, "(");
+    for (int i = 0; i < carry_n; i++)
+    {
+        if (i > 0) { emit_s(c, ", "); }
+        emit_s(c, "%");
+        emit_s(c, pnames[i]);
+        emit_s(c, ": ");
+        emit_s(c, &ptys[i].air[0]);
+    }
+    emit_s(c, ") {\n");
+    c.depth++;
+
+    region_push(c);
+    if (c.err != null) { c.depth--; region_pop(c); return; }
+    for (int i = 0; i < carry_n; i++) { reg_var(c, carry[i], val_name(pnames[i], ptys[i])); }
+    if (c.err != null) { c.depth--; region_pop(c); return; }
+
+    if (c.loop_n >= MAX_LOOPS) { fail(c, e, (char*)"loops nested too deeply"); c.depth--; region_pop(c); return; }
+    int lidx = c.loop_n;
+    c.loop_n++;
+    LoopEnt* lp = &c.loops[lidx];
+    copy_str(&lp.head[0], 96, head);
+    lp.exit = d;
+    lp.nparams = carry_n;
+    lp.has_binder = false;
+    for (int i = 0; i < carry_n; i++)
+    {
+        lp.p_src[i] = carry[i];
+        Val* cv = lookup_var(c, carry[i]);
+        lp.p_ty[i] = edge_ty(c, cv != null ? cv.ty : ty_unset());
+    }
+
+    emit_end(c, body, dest_loop(lidx));
+
+    region_pop(c);
+    c.depth--;
+    emit_indent(c);
+    emit_s(c, "}\n");
+    emit_indent(c);
+    emit_s(c, "in {\n");
+    c.depth++;
+    emit_indent(c);
+    emit_s(c, "jump ^");
+    emit_s(c, head);
+    emit_s(c, "(");
+    for (int i = 0; i < carry_n; i++)
+    {
+        Val* cv = lookup_var(c, carry[i]);
+        if (cv == null) { fail(c, e, (char*)"loop carry left scope"); return; }
+        if (i > 0) { emit_s(c, ", "); }
+        Val ev = *cv;
+        if (!coerce(c, &ev, lp.p_ty[i], e)) { return; }
+        char[160] piece;
+        val_str(&ev, &piece[0], 160);
+        emit_s(c, &piece[0]);
+    }
+    emit_s(c, ");\n");
+    c.depth--;
+    emit_indent(c);
+    emit_s(c, "}\n");
+}
+
+// 0 = linear statement, 1 = control flow needing a merge join when mid-block,
+// 2 = terminator (return / break / continue / trap).
+fn int classify(Node* n)
+{
+    if (n == null) { return 0; }
+    switch (n.kind)
+    {
+        case Nk.N_STMT_RETURN:
+        case Nk.N_STMT_BREAK:
+        case Nk.N_STMT_CONTINUE:
+        case Nk.N_EXPR_TRAP:
+        case Nk.N_EXPR_UNREACHABLE:
+            return 2;
+        case Nk.N_EXPR_IF:
+        case Nk.N_EXPR_MATCH:
+        case Nk.N_EXPR_WHILE:
+        case Nk.N_EXPR_FOR:
+        case Nk.N_EXPR_LOOP:
+        case Nk.N_EXPR_ASSERT:
+        case Nk.N_BLOCK:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+// Lower a block's children. With tail=true the block ends by transferring to
+// d; with tail=false (do-while bodies) it falls through.
+fn void emit_block(Ctx* c, Node* block, Dest d, bool tail)
+{
+    if (c.err != null) { return; }
+    if (c.braces >= 236) { fail(c, block, (char*)"control flow nests too deeply for AIR 4"); return; }
+    region_push(c);
+    if (c.err != null) { return; }
+    usz n = block.child_count;
+    if (n == 0)
+    {
+        if (tail) { emit_unit_to(c, d, block); c.terminated = true; }
+        bool t = c.terminated;
+        region_pop(c);
+        c.terminated = t;
+        return;
+    }
+    for (usz i = 0; i < n; i++)
+    {
+        if (c.err != null || c.terminated) { break; }
+        Node* child = block.children[i];
+        bool last = (i + 1 == n);
+        int k = classify(child);
+        if (k == 2)
+        {
+            emit_end(c, child, d);
+        }
+        else if (last && tail)
+        {
+            emit_end(c, child, d);
+        }
+        else if (k == 1)
+        {
+            if (!tail) { fail(c, child, (char*)"branch statement in a fall-through block is not yet lowered"); }
+            else { open_join(c, child, null, false, ty_unset()); }
+        }
+        else
+        {
+            emit_stmt(c, child);
+        }
+    }
+    if (tail && !c.terminated && c.err == null)
+    {
+        emit_unit_to(c, d, block);
+        c.terminated = true;
+    }
+    bool t = c.terminated;
+    region_pop(c);
+    c.terminated = t;
+}
+
+// Emit `e` so that its value or termination reaches `d`.
+fn void emit_end(Ctx* c, Node* e, Dest d)
+{
+    if (c.err != null || e == null) { return; }
+    switch (e.kind)
+    {
+        case Nk.N_EXPR_INT:
+        case Nk.N_EXPR_BOOL:
+        case Nk.N_EXPR_CHAR:
+        case Nk.N_EXPR_UNIT:
+        case Nk.N_EXPR_IDENT:
+        case Nk.N_EXPR_BINARY:
+        case Nk.N_EXPR_UNARY:
+        case Nk.N_EXPR_CALL:
+        case Nk.N_EXPR_METHOD:
+        case Nk.N_EXPR_CAST:
+        case Nk.N_EXPR_ASSUME:
+        case Nk.N_EXPR_UNCHECKED:
+        case Nk.N_EXPR_UNSAFE:
+        {
+            Val v = lower_val(c, e, null, null);
+            if (c.err != null) { return; }
+            emit_edge(c, v, d, e);
+            c.terminated = true;
+            return;
+        }
+        case Nk.N_EXPR_IF:
+        {
+            if (c.braces >= 236) { fail(c, e, (char*)"control flow nests too deeply for AIR 4"); return; }
+            if (e.child_count < 2) { fail(c, e, (char*)"malformed if"); return; }
+            Node* cond = e.children[0];
+            Node* then_b = e.children[1];
+            Node* else_b = e.child_count >= 3 ? e.children[2] : null;
+            Val cv = lower_val(c, cond, peek_prefixed(c, "air4_cond_", &c.cond_n), null);
+            if (c.err != null) { return; }
+            if (cv.ty.set && !same(&cv.ty.air[0], "i1")) { cv = emit_ne0(c, cv, null); }
+            else if (!cv.ty.set) { cv.ty = ty_i1(); }
+            if (c.err != null) { return; }
+            char[160] cs;
+            val_str(&cv, &cs[0], 160);
+            emit_indent(c);
+            emit_s(c, "if ");
+            emit_s(c, &cs[0]);
+            emit_s(c, " {\n");
+            c.depth++;
+            {
+                int rn_ifa = c.region_n;
+                region_push(c);
+                emit_end(c, then_b, d);
+                if (c.region_n > rn_ifa) { region_pop(c); }
+            }
+            c.depth--;
+            emit_indent(c);
+            emit_s(c, "} else {\n");
+            c.depth++;
+            {
+                int rn_ifb = c.region_n;
+                region_push(c);
+                if (else_b != null) { emit_end(c, else_b, d); }
+                else { emit_unit_to(c, d, e); }
+                if (c.region_n > rn_ifb) { region_pop(c); }
+            }
+            c.depth--;
+            emit_indent(c);
+            emit_s(c, "}\n");
+            c.terminated = true;
+            return;
+        }
+        case Nk.N_EXPR_MATCH:
+        {
+            if (e.child_count < 2) { fail(c, e, (char*)"malformed match"); return; }
+            Val sv = lower_val(c, e.children[0], null, null);
+            if (c.err != null) { return; }
+            emit_match_arms(c, e, 0, sv, d);
+            c.terminated = true;
+            return;
+        }
+        case Nk.N_EXPR_WHILE:
+            emit_while(c, e, d);
+            c.terminated = true;
+            return;
+        case Nk.N_EXPR_FOR:
+            emit_for(c, e, d);
+            c.terminated = true;
+            return;
+        case Nk.N_EXPR_LOOP:
+            emit_loop(c, e, d);
+            c.terminated = true;
+            return;
+        case Nk.N_EXPR_ASSERT:
+        {
+            if (c.braces >= 236) { fail(c, e, (char*)"control flow nests too deeply for AIR 4"); return; }
+            if (e.child_count < 1) { fail(c, e, (char*)"malformed assert"); return; }
+            Val cv = lower_val(c, e.children[0], peek_prefixed(c, "air4_cond_", &c.cond_n), null);
+            if (c.err != null) { return; }
+            if (cv.ty.set && !same(&cv.ty.air[0], "i1")) { cv = emit_ne0(c, cv, null); }
+            else if (!cv.ty.set) { cv.ty = ty_i1(); }
+            if (c.err != null) { return; }
+            char[160] cs;
+            val_str(&cv, &cs[0], 160);
+            emit_indent(c);
+            emit_s(c, "if ");
+            emit_s(c, &cs[0]);
+            emit_s(c, " {\n");
+            c.depth++;
+            emit_unit_to(c, d, e);
+            c.depth--;
+            emit_indent(c);
+            emit_s(c, "} else {\n");
+            c.depth++;
+            emit_line(c, "trap;");
+            c.depth--;
+            emit_indent(c);
+            emit_s(c, "}\n");
+            c.terminated = true;
+            return;
+        }
+        case Nk.N_EXPR_TRAP:
+        case Nk.N_EXPR_UNREACHABLE:
+            emit_line(c, "trap;");
+            c.terminated = true;
+            return;
+        case Nk.N_BLOCK:
+            emit_block(c, e, d, true);
+            c.terminated = true;
+            return;
+        case Nk.N_STMT_EXPR:
+            if (e.child_count < 1) { fail(c, e, (char*)"malformed statement"); return; }
+            emit_end(c, e.children[0], d);
+            return;
+        case Nk.N_STMT_RETURN:
+        {
+            if (e.child_count >= 1)
+            {
+                TyInfo rt = c.res;
+                Val v = lower_val(c, e.children[0], null, rt.set ? &rt : null);
+                if (c.err != null) { return; }
+                emit_edge(c, v, dest_done(), e);
+            }
+            else
+            {
+                emit_unit_to(c, dest_done(), e);
+            }
+            c.terminated = true;
+            return;
+        }
+        case Nk.N_STMT_BREAK:
+        {
+            if (c.loop_n == 0) { fail(c, e, (char*)"break outside a loop"); return; }
+            Val u = val_lit(0, ty_unit(), true);
+            emit_edge(c, u, c.loops[c.loop_n - 1].exit, e);
+            c.terminated = true;
+            return;
+        }
+        case Nk.N_STMT_CONTINUE:
+        {
+            if (c.loop_n == 0) { fail(c, e, (char*)"continue outside a loop"); return; }
+            Val u = val_lit(0, ty_unit(), true);
+            emit_edge(c, u, dest_loop(c.loop_n - 1), e);
+            c.terminated = true;
+            return;
+        }
+        case Nk.N_DECL_LET:
+        case Nk.N_STMT_ASSIGN:
+        case Nk.N_EXPR_ASSIGN:
+        case Nk.N_STMT_COMPOUND_ASSIGN:
+            emit_stmt(c, e);
+            if (c.err != null) { return; }
+            emit_unit_to(c, d, e);
+            c.terminated = true;
+            return;
+        case Nk.N_EXPR_UB:
+            // `ub! "..."` marks undefined behavior; AIR 4's trap cuts the
+            // path exactly and no value is produced.
+            emit_line(c, "trap;");
+            c.terminated = true;
+            return;
+        default:
+            char[200] tm;
+            snprintf(&tm[0], 200, "expression is not yet lowered to AIR 4: %s", pfront_core::kind_name(e.kind));
+            fail(c, e, &tm[0]);
+            return;
+    }
+}
+
+// Linear statement: no control transfer of its own.
+fn void emit_stmt(Ctx* c, Node* e)
+{
+    if (c.err != null || e == null) { return; }
+    switch (e.kind)
+    {
+        case Nk.N_DECL_LET:
+        {
+            if (e.child_count < 2 || e.children[0].kind != Nk.N_PAT_IDENT)
+            {
+                fail(c, e, (char*)"only plain `let name = ...` bindings are lowered");
+                return;
+            }
+            Node* pat = e.children[0];
+            Node* init = e.children[1];
+            char* src = c.names.text(pat.name_id);
+            if (src == null || !global_name(src)) { fail(c, pat, (char*)"unsupported let binding"); return; }
+            TyInfo exp;
+            int rc = ty_from_node(pat.type_ann, c, &exp);
+            if (rc == 2)
+            {
+                char[160] td;
+                char[240] tm;
+                ty_desc(pat.type_ann, c.names, &td[0], 160);
+                snprintf(&tm[0], 240, "let type is not representable in AIR 4: %s", &td[0]);
+                fail(c, pat, &tm[0]);
+                return;
+            }
+            TyInfo* expp = rc == 0 ? &exp : null;
+            Val v = lower_val(c, init, src, expp);
+            if (c.err != null) { return; }
+            reg_var(c, src, v);
+            return;
+        }
+        case Nk.N_STMT_ASSIGN:
+        case Nk.N_EXPR_ASSIGN:
+        {
+            if (e.child_count < 2 || e.children[0].kind != Nk.N_EXPR_IDENT)
+            {
+                fail(c, e, (char*)"only assignment to plain locals is lowered");
+                return;
+            }
+            char* src = c.names.text(e.children[0].name_id);
+            if (src == null) { fail(c, e, (char*)"unsupported assignment target"); return; }
+            Val* cur = lookup_var(c, src);
+            TyInfo exp;
+            bool has_exp = cur != null && cur.ty.set;
+            if (has_exp) { exp = cur.ty; }
+            Val v = lower_val(c, e.children[1], src, has_exp ? &exp : null);
+            if (c.err != null) { return; }
+            reg_var(c, src, v);
+            return;
+        }
+        case Nk.N_STMT_COMPOUND_ASSIGN:
+        {
+            if (e.child_count < 2 || e.children[0].kind != Nk.N_EXPR_IDENT)
+            {
+                fail(c, e, (char*)"only compound assignment to plain locals is lowered");
+                return;
+            }
+            char* src = c.names.text(e.children[0].name_id);
+            Val* cur = lookup_var(c, src);
+            if (cur == null) { fail(c, e, (char*)"compound assignment to an unknown binding"); return; }
+            Val lhs = *cur;
+            TyInfo want = lhs.ty;
+            Val rhs = lower_val(c, e.children[1], null, want.set ? &want : null);
+            if (c.err != null) { return; }
+            TyInfo ot;
+            if (!unify_vals(c, &lhs, &rhs, &ot, e)) { return; }
+            char* aop;
+            bool ok;
+            aop = air_arith_op(e.p.op, &ok);
+            if (!ok) { fail(c, e, (char*)"compound operator is not yet lowered to AIR 4"); return; }
+            char* nm = fresh(c, src);
+            if (c.err != null) { return; }
+            char[160] ls;
+            char[160] rs;
+            val_str(&lhs, &ls[0], 160);
+            val_str(&rhs, &rs[0], 160);
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, nm);
+            emit_s(c, " = ");
+            emit_s(c, aop);
+            emit_s(c, "(");
+            emit_s(c, &ls[0]);
+            emit_s(c, ", ");
+            emit_s(c, &rs[0]);
+            emit_s(c, ");\n");
+            reg_var(c, src, val_name(nm, ot));
+            return;
+        }
+        default:
+        {
+            // Expression used for its effects; the value is discarded.
+            (void)lower_val(c, e, null, null);
+            return;
+        }
+    }
+}
+
+fn Val lower_val(Ctx* c, Node* e, char* preferred, TyInfo* exp)
+{
+    if (c.err != null || e == null) { return val_lit(0, ty_default(), false); }
+    switch (e.kind)
+    {
+        case Nk.N_EXPR_INT:
+        {
+            if (e.p.width == 0)
+            {
+                TyInfo t = ty_unset();
+                if (exp != null && exp.set) { t = *exp; }
+                return val_lit(e.p.ival, t, false);
+            }
+            char[8] w;
+            snprintf(&w[0], 8, "i%d", (int)e.p.width);
+            return val_lit(e.p.ival, ty_make(&w[0], (int)e.p.width, e.p.is_signed), true);
+        }
+        case Nk.N_EXPR_BOOL:
+            return val_lit(e.p.ival, ty_i1(), true);
+        case Nk.N_EXPR_CHAR:
+            return val_lit(e.p.ival, ty_make((char*)"i32", 32, false), true);
+        case Nk.N_EXPR_UNIT:
+            return val_lit(0, ty_unit(), true);
+        case Nk.N_EXPR_IDENT:
+        {
+            if (e.resolved != null && e.resolved.kind == Nk.N_DECL_VARIANT)
+            {
+                long ord;
+                if (variant_ord(e.resolved, &ord))
+                {
+                    TyInfo vt = exp != null && exp.set ? *exp : ty_make((char*)"i32", 32, true);
+                    return val_lit((ulong)ord, vt, false);
+                }
+                fail(c, e, (char*)"variant outside its enum");
+                return val_lit(0, ty_default(), false);
+            }
+            char* src = c.names.text(e.name_id);
+            Val* v = src != null ? lookup_var(c, src) : null;
+            if (v == null)
+            {
+                // A bare reference to a zero-argument function — a fn
+                // constant like `fn K : u64 = ...` — is a call to it.
+                Node* rs = e.resolved;
+                FnEnt* fe = null;
+                if (rs != null && rs.kind == Nk.N_DECL_FN)
+                {
+                    for (int i = 0; i < c.fn_n; i++)
+                    {
+                        if (c.fns[i].decl == rs) { fe = &c.fns[i]; break; }
+                    }
+                    if (fe == null && !decl_is_generic(rs))
+                    {
+                        int nc = register_fn(c, rs, c.fns, c.fn_n);
+                        if (nc >= 0) { c.fn_n = nc; }
+                        for (int i = 0; i < c.fn_n; i++)
+                        {
+                            if (c.fns[i].decl == rs) { fe = &c.fns[i]; break; }
+                        }
+                    }
+                }
+                if (fe != null && fe.arity == 0)
+                {
+                    char* rname = fresh(c, preferred);
+                    if (c.err != null) { return val_lit(0, ty_default(), false); }
+                    emit_indent(c);
+                    emit_s(c, "let %");
+                    emit_s(c, rname);
+                    emit_s(c, " = call @");
+                    emit_s(c, fe.name);
+                    emit_s(c, "();\n");
+                    return val_name(rname, fe.res);
+                }
+                if (fe != null)
+                {
+                    fail(c, e, (char*)"function values are not yet lowered to AIR 4");
+                    return val_lit(0, ty_default(), false);
+                }
+                fail(c, e, (char*)"identifier is not a local binding (globals and imports are not yet lowered)");
+                return val_lit(0, ty_default(), false);
+            }
+            return *v;
+        }
+        case Nk.N_EXPR_FIELD:
+        {
+            // `Color.Red` (and a resolver-bound chain): a qualified variant
+            // reference is the variant's integer tag.
+            Node* vd = e.resolved;
+            if (vd == null || vd.kind != Nk.N_DECL_VARIANT)
+            {
+                vd = null;
+                if (e.child_count > 0 && e.children[0] != null &&
+                    e.children[0].resolved != null &&
+                    e.children[0].resolved.kind == Nk.N_DECL_ENUM)
+                {
+                    Node* en = e.children[0].resolved;
+                    char* fname = c.names.text(e.name_id);
+                    for (usz i = 0; i < en.child_count && fname != null; i++)
+                    {
+                        Node* v = en.children[i];
+                        if (v != null && v.kind == Nk.N_DECL_VARIANT &&
+                            v.name_id == e.name_id)
+                        {
+                            vd = v;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (vd != null && vd.kind == Nk.N_DECL_VARIANT)
+            {
+                long ord;
+                if (variant_ord(vd, &ord))
+                {
+                    TyInfo vt = exp != null && exp.set ? *exp : ty_make((char*)"i32", 32, true);
+                    return val_lit((ulong)ord, vt, false);
+                }
+            }
+            fail(c, e, (char*)"field access is not yet lowered to AIR 4 (aggregates need elaboration)");
+            return val_lit(0, ty_default(), false);
+        }
+        case Nk.N_EXPR_CAST:
+        {
+            // air_low: literals take the target type directly; everything
+            // else keeps its own type. The AIR 4 kernel has no conversion
+            // operations, so only casts that do not change the AIR type
+            // (u32 -> i32, enum tags, literal retags) can lower.
+            if (e.child_count < 1) { fail(c, e, (char*)"malformed cast"); return val_lit(0, ty_default(), false); }
+            TyInfo to = ty_unset();
+            if (e.type_ann != null)
+            {
+                if (ty_from_node(e.type_ann, c, &to) != 0)
+                {
+                    char[160] td;
+                    char[240] tm;
+                    ty_desc(e.type_ann, c.names, &td[0], 160);
+                    snprintf(&tm[0], 240, "cast target is not representable in AIR 4: %s", &td[0]);
+                    fail(c, e, &tm[0]);
+                    return val_lit(0, ty_default(), false);
+                }
+            }
+            Node* c0 = e.children[0];
+            bool lit0 = c0.kind == Nk.N_EXPR_INT || c0.kind == Nk.N_EXPR_BOOL ||
+                        c0.kind == Nk.N_EXPR_CHAR;
+            if (lit0 && to.set)
+            {
+                return lower_val(c, c0, preferred, &to);
+            }
+            Val v = lower_val(c, c0, preferred, to.set ? &to : exp);
+            if (c.err != null || !to.set) { return v; }
+            if (!v.ty.set) { v.ty = to; return v; }
+            if (same(&v.ty.air[0], &to.air[0])) { v.ty = to; return v; }
+            if (v.lit)
+            {
+                // Untyped or wider-context literal: retag to the target.
+                if (!lit0) { v.ty = to; return v; }
+                return lower_val(c, c0, preferred, &to);
+            }
+            // Width change: AIR 4 has explicit conversions. The AIR type is
+            // an iN bitvector with no signedness, so the source type picks
+            // sign vs zero extension; narrowing keeps the low bits.
+            if (!v.ty.set || v.ty.width == to.width) { v.ty = to; return v; }
+            char[16] cop;
+            if (to.width < v.ty.width) { copy_str(&cop[0], 16, "trunc"); }
+            else if (v.ty.sg) { copy_str(&cop[0], 16, "sext"); }
+            else { copy_str(&cop[0], 16, "zext"); }
+            char* rname = fresh(c, preferred);
+            if (c.err != null) { return val_lit(0, ty_default(), false); }
+            char[160] vs;
+            val_str(&v, &vs[0], 160);
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, rname);
+            emit_s(c, " = ");
+            emit_s(c, &cop[0]);
+            emit_s(c, "(");
+            emit_s(c, &vs[0]);
+            emit_s(c, ") : ");
+            emit_s(c, &to.air[0]);
+            emit_s(c, ";\n");
+            return val_name(rname, to);
+        }
+        case Nk.N_EXPR_ASSUME:
+        {
+            // `freeze e` (p.aux == 1) passes the operand through;
+            // `assume`/`invariant` yield the bool condition — a false
+            // promise is UB, so the condition value itself is the result.
+            if (e.child_count < 1) { fail(c, e, (char*)"malformed assume"); return val_lit(0, ty_default(), false); }
+            if (e.p.aux == 1) { return lower_val(c, e.children[0], preferred, exp); }
+            TyInfo i1 = ty_i1();
+            TyInfo* want = exp != null && exp.set ? exp : &i1;
+            return lower_val(c, e.children[0], preferred, want);
+        }
+        case Nk.N_EXPR_UNCHECKED:
+        case Nk.N_EXPR_UNSAFE:
+            // Bounds/UB checks are suppressed; the AIR 4 path has no memory
+            // checks to suppress, so the wrapper is its operand.
+            if (e.child_count < 1) { fail(c, e, (char*)"malformed unchecked"); return val_lit(0, ty_default(), false); }
+            return lower_val(c, e.children[0], preferred, exp);
+        case Nk.N_EXPR_BINARY:
+            return lower_binary(c, e, preferred, exp);
+        case Nk.N_EXPR_UNARY:
+            return lower_unary(c, e, preferred, exp);
+        case Nk.N_EXPR_CALL:
+            return lower_call(c, e, preferred, exp);
+        case Nk.N_EXPR_METHOD:
+        {
+            // `recv.m(args)` is `m(recv, args)`; a module-path receiver
+            // (`mod.fn(args)`) and a type receiver (`Type.m(inst)`) drop the
+            // receiver — the same rule the AIR 3.1 lowerer uses.
+            if (e.child_count < 1) { fail(c, e, (char*)"malformed method call"); return val_lit(0, ty_default(), false); }
+            Node* recv = e.children[0];
+            bool qualified = recv.resolved != null &&
+                (recv.resolved.kind == Nk.N_PROGRAM || recv.resolved.kind == Nk.N_MODULE);
+            bool ty_recv = recv.kind == Nk.N_EXPR_IDENT && recv.resolved != null &&
+                (recv.resolved.kind == Nk.N_DECL_STRUCT || recv.resolved.kind == Nk.N_DECL_TYPE ||
+                 recv.resolved.kind == Nk.N_DECL_ENUM || recv.resolved.kind == Nk.N_DECL_UNION);
+            int arg0 = (qualified || ty_recv) ? 1 : 0;
+            return lower_call_args(c, e, e, arg0, preferred, exp);
+        }
+        case Nk.N_EXPR_IF:
+        case Nk.N_EXPR_MATCH:
+        case Nk.N_EXPR_WHILE:
+        case Nk.N_EXPR_FOR:
+        case Nk.N_EXPR_LOOP:
+        case Nk.N_EXPR_ASSERT:
+        case Nk.N_BLOCK:
+        {
+            TyInfo pri = ty_unset();
+            if (exp != null && exp.set) { pri = *exp; }
+            else { pri = infer_ty(c, e); }
+            if (!pri.set) { pri = ty_default(); }
+            char* psrc = preferred;
+            if (psrc != null && psrc[0] == 0) { psrc = null; }
+            int idx = open_join(c, e, psrc, true, pri);
+            if (c.err != null || idx < 0) { return val_lit(0, pri, true); }
+            return join_primary_val(c, idx);
+        }
+        default:
+            char[200] tm;
+            snprintf(&tm[0], 200, "expression is not yet lowered to AIR 4: %s", pfront_core::kind_name(e.kind));
+            fail(c, e, &tm[0]);
+            return val_lit(0, ty_default(), false);
+    }
+}
+
+fn void bind_clause(Ctx* c, Node* pat)
+{
+    if (c.arity == 1 && pat.kind == Nk.N_PAT_IDENT)
+    {
+        char* src = c.names.text(pat.name_id);
+        Val* pv = lookup_var(c, c.slot_src[0]);
+        if (src != null && pv != null) { reg_var(c, src, *pv); }
+        return;
+    }
+    if (pat.kind == Nk.N_PAT_TUPLE)
+    {
+        for (usz i = 0; i < pat.child_count && i < (usz)c.arity; i++)
+        {
+            Node* sp = pat.children[i];
+            if (sp == null) { continue; }
+            Val* pv = lookup_var(c, c.slot_src[i]);
+            if (pv == null) { continue; }
+            if (sp.kind == Nk.N_PAT_IDENT)
+            {
+                char* src = c.names.text(sp.name_id);
+                if (src != null) { reg_var(c, src, *pv); }
+            }
+            else
+            {
+                // Nested constructor pattern (`(Dollars(a), Dollars(b))`).
+                bind_pat_idents(c, sp, *pv);
+            }
+        }
+        return;
+    }
+    // `Meters(d)`: the single parameter's value IS the payload.
+    if (c.arity == 1 && pat.kind == Nk.N_PAT_VARIANT)
+    {
+        Val* pv = lookup_var(c, c.slot_src[0]);
+        if (pv != null)
+        {
+            for (usz i = 1; i < pat.child_count; i++)
+            {
+                bind_pat_idents(c, pat.children[i], *pv);
+            }
+        }
+    }
+}
+
+// The parameter-list form `fn f(a: T) -> R { ... }` stores its parameters as
+// N_DECL_PARAM children and its body as an N_BLOCK; type_ann holds only the
+// result. The clause form `fn f : (T) -> R | pat -> body` stores the whole
+// signature in type_ann. Both are legal Pfront; legacy lowering serves both.
+fn Node* fn_block_body(Node* decl)
+{
+    if (decl == null) { return null; }
+    for (usz i = 0; i < decl.child_count; i++)
+    {
+        Node* ch = decl.children[i];
+        if (ch != null && ch.kind == Nk.N_BLOCK) { return ch; }
+    }
+    return null;
+}
+
+fn Node* fn_param_child(Node* decl, int want)
+{
+    int pi = 0;
+    if (decl == null) { return null; }
+    for (usz i = 0; i < decl.child_count; i++)
+    {
+        Node* ch = decl.children[i];
+        if (ch == null || ch.kind != Nk.N_DECL_PARAM) { continue; }
+        if (pi == want) { return ch; }
+        pi = pi + 1;
+    }
+    return null;
+}
+
+fn void emit_clauses(Ctx* c, Node* fn_decl, int idx, Dest d)
+{
+    if (c.err != null) { return; }
+    usz count = fn_decl.child_count;
+    while (idx < (int)count && fn_decl.children[idx] != null &&
+           fn_decl.children[idx].kind == Nk.N_DECL_TYPEPARAM)
+    {
+        idx = idx + 1;
+    }
+    if (idx >= (int)count) { emit_line(c, "trap;"); c.terminated = true; return; }
+    Node* clause = fn_decl.children[idx];
+    if (clause.kind != Nk.N_CLAUSE || clause.child_count < 1)
+    {
+        fail(c, clause, (char*)"unsupported clause shape");
+        return;
+    }
+    if (clause.child_count == 1)
+    {
+        // Patternless body (`fn K : u64 = expr`): no parameter test — the
+        // expression is the whole clause.
+        region_push(c);
+        emit_end(c, clause.children[0], d);
+        region_pop(c);
+        return;
+    }
+    Node* pat = clause.children[0];
+    Node* guard = null;
+    Node* body = clause.children[clause.child_count - 1];
+    if (clause.child_count >= 3 && clause.children[1].kind == Nk.N_GUARD)
+    {
+        guard = clause.children[1];
+        body = clause.children[2];
+    }
+
+    region_push(c);
+    if (c.err != null) { region_pop(c); return; }
+
+    Val test;
+    bool has_test = false;
+    if (c.arity == 0)
+    {
+        if (pat.kind != Nk.N_PAT_TUPLE || pat.child_count != 0)
+        {
+            fail(c, pat, (char*)"clause pattern does not match the parameter list");
+            region_pop(c);
+            return;
+        }
+    }
+    else if (c.arity == 1)
+    {
+        if (pat.kind == Nk.N_PAT_TUPLE)
+        {
+            fail(c, pat, (char*)"unexpected tuple pattern for a single parameter");
+            region_pop(c);
+            return;
+        }
+        Val* pv = lookup_var(c, c.slot_src[0]);
+        if (pv == null) { fail(c, clause, (char*)"parameter not bound"); region_pop(c); return; }
+        Val pvv = *pv;
+        has_test = pat_test(c, pat, pvv, &test);
+        if (c.err != null) { region_pop(c); return; }
+    }
+    else
+    {
+        if (pat.kind != Nk.N_PAT_TUPLE || (int)pat.child_count != c.arity)
+        {
+            fail(c, pat, (char*)"clause pattern does not match the parameter list");
+            region_pop(c);
+            return;
+        }
+        bool have = false;
+        Val acc;
+        for (int i = 0; i < c.arity; i++)
+        {
+            Val* pv = lookup_var(c, c.slot_src[i]);
+            if (pv == null) { fail(c, clause, (char*)"parameter not bound"); region_pop(c); return; }
+            Val pvv = *pv;
+            Val t;
+            bool had = pat_test(c, pat.children[i], pvv, &t);
+            if (c.err != null) { region_pop(c); return; }
+            if (had)
+            {
+                if (!have) { acc = t; have = true; }
+                else
+                {
+                    char[160] as;
+                    char[160] bs;
+                    val_str(&acc, &as[0], 160);
+                    val_str(&t, &bs[0], 160);
+                    char* mn = fresh(c, null);
+                    if (c.err != null) { region_pop(c); return; }
+                    emit_indent(c);
+                    emit_s(c, "let %");
+                    emit_s(c, mn);
+                    emit_s(c, " = mul(");
+                    emit_s(c, &as[0]);
+                    emit_s(c, ", ");
+                    emit_s(c, &bs[0]);
+                    emit_s(c, ");\n");
+                    acc = val_name(mn, ty_i1());
+                }
+            }
+        }
+        has_test = have;
+        test = acc;
+    }
+
+    Val gval;
+    bool has_guard = false;
+    if (guard != null)
+    {
+        has_guard = true;
+        gval = lower_val(c, guard.children[0], null, null);
+        if (c.err != null) { region_pop(c); return; }
+        if (gval.ty.set && !same(&gval.ty.air[0], "i1")) { gval = emit_ne0(c, gval, null); }
+        else if (!gval.ty.set) { gval.ty = ty_i1(); }
+        if (c.err != null) { region_pop(c); return; }
+    }
+
+    if (has_test && has_guard)
+    {
+        char[160] as;
+        char[160] bs;
+        val_str(&test, &as[0], 160);
+        val_str(&gval, &bs[0], 160);
+        char* mn = fresh(c, null);
+        if (c.err != null) { region_pop(c); return; }
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, mn);
+        emit_s(c, " = mul(");
+        emit_s(c, &as[0]);
+        emit_s(c, ", ");
+        emit_s(c, &bs[0]);
+        emit_s(c, ");\n");
+        test = val_name(mn, ty_i1());
+        has_guard = false;
+    }
+
+    if (!has_test && !has_guard)
+    {
+        bind_clause(c, pat);
+        emit_end(c, body, d);
+        region_pop(c);
+        return;
+    }
+
+    Val condv = has_test ? test : gval;
+    char[160] cs;
+    val_str(&condv, &cs[0], 160);
+    emit_indent(c);
+    emit_s(c, "if ");
+    emit_s(c, &cs[0]);
+    emit_s(c, " {\n");
+    c.depth++;
+    {
+    int rn_c = c.region_n;
+    region_push(c);
+    bind_clause(c, pat);
+    emit_end(c, body, d);
+    if (c.region_n > rn_c) { region_pop(c); }
+    }
+    c.depth--;
+    emit_indent(c);
+    emit_s(c, "} else {\n");
+    c.depth++;
+    emit_clauses(c, fn_decl, idx + 1, d);
+    c.depth--;
+    emit_indent(c);
+    emit_s(c, "}\n");
+    region_pop(c);
+}
+
+fn void emit_fn(Ctx* c, FnEnt* fe)
+{
+    c.fn_decl = fe.decl;
+    c.res = fe.res;
+    c.arity = fe.arity;
+    c.tp_n = fe.tp_n;
+    for (int i = 0; i < fe.tp_n; i++)
+    {
+        copy_str(&c.tp_name[i][0], 16, &fe.tp_name[i][0]);
+        c.tp_ty[i] = fe.tp_ty[i];
+    }
+    c.used_n = 0;
+    c.var_n = 0;
+    c.scope = 0;
+    c.join_n = 0;
+    c.loop_n = 0;
+    c.region_n = 0;
+    c.tmp_n = 0;
+    c.cond_n = 0;
+    c.lhs_n = 0;
+    c.rhs_n = 0;
+    c.label_n = 0;
+    c.v_n = 0;
+    c.terminated = false;
+
+    // Determine the source name of each parameter slot.
+    bool[MAX_PARAMS] synth;
+    for (int i = 0; i < fe.arity; i++)
+    {
+        synth[i] = false;
+        c.slot_src[i] = null;
+        for (usz ci = 0; ci < fe.decl.child_count; ci++)
+        {
+            Node* cl = fe.decl.children[ci];
+            if (cl.kind != Nk.N_CLAUSE || cl.child_count < 1) { continue; }
+            Node* p = cl.children[0];
+            Node* slotpat = null;
+            if (fe.arity == 1 && p.kind != Nk.N_PAT_TUPLE) { slotpat = p; }
+            else if (p.kind == Nk.N_PAT_TUPLE && (int)p.child_count == fe.arity) { slotpat = p.children[i]; }
+            if (slotpat != null && slotpat.kind == Nk.N_PAT_IDENT)
+            {
+                c.slot_src[i] = c.names.text(slotpat.name_id);
+                break;
+            }
+        }
+        if (c.slot_src[i] == null)
+        {
+            // parameter-list form: the source name lives on the N_DECL_PARAM.
+            Node* pc = fn_param_child(fe.decl, i);
+            if (pc != null && pc.name_id != 0)
+            {
+                char* pn0 = c.names.text(pc.name_id);
+                if (pn0 != null && pn0[0] != 0) { c.slot_src[i] = pn0; }
+            }
+        }
+        if (c.slot_src[i] == null)
+        {
+            char[32] sn;
+            snprintf(&sn[0], 32, "air4_p%d", i);
+            char* pn = fresh(c, &sn[0]);
+            if (c.err != null) { return; }
+            c.slot_src[i] = pn;
+            synth[i] = true;
+        }
+    }
+
+    char*[MAX_PARAMS] pnames;
+    for (int i = 0; i < fe.arity; i++)
+    {
+        if (synth[i]) { pnames[i] = c.slot_src[i]; }
+        else
+        {
+            pnames[i] = fresh(c, c.slot_src[i]);
+            if (c.err != null) { return; }
+        }
+    }
+
+    for (int i = 0; i < fe.arity; i++)
+    {
+        reg_var(c, c.slot_src[i], val_name(pnames[i], fe.param_ty[i]));
+    }
+    if (c.err != null) { return; }
+
+    // Pride's annotations are advisory. When every clause body disagrees
+    // with the declared result type, the body wins: AIR needs the cut and
+    // the signature to agree, and the frontend already warned.
+    {
+        TyInfo body_ty = ty_unset();
+        bool disagree = false;
+        for (usz ci = 0; ci < fe.decl.child_count && !disagree; ci++)
+        {
+            Node* cl = fe.decl.children[ci];
+            if (cl.kind != Nk.N_CLAUSE || cl.child_count < 1) { continue; }
+            TyInfo t = infer_ty(c, cl.children[cl.child_count - 1]);
+            if (!t.set) { continue; }
+            if (!body_ty.set) { body_ty = t; }
+            else if (!same(&body_ty.air[0], &t.air[0])) { disagree = true; }
+        }
+        Node* fblk = fn_block_body(fe.decl);
+        if (fblk != null && !body_ty.set)
+        {
+            // parameter-list form: the block is the whole body.
+            TyInfo t = infer_ty(c, fblk);
+            if (t.set) { body_ty = t; }
+        }
+        if (body_ty.set && !disagree && fe.res.set && !same(&body_ty.air[0], &fe.res.air[0]))
+        {
+            fe.res = body_ty;
+            c.res = body_ty;
+        }
+    }
+
+    emit_s(c, "  ");
+    if (fe.pub) { emit_s(c, "pub "); }
+    emit_s(c, "def @");
+    emit_s(c, fe.name);
+    emit_s(c, "(");
+    for (int i = 0; i < fe.arity; i++)
+    {
+        if (i > 0) { emit_s(c, ", "); }
+        emit_s(c, "%");
+        emit_s(c, pnames[i]);
+        emit_s(c, ": ");
+        emit_s(c, &fe.param_ty[i].air[0]);
+    }
+    emit_s(c, ") -> ");
+    emit_s(c, &fe.res.air[0]);
+    emit_s(c, " as ^done {\n");
+    c.depth = 1;
+
+    region_push(c);
+    {
+        Node* fblk = fn_block_body(fe.decl);
+        if (fblk != null) { emit_block(c, fblk, dest_done(), true); }
+        else { emit_clauses(c, fe.decl, 0, dest_done()); }
+    }
+    region_pop(c);
+    if (c.err != null) { return; }
+
+    c.depth = 0;
+    emit_s(c, "  }\n");
+}
+
+// Registers one function declaration into fns[count]. Returns the new
+// count, or -1 with c.err set. Shared by the entry module's top-level scan
+// and by imported callees discovered lazily through resolved identifiers.
+fn bool decl_is_generic(Node* ch)
+{
+    if (ch == null) { return false; }
+    for (usz i = 0; i < ch.child_count; i++)
+    {
+        if (ch.children[i] != null && ch.children[i].kind == Nk.N_DECL_TYPEPARAM) { return true; }
+    }
+    return false;
+}
+
+// Does this type mention one of the declaration's generic parameters?
+fn bool type_mentions_typaram(Node* t, Node* decl)
+{
+    if (t == null || decl == null) { return false; }
+    if (t.kind == Nk.N_TY_NAME)
+    {
+        for (usz i = 0; i < decl.child_count; i++)
+        {
+            Node* tp = decl.children[i];
+            if (tp != null && tp.kind == Nk.N_DECL_TYPEPARAM && tp.name_id == t.name_id)
+            {
+                return true;
+            }
+        }
+    }
+    for (usz i = 0; i < t.child_count; i++)
+    {
+        if (type_mentions_typaram(t.children[i], decl)) { return true; }
+    }
+    return false;
+}
+
+// Build (or reuse) the monomorphized FnEnt for `decl` at the call's
+// argument types. Returns null with c.err set on failure.
+fn FnEnt* instantiate_generic(Ctx* c, Node* call, Node* decl, int arg0, TyInfo* exp)
+{
+    if (decl.type_ann == null || decl.type_ann.kind != Nk.N_TY_FN ||
+        decl.type_ann.child_count < 2)
+    {
+        fail(c, decl, (char*)"function needs an explicit (params) -> result signature");
+        return null;
+    }
+    Node* input = decl.type_ann.children[0];
+    Node* constr = decl.type_ann.children[1];
+
+    Node*[MAX_PARAMS] ptn;
+    int arity;
+    if (input.kind == Nk.N_TY_UNIT)
+    {
+        arity = 0;
+    }
+    else if (input.kind == Nk.N_TY_TUPLE)
+    {
+        Node* fp = first_clause_pat(decl);
+        if (fp != null && fp.kind == Nk.N_PAT_TUPLE)
+        {
+            arity = (int)fp.child_count;
+            if (arity > MAX_PARAMS) { fail(c, decl, (char*)"too many parameters"); return null; }
+            if (arity != (int)input.child_count)
+            {
+                fail(c, fp, (char*)"clause pattern does not match the parameter list");
+                return null;
+            }
+            for (int k = 0; k < arity; k++) { ptn[k] = input.children[k]; }
+        }
+        else
+        {
+            arity = 1;
+            ptn[0] = input;
+        }
+    }
+    else
+    {
+        arity = 1;
+        ptn[0] = input;
+    }
+    for (int k = 0; k < arity; k++)
+    {
+        while (ptn[k] != null && ptn[k].kind == Nk.N_TY_CONSTRAINT && ptn[k].child_count == 1)
+        {
+            ptn[k] = ptn[k].children[0];
+        }
+    }
+    while (constr != null && constr.kind == Nk.N_TY_CONSTRAINT && constr.child_count == 1)
+    {
+        constr = constr.children[0];
+    }
+
+    int nargs = (int)call.child_count - arg0;
+    if (nargs < 0) { nargs = 0; }
+
+    // Bind each generic parameter from the corresponding argument type.
+    char[MAX_TPS][16] bname;
+    TyInfo[MAX_TPS] bty;
+    int nb = 0;
+    for (int i = 0; i < arity; i++)
+    {
+        Node* pt = ptn[i];
+        if (pt == null || pt.kind != Nk.N_TY_NAME ||
+            pt.resolved == null || pt.resolved.kind != Nk.N_DECL_TYPEPARAM)
+        {
+            if (type_mentions_typaram(pt, decl))
+            {
+                fail(c, call, (char*)"unsupported generic parameter shape (only plain type parameters are lowered)");
+                return null;
+            }
+            continue;
+        }
+        char* tnm = c.names.text(pt.name_id);
+        if (tnm == null) { fail(c, decl, (char*)"unnamed generic parameter"); return null; }
+        TyInfo at;
+        if (i < nargs) { at = infer_ty(c, call.children[i + arg0]); }
+        else { at = ty_unset(); }
+        if (!at.set)
+        {
+            if (i == 0 && exp != null && exp.set) { at = *exp; }
+            else { at = ty_default(); }
+        }
+        int bi = -1;
+        for (int k = 0; k < nb; k++)
+        {
+            if (same(&bname[k][0], tnm)) { bi = k; break; }
+        }
+        if (bi >= 0)
+        {
+            if (!same(&bty[bi].air[0], &at.air[0]))
+            {
+                fail(c, call, (char*)"generic parameter bound at two different types");
+                return null;
+            }
+        }
+        else
+        {
+            if (nb >= MAX_TPS) { fail(c, decl, (char*)"too many generic parameters"); return null; }
+            copy_str(&bname[nb][0], 16, tnm);
+            bty[nb] = at;
+            nb++;
+        }
+    }
+
+    // Resolve the parameter and result types through those bindings.
+    TyInfo[MAX_PARAMS] pty;
+    for (int i = 0; i < arity; i++)
+    {
+        Node* pt = ptn[i];
+        bool is_tp = pt != null && pt.kind == Nk.N_TY_NAME &&
+                     pt.resolved != null && pt.resolved.kind == Nk.N_DECL_TYPEPARAM;
+        if (is_tp)
+        {
+            char* tnm = c.names.text(pt.name_id);
+            int bi = -1;
+            for (int k = 0; k < nb; k++)
+            {
+                if (tnm != null && same(&bname[k][0], tnm)) { bi = k; break; }
+            }
+            if (bi < 0) { fail(c, call, (char*)"cannot infer generic parameter from the call"); return null; }
+            pty[i] = bty[bi];
+        }
+        else
+        {
+            if (ty_from_node(pt, c, &pty[i]) != 0)
+            {
+                char[160] td;
+                char[240] tm;
+                ty_desc(pt, c.names, &td[0], 160);
+                snprintf(&tm[0], 240, "parameter type is not representable in AIR 4: %s", &td[0]);
+                fail(c, decl, &tm[0]);
+                return null;
+            }
+        }
+    }
+
+    TyInfo res;
+    bool constr_tp = constr != null && constr.kind == Nk.N_TY_NAME &&
+                     constr.resolved != null && constr.resolved.kind == Nk.N_DECL_TYPEPARAM;
+    if (constr_tp)
+    {
+        char* tnm = c.names.text(constr.name_id);
+        int bi = -1;
+        for (int k = 0; k < nb; k++)
+        {
+            if (tnm != null && same(&bname[k][0], tnm)) { bi = k; break; }
+        }
+        if (bi < 0) { fail(c, call, (char*)"cannot infer generic parameter from the call"); return null; }
+        res = bty[bi];
+    }
+    else if (type_mentions_typaram(constr, decl))
+    {
+        fail(c, call, (char*)"cannot infer generic parameter from the call");
+        return null;
+    }
+    else
+    {
+        if (ty_from_node(constr, c, &res) != 0)
+        {
+            char[160] td;
+            char[240] tm;
+            ty_desc(constr, c.names, &td[0], 160);
+            snprintf(&tm[0], 240, "result type is not representable in AIR 4: %s", &td[0]);
+            fail(c, decl, &tm[0]);
+            return null;
+        }
+    }
+
+    // Mangled name: base + bound type names, in declaration order.
+    char* base = c.names.text(decl.name_id);
+    if (base == null || !global_name(base)) { fail(c, decl, (char*)"unsupported function name"); return null; }
+    char[128] mn;
+    copy_str(&mn[0], 128, base);
+    for (usz i = 0; i < decl.child_count; i++)
+    {
+        Node* tp = decl.children[i];
+        if (tp == null || tp.kind != Nk.N_DECL_TYPEPARAM) { continue; }
+        char* tnm = c.names.text(tp.name_id);
+        int bi = -1;
+        for (int k = 0; k < nb; k++)
+        {
+            if (tnm != null && same(&bname[k][0], tnm)) { bi = k; break; }
+        }
+        if (bi < 0) { fail(c, call, (char*)"cannot infer generic parameter from the call"); return null; }
+        char[48] seg;
+        snprintf(&seg[0], 48, "_%s", &bty[bi].air[0]);
+        cat_str(&mn[0], 128, &seg[0]);
+    }
+
+    for (int i = 0; i < c.fn_n; i++)
+    {
+        if (same(c.fns[i].name, &mn[0]))
+        {
+            if (c.fns[i].decl == decl) { return &c.fns[i]; }
+            fail(c, decl, (char*)"duplicate function name");
+            return null;
+        }
+    }
+    if (c.fn_n >= (int)MAX_FNS) { fail(c, decl, (char*)"too many functions"); return null; }
+    if (decl.child_count == 0) { fail(c, decl, (char*)"function has no clauses"); return null; }
+    for (usz ci = 0; ci < decl.child_count; ci++)
+    {
+        Node* cl = decl.children[ci];
+        if (cl.kind == Nk.N_DECL_TYPEPARAM) { continue; }
+        if (cl.kind != Nk.N_CLAUSE || cl.child_count < 2 || cl.child_count > 3 ||
+            (cl.child_count == 3 && cl.children[1].kind != Nk.N_GUARD))
+        {
+            fail(c, cl, (char*)"unsupported clause shape");
+            return null;
+        }
+    }
+
+    if (c.fn_pool_n >= MAX_FNS) { fail(c, decl, (char*)"too many functions"); return null; }
+    char* nm = &c.fn_pool[c.fn_pool_n * FN_POOL_STRIDE];
+    c.fn_pool_n = c.fn_pool_n + 1;
+    copy_str(nm, FN_POOL_STRIDE, &mn[0]);
+
+    FnEnt* fe = &c.fns[c.fn_n];
+    fe.decl = decl;
+    fe.name = nm;
+    fe.pub = (decl.flags & pfront_core::NF_PUB) != 0;
+    fe.res = res;
+    fe.arity = arity;
+    for (int k = 0; k < arity; k++)
+    {
+        fe.param_ty[k] = pty[k];
+        fe.param_src[k] = null;
+    }
+    fe.tp_n = 0;
+    for (usz i = 0; i < decl.child_count && fe.tp_n < MAX_TPS; i++)
+    {
+        Node* tp = decl.children[i];
+        if (tp == null || tp.kind != Nk.N_DECL_TYPEPARAM) { continue; }
+        char* tnm = c.names.text(tp.name_id);
+        int bi = -1;
+        for (int k = 0; k < nb; k++)
+        {
+            if (tnm != null && same(&bname[k][0], tnm)) { bi = k; break; }
+        }
+        if (bi < 0) { fail(c, call, (char*)"cannot infer generic parameter from the call"); return null; }
+        copy_str(&fe.tp_name[fe.tp_n][0], 16, tnm);
+        fe.tp_ty[fe.tp_n] = bty[bi];
+        fe.tp_n = fe.tp_n + 1;
+    }
+    c.fn_n = c.fn_n + 1;
+    return fe;
+}
+
+fn int register_fn(Ctx* c, Node* ch, FnEnt* fns, int count)
+{
+    // A `rewrite` block parses as a synthetic N_DECL_FN whose children are
+    // rules, not code — the TRS pass applies them before lowering, so the
+    // legacy path skips the decl entirely (air_lower.decl_fn: "the skip is
+    // the honest output"). Mirror it here; AIR 4 has no rule declarations.
+    if ((ch.flags & pfront_core::NF_SYNTHETIC) != 0 && ch.type_ann == null)
+    {
+        return count;
+    }
+    // Generic declarations are monomorphized per call site (see
+    // instantiate_generic); the schema itself has no AIR 4 signature.
+    if (decl_is_generic(ch)) { return count; }
+    // Same declaration reached twice (an imported callee that is also
+    // referenced from several sites) is already registered.
+    for (int i = 0; i < count; i++)
+    {
+        if (fns[i].decl == ch) { return count; }
+    }
+        if (count >= (int)MAX_FNS) { fail(c, ch, (char*)"too many functions"); return -1; }
+        char* src_nm = c.names.text(ch.name_id);
+        // Anonymous declarations (`pgen ...`) carry no signature and are
+        // dropped by the legacy lowering too — skip them entirely.
+        if (src_nm == null || src_nm[0] == 0) { return count; }
+        char[176] nbuf;
+        // Unicode or otherwise invalid names are ASCII-escaped.
+        if (!san_name(&nbuf[0], 176, src_nm))
+        {
+            fail(c, ch, (char*)"unsupported function name");
+            return -1;
+        }
+        // Redefinitions are legal in Pfront; give each a unique AIR name.
+        for (int i = 0; i < count; i++)
+        {
+            if (same(fns[i].name, &nbuf[0]))
+            {
+                char[192] alt;
+                snprintf(&alt[0], 192, "%s_%d", &nbuf[0], i + 1);
+                copy_str(&nbuf[0], 176, &alt[0]);
+                i = -1;
+            }
+        }
+        // Persist in fn_pool — nbuf is a stack local.
+        if (c.fn_pool_n >= MAX_FNS) { fail(c, ch, (char*)"too many functions"); return -1; }
+        char* nm = &c.fn_pool[c.fn_pool_n * FN_POOL_STRIDE];
+        c.fn_pool_n = c.fn_pool_n + 1;
+        copy_str(nm, FN_POOL_STRIDE, &nbuf[0]);
+        // Two signature shapes: the clause form declares the whole ty-fn
+        // (`fn f : (T) -> R | pat -> body`); the parameter-list form keeps
+        // N_DECL_PARAM children plus an N_BLOCK body and type_ann holds only
+        // the result (`fn f(a: T) -> R { ... }`). Both are legal Pfront and
+        // both lower through legacy — serve both here.
+        bool param_list = false;
+        if (ch.type_ann == null)
+        {
+            fail(c, ch, (char*)"function needs an explicit (params) -> result signature");
+            return -1;
+        }
+        if (ch.type_ann.kind != Nk.N_TY_FN)
+        {
+            for (usz pi = 0; pi < ch.child_count; pi++)
+            {
+                if (ch.children[pi] != null && ch.children[pi].kind == Nk.N_DECL_PARAM)
+                {
+                    param_list = true;
+                    break;
+                }
+            }
+            // `fn f() -> R { ... }` has no parameter children at all.
+            if (!param_list && fn_block_body(ch) != null) { param_list = true; }
+            if (!param_list)
+            {
+                fail(c, ch, (char*)"function needs an explicit (params) -> result signature");
+                return -1;
+            }
+        }
+        else if (ch.type_ann.child_count != 1 && ch.type_ann.child_count != 2 &&
+                 !(ch.type_ann.child_count == 3 && ch.type_ann.children[2].kind == Nk.N_TY_EFFECT_ROW))
+        {
+            fail(c, ch, (char*)"function needs an explicit (params) -> result signature");
+            return -1;
+        }
+        TyInfo res;
+        int arity;
+        TyInfo[MAX_PARAMS] ptys;
+        if (param_list)
+        {
+            if (ty_from_node(ch.type_ann, c, &res) != 0)
+            {
+                char[160] td;
+                char[240] tm;
+                ty_desc(ch.type_ann, c.names, &td[0], 160);
+                snprintf(&tm[0], 240, "result type is not representable in AIR 4: %s", &td[0]);
+                fail(c, ch, &tm[0]);
+                return -1;
+            }
+            if (fn_block_body(ch) == null) { fail(c, ch, (char*)"function has no clauses"); return -1; }
+            arity = 0;
+            for (usz pi = 0; pi < ch.child_count; pi++)
+            {
+                Node* pc = ch.children[pi];
+                if (pc == null || pc.kind != Nk.N_DECL_PARAM) { continue; }
+                if ((pc.flags & pfront_core::NF_VARIADIC) != 0)
+                {
+                    fail(c, pc, (char*)"unsupported parameter type list");
+                    return -1;
+                }
+                if (arity >= MAX_PARAMS) { fail(c, ch, (char*)"too many parameters"); return -1; }
+                Node* pty = pc.type_ann;
+                if (pty == null && pc.child_count >= 1 &&
+                    pc.children[0] != null && pc.children[0].kind == Nk.N_PAT_IDENT)
+                {
+                    pty = pc.children[0].type_ann;
+                }
+                if (pty == null)
+                {
+                    // Pride's annotations are advisory; an untyped parameter
+                    // takes the same i64 default the value paths use.
+                    ptys[arity] = ty_default();
+                }
+                else if (ty_from_node(pty, c, &ptys[arity]) != 0)
+                {
+                    char[160] td;
+                    char[240] tm;
+                    ty_desc(pty, c.names, &td[0], 160);
+                    snprintf(&tm[0], 240, "parameter type is not representable in AIR 4: %s", &td[0]);
+                    fail(c, ch, &tm[0]);
+                    return -1;
+                }
+                arity = arity + 1;
+            }
+        }
+        else
+        {
+        Node* constr;
+        if (ch.type_ann.child_count == 1)
+        {
+            // `fn K : u64 = expr` — result-only signature: zero parameters,
+            // no input node; the single patternless clause is the body.
+            constr = ch.type_ann.children[0];
+            arity = 0;
+            if (ty_from_node(constr, c, &res) != 0)
+            {
+                char[160] td;
+                char[240] tm;
+                ty_desc(constr, c.names, &td[0], 160);
+                snprintf(&tm[0], 240, "result type is not representable in AIR 4: %s", &td[0]);
+                fail(c, ch, &tm[0]);
+                return -1;
+            }
+        }
+        else
+        {
+        Node* input = ch.type_ann.children[0];
+        constr = ch.type_ann.children[1];
+        if (ty_from_node(constr, c, &res) != 0)
+        {
+            char[160] td;
+            char[240] tm;
+            ty_desc(constr, c.names, &td[0], 160);
+            snprintf(&tm[0], 240, "result type is not representable in AIR 4: %s", &td[0]);
+            fail(c, ch, &tm[0]);
+            return -1;
+        }
+        if (input.kind == Nk.N_TY_UNIT)
+        {
+            arity = 0;
+        }
+        else if (input.kind == Nk.N_TY_NAME)
+        {
+            arity = 1;
+            if (ty_from_node(input, c, &ptys[0]) != 0)
+            {
+                char[160] td;
+                char[240] tm;
+                ty_desc(input, c.names, &td[0], 160);
+                snprintf(&tm[0], 240, "parameter type is not representable in AIR 4: %s", &td[0]);
+                fail(c, ch, &tm[0]);
+                return -1;
+            }
+        }
+        else if (input.kind != Nk.N_TY_TUPLE)
+        {
+            arity = 1;
+            if (ty_from_node(input, c, &ptys[0]) != 0)
+            {
+                char[160] td;
+                char[240] tm;
+                ty_desc(input, c.names, &td[0], 160);
+                snprintf(&tm[0], 240, "parameter type is not representable in AIR 4: %s", &td[0]);
+                fail(c, ch, &tm[0]);
+                return -1;
+            }
+        }
+        else if (input.kind == Nk.N_TY_TUPLE)
+        {
+            Node* fp = first_clause_pat(ch);
+            if (fp != null && fp.kind == Nk.N_PAT_TUPLE)
+            {
+                // Tuple pattern over a tuple-typed signature = spread params:
+                // `fn add : (i32, i32) -> i32 | (a, b) -> ...`.
+                arity = (int)fp.child_count;
+                if (arity > MAX_PARAMS) { fail(c, ch, (char*)"too many parameters"); return -1; }
+                if (arity != (int)input.child_count)
+                {
+                    fail(c, fp, (char*)"clause pattern does not match the parameter list");
+                    return -1;
+                }
+                for (int k = 0; k < arity; k++)
+                {
+                    if (ty_from_node(input.children[k], c, &ptys[k]) != 0)
+                    {
+                        char[160] td;
+                        char[240] tm;
+                        ty_desc(input.children[k], c.names, &td[0], 160);
+                        snprintf(&tm[0], 240, "parameter type is not representable in AIR 4: %s", &td[0]);
+                        fail(c, ch, &tm[0]);
+                        return -1;
+                    }
+                }
+            }
+            else
+            {
+                // A single binder over the whole tuple is one parameter; tuples
+                // are not representable, so this refuses with the tuple type.
+                arity = 1;
+                if (ty_from_node(input, c, &ptys[0]) != 0)
+                {
+                    char[160] td;
+                    char[240] tm;
+                    ty_desc(input, c.names, &td[0], 160);
+                    snprintf(&tm[0], 240, "parameter type is not representable in AIR 4: %s", &td[0]);
+                    fail(c, ch, &tm[0]);
+                    return -1;
+                }
+            }
+        }
+        else
+        {
+            fail(c, ch, (char*)"unsupported parameter type list");
+            return -1;
+        }
+        }
+        }
+        if (!param_list)
+        {
+        if (ch.child_count == 0) { fail(c, ch, (char*)"function has no clauses"); return -1; }
+        for (usz ci = 0; ci < ch.child_count; ci++)
+        {
+            Node* cl = ch.children[ci];
+            if (cl.kind != Nk.N_CLAUSE || !(cl.child_count == 1 || cl.child_count == 2 ||
+                (cl.child_count == 3 && cl.children[1].kind == Nk.N_GUARD)))
+            {
+                fail(c, cl, (char*)"unsupported clause shape");
+                return -1;
+            }
+        }
+        }
+        fns[count].decl = ch;
+        fns[count].name = nm;
+        fns[count].pub = (ch.flags & pfront_core::NF_PUB) != 0;
+        fns[count].res = res;
+        fns[count].arity = arity;
+        for (int k = 0; k < arity; k++)
+        {
+            fns[count].param_ty[k] = ptys[k];
+            fns[count].param_src[k] = null;
+        }
+        count++;
+    return count;
+}
+
+fn int scan_program(Ctx* c, Node* root, FnEnt* fns)
+{
+    int count = 0;
+    for (usz i = 0; i < root.child_count; i++)
+    {
+        Node* ch = root.children[i];
+        if (ch.kind == Nk.N_MODULE || ch.kind == Nk.N_USE ||
+            ch.kind == Nk.N_USE_ITEM || ch.kind == Nk.N_DOC) { continue; }
+        if (ch.kind != Nk.N_DECL_FN)
+        {
+            // const / static / type / extern declarations carry no AIR 4
+            // construct of their own: their values are already folded into
+            // function bodies by lowering time, so they are skipped.
+            continue;
+        }
+        int nc = register_fn(c, ch, fns, count);
+        if (nc < 0) { return -1; }
+        count = nc;
+    }
+    return count;
+}
+
+// ── software helpers for the operations AIR's kernel lacks ─────────────────
+// AIR 4's core has only add/sub/mul/eq/ult. Divisions, remainder, bitwise
+// operations and variable shifts lower to generated helper functions built
+// from that kernel (repeated subtraction / bit iteration), emitted once per
+// width on demand.
+
+const int HLP_UDIV = 0;
+const int HLP_UMOD = 1;
+const int HLP_SDIV = 2;
+const int HLP_SMOD = 3;
+const int HLP_AND  = 4;
+const int HLP_OR   = 5;
+const int HLP_XOR  = 6;
+const int HLP_SHL  = 7;
+const int HLP_SHRU = 8;
+const int HLP_SHRS = 9;
+const int HLP_KINDS = 10;
+
+fn int hlp_widx(TyInfo t)
+{
+    if (t.width == 8) { return 0; }
+    if (t.width == 16) { return 1; }
+    if (t.width == 32) { return 2; }
+    if (t.width == 64) { return 3; }
+    return -1;
+}
+
+fn char* hlp_kind_name(int kind)
+{
+    switch (kind)
+    {
+        case HLP_UDIV: return (char*)"udiv";
+        case HLP_UMOD: return (char*)"umod";
+        case HLP_SDIV: return (char*)"sdiv";
+        case HLP_SMOD: return (char*)"smod";
+        case HLP_AND:  return (char*)"and";
+        case HLP_OR:   return (char*)"or";
+        case HLP_XOR:  return (char*)"xor";
+        case HLP_SHL:  return (char*)"shl";
+        case HLP_SHRU: return (char*)"shru";
+        default:       return (char*)"shrs";
+    }
+}
+
+fn void hlp_name(char* out, usz cap, int kind, int widx)
+{
+    int width = 8;
+    if (widx == 1) { width = 16; }
+    else if (widx == 2) { width = 32; }
+    else if (widx == 3) { width = 64; }
+    snprintf(out, cap, "air4_%s_i%d", hlp_kind_name(kind), width);
+}
+
+// Marks helper (kind, type) as needed; returns its function name.
+fn char* hlp_use(Ctx* c, int kind, TyInfo t, char* out, usz cap)
+{
+    int w = hlp_widx(t);
+    if (w < 0) { fail(c, c.fn_decl, (char*)"unsupported operand width for helper"); out[0] = 0; return out; }
+    c.hlp_mask = c.hlp_mask | (1UL << (kind * 4 + w));
+    // Helpers whose generated bodies call other helpers textually.
+    if (kind == HLP_SDIV) { c.hlp_mask = c.hlp_mask | (1UL << (HLP_UDIV * 4 + w)); }
+    if (kind == HLP_SMOD) { c.hlp_mask = c.hlp_mask | (1UL << (HLP_UMOD * 4 + w)); }
+    if (kind == HLP_AND || kind == HLP_OR || kind == HLP_XOR)
+    {
+        c.hlp_mask = c.hlp_mask | (1UL << (HLP_UMOD * 4 + w));
+        c.hlp_mask = c.hlp_mask | (1UL << (HLP_UDIV * 4 + w));
+    }
+    hlp_name(out, cap, kind, w);
+    return out;
+}
+
+fn void hlps(Ctx* c, char* s)
+{
+    emit_indent(c);
+    emit_s(c, s);
+    emit_s(c, "\n");
+}
+
+fn void emit_helper_def(Ctx* c, int kind, int widx)
+{
+    char[96] nm;
+    hlp_name(&nm[0], 96, kind, widx);
+    char[8] ty;
+    ulong half = 128;
+    if (widx == 1) { copy_str(&ty[0], 8, "i16"); half = 32768; }
+    else if (widx == 2) { copy_str(&ty[0], 8, "i32"); half = 2147483648; }
+    else if (widx == 3) { copy_str(&ty[0], 8, "i64"); half = 9223372036854775808; }
+    else { copy_str(&ty[0], 8, "i8"); }
+    char[40] ty_s;
+    char[40] half_s;
+    char[40] two_s;
+    char[40] one_s;
+    char[40] zero_s;
+    char[40] neg1_s;
+    snprintf(&ty_s[0], 40, "%s", &ty[0]);
+    snprintf(&half_s[0], 40, "%llu:%s", half, &ty[0]);
+    snprintf(&two_s[0], 40, "2:%s", &ty[0]);
+    snprintf(&one_s[0], 40, "1:%s", &ty[0]);
+    snprintf(&zero_s[0], 40, "0:%s", &ty[0]);
+    snprintf(&neg1_s[0], 40, "1:i1");
+    char[64] udivn;
+    char[64] umodn;
+    char[64] sdivn;
+    hlp_name(&udivn[0], 64, HLP_UDIV, widx);
+    hlp_name(&umodn[0], 64, HLP_UMOD, widx);
+    hlp_name(&sdivn[0], 64, HLP_SDIV, widx);
+    char[160] b;
+    char[96] l;
+
+    hlps(c, (char*)"");
+    snprintf(&b[0], 160, "def @%s(%%a: %s, %%b: %s) -> %s as ^done {", &nm[0], &ty_s[0], &ty_s[0], &ty_s[0]);
+    hlps(c, &b[0]);
+
+    if (kind == HLP_UDIV || kind == HLP_UMOD || kind == HLP_SDIV || kind == HLP_SMOD)
+    {
+        bool is_div = (kind == HLP_UDIV || kind == HLP_SDIV);
+        bool is_signed = (kind == HLP_SDIV || kind == HLP_SMOD);
+        char[64] inner;
+        if (is_signed) { hlp_name(&inner[0], 64, is_div ? HLP_UDIV : HLP_UMOD, widx); }
+        else { copy_str(&inner[0], 64, &nm[0]); }
+
+        snprintf(&b[0], 160, "  let %%bz = eq(%%b, %s);", &zero_s[0]);
+        hlps(c, &b[0]);
+        hlps(c, "  if %bz {");
+        hlps(c, "    trap;");
+        hlps(c, "  } else {");
+        if (!is_signed && is_div)
+        {
+            snprintf(&b[0], 160, "    join ^k(%%q: %s, %%r: %s) {", &ty_s[0], &ty_s[0]);
+            hlps(c, &b[0]);
+            hlps(c, "      let %lt = ult(%r, %b);");
+            hlps(c, "      if %lt {");
+            hlps(c, "        \xe2\x9f\xa8 %q | ^done\xe2\x9f\xa9");
+            hlps(c, "      } else {");
+            snprintf(&b[0], 160, "        let %%nq = add(%%q, %s);", &one_s[0]);
+            hlps(c, &b[0]);
+            hlps(c, "        let %nr = sub(%r, %b);");
+            hlps(c, "        jump ^k(%nq, %nr);");
+            hlps(c, "      }");
+            hlps(c, "    } in {");
+            snprintf(&b[0], 160, "      jump ^k(%s, %%a);", &zero_s[0]);
+            hlps(c, &b[0]);
+            hlps(c, "    }");
+        }
+        else if (!is_signed)
+        {
+            snprintf(&b[0], 160, "    join ^k(%%r: %s) {", &ty_s[0]);
+            hlps(c, &b[0]);
+            hlps(c, "      let %lt = ult(%r, %b);");
+            hlps(c, "      if %lt {");
+            hlps(c, "        \xe2\x9f\xa8 %r | ^done\xe2\x9f\xa9");
+            hlps(c, "      } else {");
+            hlps(c, "        let %nr = sub(%r, %b);");
+            hlps(c, "        jump ^k(%nr);");
+            hlps(c, "      }");
+            hlps(c, "    } in {");
+            hlps(c, "      jump ^k(%a);");
+            hlps(c, "    }");
+        }
+        else if (is_div)
+        {
+            snprintf(&b[0], 160, "    let %%as = add(%%a, %s);\n    let %%an = ult(%%as, %s);", &half_s[0], &half_s[0]);
+            hlps(c, &b[0]);
+            snprintf(&b[0], 160, "    let %%bs = add(%%b, %s);\n    let %%bn = ult(%%bs, %s);", &half_s[0], &half_s[0]);
+            hlps(c, &b[0]);
+            snprintf(&b[0], 160, "    let %%aa = sub(0:%s, %%a);", &ty_s[0]); hlps(c, &b[0]);
+            snprintf(&b[0], 160, "    let %%bb = sub(0:%s, %%b);", &ty_s[0]); hlps(c, &b[0]);
+            snprintf(&b[0], 160, "    join ^sa(%%ua: %s) {", &ty_s[0]);
+            hlps(c, &b[0]);
+            snprintf(&b[0], 160, "      join ^sb(%%ub: %s) {", &ty_s[0]);
+            hlps(c, &b[0]);
+            hlps(c, "        let %eqn = eq(%an, %bn);");
+            hlps(c, "        let %neg = sub(1:i1, %eqn);");
+            snprintf(&b[0], 160, "        let %%uq = call @%s(%%ua, %%ub);", &inner[0]);
+            hlps(c, &b[0]);
+            snprintf(&b[0], 160, "        let %%sq = sub(0:%s, %%uq);", &ty_s[0]); hlps(c, &b[0]);
+            hlps(c, "        if %neg {");
+            hlps(c, "          \xe2\x9f\xa8 %sq | ^done\xe2\x9f\xa9");
+            hlps(c, "        } else {");
+            hlps(c, "          \xe2\x9f\xa8 %uq | ^done\xe2\x9f\xa9");
+            hlps(c, "        }");
+            hlps(c, "      } in {");
+            hlps(c, "        if %bn { jump ^sb(%bb); } else { jump ^sb(%b); }");
+            hlps(c, "      }");
+            hlps(c, "    } in {");
+            hlps(c, "      if %an { jump ^sa(%aa); } else { jump ^sa(%a); }");
+            hlps(c, "    }");
+        }
+        else
+        {
+            snprintf(&b[0], 160, "    let %%as = add(%%a, %s);\n    let %%an = ult(%%as, %s);", &half_s[0], &half_s[0]);
+            hlps(c, &b[0]);
+            snprintf(&b[0], 160, "    let %%bs = add(%%b, %s);\n    let %%bn = ult(%%bs, %s);", &half_s[0], &half_s[0]);
+            hlps(c, &b[0]);
+            snprintf(&b[0], 160, "    let %%aa = sub(0:%s, %%a);", &ty_s[0]); hlps(c, &b[0]);
+            snprintf(&b[0], 160, "    let %%bb = sub(0:%s, %%b);", &ty_s[0]); hlps(c, &b[0]);
+            snprintf(&b[0], 160, "    join ^sa(%%ua: %s) {", &ty_s[0]);
+            hlps(c, &b[0]);
+            snprintf(&b[0], 160, "      join ^sb(%%ub: %s) {", &ty_s[0]);
+            hlps(c, &b[0]);
+            snprintf(&b[0], 160, "        let %%ur = call @%s(%%ua, %%ub);", &inner[0]);
+            hlps(c, &b[0]);
+            snprintf(&b[0], 160, "        let %%sr = sub(0:%s, %%ur);", &ty_s[0]); hlps(c, &b[0]);
+            hlps(c, "        if %an {");
+            hlps(c, "          \xe2\x9f\xa8 %sr | ^done\xe2\x9f\xa9");
+            hlps(c, "        } else {");
+            hlps(c, "          \xe2\x9f\xa8 %ur | ^done\xe2\x9f\xa9");
+            hlps(c, "        }");
+            hlps(c, "      } in {");
+            hlps(c, "        if %bn { jump ^sb(%bb); } else { jump ^sb(%b); }");
+            hlps(c, "      }");
+            hlps(c, "    } in {");
+            hlps(c, "      if %an { jump ^sa(%aa); } else { jump ^sa(%a); }");
+            hlps(c, "    }");
+        }
+        hlps(c, "  }");
+        hlps(c, "}");
+        return;
+    }
+
+    if (kind == HLP_AND || kind == HLP_OR || kind == HLP_XOR)
+    {
+        snprintf(&b[0], 160, "    join ^k(%%x: %s, %%y: %s, %%acc: %s, %%p: %s) {", &ty_s[0], &ty_s[0], &ty_s[0], &ty_s[0]);
+        hlps(c, &b[0]);
+        snprintf(&b[0], 160, "      let %%pz = eq(%%p, %s);", &zero_s[0]);
+        hlps(c, &b[0]);
+        hlps(c, "      if %pz {");
+        hlps(c, "        \xe2\x9f\xa8 %acc | ^done\xe2\x9f\xa9");
+        hlps(c, "      } else {");
+        snprintf(&b[0], 160, "        let %%xm = call @%s(%%x, %s);", &umodn[0], &two_s[0]);
+        hlps(c, &b[0]);
+        snprintf(&b[0], 160, "        let %%ym = call @%s(%%y, %s);", &umodn[0], &two_s[0]);
+        hlps(c, &b[0]);
+        snprintf(&b[0], 160, "        let %%xd = call @%s(%%x, %s);", &udivn[0], &two_s[0]);
+        hlps(c, &b[0]);
+        snprintf(&b[0], 160, "        let %%yd = call @%s(%%y, %s);", &udivn[0], &two_s[0]);
+        hlps(c, &b[0]);
+        if (kind == HLP_AND)
+        {
+            hlps(c, "        let %bit = mul(%xm, %ym);");
+        }
+        else if (kind == HLP_OR)
+        {
+            hlps(c, "        let %xy = mul(%xm, %ym);");
+            snprintf(&b[0], 160, "        let %%xr = add(%%xm, %%ym);\n        let %%bit = sub(%%xr, %%xy);"); hlps(c, &b[0]);
+        }
+        else
+        {
+            hlps(c, "        let %xy = mul(%xm, %ym);");
+            snprintf(&b[0], 160, "        let %%xy2 = mul(%%xy, %s);", &two_s[0]);
+            hlps(c, &b[0]);
+            snprintf(&b[0], 160, "        let %%xr = add(%%xm, %%ym);\n        let %%bit = sub(%%xr, %%xy2);"); hlps(c, &b[0]);
+        }
+        hlps(c, "        let %bp = mul(%bit, %p);");
+        hlps(c, "        let %na = add(%acc, %bp);");
+        snprintf(&b[0], 160, "        let %%np = mul(%%p, %s);", &two_s[0]);
+        hlps(c, &b[0]);
+        hlps(c, "        jump ^k(%xd, %yd, %na, %np);");
+        hlps(c, "      }");
+        hlps(c, "    } in {");
+        snprintf(&b[0], 160, "      jump ^k(%%a, %%b, %s, %s);", &zero_s[0], &one_s[0]);
+        hlps(c, &b[0]);
+        hlps(c, "    }");
+        hlps(c, "}");
+        return;
+    }
+
+    if (kind == HLP_SHL || kind == HLP_SHRU || kind == HLP_SHRS)
+    {
+        snprintf(&b[0], 160, "    join ^k(%%r: %s, %%i: %s) {", &ty_s[0], &ty_s[0]);
+        hlps(c, &b[0]);
+        hlps(c, "      let %lt = ult(%i, %b);");
+        hlps(c, "      if %lt {");
+        if (kind == HLP_SHL)
+        {
+            hlps(c, "        let %nr = add(%r, %r);");
+        }
+        else
+        {
+            char[64] dvn;
+            hlp_name(&dvn[0], 64, kind == HLP_SHRU ? HLP_UDIV : HLP_SDIV, widx);
+            snprintf(&b[0], 160, "        let %%nr = call @%s(%%r, %s);", &dvn[0], &two_s[0]);
+            hlps(c, &b[0]);
+        }
+        snprintf(&b[0], 160, "        let %%ni = add(%%i, %s);", &one_s[0]);
+        hlps(c, &b[0]);
+        hlps(c, "        jump ^k(%nr, %ni);");
+        hlps(c, "      } else {");
+        hlps(c, "        \xe2\x9f\xa8 %r | ^done\xe2\x9f\xa9");
+        hlps(c, "      }");
+        hlps(c, "    } in {");
+        snprintf(&b[0], 160, "      jump ^k(%%a, %s);", &zero_s[0]);
+        hlps(c, &b[0]);
+        hlps(c, "    }");
+        hlps(c, "}");
+        return;
+    }
+}
+
+fn void emit_helpers(Ctx* c)
+{
+    for (int kind = 0; kind < HLP_KINDS; kind++)
+    {
+        for (int w = 0; w < 4; w++)
+        {
+            ulong bit = 1UL << (kind * 4 + w);
+            if ((c.hlp_mask & bit) != 0) { emit_helper_def(c, kind, w); }
+        }
+    }
+}
+
+fn int emit(Node* root, pfront_core::Interner* names, char* source_path, char* output_path)
+{
+    if (root == null || root.kind != Nk.N_PROGRAM)
+    {
+        if (output_path != null) { (void)remove(output_path); }
+        printf("air4: %s: unsupported source; no AIR 4 file written\n", source_path);
+        return 1;
+    }
+    Ctx* c = null;
+    c = (Ctx*)calloc(1, @sizeof(c[0]));
+    if (c == null)
+    {
+        printf("air4: out of memory; no AIR 4 file written\n");
+        return 1;
+    }
+    c.names = names;
+    c.src_path = source_path;
+    c.depth = 0;
+    c.err = null;
+    c.err_at = null;
+    c.terminated = false;
+
+    FnEnt[MAX_FNS] fns;
+    int n = scan_program(c, root, &fns[0]);
+    if (n < 0 || c.err != null)
+    {
+        Node* at = c.err_at != null ? c.err_at : root;
+        printf("air4: %s:%d:%d: AIR 4 lowering: %s; no AIR 4 file written\n",
+               source_path, at.line, at.col, c.err != null ? c.err : (char*)"unsupported source");
+        if (output_path != null) { (void)remove(output_path); }
+        free(c);
+        return 1;
+    }
+    c.fns = &fns[0];
+    c.fn_n = n;
+
+    buf_init(&c.out);
+    c.cur = &c.out;
+    emit_s(c, "air 4.0;\nmodule @Pfront {\n");
+    for (int i = 0; i < c.fn_n && c.err == null; i++) { emit_fn(c, &c.fns[i]); }
+    if (c.err == null) { emit_helpers(c); emit_s(c, "}\n"); }
+    if (c.err != null)
+    {
+        Node* at = c.err_at != null ? c.err_at : root;
+        printf("air4: %s:%d:%d: AIR 4 lowering: %s; no AIR 4 file written\n",
+               source_path, at.line, at.col, c.err);
+        if (output_path != null) { (void)remove(output_path); }
+        buf_free(&c.out);
+        free(c);
+        return 1;
+    }
+    if (output_path == null)
+    {
+        printf("air4: output path is required\n");
+        buf_free(&c.out);
+        free(c);
+        return 1;
+    }
+
+    char[4112] tmp;
+    copy_str(&tmp[0], 4112, output_path);
+    append_str(&tmp[0], 4112, ".tmp");
+    (void)remove(&tmp[0]);
+    void* f = fopen(&tmp[0], "w");
+    if (f == null)
+    {
+        (void)remove(output_path);
+        printf("air4: cannot open temporary output file; no AIR 4 file written\n");
+        buf_free(&c.out);
+        free(c);
+        return 1;
+    }
+    if (c.out.data != null && c.out.len > 0) { (void)fputs(c.out.data, f); }
+    int cerr = fclose(f);
+    if (cerr != 0 || rename(&tmp[0], output_path) != 0)
+    {
+        (void)remove(&tmp[0]);
+        (void)remove(output_path);
+        printf("air4: failed to write complete output; no AIR 4 file published\n");
+        buf_free(&c.out);
+        free(c);
+        return 1;
+    }
+    printf("air4: %d function(s) lowered -> %s\n", n, output_path);
+    buf_free(&c.out);
+    free(c);
+    return 0;
+}

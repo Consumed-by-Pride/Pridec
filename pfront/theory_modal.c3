@@ -498,6 +498,31 @@ fn void UbTracker.init(UbTracker* u, pfront_core::DiagBag* d,
     u.unsafe_depth = 0;
 }
 
+/*
+ `ub!` is the documented way to END a path: reference v.md §14 writes it as a
+ clause body (`| (_, 0) -> ub! "division by zero"`) under a signature that
+ already carries `! [UB]`. Such a site is a *declaration* -- visible in the
+ signature, named in the message -- and needs no `unsafe` wrapper.
+
+ What `unsafe` marks is the hidden claim: a `ub!` smuggled inside a larger
+ expression (`let x = ub! "..."`, `f(ub! "..") + 1`), where the reader of the
+ expression never sees that the operand is a trap. E3230 is for those.
+*/
+fn bool ub_ends_path(Node* parent)
+{
+    if (parent == null) { return true; }
+    switch (parent.kind)
+    {
+        case N_CLAUSE:       return true;
+        case N_MATCH_ARM:    return true;
+        case N_BLOCK:        return true;
+        case N_STMT_EXPR:    return true;
+        case N_PROGRAM:      return true;
+        case N_MODULE:       return true;
+        default:             return false;
+    }
+}
+
 fn void UbTracker.walk(UbTracker* u, Node* n, int depth)
 {
     if (n == null || depth > MODAL_MAX_DEPTH) { return; }
@@ -514,9 +539,13 @@ fn void UbTracker.walk(UbTracker* u, Node* n, int depth)
         case N_EXPR_UB:
         {
             u.ub_sites = u.ub_sites + 1;
-            // Declaring UB is a promise the compiler may exploit; it belongs
-            // inside `unsafe` where the reader expects such promises.
-            if (u.unsafe_depth == 0)
+            // Declaring UB is a promise the compiler may exploit. Made where
+            // it is the whole point of the path -- a clause or arm body, a
+            // statement, a block result -- it is already visible and named,
+            // and the signature carries `! [UB]`; that is the documented
+            // form and needs no wrapper. Made *inside* a larger expression it
+            // is a hidden trap in an operand, and that is what E3230 is for.
+            if (u.unsafe_depth == 0 && !ub_ends_path(n.parent))
             {
                 u.ub_outside_unsafe = u.ub_outside_unsafe + 1;
                 u.diags.error_hint(pfront_core::Phase.PH_RESOLVE, 3230, n.line, n.col,

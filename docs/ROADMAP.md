@@ -1,0 +1,539 @@
+# Pride — roadmap
+
+**This document is the handoff.** If you are a fresh instance with no context,
+read §1–§4 before touching code. Every number here was measured, not estimated.
+Every number has the command that produces it.
+
+Last measured: `54f179b`, 2026-12-13.
+
+---
+
+## 1. The goal
+
+Pride is a systems language. The target:
+
+- **Runtime speed: at or above Rust.** The lever is not the frontend — it is
+  monomorphization, the AIR optimizer, and codegen.
+- **Compile speed: far faster than Rust** for ordinary `.pie` source. Slowdowns
+  from IRDL / PGN metaprogramming are acceptable and expected — that is the
+  programmer choosing to do more work.
+- **The programmer is treated as competent.** Errors are precise and
+  convoluted, not hand-holding. Rust's ~700 `E0xxx` codes is the right shape;
+  Pride currently emits **142** distinct codes. Exit code 1 means warnings.
+- **Nothing is hidden.** Every layer — AST, types, AIR, optimization passes —
+  is inspectable and overridable from the language.
+- **C++ with functional flavor, extreme metaprogramming, few restrictions.**
+
+The frontend is everything that emits AIR: `pfront/*.c3` and
+`pfront/pear_ir/*.c3`. The backend consumes `.air`. That boundary is settled.
+
+---
+
+## 2. Invariants — read these before writing any code
+
+These exist because the project drifted badly once. Each one is a rule that a
+previous failure earned.
+
+1. **No padding, no stubs.** A line of code must back a capability with a probe
+   and a gate run. The 2026-11-27 reality audit found stubs and shamed them;
+   they were deleted. Do not reintroduce them.
+2. **Every campaign row lands with its gates green.** Never a commit that
+   trades a gate for LoC. Baselines live in `tests/baselines.tsv`.
+3. **A theory pass that nothing consumes is decoration.** If a module cannot
+   influence a decision the compiler makes, it does not count toward
+   capability — only toward line count. Prefer wiring to writing (§5 Phase 2).
+4. **Refusals must be honest.** A construct the lowerer cannot model must
+   refuse loudly, never lower silently to something wrong. `air_low` already
+   does this; keep it.
+5. **Do not grow Stage A by widening the grammar.** Grammar growth is a design
+   decision for the owner. Stage A grows through recovery, diagnostics,
+   attributes and pretty-printing (§5 Phase 0).
+6. **The document must stay true.** If you change behaviour, change this file
+   or the doc that describes it, in the same commit.
+
+---
+
+## 2a. The goal this plan serves
+
+Quoted from `VISION.md`, because every phase budget below is justified by it and
+a plan without the goal is just numbers:
+
+> **"The genuinely most complex language of all time which works better than any
+> other language if you could use it"**
+
+Three clauses, all binding: *expressive reach* (the theory), *demonstrably
+better* (the optimiser and the backend), *if you could use it* (the precondition
+that is currently unmet). When a phase choice is ambiguous, clause three decides —
+see `docs/dev/WHERE_PRIDE_IS.md` for the measurement that makes it binding.
+
+## 3. Baseline — measured, not remembered
+
+| Metric | Value | Command |
+|---|---:|---|
+| Frontend `.c3` lines | **117,144** | `find pfront -name '*.c3' \| xargs wc -l \| tail -1` |
+| Modules | 137 | `ls pfront/*.c3 pfront/pear_ir/*.c3 \| wc -l` |
+| Theory layer | **46,178** (39%) | `find pfront -name 'theory_*.c3' \| xargs wc -l \| tail -1` |
+| AIR / pear_ir | **22,183** | `find pfront/pear_ir -name '*.c3' \| xargs wc -l \| tail -1` |
+| Stage A (lex+parse+resolve+fmt+ext) | **17,602** | `wc -l pfront/pfront_{lex,parse,resolve,fmt,ext}.c3` |
+| Optimizer passes (AIR-level) | **9,063** | see §4 |
+| Type layer (`types`+`obligation`+`query`+`trail`+`diff`+`bridge`+`gate`) | **4,294** | `cat pfront/pfront_{types,obligation,typequery,typetrail,typediff,subtypebridge}.c3 pfront/theory_gate.c3 \| wc -l` |
+| Const eval (`pfront_constfold.c3`) | **983** | `wc -l pfront/pfront_constfold.c3` |
+| AST pretty-printer (`pfront_dump.c3`) | **374** | `wc -l pfront/pfront_dump.c3` |
+| Distinct diagnostic codes | **142** | `grep -rhoE "PH_[A-Z]+, *[0-9]{3,5}" pfront/*.c3 \| grep -oE "[0-9]{3,5}" \| sort -u \| wc -l` |
+| Self-compile time | **2.4 s** | timed `c3c` build of all 131 modules |
+
+**Gates (all green at baseline):**
+
+```
+pfront 187/0 · conformance 262/0 (29 advisory skips) · stdlib 261/261
+fmt 608/0 · exec 46/0 · air 308/0 · contracts 12/0 · grown 58/58
+```
+
+Corpus sanity: **856 of 997** sources under `tests/ examples/ stdlib/` compile
+with 0 errors. The 141 that do not are almost entirely intentional negative
+fixtures. Do not "fix" them without checking `EXPECT_*` lines first.
+
+---
+
+## 4. The diagnosis — why it got messy
+
+**Five incompatible notions of "what a program is" coexist:**
+
+1. **PNode** — the untyped AST. This is what actually gets compiled.
+2. **AIR 1.0** — the λ̄μμ̃ vision (`docs/specs/AIR-1.0-vision.md`, deleted
+   2026-12-11). Aspirational; recoverable via
+   `git show dc3b8ad^:docs/specs/AIR-1.0-vision.md`.
+3. **AIR 3.1** — the implemented text format (`docs/specs/AIR.md`). This is a
+   **serialization boundary**, not an analysis site.
+4. **The theory layer** — 47 modules, **45,872 lines**, modelling types,
+   records, effects, linearity, subtyping, session types, modal TT, SSA, … in
+   47 separate worlds.
+5. **`legacy/pride1`** — the previous compiler, 47,187 lines, still in tree.
+
+Rust has one chain — `source → HIR → MIR → codegen` — and every line serves it.
+That is why 450k lines there are not messy.
+
+**The structural bug:** the theory layer operates on the *untyped* PNode and is
+**entirely advisory**. From `pfront/README.md`: *"no theory pass rejects a
+program. They report."* And measured:
+
+Measured from real `import` statements, the theory layer is a **genuine
+dependency lattice**, not a flat list:
+
+- `theory_term` is imported by ~32 modules — its `Term` type is shared.
+- `theory_bidi` builds on `theory_cmtt` + `theory_modal`;
+  `theory_eclass` on `theory_egraph`; `theory_irdlssa` on `theory_irdl`;
+  `theory_cmtt_meta` on `theory_cmtt` + `theory_setops` + `theory_hered`.
+- `theory_check.c3` imports ~45 of them and sequences the pipeline.
+
+So **the theory layer does compose with itself.** That is real structure and it
+should not be thrown away.
+
+**The actual gap is narrower and sharper:** the lattice never touches the
+*compiler's* decisions. `theory_check` runs after resolution, reads PNode,
+collects verdicts into diagnostics, and nothing feeds back into typing or
+lowering. `theory_subtype_engine.c3` computes real DNF emptiness and the answer
+becomes a diagnostic string.
+
+So the typing stayed *advisory* relative to compilation — not because the
+theory modules cannot talk to each other, but because the seam to the compiler
+does not exist. That is a much smaller missing piece than a rewrite, and it is
+why Phase 2 is mostly *plumbing* rather than new theory.
+
+**Against Rust's stage table:**
+
+| Stage | Rust | Pride | Ratio |
+|---|---:|---:|---:|
+| Stage A — lex/parse/expand | 116,838 | 17,602 | 15% |
+| MIR build (source → IR emit) | 21,572 | **22,183** | **103%** |
+| Type checking + inference | ~113,000 | 6,625 | 6% |
+| MIR optimization passes | 33,932 | 9,063 | 27% |
+| Const eval | 21,007 | 983 | 5% |
+| Trait selection / solver | 66,000 | 0 consumable | — |
+
+**AIR emission is already at parity with rustc.** That is not the problem and
+should not be rewritten. The hole is Stage B, and within Stage B it is
+concentrated almost entirely in one place:
+
+> **`pfront_types.c3` is 1,153 lines.** In rustc the equivalent data structure
+> (`rustc_type_ir`) anchors ~138,000 lines of typeck, trait selection,
+> inference and the solver.
+
+You cannot build 300k lines of Stage B on a 1.1k-line type module. That is the
+whole of it.
+
+---
+
+## 5. The plan
+
+Order matters. Doing these out of order produces 190k lines with 80k orphaned.
+
+### Phase 0 — Benchmark harness (~500 lines) — **DEFERRED BY OWNER**
+
+> **Owner decision (2026-12-13): Phase 0 starts only after Stage A (Phase 3) is
+> complete.** Do not start it early. It remains the first thing after Stage A.
+> The reasoning below still stands; it is a sequencing decision, not a reversal.
+
+`docs/pfront/REPORT.md` says *"Performance is unknown. No benchmarks have been
+run."* — so there is no measured target while Stage A is being finished.
+
+- Wall-clock benchmark harness over the corpus (compile time per source).
+- Steady-state runtime benchmarks: `examples/tokei` is the natural candidate
+  (a real multi-module program, already in tree).
+- Record in a tracked file so trends are visible across commits.
+
+**Exit:** a committed table of numbers. No optimization work before this
+exists.
+
+### Phase 1 — `pfront_types` becomes a real type IR (~5–7k) — **IN PROGRESS**
+
+The keystone. Nothing else in Stage B works without it.
+
+- Interned types with canonical forms. **Already present** (`TypeTable.interm`,
+  hash-consed; that part of the phase was smaller than budgeted).
+- Inference variables on a proper union-find in the compiler's path.
+  **Already present** — `TypeTable.find` has path compression and level-based
+  generalisation. `theory_subtype_engine.c3`'s copy is still parallel; folding it
+  in is Phase 2's job, not this one.
+- An `Obligation` type: something the checker can be *asked* and can *answer*.
+  **LANDED** — `pfront_obligation.c3`, 1,275 lines.
+- A query/caching layer so checking is incremental. **LANDED** —
+  `pfront_typequery.c3`, 420 lines.
+
+**Exit:** an obligation can be created, deferred, and solved; `pfront_check`
+and `pfront_infer` are its only clients; existing gates stay green.
+**Met** — `pfront_infer` routes through it; gates green.
+
+**Landed beyond the bullets, because the bullets were not sufficient:**
+
+`pfront_typetrail.c3` (290 lines) — an undo log. Unification was destructive and
+irreversible, and a FAILED unification can still bind variables before reaching
+the element that disagrees: unifying `(*T, bool)` against `(*i64, u8)` binds
+`T := i64` and *then* fails, leaving the table holding a binding from a reported
+failure. Every union-find `link` write now goes through one function (there were
+five separate assignments), path compression included — a rollback that skips it
+leaves the table's answers depending on the order of previous queries, which is a
+nondeterministic compiler.
+
+`pfront_typediff.c3` (355 lines) — locates WHERE two types diverge, as a path
+("element 1 > pointee"), composed with the obligation's reason rather than
+competing with it.
+
+**Measured, not assumed:** `stdlib/hash.pie` reports 687 query entries and a 63%
+hit rate (1,170 annotation mappings that no longer re-walk the type structure),
+and a harness proved that a failed obligation leaves a variable free afterwards
+while a successful one commits.
+
+**What is deliberately absent:** parallelism, cross-file incrementality, a
+dependency graph between queries, and a real scheduler. rustc_query_system has
+all four and each is worth building only once the layer below is known correct.
+The exit criterion is obligations created, deferred and solved — not a
+scheduler. Building the scheduler first would be guessing at the shape of a
+workload nobody has measured.
+
+**Do not:** make this a rewrite of `pfront_types`. Extend it. Its 1,153 lines
+are the correct starting shape.
+
+### Phase 2 — make the theory layer consumable (~10–15k) — **the payoff phase**
+
+This is where 45,872 existing lines start earning.
+
+Wire each theory module to a real consumer. Each seam is 1–3k and converts
+5–10k of dead theory into load-bearing analysis:
+
+| Theory module | Becomes the consumer for |
+|---|---|
+| `theory_subtype_engine` | the `Obligation` solver that typeck calls |
+| `theory_records` | field access and struct-literal checking |
+| `theory_linearity` | a real escape/borrow check that can **reject** |
+| `theory_effects` | effect-row checking in `pfront_check` |
+| `theory_rowinfer` | row inference driven by the type IR |
+| `theory_stratified` | positivity/termination that rejects a bad definition |
+
+**Entry criterion:** Phase 1 landed. Note the lattice already composes
+internally (§4) — the work here is the *seam to the compiler*, which is why it
+is plumbing-heavy and could come in under budget. **This phase is not
+optional** — if the theory layer must stay advisory, Phases 1 and 2 evaporate
+and the plan tops out near 170k. Owner decision required; see §7.
+
+**Exit:** at least three theory modules can *reject* a program (exit code 2,
+not a note), and each has a `tests/pfront` fixture that proves it.
+
+**Exit criterion: MET (2026-12-10).** Four modules refuse, one fixture each:
+
+| Module | Code | Fixture | Mechanism |
+|---|---|---|---|
+| `theory_linearity` | E4160/61/66 | `87_ownership.pie`, `98_ownership_gate.pie` | promoted by `theory_gate` |
+| `theory_symexe` | E4055/57 | `82_symexe_paths.pie`, `40_interval_divzero.pie`, `98_ownership_gate.pie` | promoted by `theory_gate` |
+| `theory_mu` | E4250 | `95_mu.pie`, `98_ownership_gate.pie` | promoted by `theory_gate` |
+| `theory_stratified` | E4240 | `94_strata.pie` (+ fuzz corpus) | emits `SEV_ERROR` directly |
+
+Two mechanisms, one contract: `theory_gate` promotes what two analyses proved by
+moving warning→error in the finished bag, and `theory_stratified` raises its own
+error. Both end at exit 2, and neither bypasses the harness rule that `errors`
+equals the number of `error[` lines. Any further module may join either class;
+what must not happen is a fourth mechanism.
+
+**Status: IN PROGRESS — 2 of 6 seams landed, exit criterion met.**
+
+*Landed: `theory_subtype_engine` → `ObligationSet.solve_subtype`.*
+`pfront/pfront_subtypebridge.c3` (352 lines) translates `TypeTable` ids into
+`theory_setops::TypeStore` and asks `theory_subtype_engine::Engine.decide_le`.
+It is the solver's **third** opinion — after `unify` (which also binds
+variables) and after the flat structural walk (which is cheap and covers shaped
+types the bridge refuses to represent).
+
+Measured on a 14×14 grid of set-shaped types (196 pairs, `bool`, `char`,
+`string`, `unit`, `never`, `top`, three unions, two intersections, two
+complements, a nested union):
+
+| | |
+|---|---:|
+| pairs where both agree the answer is YES | 89 |
+| pairs where both agree the answer is NO | 104 |
+| containments the flat walk **cannot prove** | 3 |
+| pairs where the flat walk says YES and the engine says NO | **0** |
+
+The capability gain is `(bool ∩ char) ≤ never`: a disjoint intersection is
+bottom, and bottom is a subtype of bottom, but the flat walk has no rule that
+`bool` and `char` are disjoint. The other two are the same type id reached by a
+different construction.
+
+*Design constraint worth keeping:* the bridge honours `TRI_TRUE` by **admitting**
+the obligation, but `TRI_FALSE` does **not** reject on its own — it only
+supplies the reason text. The engine sees a fragment of the type language, and a
+fragment is not entitled to condemn a whole type. `TRI_UNKNOWN` (cap fired,
+uneliminable negation) maps to *defer*, never to *no*. Types containing a
+`TY_VAR`, and all sized ints/floats/pointers/arrays/tuples/functions/named
+types, are **not translated** — one `ST_PRIM` int tag would conflate `i32` with
+`i64` and answer YES across a width the language disallows.
+
+*Landed seam #2: `theory_linearity` + `theory_symexe` → `theory_gate`.* `pfront/theory_gate.c3`
+(301 lines) is not a checker: it reads the finished `DiagBag` and decides what a
+finding MEANS for the build. The decision is a table of classes, not a severity
+flag:
+
+- double free, use-after-free, overwrite-while-owned, division by zero on a
+  feasible path, assertion false on a feasible path → **undefined**, promoted to
+  errors, no flag.
+- a recursive type with no finite value (E4250) → **proof**, promoted. The
+  line the table draws is proof vs. certificate, not severity: a structural
+  claim holds for every input, while a certificate resting on sampled values or
+  on a policy choice (a leak is defined, just wasteful) needs an opt-in.
+- a leak → provable but **defined**, so it stays a warning unless the owner
+  passes `--deny-leaks`.
+- a `may` finding (a note: frees on one branch, not the other) → never promoted,
+  in either mode. "may leak if n <= 0" is a claim about an input the gate does
+  not have.
+
+Measured on 1,142 corpus + stdlib + conformance files: **4 rejected, all of them
+fixtures written to contain the bug.** Zero false positives is what licenses the
+promotion; the class table is the one place that judgement lives, so the next
+analysis joins by naming a code rather than by inventing a standard.
+
+*Consumed, not just produced:* `pfront_obligation.c3`'s `explain()` now reads
+`o.reason` (`OB_DISJOINT`, code 3716) instead of rebuilding "X is not Y" from the
+two type names. A refuted set relation therefore reads "the set algebra separates
+`str` from `(bool ∪ char)`: they share no value", which is the fact only the third
+opinion knows. The bridge still does not reject on its own — it explains.
+
+*Remaining seams (4):* `theory_records` → field/struct-literal checking,
+`theory_linearity` → an escape check that proves (not just notes) a borrow
+outlives its scope, `theory_effects` → effect-row checking in `pfront_check`,
+`theory_rowinfer`.
+
+*Still not done from Phase 1:* `pfront_check.c3` is still not an obligation
+client, and `theory_subtype_engine`'s own parallel union-find is not yet folded
+into `TypeTable` — until it is, the bridge translates between two stores rather
+than removing one, which is the reason the third seam above cost 352 lines
+instead of the ~1k a fresh consumer would.
+
+### Phase 3 — Stage A beyond parity (~28–32k) — owner wants this
+
+Stage A is 17,602 lines, 15% of rustc's. But rustc's Stage A is dominated by
+things Pride does differently on purpose (`rustc_expand` 12.5k,
+`rustc_builtin_macros` 12.7k — Pride does metaprogramming at the AST level via
+IRDL/quote/splice/reify). **Do not grow Stage A by widening the grammar.**
+
+Four items are genuinely missing and each is independently verifiable:
+
+**3a. Diagnostics overhaul (~7k).** 142 codes → 400+.
+- Rich spans, labels, machine-applicable suggestions.
+- Every `Obligation` failure from Phase 1 gets a code. Do not invent codes;
+  let them fall out of the solver's failure modes.
+- `rustc_lint_defs` alone is 6,624 lines — the definitions are the work.
+
+**3b. AST pretty-printer with round-trip property (~5k). — IN PROGRESS**
+
+`pfront_dump.c3` was 374 lines (a debug renderer); `rustc_ast_pretty` is 5,211.
+
+**Landed:** `--print-src` emits re-parseable `.pie` from the final tree,
+`-o FILE` writes it to a separate stream. `tests/pfront/roundtrip.sh` is the
+gate, with a recorded floor in `tests/pfront/roundtrip.floor`.
+
+**Current: 709 of 741 valid sources round-trip (96%)**, floor recorded at 709.
+The 32 remaining failures are the honest backlog; do not claim them.
+
+The climb from 570 to 709 was 25 printer bugs, and they were not one kind of
+mistake. Three classes are worth naming because they generalise:
+
+1. **Constructs with no case at all.** `perform`, `alloc`'s bare-identifier type,
+   interface members, pointer-to-array types. A missing case falls through to a
+   `/* unprintable */` placeholder that is not valid source.
+2. **Two spellings, one node kind.** A function has a clause form and a brace
+   form, and `type_ann` means different things in each; `dialect`, `interface`
+   and the unnamed IRDL block are all `N_DECL_INTERFACE`; a `rewrite` block is
+   an `N_DECL_FN`. `NF_SYNTHETIC` and `name_id` are the discriminators.
+3. **The tree the printer reads is not always the tree that was parsed.** The
+   CRDT split-reduction pass splices synthesized nodes into the program in
+   place, and the printer emitted the transformation -- output naming bindings
+   that exist nowhere in the source. Everything a transform synthesizes carries
+   `NF_SYNTHETIC`; a consumer must filter it or it prints fiction.
+
+A fourth class was not a printer bug at all: **the gate was wrong about 16
+files**. `use a.b` resolves against the importing file's directory, so writing
+the round-trip output into a temp directory made every intra-project import fail
+with E2002 and counted it against the printer. The gate now writes beside the
+source. A gate that lies about what failed is worse than no gate, because it
+sends you to fix the wrong file -- this one cost two analysis passes before the
+failure list was trustworthy.
+
+*Method note that cost a wasted measurement:* the first version of the gate
+filtered the printer's stdout with `grep -vE '^  [a-z]'` to drop the diagnostic
+trailer. That pattern also matches indented source, so it deleted half of every
+file and reported 625 passes on source it had eaten. **Never filter the
+printer's output; use `-o`.**
+
+**3c. Attribute system (~4–6k).** Currently ~nothing; `rustc_attr_parsing` is
+17,095. Parse `#attr(args)`, validate against a known set, lint unknown ones,
+carry them to AIR. The `#extern`/`#cc`/`#packed` cases already work ad hoc —
+make the mechanism real.
+
+**3d. Parser error recovery (~4–5k).** Today a syntax error aborts the file.
+Real recovery produces a tree anyway, so one bad line does not hide the next
+twenty — which matters enormously for a compiler whose users are expected to
+make few mistakes but complex ones.
+
+**Exit:** all four with gates; round-trip property green across the corpus;
+cases where a single syntax error previously masked others now report all.
+
+### Phase 4 — Stage B depth (~15–25k)
+
+- **Const evaluation as an interpreter (~6–10k).** Rust 21,007; Pride 983 lines
+  of folding in `pfront_constfold.c3`.
+- **Shared dataflow framework (~3–5k).** `licm`/`gvn`/`dfe`/`adce`/`cp` each
+  hand-roll liveness. A framework (Rust `rustc_mir_dataflow` = 6,952) makes
+  every pass smaller and adds capability.
+- **Real enforcement of effects/linearity on the compiled path (~8–12k).**
+  Phase 2 makes these checks exist; this makes them complete.
+
+### Phase 5 — AIR becomes an analysis site (~15–25k)
+
+Today the 9,063 lines of optimizer passes run on **PNode**, and AIR is a
+lossless text format. rustc's `rustc_mir_transform` is 33,932 lines of passes
+over MIR with a framework around it.
+
+- AIR verifier and transformation framework.
+- Migrate the optimizer onto AIR.
+- This is what makes "AIR is a better HIR" true rather than aspirational.
+
+### Running total
+
+| Phase | Lines | Cumulative |
+|---|---:|---:|
+| 0 benchmarks | 0.5k | 111.5k |
+| 1 type IR | 5–7k | ~117k |
+| 2 theory wired | 10–15k | ~130k |
+| 3 Stage A parity | 28–32k | ~160k |
+| 4 Stage B depth | 15–25k | ~180k |
+| 5 AIR framework | 15–25k | **~200k** |
+
+200k is reachable — but only if Phase 2 happens. Reaching it by padding theory
+would mean 80k of lines that still cannot influence anything.
+
+---
+
+## 6. Environment — how to actually build and test here
+
+**Toolchain** (present in this sandbox, may need refetching in a new one):
+
+```bash
+~/.cache/c3tool/c3c086      # c3c 0.8.6
+~/c3lib086                  # its stdlib
+```
+
+**Build (2.4 s):**
+
+```bash
+~/.cache/c3tool/c3c086 compile --max-stack-object-size 262144 \
+  --stdlib ~/c3lib086 pfront/*.c3 pfront/pear_ir/*.c3 -o pfrontc
+```
+
+**Test.** The `Makefile` wants c3c **v0.8.4** from a GitHub release URL that is
+**blocked** in this sandbox. Override both paths:
+
+```bash
+make test-pfront C3C=$HOME/.cache/c3tool/c3c086 C3C_LIB=$HOME/c3lib086
+```
+
+**Gotchas that cost time:**
+
+- `pfrontc`'s diagnostic output is printed even on rc=0 for warnings. Exit
+  code **1 means warnings**, not failure — do not chain invocations with `&&`.
+- `--quiet` suppresses the summary line. If you are parsing output for
+  `errors=N`, do not pass `--quiet`.
+- A `.pie` file invoked by bare relative path fails with `E2004 cannot open
+  input file`. Pass the path as the compiler expects it from the repo root, and
+  for multi-module programs add `-I <root>`.
+- `examples/tokei` is a real multi-module program: compile it with
+  `cd examples && pfrontc tokei/main.pie -I . -I <repo>/stdlib`.
+- The theory report is enormous. Grep for the line you want; never dump it.
+- Headless Chromium cannot be downloaded here (blocked host). Do not waste time
+  on browser-based verification.
+
+---
+
+## 7. Open decisions — the owner must answer these
+
+1. **May the theory layer stop being advisory?** Phase 2 requires it. Without
+   it, the plan tops out ~170k. *Recommend: yes.*
+2. **Is `legacy/pride1` (47,187 lines) dead weight to delete, or reference to
+   keep?** It is not compiled and not gated. Its presence confuses tooling
+   (it inflates every repo-wide grep and every third-party index).
+3. **Grammar growth.** Phase 3 deliberately does *not* add constructs. If new
+   constructs are wanted (an error model, `defer`, richer patterns), that is a
+   separate design track and should be specified before it is coded.
+4. **Backend boundary.** `.lair → .ll` versus rewriting LLVM in Pride stays
+   with the owner and is out of scope here.
+
+---
+
+## 8. Explicit non-goals
+
+- Rewriting `pear_ir` / AIR emission. **Already at parity with rustc.**
+- Growing Stage A by adding grammar.
+- Any line of theory that has no named consumer.
+- Deleting the theory layer. It is the crown jewels — Phase 2 makes it load
+  bearing rather than ornamental. That is the opposite of deleting it.
+
+---
+
+## 9. How to resume — first hour of a fresh instance
+
+1. `git log --oneline -10` and `git status`. Read this file top to bottom.
+2. Verify the baseline in §3 with those exact commands. If numbers disagree
+   with this file, **this file is stale — fix it in the same commit as your
+   first change.**
+3. Build (§6). Run `make test-pfront` with the override (§6). Confirm 187/0.
+4. Find which phase is furthest along: `grep -c "" pfront/pfront_types.c3` for
+   Phase 1, count `theory_*.c3` importers for Phase 2.
+5. Pick the earliest phase that is not complete. **Do not start Phase 3 before
+   Phase 1**, and never before Phase 0.
+6. Land small: one seam, one gate, one commit. Update §3 in that commit.
+
+`docs/CODEMAP.md` has the measured module map and guided tours.
+`docs/codemap.html` is the same data as an interactive page.
+`docs/specs/AIR.md` is the normative AIR format and is **not stale** — trust it.
+`docs/design/FRONTEND_150K.md` is the old campaign log. **It is stale**: its
+last 40 rows cite `see git log` instead of commits, and it has not been updated
+since 110,848 lines. Treat this roadmap as its replacement.

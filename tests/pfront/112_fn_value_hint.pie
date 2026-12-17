@@ -1,0 +1,21 @@
+-- A function is a value and has a type: the closure record it converts to when
+-- used as one. `Low.hint` answered for a var, a const and a static, but not for
+-- a bare function name, so any construct that needed the TYPE of a function
+-- identifier refused. The visible case was a quotation sigil whose operand was
+-- a function: `~Bytes my_function` reported "cannot determine the type of the
+-- quoted code" -- about the QUOTATION, because that is where it surfaced, while
+-- the missing answer was the identifier's.
+--
+-- examples/sigils.pie has carried this since it was written and was one of two
+-- corpus programs that never emitted.
+fn my_function : i64 -> i64
+  | n -> n + 1
+
+fn takes : (i64 -> i64) -> i64
+  | f -> f(41)
+
+fn main : () -> i64
+  | () ->
+      let as_bytes = ~Bytes my_function
+      let as_ref = my_function
+      takes(my_function)

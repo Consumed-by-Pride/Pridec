@@ -33,8 +33,15 @@ done
 
 examined_total=0; unlowered_total=0; files=0; clean=0
 : > "$W/now.tsv"
-for f in tests/pfront/*.pie; do
+# tests/exec and tests/lowering are included because that is where the emitter's
+# real corpus lives: the tests/pfront files are the compiler's own regression
+# suite, while exec/lowering are whole PROGRAMS. Restricting the audit to the
+# former hid a 62-note instrument bug on tests/exec/55_type_capacity.pie (60
+# emitted `data` decls each reported UNLOWERED) for the life of the file.
+for f in tests/pfront/*.pie tests/exec/*.pie tests/lowering/*.pie; do
     name=$(basename "$f" .pie)
+    dir=$(dirname "$f")
+    [ "$dir" = "tests/pfront" ] || name="$dir/$name" 
     out=$(timeout 120 "$BIN" "$f" --emit-air-low --air-audit --quiet 2>&1)
     e=$(printf '%s' "$out" | grep -oE "examined=[0-9]+" | head -1 | cut -d= -f2)
     u=$(printf '%s' "$out" | grep -oE "unlowered=[0-9]+" | head -1 | cut -d= -f2)
