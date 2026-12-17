@@ -5,9 +5,9 @@
   <img src="logo/final/banner-horizontal-light.png" alt="Pride — Computation is a cut.">
 </picture>
 
-> *"The over-engineered systems language.*
-> 
-> *Computation is a cut."* ~ idk bro
+> *"The over-engineered systems language.*"
+>      !     !    !              !      
+> "*Computation is a cut."* ~ idk bro
 
 ### Pride's founding principles include:
 
