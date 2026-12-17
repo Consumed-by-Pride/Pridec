@@ -26,7 +26,7 @@
 5. Bunch of theory-heavy stuff like Term Rewriting and HOSE wizardry (LLMs implemented tis i just saw the results)
 
 
-6. Absolutely zero Rust evangelism in the build pipeline. (pls no bro)
+6. Absolutely zero Rust propaganda in the build pipeline. (pls no bro)
 
 #### FYI: this thing is very early so incomplete and expect a v0.0.1 release by mid-2027
 
