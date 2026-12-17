@@ -17,10 +17,13 @@ binding  = local, "=", instr, ";" ;
 instr    = op, arg, ",", arg, ":", type | cvt, arg, ":", type
          | "load", arg, ":", type | mem, arg, ",", arg, ":", type
          | "call", global, args, ":", type ;
-op       = "add" | "sub" | "mul" | "eq" | "ult" ;
-cvt      = "trunc" | "zext" | "sext" ;
+op       = "add" | "sub" | "mul" | "eq" | "ult"
+         | "fdiv" | "feq" | "flt" | "fle" ;
+cvt      = "trunc" | "zext" | "sext"
+         | "fpext" | "fptrunc" | "sitofp" | "uitofp"
+         | "fptosi" | "fptoui" | "bitcast" ;
 mem      = "store" | "addr" ;
-arg      = local | natural ;
+arg      = local | natural | decimal ;
 args     = "(", [arg, {",", arg}], ")" ;
 edge     = dest, args ;
 term     = "ret", arg, ";" | "trap", ";" | "jump", edge, ";"
@@ -37,6 +40,10 @@ term     = "ret", arg, ";" | "trap", ";" | "jump", edge, ";"
 | `%v = load %p : i64;` | `%p` is `ptr`; the result is `i64`. |
 | `%u = store %p, %v : i64;` | `%p` is `ptr`, `%v` is `i64`; the result is `i64` — the stored value. |
 | `%q = addr %p, %n : ptr;` | `%p` is `ptr`, `%n` is an integer offset in bytes; the result is `ptr`. |
+| `%v = fdiv %x, %y : f64;` | Both operands are `f64` (IEEE division, total); the result is `f64`. |
+| `%b = flt %x, %y : f64;` | Both operands are `f64`; the result is `i1`. Any NaN comparison is false. |
+| `%r = sitofp %n : f64;` | `%n` is an integer; the result is `f64`. For a conversion the annotation is the result. |
+| `%u = bitcast %f : u32;` | `%f` is `f32`; the result is `u32` carrying the same bits. |
 | `%v = call @f(%x) : i8;` | Result is `i8`, which must match `@f`. Arguments are typed by its signature. |
 | `br %b, ^yes(), ^no();` | The condition is `i1`. Transfer to the first edge for 1, second for 0. |
 | `jump ^next(2, %v);` | Destination parameters determine operand types, including literals. |

@@ -77,7 +77,7 @@ assert words('lair 4.0; module @m {fn @f()->i8 {~') == ['^entry']
 head = 'air 4.0; module @m {def @f(%arg:i8)->i8 as ^r {'
 assert words(head+'let %x = ad~') == ['add', 'addr']
 assert words(head+'let %x = add(%a~') == ['%arg']
-assert set(words(head+'<~|^r>} }')) == {'%arg','0','1'}
+assert set(words(head+'<~|^r>} }')) == {'%arg','0','1','1.5'}
 assert request(head+'<~|^r>} }')['items'][0]['suffix'] == 'complete'
 assert request(head+'<~|^r>} }')['items'][1]['suffix'] == 'conflict'
 assert words(head+'jump ~') == []
@@ -188,7 +188,7 @@ assert partial_binding['replace'] == {'start': malformed_binding.index('%x='),
                                       'end': malformed_binding.index('%x=') + len('%x')}
 assert not partial_binding['items'] and 'blockedAt' not in partial_binding
 assert '<' in words(head+'~') and '>' in words(head+'<0:i8|^r~')
-assert set(words(head+'<0:~')) == {'i1','i8','i16','i32','i64','ptr'}
+assert set(words(head+'<0:~')) == {'i1','i8','i16','i32','i64','ptr','f32','f64'}
 assert words(head+'let %v = add(%a~rg,1:i8);trap;}}') == ['%arg']
 assert not words('air 4.0; // text~ after')
 params = ','.join(f'%v{i}:i1' for i in range(100))

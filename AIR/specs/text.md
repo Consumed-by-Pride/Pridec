@@ -12,7 +12,8 @@ global  = "@", name ;
 local   = "%", name ;
 dest    = "^", name ;
 natural = "0" | ("1" … "9"), {digit} ;
-type    = "i1" | "i8" | "i16" | "i32" | "i64" | "ptr" ;
+decimal = ("0" … "9"), {digit}, ".", ("0" … "9"), {digit} ;
+type    = "i1" | "i8" | "i16" | "i32" | "i64" | "ptr" | "f32" | "f64" ;
 param   = local, ":", type ;
 params  = "(", [param, {",", param}], ")" ;
 ```
@@ -24,6 +25,8 @@ Spaces, tabs, CR and LF separate tokens. CRLF counts as one newline, as do lone 
 ### Shared value model
 
 `iN` is an N-bit vector. The integer spelling is unsigned decimal in `[0, 2^N)`. `255:i8` is valid in AIR; `256:i8`, `-1:i8` and `01:i8` are not. Negative signed numbers can be represented by their bit patterns. `i1` has values 0 and 1. No implicit widths, coercions or truthiness. LAIR takes a literal's width from the explicit operand context instead of attaching it to the literal.
+
+`f32` and `f64` are IEEE-754 binary32 and binary64 values. Arithmetic is `add`, `sub`, `mul` and `fdiv`, all pure and total under IEEE-754: division by zero yields ±∞, `0/0` yields NaN, and NaN propagates — no trap, no undefined result. `feq`, `flt` and `fle` are the IEEE comparisons, also total: any comparison involving NaN is false. The integer `eq` stays a bit-pattern comparison (on integers and floats, never `ptr`), and `ult` stays an integer ordering; neither of them accepts float operands in the ordering role. Signedness is not part of a float: `sitofp`/`uitofp` name the integer's signedness when an integer becomes a float, `fptosi`/`fptoui` name it when a float becomes an integer — the producer picks from the source and target types it knows. `fpext`/`fptrunc` widen and narrow between the two float widths. `bitcast` reinterprets the bits across types of equal size (`f32` ↔ `u32`, `f64` ↔ `u64`) and changes no bits. Float literals are plain decimals (`1.5:f64` in AIR, bare `1.5` in LAIR); the printer never emits an exponent form, so what it prints lexes back unchanged. NaN and infinities are computed, never written as literals. An integer literal in a float position denotes that exact value (`5:f64` is `5.0`); a decimal literal in an integer position is rejected.
 
 | Operator | Inputs | Output | Exact meaning |
 |---|---|---|---|
@@ -41,7 +44,7 @@ Three conversion operators change the width. Each takes one input and names its 
 | `zext` | `iN` | `iM`, M > N | the input in the low N positions, zeros above |
 | `sext` | `iN` | `iM`, M > N | the input with bit N−1 copied into every position at or above N |
 
-A conversion whose result width equals its input width is not a conversion and is rejected. The three conversions are pure and total like the five operators. Signedness is not part of an `iN`: a producer that knows a value is negative chooses `sext`, one that knows it is not chooses `zext`.
+A conversion whose result width equals its input width is not a conversion and is rejected (the one exception is `bitcast`, which requires exactly equal bit sizes and reinterprets rather than converts). The three conversions are pure and total like the five operators. Signedness is not part of an `iN`: a producer that knows a value is negative chooses `sext`, one that knows it is not chooses `zext`.
 
 `ptr` is an opaque address; the IR carries no pointee type. Three memory operations give it meaning, and each is an ordered binding like `call` — its position in the binding list is its order:
 

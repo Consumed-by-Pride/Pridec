@@ -1,0 +1,21 @@
+-- EXPECT-CLEAN
+fn fdiv_s : f64 -> f64
+  | x -> x / 2.0
+
+fn cmp_s : f64 -> bool
+  | x -> x > 1.5
+
+fn conv_i2f : i64 -> f64
+  | n -> n as f64
+
+fn conv_f2i : f64 -> i32
+  | x -> x as i32
+
+fn narrow_f : f64 -> f32
+  | x -> x as f32
+
+fn widen_f : f32 -> f64
+  | x -> x as f64
+
+fn bits : f32 -> u32
+  | x -> transmute(x)

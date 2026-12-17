@@ -37,7 +37,10 @@ struct Writer {
             out << inst.op;
             if (low && !call) out << ' ';
             args(inst.args, !low || call);
-            bool cvt = inst.op == "trunc" || inst.op == "zext" || inst.op == "sext";
+            bool cvt = inst.op == "trunc" || inst.op == "zext" || inst.op == "sext" ||
+                       inst.op == "fpext" || inst.op == "fptrunc" || inst.op == "sitofp" ||
+                       inst.op == "uitofp" || inst.op == "fptosi" || inst.op == "fptoui" ||
+                       inst.op == "bitcast";
             // AIR prints a binding annotation only where the grammar has one:
             // every LAIR binding, a conversion, and `load` (its result type is
             // not recoverable from the operand).

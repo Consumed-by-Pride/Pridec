@@ -13,8 +13,20 @@ bool Expectation::matches(Tag actual, string_view word) const {
     if (tag != actual)
         return false;
     // Tokenization already checked the two equivalent cut spellings.
-    if (tag == Tag::Version || role == Role::Entry)
+    if (role == Role::Entry)
         return literal() == word;
+    if (tag == Tag::Version)
+        // The header spelling stays exact (`4.0`); a Version in a value
+        // position is a decimal literal — digits, a dot, digits. Anything
+        // else (a leading dot, an empty fraction) never gets through.
+        if (role != Role::Decimal)
+            return word == "4.0";
+        else {
+            auto dot = word.find('.');
+            return dot != string_view::npos && dot > 0 && dot + 1 < word.size() &&
+                   word.find_first_not_of("0123456789", dot + 1) == string_view::npos &&
+                   word.find_first_not_of("0123456789", 0) == dot;
+        }
     return true;
 }
 
@@ -46,6 +58,8 @@ string_view Expectation::label() const {
         return "join-target";
     case Role::EdgeTarget:
         return "block-target";
+    case Role::Decimal:
+        return "decimal";
     case Role::Plain:
         return category(tag);
     }

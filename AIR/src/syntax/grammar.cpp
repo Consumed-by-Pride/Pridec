@@ -62,6 +62,7 @@ void Grammar::air() {
     add(R::AirOperation, {T::Call, {T::Global, U::Callee}, R::AirArguments});
     add(R::AirValue, {{T::Local, U::Operand}});
     add(R::AirValue, {T::Integer, T::Colon, T::Type});
+    add(R::AirValue, {{T::Version, U::Decimal}, T::Colon, T::Type});
     add(R::AirArguments, {T::LeftParen, R::AirFirst, T::RightParen});
     add(R::AirFirst, {R::AirValue, R::AirMore});
     add(R::AirFirst, {});
@@ -101,6 +102,7 @@ void Grammar::lair() {
     add(R::LairOperation, {T::Call, {T::Global, U::Callee}, R::LairArguments});
     add(R::LairValue, {{T::Local, U::Operand}});
     add(R::LairValue, {T::Integer});
+    add(R::LairValue, {{T::Version, U::Decimal}});
     add(R::LairArguments, {T::LeftParen, R::LairFirst, T::RightParen});
     add(R::LairFirst, {R::LairValue, R::LairMore});
     add(R::LairFirst, {});

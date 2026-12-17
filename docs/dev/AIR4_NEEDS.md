@@ -17,9 +17,10 @@ Pride is untyped by design; the current `./pieparser FILE.pie` command narrowly 
 
 ## Representation questions from the coverage census (2026-12-17, 270/494)
 
-*Status line (2026-12-17): coverage **301/496** after conversions
-(`de1fbb1`) and pointer v1 (this record's decision 2) — the table below is
-the original census snapshot, not a live count.*
+*Status line (2026-12-17): coverage **306/496, 190 gaps, 0 invalid** after
+conversions (`de1fbb1`), pointer v1 (decision 2), and floats (decision 3,
+this record) — the table below is the original census snapshot, not a live
+count.*
 
 At 270/494 the remaining 224 refused sources split into two groups. This
 section records the first: families whose refusal is an **AIR 4 language
@@ -91,6 +92,23 @@ Adoption order follows the performance goal (1.3–1.5× vs hand-tuned C++):
    under the same admission rule as `add`. `feq`/`flt`/`fle` are IEEE
    (NaN → false); `eq` stays bit-pattern. Soft-float dialect rejected as
    a performance disaster for the speed goal.
+   *Landed (2026-12-17):* `type` gains `f32`/`f64`; `decimal` literals in
+   value positions (AIR `1.5:f64`, LAIR bare `1.5`); ops `fdiv`, `feq`,
+   `flt`, `fle`; conversions `fpext`, `fptrunc`, `sitofp`, `uitofp`,
+   `fptosi`, `fptoui`, `bitcast` (same-bit-size reinterpretation; also
+   `transmute`). Arithmetic reuses `add`/`sub`/`mul`; negation is
+   `sub(0.0, x)`; comparisons swap operands instead of a signedness bias;
+   the integer helpers refuse float operands. Checker: float width
+   sentinels next to `kPtrWidth`, a float branch in literal verification,
+   and integer conversions reject float/ptr operands — which turns
+   `ptr ↔ int` casts (a deferred pointer item) into honest refusals
+   (`113_cast_chain`, `113_pointer_arith` are gaps again, not invalid).
+   Flipped: `129_const_expr`, `130_newtype_wrapper`, `130_float_literal_adapts`,
+   `136_cast_chain`, `185_numeric_conversions`, `194_compression`,
+   `89_transmute` (7 → net +5 after the two ptr-cast degradations).
+   Remaining float-flavored gaps are not this rung: `38_shift_float`
+   (ill-typed by design — `<<` on `f64`), `82_xmod_arg_check` (frontend
+   arg-type warning), `61`/`122`/`102`/`209` (tuples/unions/structs).
 4. **Aggregates — no first-class value types.** Named layout types for
    load/store/addr only; values live in data-stack slots. Tuples flatten
    in signatures (jump/call already take argument lists "without

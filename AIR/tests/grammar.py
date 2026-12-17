@@ -172,6 +172,7 @@ SAMPLES = {
     'global': ['@f', '@module', '@A.B', '@_0'],
     'dest': ['^k', '^entry', '^if', '^A.0'],
     'natural': ['0', '1', '10', '255', '18446744073709551616', '9' * 80],
+    'decimal': ['0.0', '1.5', '3.14159', '0.30000000000000004', '12345.6789'],
 }
 SCANNER = re.compile(r'(?P<space>[ \r\n\t]+|//[^\r\n]*)|'
                      r'(?P<name>[@%^][a-zA-Z_][a-zA-Z_0-9.]*)|'
@@ -198,6 +199,8 @@ def scan(text):
             kind = {'@': 'global', '%': 'local', '^': 'dest'}[word[0]]
         elif m.lastgroup == 'number' and re.fullmatch('0|[1-9][0-9]*', word):
             kind = 'natural'
+        elif m.lastgroup == 'number' and '.' in word:
+            kind = 'decimal'
         tokens.append(({'<': '⟨', '>': '⟩'}.get(word, word), kind))
     return tokens
 
@@ -606,7 +609,6 @@ air_recovery_cases = {
     'P032': 'air 4.0;module @m{def @f()->i8 as ^r{let %x=1:i8;<0:i8|^r>}}',
     'P021': 'air 4.0;module @m{def @f(%x:i8)->i8 as ^r{let %y=add(%x:i8,1:i8);<%y|^r>}}',
     'P022': 'air 4.0;module @m{def @f()->i8 as ^r{let %y=add(add(1:i8,2:i8),3:i8);<%y|^r>}}',
-    'P023': 'air 4.0;module @m{def @f()->i8 as ^r{let %y=add(1.0:i8,2:i8);<%y|^r>}}',
     'P024': 'air 4.0;module @m{def @f()->i8 as ^r{let %y=add(true,1:i8);<%y|^r>}}',
     'P025': 'air 4.0;module @m{def @f()->i8 as ^r{jump ^k;<0:i8|^r>}}',
 }

@@ -372,6 +372,8 @@ fn int ty_from_node(Node* type, Ctx* c, TyInfo* out)
     if (same(nm, "char")) { *out = ty_make((char*)"i32", 32, false); return 0; }
     if (same(nm, "unit")) { *out = ty_unit(); return 0; }
     if (same(nm, "never")) { *out = ty_unit(); return 0; }
+    if (same(nm, "f32")) { *out = ty_make((char*)"f32", 32, true); return 0; }
+    if (same(nm, "f64")) { *out = ty_make((char*)"f64", 64, true); return 0; }
     // Plain enums are integer-backed (tagged by declaration index, like the
     // AIR 3.1 lowerer); enums with payload variants are aggregates.
     if (type.resolved != null && type.resolved.kind == Nk.N_DECL_ENUM)
@@ -467,6 +469,14 @@ fn void val_str(Val* v, char* out, usz cap)
     if (v.lit)
     {
         char[128] tmp;
+        // A decimal literal carries its text (never an exponent form), so
+        // what the checker parses back is exactly what the source wrote.
+        if (v.ty.set && v.ty.air[0] == 'f')
+        {
+            snprintf(&tmp[0], 128, "%s:%s", &v.name[0], &v.ty.air[0]);
+            copy_str(out, cap, &tmp[0]);
+            return;
+        }
         ulong iv = v.ival;
         if (v.ty.set && v.ty.width > 0 && v.ty.width < 64)
         {
@@ -826,6 +836,15 @@ fn bool coerce(Ctx* c, Val* v, TyInfo want, Node* at)
                 v.ty = want;
                 return true;
             }
+            // An integer literal in a float context is that exact value;
+            // a decimal literal adapts between the float widths. A decimal
+            // literal in an integer context has no integer value to take.
+            if (v.ty.set && want.set && want.air[0] == 'f' &&
+                (v.ty.air[0] == 'i' || v.ty.air[0] == 'f'))
+            {
+                v.ty = want;
+                return true;
+            }
             fail(c, at, (char*)"literal width does not match the AIR 4 value type");
             return false;
         }
@@ -863,6 +882,18 @@ fn bool unify_vals(Ctx* c, Val* a, Val* b, TyInfo* out, Node* at)
     }
     if (b.lit && a.ty.set && a.ty.air[0] == 'i' && b.ty.set &&
         b.ty.air[0] == 'i' && !same(&b.ty.air[0], &a.ty.air[0]))
+    {
+        b.ty = a.ty;
+    }
+    // A literal adapts between the float widths, and an integer literal
+    // takes the float context — the same coercion coerce() performs.
+    if (a.lit && b.ty.set && b.ty.air[0] == 'f' && a.ty.set &&
+        (a.ty.air[0] == 'f' || a.ty.air[0] == 'i') && !same(&a.ty.air[0], &b.ty.air[0]))
+    {
+        a.ty = b.ty;
+    }
+    if (b.lit && a.ty.set && a.ty.air[0] == 'f' && b.ty.set &&
+        (b.ty.air[0] == 'f' || b.ty.air[0] == 'i') && !same(&b.ty.air[0], &a.ty.air[0]))
     {
         b.ty = a.ty;
     }
@@ -1203,6 +1234,48 @@ fn Val emit_cmp(Ctx* c, int op, Val l, Val r, char* preferred, Node* at)
     bool ordered = t == Tk.TOKEN_LT || t == Tk.TOKEN_LTEQ ||
                    t == Tk.TOKEN_GT || t == Tk.TOKEN_GTEQ;
     bool signed_cmp = ordered && ot.sg && ot.width > 1;
+    // Float comparisons are IEEE operations in the kernel: no signedness
+    // bias, no integer ordering, and NaN compares false.
+    if (ot.set && ot.air[0] == 'f')
+    {
+        char[160] fls;
+        char[160] frs;
+        val_str(&l, &fls[0], 160);
+        val_str(&r, &frs[0], 160);
+        if (t == Tk.TOKEN_EQEQ || t == Tk.TOKEN_NEQ)
+        {
+            char* eqn = fresh(c, t == Tk.TOKEN_EQEQ ? preferred : null);
+            if (c.err != null) { return val_lit(0, ty_i1(), true); }
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, eqn);
+            emit_s(c, " = feq(");
+            emit_s(c, &fls[0]);
+            emit_s(c, ", ");
+            emit_s(c, &frs[0]);
+            emit_s(c, ");\n");
+            Val feqv = val_name(eqn, ty_i1());
+            if (t == Tk.TOKEN_EQEQ) { return feqv; }
+            return emit_not_i1(c, feqv, preferred);
+        }
+        bool swap = t == Tk.TOKEN_GT || t == Tk.TOKEN_GTEQ;
+        bool le = t == Tk.TOKEN_LTEQ || t == Tk.TOKEN_GTEQ;
+        char[160] fa;
+        char[160] fb;
+        if (swap) { copy_str(&fa[0], 160, &frs[0]); copy_str(&fb[0], 160, &fls[0]); }
+        else { copy_str(&fa[0], 160, &fls[0]); copy_str(&fb[0], 160, &frs[0]); }
+        char* fcmpn = fresh(c, preferred);
+        if (c.err != null) { return val_lit(0, ty_i1(), true); }
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, fcmpn);
+        emit_s(c, le ? " = fle(" : " = flt(");
+        emit_s(c, &fa[0]);
+        emit_s(c, ", ");
+        emit_s(c, &fb[0]);
+        emit_s(c, ");\n");
+        return val_name(fcmpn, ty_i1());
+    }
     if (signed_cmp)
     {
         l = emit_bias(c, l, "air4_lhs_bias_", &c.lhs_n);
@@ -1270,6 +1343,11 @@ fn TyInfo infer_ty(Ctx* c, Node* e)
                 return ty_make(&w[0], (int)e.p.width, e.p.is_signed);
             }
             return ty_unset();
+        }
+        case Nk.N_EXPR_FLOAT:
+        {
+            bool is32 = e.p.width == 32;
+            return ty_make(is32 ? (char*)"f32" : (char*)"f64", is32 ? 32 : 64, true);
         }
         case Nk.N_EXPR_BOOL: return ty_i1();
         case Nk.N_EXPR_CHAR: return ty_make((char*)"i32", 32, false);
@@ -1365,6 +1443,7 @@ fn bool is_pure(Node* n)
     switch (n.kind)
     {
         case Nk.N_EXPR_INT:
+        case Nk.N_EXPR_FLOAT:
         case Nk.N_EXPR_BOOL:
         case Nk.N_EXPR_CHAR:
         case Nk.N_EXPR_UNIT:
@@ -1383,6 +1462,13 @@ fn bool is_pure(Node* n)
 fn Val emit_ext_binop(Ctx* c, Tk op, Val l, Val r, char* preferred, TyInfo ot, Node* e)
 {
     if (!ot.set) { ot = ty_default(); }
+    // The generated helpers are integer-only: `%`, shifts and bitwise
+    // operators on floats have no AIR 4 lowering.
+    if (ot.air[0] == 'f')
+    {
+        fail(c, e, (char*)"operator is not defined for floats");
+        return val_lit(0, ot, true);
+    }
     char[96] hname;
     char[160] ls;
     char[160] rs;
@@ -1803,6 +1889,26 @@ fn Val lower_binary(Ctx* c, Node* e, char* preferred, TyInfo* exp)
         if (c.err != null) { return r; }
         TyInfo ot;
         if (!unify_vals(c, &l, &r, &ot, e)) { return l; }
+        // Float division is a kernel operation; the software helpers that
+        // back `%`, shifts and the bitwise operators are integer-only.
+        if (op == (int)Tk.TOKEN_SLASH && ot.set && ot.air[0] == 'f')
+        {
+            char* nm = fresh(c, preferred);
+            if (c.err != null) { return l; }
+            char[160] ls;
+            char[160] rs;
+            val_str(&l, &ls[0], 160);
+            val_str(&r, &rs[0], 160);
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, nm);
+            emit_s(c, " = fdiv(");
+            emit_s(c, &ls[0]);
+            emit_s(c, ", ");
+            emit_s(c, &rs[0]);
+            emit_s(c, ");\n");
+            return val_name(nm, ot);
+        }
         return emit_ext_binop(c, (Tk)op, l, r, preferred, ot, e);
     }
     Val l = lower_val(c, ln, null, exp);
@@ -2886,10 +2992,12 @@ fn void emit_end(Ctx* c, Node* e, Dest d)
     switch (e.kind)
     {
         case Nk.N_EXPR_INT:
+        case Nk.N_EXPR_FLOAT:
         case Nk.N_EXPR_BOOL:
         case Nk.N_EXPR_CHAR:
         case Nk.N_EXPR_UNIT:
         case Nk.N_EXPR_IDENT:
+        case Nk.N_EXPR_TRANSMUTE:
         case Nk.N_EXPR_BINARY:
         case Nk.N_EXPR_UNARY:
         case Nk.N_EXPR_CALL:
@@ -3234,6 +3342,46 @@ fn Val lower_val(Ctx* c, Node* e, char* preferred, TyInfo* exp)
             snprintf(&w[0], 8, "i%d", (int)e.p.width);
             return val_lit(e.p.ival, ty_make(&w[0], (int)e.p.width, e.p.is_signed), true);
         }
+        case Nk.N_EXPR_FLOAT:
+        {
+            // The decimal text rides along verbatim: AIR literals are plain
+            // decimals and the checker parses them back exactly. An explicit
+            // or default float context adapts the literal to it; an integer
+            // context has no value a decimal can take.
+            bool is32 = e.p.width == 32;
+            TyInfo t = ty_make(is32 ? (char*)"f32" : (char*)"f64", is32 ? 32 : 64, true);
+            if (exp != null && exp.set)
+            {
+                if (exp.air[0] == 'f') { t = *exp; }
+                else
+                {
+                    fail(c, e, (char*)"decimal literal needs a float width");
+                    return val_lit(0, ty_default(), false);
+                }
+            }
+            Val fv;
+            fv.lit = true;
+            fv.width_set = true;
+            fv.ival = 0;
+            fv.name[0] = 0;
+            if (e.p.sptr != null && e.p.slen > 0 && e.p.slen < 95)
+            {
+                for (usz i = 0; i < e.p.slen; i++) { fv.name[i] = e.p.sptr[i]; }
+                fv.name[e.p.slen] = 0;
+            }
+            else
+            {
+                int nw = snprintf(&fv.name[0], 96, "%.15f", e.p.fval);
+                int k = nw > 0 ? nw : 0;
+                while (k > 1 && fv.name[k - 1] == '0' && fv.name[k - 2] != '.')
+                {
+                    fv.name[k - 1] = 0;
+                    k = k - 1;
+                }
+            }
+            fv.ty = t;
+            return fv;
+        }
         case Nk.N_EXPR_BOOL:
             return val_lit(e.p.ival, ty_i1(), true);
         case Nk.N_EXPR_CHAR:
@@ -3337,6 +3485,47 @@ fn Val lower_val(Ctx* c, Node* e, char* preferred, TyInfo* exp)
             fail(c, e, (char*)"field access is not yet lowered to AIR 4 (aggregates need elaboration)");
             return val_lit(0, ty_default(), false);
         }
+        case Nk.N_EXPR_TRANSMUTE:
+        {
+            // `transmute(e, T)` reinterprets the bits — `bitcast` in AIR.
+            if (e.child_count < 1) { fail(c, e, (char*)"malformed transmute"); return val_lit(0, ty_default(), false); }
+            TyInfo to = ty_unset();
+            Node* tann = e.type_ann != null ? e.type_ann : (exp != null && exp.set ? null : null);
+            if (e.type_ann != null)
+            {
+                if (ty_from_node(e.type_ann, c, &to) != 0)
+                {
+                    fail(c, e, (char*)"transmute target is not representable in AIR 4");
+                    return val_lit(0, ty_default(), false);
+                }
+            }
+            else if (exp != null && exp.set) { to = *exp; }
+            // `| x -> transmute(x)` sits in return position: the enclosing
+            // function's result type is the target.
+            else if (c.res.set) { to = c.res; }
+            else
+            {
+                fail(c, e, (char*)"transmute needs a target type");
+                return val_lit(0, ty_default(), false);
+            }
+            (void)tann;
+            Val tv = lower_val(c, e.children[0], preferred, to.set ? &to : exp);
+            if (c.err != null) { return tv; }
+            if (!tv.ty.set) { tv.ty = to; }
+            char* rname = fresh(c, preferred);
+            if (c.err != null) { return val_lit(0, ty_default(), false); }
+            char[160] vs;
+            val_str(&tv, &vs[0], 160);
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, rname);
+            emit_s(c, " = bitcast(");
+            emit_s(c, &vs[0]);
+            emit_s(c, ") : ");
+            emit_s(c, &to.air[0]);
+            emit_s(c, ";\n");
+            return val_name(rname, to);
+        }
         case Nk.N_EXPR_CAST:
         {
             // air_low: literals take the target type directly; everything
@@ -3359,7 +3548,7 @@ fn Val lower_val(Ctx* c, Node* e, char* preferred, TyInfo* exp)
             }
             Node* c0 = e.children[0];
             bool lit0 = c0.kind == Nk.N_EXPR_INT || c0.kind == Nk.N_EXPR_BOOL ||
-                        c0.kind == Nk.N_EXPR_CHAR;
+                        c0.kind == Nk.N_EXPR_CHAR || c0.kind == Nk.N_EXPR_FLOAT;
             if (lit0 && to.set)
             {
                 return lower_val(c, c0, preferred, &to);
@@ -3374,12 +3563,45 @@ fn Val lower_val(Ctx* c, Node* e, char* preferred, TyInfo* exp)
                 if (!lit0) { v.ty = to; return v; }
                 return lower_val(c, c0, preferred, &to);
             }
-            // Width change: AIR 4 has explicit conversions. The AIR type is
-            // an iN bitvector with no signedness, so the source type picks
-            // sign vs zero extension; narrowing keeps the low bits.
-            if (!v.ty.set || v.ty.width == to.width) { v.ty = to; return v; }
+            // Width change: AIR 4 has explicit conversions. The float
+            // families pick their own operations; among integers the AIR
+            // type is an iN bitvector with no signedness, so the source
+            // type picks sign vs zero extension; narrowing keeps the low
+            // bits. Equal widths retag only within one family — i64 -> f64
+            // is a numeric conversion, not the same bits.
+            if (!v.ty.set) { v.ty = to; return v; }
+            bool vfloat = v.ty.air[0] == 'f';
+            bool tfloat = to.air[0] == 'f';
+            if (v.ty.width == to.width && vfloat == tfloat) { v.ty = to; return v; }
+            // Pointer <-> integer casts are a deferred pointer feature: the
+            // kernel has no conversion for them, so they refuse instead of
+            // pretending a trunc/zext can cross the families.
+            if (!vfloat && !tfloat &&
+                (same(&v.ty.air[0], "ptr") || same(&to.air[0], "ptr")))
+            {
+                fail(c, e, (char*)"pointer <-> integer casts are not yet lowered to AIR 4");
+                return val_lit(0, ty_default(), false);
+            }
             char[16] cop;
-            if (to.width < v.ty.width) { copy_str(&cop[0], 16, "trunc"); }
+            if (vfloat || tfloat)
+            {
+                if (vfloat && tfloat)
+                {
+                    if (to.width > v.ty.width) { copy_str(&cop[0], 16, "fpext"); }
+                    else { copy_str(&cop[0], 16, "fptrunc"); }
+                }
+                else if (vfloat)
+                {
+                    if (to.sg) { copy_str(&cop[0], 16, "fptosi"); }
+                    else { copy_str(&cop[0], 16, "fptoui"); }
+                }
+                else
+                {
+                    if (v.ty.sg) { copy_str(&cop[0], 16, "sitofp"); }
+                    else { copy_str(&cop[0], 16, "uitofp"); }
+                }
+            }
+            else if (to.width < v.ty.width) { copy_str(&cop[0], 16, "trunc"); }
             else if (v.ty.sg) { copy_str(&cop[0], 16, "sext"); }
             else { copy_str(&cop[0], 16, "zext"); }
             char* rname = fresh(c, preferred);
