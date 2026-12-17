@@ -2836,6 +2836,12 @@ fn void emit_end(Ctx* c, Node* e, Dest d)
             emit_unit_to(c, d, e);
             c.terminated = true;
             return;
+        case Nk.N_EXPR_UB:
+            // `ub! "..."` marks undefined behavior; AIR 4's trap cuts the
+            // path exactly and no value is produced.
+            emit_line(c, "trap;");
+            c.terminated = true;
+            return;
         default:
             char[200] tm;
             snprintf(&tm[0], 200, "expression is not yet lowered to AIR 4: %s", pfront_core::kind_name(e.kind));
@@ -2985,6 +2991,43 @@ fn Val lower_val(Ctx* c, Node* e, char* preferred, TyInfo* exp)
             Val* v = src != null ? lookup_var(c, src) : null;
             if (v == null)
             {
+                // A bare reference to a zero-argument function — a fn
+                // constant like `fn K : u64 = ...` — is a call to it.
+                Node* rs = e.resolved;
+                FnEnt* fe = null;
+                if (rs != null && rs.kind == Nk.N_DECL_FN)
+                {
+                    for (int i = 0; i < c.fn_n; i++)
+                    {
+                        if (c.fns[i].decl == rs) { fe = &c.fns[i]; break; }
+                    }
+                    if (fe == null && !decl_is_generic(rs))
+                    {
+                        int nc = register_fn(c, rs, c.fns, c.fn_n);
+                        if (nc >= 0) { c.fn_n = nc; }
+                        for (int i = 0; i < c.fn_n; i++)
+                        {
+                            if (c.fns[i].decl == rs) { fe = &c.fns[i]; break; }
+                        }
+                    }
+                }
+                if (fe != null && fe.arity == 0)
+                {
+                    char* rname = fresh(c, preferred);
+                    if (c.err != null) { return val_lit(0, ty_default(), false); }
+                    emit_indent(c);
+                    emit_s(c, "let %");
+                    emit_s(c, rname);
+                    emit_s(c, " = call @");
+                    emit_s(c, fe.name);
+                    emit_s(c, "();\n");
+                    return val_name(rname, fe.res);
+                }
+                if (fe != null)
+                {
+                    fail(c, e, (char*)"function values are not yet lowered to AIR 4");
+                    return val_lit(0, ty_default(), false);
+                }
                 fail(c, e, (char*)"identifier is not a local binding (globals and imports are not yet lowered)");
                 return val_lit(0, ty_default(), false);
             }
@@ -3176,6 +3219,35 @@ fn void bind_clause(Ctx* c, Node* pat)
     }
 }
 
+// The parameter-list form `fn f(a: T) -> R { ... }` stores its parameters as
+// N_DECL_PARAM children and its body as an N_BLOCK; type_ann holds only the
+// result. The clause form `fn f : (T) -> R | pat -> body` stores the whole
+// signature in type_ann. Both are legal Pfront; legacy lowering serves both.
+fn Node* fn_block_body(Node* decl)
+{
+    if (decl == null) { return null; }
+    for (usz i = 0; i < decl.child_count; i++)
+    {
+        Node* ch = decl.children[i];
+        if (ch != null && ch.kind == Nk.N_BLOCK) { return ch; }
+    }
+    return null;
+}
+
+fn Node* fn_param_child(Node* decl, int want)
+{
+    int pi = 0;
+    if (decl == null) { return null; }
+    for (usz i = 0; i < decl.child_count; i++)
+    {
+        Node* ch = decl.children[i];
+        if (ch == null || ch.kind != Nk.N_DECL_PARAM) { continue; }
+        if (pi == want) { return ch; }
+        pi = pi + 1;
+    }
+    return null;
+}
+
 fn void emit_clauses(Ctx* c, Node* fn_decl, int idx, Dest d)
 {
     if (c.err != null) { return; }
@@ -3187,9 +3259,18 @@ fn void emit_clauses(Ctx* c, Node* fn_decl, int idx, Dest d)
     }
     if (idx >= (int)count) { emit_line(c, "trap;"); c.terminated = true; return; }
     Node* clause = fn_decl.children[idx];
-    if (clause.kind != Nk.N_CLAUSE || clause.child_count < 2)
+    if (clause.kind != Nk.N_CLAUSE || clause.child_count < 1)
     {
         fail(c, clause, (char*)"unsupported clause shape");
+        return;
+    }
+    if (clause.child_count == 1)
+    {
+        // Patternless body (`fn K : u64 = expr`): no parameter test — the
+        // expression is the whole clause.
+        region_push(c);
+        emit_end(c, clause.children[0], d);
+        region_pop(c);
         return;
     }
     Node* pat = clause.children[0];
@@ -3387,6 +3468,16 @@ fn void emit_fn(Ctx* c, FnEnt* fe)
         }
         if (c.slot_src[i] == null)
         {
+            // parameter-list form: the source name lives on the N_DECL_PARAM.
+            Node* pc = fn_param_child(fe.decl, i);
+            if (pc != null && pc.name_id != 0)
+            {
+                char* pn0 = c.names.text(pc.name_id);
+                if (pn0 != null && pn0[0] != 0) { c.slot_src[i] = pn0; }
+            }
+        }
+        if (c.slot_src[i] == null)
+        {
             char[32] sn;
             snprintf(&sn[0], 32, "air4_p%d", i);
             char* pn = fresh(c, &sn[0]);
@@ -3422,11 +3513,18 @@ fn void emit_fn(Ctx* c, FnEnt* fe)
         for (usz ci = 0; ci < fe.decl.child_count && !disagree; ci++)
         {
             Node* cl = fe.decl.children[ci];
-            if (cl.kind != Nk.N_CLAUSE || cl.child_count < 2) { continue; }
+            if (cl.kind != Nk.N_CLAUSE || cl.child_count < 1) { continue; }
             TyInfo t = infer_ty(c, cl.children[cl.child_count - 1]);
             if (!t.set) { continue; }
             if (!body_ty.set) { body_ty = t; }
             else if (!same(&body_ty.air[0], &t.air[0])) { disagree = true; }
+        }
+        Node* fblk = fn_block_body(fe.decl);
+        if (fblk != null && !body_ty.set)
+        {
+            // parameter-list form: the block is the whole body.
+            TyInfo t = infer_ty(c, fblk);
+            if (t.set) { body_ty = t; }
         }
         if (body_ty.set && !disagree && fe.res.set && !same(&body_ty.air[0], &fe.res.air[0]))
         {
@@ -3454,7 +3552,11 @@ fn void emit_fn(Ctx* c, FnEnt* fe)
     c.depth = 1;
 
     region_push(c);
-    emit_clauses(c, fe.decl, 0, dest_done());
+    {
+        Node* fblk = fn_block_body(fe.decl);
+        if (fblk != null) { emit_block(c, fblk, dest_done(), true); }
+        else { emit_clauses(c, fe.decl, 0, dest_done()); }
+    }
     region_pop(c);
     if (c.err != null) { return; }
 
@@ -3751,6 +3853,14 @@ fn FnEnt* instantiate_generic(Ctx* c, Node* call, Node* decl, int arg0, TyInfo* 
 
 fn int register_fn(Ctx* c, Node* ch, FnEnt* fns, int count)
 {
+    // A `rewrite` block parses as a synthetic N_DECL_FN whose children are
+    // rules, not code — the TRS pass applies them before lowering, so the
+    // legacy path skips the decl entirely (air_lower.decl_fn: "the skip is
+    // the honest output"). Mirror it here; AIR 4 has no rule declarations.
+    if ((ch.flags & pfront_core::NF_SYNTHETIC) != 0 && ch.type_ann == null)
+    {
+        return count;
+    }
     // Generic declarations are monomorphized per call site (see
     // instantiate_generic); the schema itself has no AIR 4 signature.
     if (decl_is_generic(ch)) { return count; }
@@ -3788,16 +3898,114 @@ fn int register_fn(Ctx* c, Node* ch, FnEnt* fns, int count)
         char* nm = &c.fn_pool[c.fn_pool_n * FN_POOL_STRIDE];
         c.fn_pool_n = c.fn_pool_n + 1;
         copy_str(nm, FN_POOL_STRIDE, &nbuf[0]);
-        if (ch.type_ann == null || ch.type_ann.kind != Nk.N_TY_FN ||
-            (ch.type_ann.child_count != 2 &&
-             !(ch.type_ann.child_count == 3 && ch.type_ann.children[2].kind == Nk.N_TY_EFFECT_ROW)))
+        // Two signature shapes: the clause form declares the whole ty-fn
+        // (`fn f : (T) -> R | pat -> body`); the parameter-list form keeps
+        // N_DECL_PARAM children plus an N_BLOCK body and type_ann holds only
+        // the result (`fn f(a: T) -> R { ... }`). Both are legal Pfront and
+        // both lower through legacy — serve both here.
+        bool param_list = false;
+        if (ch.type_ann == null)
         {
             fail(c, ch, (char*)"function needs an explicit (params) -> result signature");
             return -1;
         }
-        Node* input = ch.type_ann.children[0];
-        Node* constr = ch.type_ann.children[1];
+        if (ch.type_ann.kind != Nk.N_TY_FN)
+        {
+            for (usz pi = 0; pi < ch.child_count; pi++)
+            {
+                if (ch.children[pi] != null && ch.children[pi].kind == Nk.N_DECL_PARAM)
+                {
+                    param_list = true;
+                    break;
+                }
+            }
+            // `fn f() -> R { ... }` has no parameter children at all.
+            if (!param_list && fn_block_body(ch) != null) { param_list = true; }
+            if (!param_list)
+            {
+                fail(c, ch, (char*)"function needs an explicit (params) -> result signature");
+                return -1;
+            }
+        }
+        else if (ch.type_ann.child_count != 1 && ch.type_ann.child_count != 2 &&
+                 !(ch.type_ann.child_count == 3 && ch.type_ann.children[2].kind == Nk.N_TY_EFFECT_ROW))
+        {
+            fail(c, ch, (char*)"function needs an explicit (params) -> result signature");
+            return -1;
+        }
         TyInfo res;
+        int arity;
+        TyInfo[MAX_PARAMS] ptys;
+        if (param_list)
+        {
+            if (ty_from_node(ch.type_ann, c, &res) != 0)
+            {
+                char[160] td;
+                char[240] tm;
+                ty_desc(ch.type_ann, c.names, &td[0], 160);
+                snprintf(&tm[0], 240, "result type is not representable in AIR 4: %s", &td[0]);
+                fail(c, ch, &tm[0]);
+                return -1;
+            }
+            if (fn_block_body(ch) == null) { fail(c, ch, (char*)"function has no clauses"); return -1; }
+            arity = 0;
+            for (usz pi = 0; pi < ch.child_count; pi++)
+            {
+                Node* pc = ch.children[pi];
+                if (pc == null || pc.kind != Nk.N_DECL_PARAM) { continue; }
+                if ((pc.flags & pfront_core::NF_VARIADIC) != 0)
+                {
+                    fail(c, pc, (char*)"unsupported parameter type list");
+                    return -1;
+                }
+                if (arity >= MAX_PARAMS) { fail(c, ch, (char*)"too many parameters"); return -1; }
+                Node* pty = pc.type_ann;
+                if (pty == null && pc.child_count >= 1 &&
+                    pc.children[0] != null && pc.children[0].kind == Nk.N_PAT_IDENT)
+                {
+                    pty = pc.children[0].type_ann;
+                }
+                if (pty == null)
+                {
+                    // Pride's annotations are advisory; an untyped parameter
+                    // takes the same i64 default the value paths use.
+                    ptys[arity] = ty_default();
+                }
+                else if (ty_from_node(pty, c, &ptys[arity]) != 0)
+                {
+                    char[160] td;
+                    char[240] tm;
+                    ty_desc(pty, c.names, &td[0], 160);
+                    snprintf(&tm[0], 240, "parameter type is not representable in AIR 4: %s", &td[0]);
+                    fail(c, ch, &tm[0]);
+                    return -1;
+                }
+                arity = arity + 1;
+            }
+        }
+        else
+        {
+        Node* constr;
+        if (ch.type_ann.child_count == 1)
+        {
+            // `fn K : u64 = expr` — result-only signature: zero parameters,
+            // no input node; the single patternless clause is the body.
+            constr = ch.type_ann.children[0];
+            arity = 0;
+            if (ty_from_node(constr, c, &res) != 0)
+            {
+                char[160] td;
+                char[240] tm;
+                ty_desc(constr, c.names, &td[0], 160);
+                snprintf(&tm[0], 240, "result type is not representable in AIR 4: %s", &td[0]);
+                fail(c, ch, &tm[0]);
+                return -1;
+            }
+        }
+        else
+        {
+        Node* input = ch.type_ann.children[0];
+        constr = ch.type_ann.children[1];
         if (ty_from_node(constr, c, &res) != 0)
         {
             char[160] td;
@@ -3807,8 +4015,6 @@ fn int register_fn(Ctx* c, Node* ch, FnEnt* fns, int count)
             fail(c, ch, &tm[0]);
             return -1;
         }
-        int arity;
-        TyInfo[MAX_PARAMS] ptys;
         if (input.kind == Nk.N_TY_UNIT)
         {
             arity = 0;
@@ -3887,16 +4093,21 @@ fn int register_fn(Ctx* c, Node* ch, FnEnt* fns, int count)
             fail(c, ch, (char*)"unsupported parameter type list");
             return -1;
         }
+        }
+        }
+        if (!param_list)
+        {
         if (ch.child_count == 0) { fail(c, ch, (char*)"function has no clauses"); return -1; }
         for (usz ci = 0; ci < ch.child_count; ci++)
         {
             Node* cl = ch.children[ci];
-            if (cl.kind != Nk.N_CLAUSE || cl.child_count < 2 || cl.child_count > 3 ||
-                (cl.child_count == 3 && cl.children[1].kind != Nk.N_GUARD))
+            if (cl.kind != Nk.N_CLAUSE || !(cl.child_count == 1 || cl.child_count == 2 ||
+                (cl.child_count == 3 && cl.children[1].kind == Nk.N_GUARD)))
             {
                 fail(c, cl, (char*)"unsupported clause shape");
                 return -1;
             }
+        }
         }
         fns[count].decl = ch;
         fns[count].name = nm;
