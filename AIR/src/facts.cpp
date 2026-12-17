@@ -7,8 +7,11 @@
 namespace air4 {
 namespace {
 uint64_t max_of(unsigned width) {
-    if (width == 0 || width > 64)
+    if (width == 0)
         throw std::logic_error("range analysis saw an invalid width");
+    // A pointer's width is ir.hpp's kPtrWidth: the interval over an address is
+    // the full 64 bits, which keeps `Range::full` sound for `ptr` results.
+    if (width > 64) return ~uint64_t{0};
     return width == 64 ? ~uint64_t{0} : (uint64_t{1} << width) - 1;
 }
 bool is_literal(const Value& v) { return !v.text.starts_with('%'); }

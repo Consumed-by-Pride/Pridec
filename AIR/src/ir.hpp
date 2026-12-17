@@ -29,6 +29,15 @@ struct Binding {
     unsigned width = 0; // primitive operand width or call result width
     unsigned result() const { return op == "eq" || op == "ult" ? 1 : width; }
 };
+// An opaque pointer is not an iN: it gets a width of its own so equality checks
+// keep pointers and integers apart (every iN is <= 64). Reserved headroom means
+// a future address-space qualifier can ride the same field instead of a new one.
+inline constexpr unsigned kPtrWidth = 1000;
+inline bool is_ptr_width(unsigned width) { return width >= kPtrWidth; }
+// Diagnostics and the printer say `ptr` where the width is a pointer.
+inline string width_name(unsigned width) {
+    return is_ptr_width(width) ? "ptr" : "i" + std::to_string(width);
+}
 struct Edge { string label; vector<Value> args; };
 enum class Kind { Cut, Join, If, Jump, Trap, Branch, Return };
 struct End {

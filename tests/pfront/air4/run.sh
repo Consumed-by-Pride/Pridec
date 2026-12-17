@@ -10,7 +10,7 @@ done
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
-for source in add_u32 sub_u32 mul_u32 eq_u32 ult_u32 signed_lt_i32 calls temp_collision if_u32 casts; do
+for source in add_u32 sub_u32 mul_u32 eq_u32 ult_u32 signed_lt_i32 calls temp_collision if_u32 casts ptrs; do
   result_name=air4_tmp_0
   case "$source" in
     add_u32) operation='add(' ;;
@@ -23,6 +23,7 @@ for source in add_u32 sub_u32 mul_u32 eq_u32 ult_u32 signed_lt_i32 calls temp_co
     temp_collision) operation='add('; result_name=air4_tmp_1 ;;
     if_u32) operation='if %air4_cond_0 {'; result_name=air4_tmp_0 ;;
     casts) operation='sext(' ;;
+    ptrs) operation='load(' ;;
   esac
   cp "tests/pfront/air4/$source.pie" "$tmp/$source.pie"
   "$PIEPARSER" --quiet --no-theory "$tmp/$source.pie" >"$tmp/$source.log" 2>&1
@@ -40,6 +41,13 @@ for source in add_u32 sub_u32 mul_u32 eq_u32 ult_u32 signed_lt_i32 calls temp_co
     grep -F 'let %air4_tmp_0 = sext(%n) : i64;' "$tmp/$source.air4" >/dev/null
     grep -F 'let %air4_tmp_0 = zext(%n) : i64;' "$tmp/$source.air4" >/dev/null
     grep -F 'let %air4_tmp_0 = trunc(%n) : i8;' "$tmp/$source.air4" >/dev/null
+  fi
+  if [[ "$source" == ptrs ]]; then
+    grep -F 'let %air4_tmp_0 = load(%p) : i32;' "$tmp/$source.air4" >/dev/null
+    grep -F 'let %air4_tmp_0 = mul(%n, 8:i64);' "$tmp/$source.air4" >/dev/null
+    grep -F 'let %air4_tmp_1 = addr(%p, %air4_tmp_0);' "$tmp/$source.air4" >/dev/null
+    grep -F 'let %air4_tmp_0 = store(%p, %v);' "$tmp/$source.air4" >/dev/null
+    grep -F 'let %air4_tmp_2 = load(%air4_tmp_1) : i32;' "$tmp/$source.air4" >/dev/null
   fi
   "$AIR4" check "$tmp/$source.air4"
 done

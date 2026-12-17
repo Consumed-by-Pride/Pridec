@@ -15,9 +15,11 @@ entry    = "^entry", ":", {binding}, term ;
 block    = dest, params, ":", {binding}, term ;
 binding  = local, "=", instr, ";" ;
 instr    = op, arg, ",", arg, ":", type | cvt, arg, ":", type
+         | "load", arg, ":", type | mem, arg, ",", arg, ":", type
          | "call", global, args, ":", type ;
 op       = "add" | "sub" | "mul" | "eq" | "ult" ;
 cvt      = "trunc" | "zext" | "sext" ;
+mem      = "store" | "addr" ;
 arg      = local | natural ;
 args     = "(", [arg, {",", arg}], ")" ;
 edge     = dest, args ;
@@ -32,6 +34,9 @@ term     = "ret", arg, ";" | "trap", ";" | "jump", edge, ";"
 | `%v = sub %x, 1 : i32;` | Both operands and result are `i32`. |
 | `%b = ult %x, 8 : i32;` | Both operands are `i32`; the result is `i1`. |
 | `%v = sext %x : i64;` | `%x` is `i32`; the result is `i64`. For a conversion the annotation is the result, not the operand width. |
+| `%v = load %p : i64;` | `%p` is `ptr`; the result is `i64`. |
+| `%u = store %p, %v : i64;` | `%p` is `ptr`, `%v` is `i64`; the result is `i64` — the stored value. |
+| `%q = addr %p, %n : ptr;` | `%p` is `ptr`, `%n` is an integer offset in bytes; the result is `ptr`. |
 | `%v = call @f(%x) : i8;` | Result is `i8`, which must match `@f`. Arguments are typed by its signature. |
 | `br %b, ^yes(), ^no();` | The condition is `i1`. Transfer to the first edge for 1, second for 0. |
 | `jump ^next(2, %v);` | Destination parameters determine operand types, including literals. |

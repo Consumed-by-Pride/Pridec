@@ -16,6 +16,7 @@ The [optional optimizer](optimization.md) may transform verified AIR before this
 | `let %r = add(a, b);` (likewise `sub`, `mul`, `eq`, `ult`) | Emit `%r = add a, b : T;` using the **input** type T. Bind the result with its actual type, `i1` for comparisons. |
 | `let %r = call @f(args);` | Emit `%r = call @f(args) : R;` using the callee's declared result type R. Preserve call order even if `%r` is unused. |
 | `let %r = trunc(%x) : i8;` (likewise `zext`, `sext`) | Emit `%r = trunc %x : i8;`. The AIR annotation is the result type; the operand keeps its own width. |
+| `let %v = load(%p) : i64;` (likewise `store`, `addr`) | Emit `%v = load %p : i64;`. The binding moves unchanged; `store` and `addr` carry their result width the same way a binary operation does. |
 | `⟨v \| ^k⟩` | If `^k` is the return consumer, `ret v;`. Otherwise `jump ^K(v);` to the mapped unary join. |
 | `jump ^k(a, b);` | Terminate with `jump ^K(a, b);`, preserving simultaneous argument binding. |
 | `if c { A } else { B }` | Create two zero-parameter blocks, emit `br c, ^a(), ^b();` and translate A and B into them. Neither needs a hidden fallthrough. |

@@ -11,13 +11,13 @@ struct Writer {
         out << '(';
         for (size_t i = 0; i < p.size(); ++i) {
             if (i) out << ", ";
-            out << p[i].name << ": i" << p[i].width;
+            out << p[i].name << ": " << width_name(p[i].width);
         }
         out << ')';
     }
     void value(const Value& v) {
         out << v.text;
-        if (!low && v.width) out << ":i" << v.width;
+        if (!low && v.width) out << ":" << width_name(v.width);
     }
     void args(const vector<Value>& a, bool parens) {
         if (parens) out << '(';
@@ -38,7 +38,10 @@ struct Writer {
             if (low && !call) out << ' ';
             args(inst.args, !low || call);
             bool cvt = inst.op == "trunc" || inst.op == "zext" || inst.op == "sext";
-            if (low || cvt) out << " : i" << inst.width;
+            // AIR prints a binding annotation only where the grammar has one:
+            // every LAIR binding, a conversion, and `load` (its result type is
+            // not recoverable from the operand).
+            if (low || cvt || inst.op == "load") out << " : " << width_name(inst.width);
             out << ";\n";
         }
         const auto& e = block.end;

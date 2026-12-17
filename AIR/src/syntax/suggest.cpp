@@ -88,9 +88,9 @@ void Parser::expected(Tag t) {
 void Parser::unknown_operation() {
     if (at(Tag::Integer) || at(Tag::Local))
         error("P032", "operation required; a value alone is not an instruction");
-    suggest("P033", "unknown operation; expected add, sub, mul, eq, ult, trunc, zext, sext or call",
+    suggest("P033", "unknown operation; expected add, sub, mul, eq, ult, trunc, zext, sext, load, store, addr or call",
             {Tag::Add, Tag::Sub, Tag::Mul, Tag::Eq, Tag::Ult, Tag::Trunc, Tag::Zext, Tag::Sext,
-             Tag::Call});
+             Tag::Load, Tag::Store, Tag::Addr, Tag::Call});
 }
 
 void Parser::unknown_end() {

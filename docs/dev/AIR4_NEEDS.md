@@ -17,6 +17,10 @@ Pride is untyped by design; the current `./pieparser FILE.pie` command narrowly 
 
 ## Representation questions from the coverage census (2026-12-17, 270/494)
 
+*Status line (2026-12-17): coverage **301/496** after conversions
+(`de1fbb1`) and pointer v1 (this record's decision 2) — the table below is
+the original census snapshot, not a live count.*
+
 At 270/494 the remaining 224 refused sources split into two groups. This
 section records the first: families whose refusal is an **AIR 4 language
 decision** (a type or operation the checked language cannot express), not an
@@ -75,6 +79,14 @@ Adoption order follows the performance goal (1.3–1.5× vs hand-tuned C++):
    only), not values. SROA/mem2reg is the pass between the memory world
    and the pure calculus — this resolves the MEMORY_MODEL_V0 interlock
    (aggregates lower to data-stack slots; SROA promotes them to `let`s).
+   **Status: v1 implemented end to end (specs → reference core → emitter →
+   fixture): `ptr` is an opaque width (ir.hpp `kPtrWidth`), `load` names its
+   result type, `store` returns its value operand, `addr` takes a byte
+   offset; the emitter scales `p + n` by the pointee (remembered on
+   `TyInfo` for unannotated `let q = p`) and lowers `*p`, `p[i]` and
+   `*p = v`. Deferred: address spaces, `alloc`/`free` (need runtime
+   externs), `ref`, pointer→int casts, field/struct writes through
+   pointers (layout facts).
 3. **Floats — in-kernel.** `f32`/`f64` types + IEEE ops: pure and total
    under the same admission rule as `add`. `feq`/`flt`/`fle` are IEEE
    (NaN → false); `eq` stays bit-pattern. Soft-float dialect rejected as
