@@ -6,7 +6,7 @@
 </picture>
 
 > *"The over-engineered systems language.*"
->      !     !    !              !      
+>     
 > "*Computation is a cut."* ~ idk bro
 
 ### Pride's founding principles include:
