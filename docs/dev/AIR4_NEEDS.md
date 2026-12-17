@@ -65,6 +65,9 @@ Adoption order follows the performance goal (1.3–1.5× vs hand-tuned C++):
    are pure and total, so they pass `text.md`'s admission bar directly.
    Signed comparisons (`slt`/`sle`) follow as a dialect whose core fallback
    is the existing bias trick (`sub` + `ult`), per extensions.md.
+   **Status: `trunc`/`zext`/`sext` implemented end to end (specs →
+   reference core → emitter → fixture) in `de1fbb1`; `bitcast` waits for
+   floats (decision 3).
 2. **Pointers/memory.** Single opaque `ty-ptr`; `load`/`store`/`addr` as
    command-position ops on the ordered state chain from optimization.md.
    Address spaces: data-stack arena / global / extern (provenance for the
