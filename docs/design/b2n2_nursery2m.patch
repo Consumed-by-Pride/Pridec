@@ -1,0 +1,94 @@
+diff --git a/src/runtime/runtime_impl.h b/src/runtime/runtime_impl.h
+index e96164e..80da2a1 100644
+--- a/src/runtime/runtime_impl.h
++++ b/src/runtime/runtime_impl.h
+@@ -585,23 +585,34 @@ static void gs_native_stack_free(void) {
+    strict overcommit accounting, which counts even a MAP_NORESERVE mapping.
+    Commit-on-touch via overcommit; the gap at the end stays PROT_NONE. */
+ static uint8_t *gs_os_reserve(size_t usable, size_t size) {
+-    void *p = mmap(NULL, size, PROT_READ | PROT_WRITE,
++    /* B2n2: the region starts on a 2 MB boundary, so the huge tier is a whole
++       number of huge pages. The first 2 MB keep stock's 4 KB-page nursery;
++       above it the stack gets huge pages it does not pay for until it grows. */
++    const size_t hp = (size_t)2 << 20;
++    size_t over = size + hp;
++    void *raw = mmap(NULL, over, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS
+                    #ifdef MAP_NORESERVE
+-                       | MAP_NORESERVE
++                   | MAP_NORESERVE
+                    #endif
+                    , -1, 0);
+-    if (p == MAP_FAILED) return NULL;
+-    if (mprotect((uint8_t *)p + usable, size - usable, PROT_NONE)) {
++    if (raw == MAP_FAILED) return NULL;
++    uintptr_t start = ((uintptr_t)raw + hp - 1) & ~(uintptr_t)(hp - 1);
++    if (start > (uintptr_t)raw) munmap(raw, start - (uintptr_t)raw);
++    uintptr_t tail = (uintptr_t)raw + over - (start + size);
++    if (tail) munmap((void *)(start + size), tail);
++    uint8_t *p = (uint8_t *)start;
++    if (mprotect(p + usable, size - usable, PROT_NONE)) {
+         munmap(p, size);
+         gs_panic("cannot protect data stack guard gap");
+     }
+-    /* Most stacks hold a few bytes, which a transparent huge page at the
+-       start would commit 2 MB for. */
+     #ifdef MADV_NOHUGEPAGE
+-        madvise(p, usable < (2u << 20) ? usable : (2u << 20), MADV_NOHUGEPAGE);
++    madvise(p, usable < hp ? usable : hp, MADV_NOHUGEPAGE);
+     #endif
+-    return (uint8_t *)p;
++    #ifdef MADV_HUGEPAGE
++    if (usable > hp) madvise(p + hp, usable - hp, MADV_HUGEPAGE);
++    #endif
++    return p;
+ }
+ 
+ static void gs_release_region(const gs_region *r) {
+diff --git a/src/runtime_inline.h b/src/runtime_inline.h
+index db40a7b..de00e55 100644
+--- a/src/runtime_inline.h
++++ b/src/runtime_inline.h
+@@ -2096,23 +2096,34 @@ R"GSRT(/* Address space for one region, or NULL where the platform has none left
+    strict overcommit accounting, which counts even a MAP_NORESERVE mapping.
+    Commit-on-touch via overcommit; the gap at the end stays PROT_NONE. */
+ static uint8_t *gs_os_reserve(size_t usable, size_t size) {
+-    void *p = mmap(NULL, size, PROT_READ | PROT_WRITE,
++    /* B2n2: the region starts on a 2 MB boundary, so the huge tier is a whole
++       number of huge pages. The first 2 MB keep stock's 4 KB-page nursery;
++       above it the stack gets huge pages it does not pay for until it grows. */
++    const size_t hp = (size_t)2 << 20;
++    size_t over = size + hp;
++    void *raw = mmap(NULL, over, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS
+                    #ifdef MAP_NORESERVE
+-                       | MAP_NORESERVE
++                   | MAP_NORESERVE
+                    #endif
+                    , -1, 0);
+-    if (p == MAP_FAILED) return NULL;
+-    if (mprotect((uint8_t *)p + usable, size - usable, PROT_NONE)) {
++    if (raw == MAP_FAILED) return NULL;
++    uintptr_t start = ((uintptr_t)raw + hp - 1) & ~(uintptr_t)(hp - 1);
++    if (start > (uintptr_t)raw) munmap(raw, start - (uintptr_t)raw);
++    uintptr_t tail = (uintptr_t)raw + over - (start + size);
++    if (tail) munmap((void *)(start + size), tail);
++    uint8_t *p = (uint8_t *)start;
++    if (mprotect(p + usable, size - usable, PROT_NONE)) {
+         munmap(p, size);
+         gs_panic("cannot protect data stack guard gap");
+     }
+-    /* Most stacks hold a few bytes, which a transparent huge page at the
+-       start would commit 2 MB for. */
+     #ifdef MADV_NOHUGEPAGE
+-        madvise(p, usable < (2u << 20) ? usable : (2u << 20), MADV_NOHUGEPAGE);
++    madvise(p, usable < hp ? usable : hp, MADV_NOHUGEPAGE);
+     #endif
+-    return (uint8_t *)p;
++    #ifdef MADV_HUGEPAGE
++    if (usable > hp) madvise(p + hp, usable - hp, MADV_HUGEPAGE);
++    #endif
++    return p;
+ }
+ 
+ )GSRT"

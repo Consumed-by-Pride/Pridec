@@ -55,12 +55,15 @@ Goose's discipline, adopted wholesale as the floor:
   arrays; enums in fixed or variable mode chosen at point of use.
 - In-place construction guarantee (values built at final destination through any
   depth of calls).
-- **B2 page policy (round-1 discovery):** each region 2 MB-aligned; first 8 MB
-  on 4 KB pages ("nursery"); above that, huge pages. Rationale (measured):
-  a huge page costs ~0.3 ms whether 4 KB or 2 MB of it is used → break-even
-  ~1 MB → *a stack only pays for huge pages once it has proved it is big.*
-  Report: large 1.060× (CI 1.033–1.077) vs stock Goose, RSS 1.017×; small wash
-  by design. **Adopt the patch; stop searching it.**
+- **B2 page policy (round-1 discovery; v1 default N = 2 MB):** each region
+  2 MB-aligned; first 2 MB on 4 KB pages (stock's own nursery); above that,
+  huge pages. Rationale (measured): a huge page costs ~0.3 ms whether 4 KB or
+  2 MB of it is used → break-even ~1 MB → *a stack only pays for huge pages
+  once it has proved it is big.* Their box, round 3 (11 interleaved rounds):
+  large 1.071× vs stock (CI 1.058–1.088), RSS 1.015×. This box: §4 —
+  medium 1.304× / large 1.390× vs fastest C++. Nursery N swept here too:
+  2 MB > 8 MB > 32/64 MB > huge-tier-off. **Adopt the patch; stop searching
+  it.**
 
 Novelty vs Goose: none — this pillar exists to *protect* the compaction wins.
 Target benchmarks: push, strlist, words, sum (allocation/TLB-bound).
@@ -167,36 +170,60 @@ Hard rules (borrowed from the round-1 report's discipline):
 
 ---
 
-## 4. Measured: P1 floor (B2) on this machine — 2026-12-17
+
+## 4. Measured: P1 floor (B2n2) on this machine — 2026-12-17
 
 Harness: upstream `bench/run_bench.py` (Apache-2.0, `vendor/goose`), gcc 12.2.0
-`-O2`, 2-vCPU KVM, THP `madvise`, `--reps 5` (small/medium) / `3` (large),
-`--no-jit`. Metric = the suite's own: fastest row per benchmark, geomean over 16
-benchmarks, checksums verified across all rows. B2 patch applied to
-`src/runtime_inline.h` + `src/runtime/runtime_impl.h` (nursery 8 MB + huge tier,
-2 MB-aligned regions).
+`-O2`, 2-vCPU KVM, THP `madvise`, `--no-jit`. Best of 5 (small/medium) or 3
+(large) whole-process wall clocks after two discarded warm-ups, sequential
+rows, checksums verified (`mismatch: {}`). Metric: per row, fastest C++ variant
+÷ fastest Goose variant; geomean over the 16 rows. Patch:
+`docs/design/b2n2_nursery2m.patch` — 2 MB-aligned regions, first 2 MB
+`MADV_NOHUGEPAGE` (stock's own prefix), `MADV_HUGEPAGE` above; this is the
+spec's v1 default `N = 2 MB`.
 
-| size | stock vs fastest C++ | **B2 vs fastest C++** | B2 vs stock |
-|---|---|---|---|
-| small | 1.251× | 1.237× | 0.989× |
-| medium | 1.189× | 1.215× | 1.021× |
-| **large** | 1.245× | **1.396×** | **1.121×** |
+| size | stock vs fastest C++ | B2n2 run 1 | B2n2 run 2 | **B2n2 mean** |
+|---|---|---|---|---|
+| small | 1.307× | 1.184× | 1.202× | 1.193× |
+| medium | 1.298× | 1.320× | 1.287× | **1.304×** |
+| **large** | 1.222× | 1.402× | 1.378× | **1.390×** |
 
-- **Cross-validation:** stock-large 1.245× vs Goose's published 1.24× on
-  different hardware — the harness reproduces their headline.
-- **Target met at large:** 1.396× ≥ 1.3× (B2's large wins: interp 2.53×,
-  records 1.93×, words 1.69×, sexp 1.57×, lru 1.49×, tree 1.48×, push 1.30×,
-  sum 1.30×, graph 1.11× — flipping stock's 0.87× loss). No benchmark below
-  1.00× vs C++ at large under B2.
-- **B2 vs stock here (1.121×) exceeds the report's 1.060×** — page-policy gains
-  are machine-dependent (fault path cost); direction matches their report.
-- **Known regressions to diagnose (not at large):** medium `particles` 0.64×,
-  medium `scene`/`graph` dips, small `words` 0.90× — small-program alignment
-  trim cost + medium-size THP churn suspects. All CIs still need bootstrap
-  (reps=3 at large); margin over the 1.30 bar is comfortable but un-CI'd.
-- Artifacts: `vendor/goose/bench/gen/{stock,b2}_results.json`,
-  `vendor/goose/bench/compare_stock_b2.py`, patch stashed as git history in
-  `vendor/goose` (dirty tree = B2 state).
+- **Target: medium 1.304× and large 1.390× sit inside the 1.3–1.5× band vs
+  hand-tuned C++; small 1.193× does not** — small programs barely touch
+  memory (round-1 measured small as a wash by design); the goal rows are the
+  allocation-bound ones (`sum`, `push`, `words` …).
+- B2n2 vs stock, same day: **large 1.14×**, medium 1.00×, small 0.91×.
+- Cross-validation: stock-large 1.222× vs the published 1.24× on different
+  hardware — the harness still reproduces their headline. Session drift on
+  stock geomeans is ±0.05 (previous session: 1.251/1.189/1.245).
+- Run-to-run: B2n2 geomeans stable to ±0.02–0.03 across two runs, but
+  individual rows swing ±20–30% *in both directions* (Goose rows and C++
+  rows alike) — per-row claims below are only rows consistent across both
+  runs. A single run cannot settle a row.
+- Large wins (B2n2 mean of 2): bintrees 2.15×, sum 2.05×, records 1.94×,
+  interp 1.84×, words 1.75×, sexp 1.61×, push 1.57×, lru 1.39×. Only
+  large row below 1.00×: strlist 0.80× — and stock is 0.68× there, so the
+  policy *helps* that row without flipping it. Medium sub-1 rows: scene
+  0.88× (stock 0.98×), particles 0.96× (stock 1.21×), strlist 0.96×.
+- **Nursery sweep, this box (focused 7 rows, medium+large):** N = 2 MB
+  beats N = 8 MB (focused geomean medium 1.257 vs 1.140, large 1.268 vs
+  1.216) and removes the 8 MB config's medium regressions — particles
+  0.81→1.33, scene 0.86→1.13. Huge-tier-off, 32 MB and 64 MB nurseries
+  were all worse. Same verdict as the spec's 11-round sweep: **N = 2 MB is
+  the speed default.**
+- Their round-3 spec (different box, 11 interleaved rounds): B2n2 1.071×
+  vs stock at large (CI 1.058–1.088, 13/16 rows), RSS 1.015×. TRS v2
+  (recycling) = B2 speed parity + memory return; nothing measured beats
+  B2 on speed; kernel-time ceiling over B2 = 1.044×.
+- Honest gap vs their report: their 7-round run had B2 small at parity
+  (1.002×); this box measures B2n2 small at 0.91× vs stock (goose-side
+  ~6%, the rest cpp-side noise ~3%) — plausibly small stacks crossing the
+  2 MB huge-page threshold; unconfirmed, and small is not the target
+  size.
+- Artifacts: `docs/design/measurements/{stock,b2n2_run1,b2n2_run2}_results.json`,
+  `docs/design/b2n2_nursery2m.patch`,
+  `vendor/goose/bench/compare_variants.py` (statefiles live under the
+  gitignored `vendor/`).
 
-Remaining from the process table: held-out set (step 2 incomplete without it),
-then P2–P5 pillars, then bounded knob-tuning.
+Remaining from the process table: held-out set (step 2 incomplete without
+it), then P2–P5 pillars, then bounded knob-tuning.
