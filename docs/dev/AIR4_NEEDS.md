@@ -55,3 +55,50 @@ needs a spec answer before lowering work starts. Counts are gap instances
 - **Known crash**: `fuzz/grammar/s02_0700.pie` panics in
   `air4_emit.lower_call` (air4_emit.c3:1822) instead of refusing — must
   become a located refusal.
+
+## Proposed decisions (design records, 2026-12-17)
+
+Per `AIR/specs/extensions.md` these are design records, not file syntax.
+Adoption order follows the performance goal (1.3–1.5× vs hand-tuned C++):
+
+1. **Conversions — core ops, first.** `trunc`, `zext`, `sext`, `bitcast`
+   are pure and total, so they pass `text.md`'s admission bar directly.
+   Signed comparisons (`slt`/`sle`) follow as a dialect whose core fallback
+   is the existing bias trick (`sub` + `ult`), per extensions.md.
+2. **Pointers/memory.** Single opaque `ty-ptr`; `load`/`store`/`addr` as
+   command-position ops on the ordered state chain from optimization.md.
+   Address spaces: data-stack arena / global / extern (provenance for the
+   P1 memory model). Layout types are verifier facts (sizing/alignment
+   only), not values. SROA/mem2reg is the pass between the memory world
+   and the pure calculus — this resolves the MEMORY_MODEL_V0 interlock
+   (aggregates lower to data-stack slots; SROA promotes them to `let`s).
+3. **Floats — in-kernel.** `f32`/`f64` types + IEEE ops: pure and total
+   under the same admission rule as `add`. `feq`/`flt`/`fle` are IEEE
+   (NaN → false); `eq` stays bit-pattern. Soft-float dialect rejected as
+   a performance disaster for the speed goal.
+4. **Aggregates — no first-class value types.** Named layout types for
+   load/store/addr only; values live in data-stack slots. Tuples flatten
+   in signatures (jump/call already take argument lists "without
+   allocating a tuple object"); unions = tag+payload layout; match stays
+   tag `eq` + if-chain.
+5. **Function values.** `ty-fn` as a real value type; closure =
+   code-pointer + env-pointer (env = data-stack pointer when
+   non-escaping); one ordered `calli` op distinct from direct `call`
+   (air.md pins direct calls to module signatures). Capture-free lambdas
+   become top-level fns at lowering.
+6. **Effects.** Effect rows become the verified effect system (empty row +
+   pure = calls become foldable — today calls are never folded because
+   they may trap or diverge; the row is the missing evidence).
+   `perform`/`handle` lower to runtime handler-stack calls (core-expressible
+   → passes the extensions.md portability test). Resumable continuations
+   in the kernel are deferred: lowering.md's join-scope argument does not
+   cover them without a separate argument.
+7. **Strings — not an IR type.** `(ptr, len)` + byte data; `str` is a
+   Pfront type that lowers.
+8. **Arrays/slices.** Layout types + addr arithmetic; bounds checks =
+   compare + `trap` (removable by facts; `unchecked` is the escape hatch).
+   Slice = `(ptr, len)`. SIMD deliberately out of scope (future dialect).
+
+Open calls (not settled): floats in-kernel vs extended-artifact dialect;
+`calli` shape (value pair vs closure-object pointer); address-space count
+in v1 (start with arena/global/extern).
