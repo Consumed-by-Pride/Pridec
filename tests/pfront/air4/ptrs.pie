@@ -1,0 +1,16 @@
+-- expect-air4: pointers become AIR `ptr`; loads name their result type,
+-- `p + n` scales to bytes and becomes `addr`, `p[i]` is the load at that
+-- address, and `*p = v` is a `store` that returns its value operand.
+fn load_i32 : *i32 -> i32
+  | p -> *p
+
+fn offset : (*i64, i64) -> *i64
+  | (p, n) -> p + n
+
+fn index_i32 : (*i32, i64) -> i32
+  | (p, i) -> p[i]
+
+fn store_i32 : (*i32, i32) -> i32
+  | (p, v) ->
+    *p = v
+    *p

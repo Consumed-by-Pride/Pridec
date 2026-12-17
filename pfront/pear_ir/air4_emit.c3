@@ -176,12 +176,22 @@ fn void buf_free(Buf* b)
 
 // AIR 4's kernel is i1|i8|i16|i32|i64. Signedness is a Pfront notion kept
 // alongside the bitvector so signed comparisons can be biased onto ult.
+// A pointee a `ptr` remembers: the IR's `ptr` carries none, and an
+// unannotated `let q = p` must still know what a later `*q` loads. Lives in
+// Ctx's pool so TyInfo stays small — it is copied through every Val.
+struct PtrElem
+{
+    char[16] air;
+    int width;
+    bool sg;
+}
 struct TyInfo
 {
     char[16] air;
     int width;
     bool sg;
     bool set;
+    PtrElem* ptr_elem; // null = unknown pointee (see ty_ptr)
 }
 
 fn TyInfo ty_unset()
@@ -191,6 +201,7 @@ fn TyInfo ty_unset()
     t.width = 0;
     t.sg = true;
     t.set = false;
+    t.ptr_elem = null;
     return t;
 }
 
@@ -201,7 +212,33 @@ fn TyInfo ty_make(char* air, int width, bool sg)
     t.width = width;
     t.sg = sg;
     t.set = true;
+    t.ptr_elem = null;
     return t;
+}
+
+// An opaque pointer that remembers its pointee for the producer: loads name
+// it, address arithmetic scales by it. The record comes from Ctx's pool so
+// the type itself stays one pointer bigger than before.
+fn TyInfo ty_ptr(Ctx* c, TyInfo elem)
+{
+    TyInfo t = ty_make((char*)"ptr", 1000, false);
+    if (elem.set && c != null && c.pe_n < 1024)
+    {
+        PtrElem* pe = &c.pe_pool[c.pe_n];
+        c.pe_n++;
+        copy_str(&pe.air[0], 16, &elem.air[0]);
+        pe.width = elem.width;
+        pe.sg = elem.sg;
+        t.ptr_elem = pe;
+    }
+    return t;
+}
+
+// The pointee a pointer Val remembers, as a TyInfo (unset when unknown).
+fn TyInfo ty_ptr_elem_of(TyInfo* pty)
+{
+    if (pty == null || pty.ptr_elem == null) { return ty_unset(); }
+    return ty_make(&pty.ptr_elem.air[0], pty.ptr_elem.width, pty.ptr_elem.sg);
 }
 
 fn TyInfo ty_default() { return ty_make((char*)"i64", 64, true); }
@@ -237,6 +274,16 @@ fn int ty_from_node(Node* type, Ctx* c, TyInfo* out)
         return ty_from_node(type.children[0], c, out);
     }
     if (type.kind == Nk.N_TY_UNIT) { *out = ty_unit(); return 0; }
+    // An opaque pointer: the IR carries no pointee, so `*T` becomes `ptr`.
+    // The pointee only matters where the producer scales (address arithmetic)
+    // or a `load` names its result — both read the source annotation.
+    if (type.kind == Nk.N_TY_PTR)
+    {
+        TyInfo elem = ty_unset();
+        if (type.child_count >= 1) { ty_from_node(type.children[0], c, &elem); }
+        *out = ty_ptr(c, elem);
+        return 0;
+    }
     if (type.kind != Nk.N_TY_NAME) { return 2; }
     // A generic parameter resolves through the active instantiation.
     if (c != null && c.tp_n > 0)
@@ -522,6 +569,10 @@ struct Ctx
     int braces;
 
     pfront_core::Interner* names;
+    // Pointee records for `ptr` types (see ty_ptr); heap-side, so the emitter
+    // frame cost of remembering a pointee is one pointer.
+    PtrElem[1024] pe_pool;
+    int pe_n;
     char* src_path;
     Node* fn_decl;
     Buf out;
@@ -1481,6 +1532,145 @@ fn Val emit_ext_binop(Ctx* c, Tk op, Val l, Val r, char* preferred, TyInfo ot, N
     return val_name(nm, ot);
 }
 
+// The declared type node of an expression: a pattern-bound ident carries
+// `*T` on the declaration it resolved to, other nodes annotate themselves.
+fn Node* expr_type_ann(Node* e)
+{
+    if (e == null) { return null; }
+    if (e.type_ann != null) { return e.type_ann; }
+    if (e.kind == Nk.N_EXPR_IDENT && e.resolved != null) { return e.resolved.type_ann; }
+    return null;
+}
+
+// The pointee type of a `*T` source annotation: what a `load` must name,
+// since AIR's `ptr` carries none.
+fn bool pointee_ty(Node* pty, Ctx* c, TyInfo* out)
+{
+    pty = expr_type_ann(pty);
+    if (pty != null && pty.kind == Nk.N_TY_PTR && pty.child_count >= 1)
+    {
+        TyInfo elem = ty_unset();
+        if (ty_from_node(pty.children[0], c, &elem) == 0 && elem.set) { *out = elem; return true; }
+    }
+    return false;
+}
+
+// `p + n` and the address inside `p[i]`: advance p by n elements. AIR's
+// `addr` takes a byte offset, so the producer scales by the pointee here —
+// the IR's `ptr` has no pointee to scale with.
+fn Val lower_ptr_addr(Ctx* c, Node* pn, Node* in, char* preferred)
+{
+    TyInfo pty = ty_ptr(c, ty_unset());
+    Val p = lower_val(c, pn, null, &pty);
+    if (c.err != null) { return p; }
+    TyInfo idef = ty_default();
+    Val idx = lower_val(c, in, null, &idef);
+    if (c.err != null) { return idx; }
+    int scale = 1;
+    TyInfo elem = ty_unset();
+    if (!pointee_ty(pn, c, &elem)) { elem = ty_ptr_elem_of(&p.ty); }
+    if (elem.set && elem.width > 0) { scale = (elem.width + 7) / 8; }
+    if (scale != 1)
+    {
+        char[160] is;
+        val_str(&idx, &is[0], 160);
+        char[96] sc;
+        if (idx.ty.set) { snprintf(&sc[0], 96, "%d:%s", scale, &idx.ty.air[0]); }
+        else { snprintf(&sc[0], 96, "%d:i64", scale); }
+        char* mn = fresh(c, null);
+        if (c.err != null) { return p; }
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, mn);
+        emit_s(c, " = mul(");
+        emit_s(c, &is[0]);
+        emit_s(c, ", ");
+        emit_s(c, &sc[0]);
+        emit_s(c, ");\n");
+        idx = val_name(mn, idx.ty.set ? idx.ty : ty_default());
+    }
+    char* qn = fresh(c, preferred);
+    if (c.err != null) { return p; }
+    char[160] ps;
+    val_str(&p, &ps[0], 160);
+    char[160] is2;
+    val_str(&idx, &is2[0], 160);
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, qn);
+    emit_s(c, " = addr(");
+    emit_s(c, &ps[0]);
+    emit_s(c, ", ");
+    emit_s(c, &is2[0]);
+    emit_s(c, ");\n");
+    return val_name(qn, pty);
+}
+
+// The load half of `*p` and `p[i]`.
+fn Val lower_ptr_load(Ctx* c, Val p, Node* pty_node, Node* e, char* preferred)
+{
+    TyInfo res = ty_unset();
+    if (!pointee_ty(pty_node, c, &res)) { res = ty_ptr_elem_of(&p.ty); }
+    if (!res.set && e.type_ann != null)
+    {
+        TyInfo maybe = ty_unset();
+        if (ty_from_node(e.type_ann, c, &maybe) == 0 && maybe.set &&
+            !same(&maybe.air[0], "ptr")) { res = maybe; }
+    }
+    if (!res.set)
+    {
+        fail(c, e, (char*)"deref result type is not inferable from the source");
+        return val_lit(0, ty_default(), false);
+    }
+    char* rname = fresh(c, preferred);
+    if (c.err != null) { return val_lit(0, ty_default(), false); }
+    char[160] ps;
+    val_str(&p, &ps[0], 160);
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, rname);
+    emit_s(c, " = load(");
+    emit_s(c, &ps[0]);
+    emit_s(c, ") : ");
+    emit_s(c, &res.air[0]);
+    emit_s(c, ";\n");
+    return val_name(rname, res);
+}
+
+// `*p` loads through the pointer; the load names the pointee the source
+// annotation carries, because the IR's `ptr` does not. Split out of
+// lower_val so the deep-expression recursion keeps one small frame per level.
+fn Val lower_deref(Ctx* c, Node* e, char* preferred)
+{
+    if (e.child_count < 1) { fail(c, e, (char*)"malformed deref"); return val_lit(0, ty_default(), false); }
+    Node* pe = e.children[0];
+    TyInfo want = ty_ptr(c, ty_unset());
+    Val p = lower_val(c, pe, null, &want);
+    if (c.err != null) { return p; }
+    if (!p.ty.set || !same(&p.ty.air[0], "ptr"))
+    {
+        fail(c, e, (char*)"deref of a non-pointer");
+        return val_lit(0, ty_default(), false);
+    }
+    return lower_ptr_load(c, p, pe, e, preferred);
+}
+
+// `p[i]` on a pointer is the load at the address `p + i`.
+fn Val lower_index(Ctx* c, Node* e, char* preferred)
+{
+    if (e.child_count < 2) { fail(c, e, (char*)"malformed index"); return val_lit(0, ty_default(), false); }
+    Node* base = e.children[0];
+    Node* bty = expr_type_ann(base);
+    if (bty == null || bty.kind != Nk.N_TY_PTR)
+    {
+        fail(c, e, (char*)"index is not yet lowered to AIR 4: only pointers");
+        return val_lit(0, ty_default(), false);
+    }
+    Val a = lower_ptr_addr(c, base, e.children[1], null);
+    if (c.err != null) { return a; }
+    return lower_ptr_load(c, a, base, e, preferred);
+}
+
 fn Val lower_binary(Ctx* c, Node* e, char* preferred, TyInfo* exp)
 {
     if (e.child_count != 2) { fail(c, e, (char*)"binary operator arity"); return val_lit(0, ty_default(), false); }
@@ -1489,6 +1679,30 @@ fn Val lower_binary(Ctx* c, Node* e, char* preferred, TyInfo* exp)
     else if (op == (int)Tk.TOKEN_KW_OR) { op = (int)Tk.TOKEN_PIPEPIPE; }
     Node* ln = e.children[0];
     Node* rn = e.children[1];
+
+    // Pointer arithmetic: `p + n` advances by n elements and `n + p` is the
+    // same address. Scaling to bytes happens inside lower_ptr_addr.
+    Node* lty = expr_type_ann(ln);
+    Node* rty = expr_type_ann(rn);
+    bool lptr = lty != null && lty.kind == Nk.N_TY_PTR;
+    bool rptr = rty != null && rty.kind == Nk.N_TY_PTR;
+    // An unannotated `let q = p` carries its pointer type in the binding the
+    // emitter registered — an O(1) lookup, and only for idents: inferring
+    // through a nested operand tree would re-walk it at every level.
+    if (!lptr && ln.kind == Nk.N_EXPR_IDENT)
+    {
+        TyInfo li = infer_ty(c, ln);
+        lptr = li.set && same(&li.air[0], "ptr");
+    }
+    if (!rptr && rn.kind == Nk.N_EXPR_IDENT)
+    {
+        TyInfo ri = infer_ty(c, rn);
+        rptr = ri.set && same(&ri.air[0], "ptr");
+    }
+    if (op == (int)Tk.TOKEN_PLUS && (lptr || rptr))
+    {
+        return lower_ptr_addr(c, lptr ? ln : rn, lptr ? rn : ln, preferred);
+    }
 
     // Short-circuit logical operators.
     if (op == (int)Tk.TOKEN_AMPAMP || op == (int)Tk.TOKEN_PIPEPIPE)
@@ -2684,6 +2898,8 @@ fn void emit_end(Ctx* c, Node* e, Dest d)
         case Nk.N_EXPR_ASSUME:
         case Nk.N_EXPR_UNCHECKED:
         case Nk.N_EXPR_UNSAFE:
+        case Nk.N_EXPR_DEREF:
+        case Nk.N_EXPR_INDEX:
         {
             Val v = lower_val(c, e, null, null);
             if (c.err != null) { return; }
@@ -2851,6 +3067,46 @@ fn void emit_end(Ctx* c, Node* e, Dest d)
 }
 
 // Linear statement: no control transfer of its own.
+// `*p = v` is a store through the pointer; the pointee the source annotation
+// carries tells the value's type, since the IR's `ptr` does not. Split out of
+// emit_stmt so nested control flow keeps one small frame per level.
+fn void emit_store_deref(Ctx* c, Node* e)
+{
+    Node* d = e.children[0];
+    if (d.child_count < 1)
+    {
+        fail(c, e, (char*)"malformed deref assignment");
+        return;
+    }
+    Node* pe = d.children[0];
+    TyInfo want = ty_ptr(c, ty_unset());
+    Val p = lower_val(c, pe, null, &want);
+    if (c.err != null) { return; }
+    TyInfo pt = ty_unset();
+    if (!pointee_ty(pe, c, &pt)) { pt = ty_ptr_elem_of(&p.ty); }
+    if (!pt.set)
+    {
+        fail(c, e, (char*)"store pointee type is not inferable from the source");
+        return;
+    }
+    Val v = lower_val(c, e.children[1], null, &pt);
+    if (c.err != null) { return; }
+    char* un = fresh(c, null);
+    if (c.err != null) { return; }
+    char[160] ps;
+    val_str(&p, &ps[0], 160);
+    char[160] vs;
+    val_str(&v, &vs[0], 160);
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, un);
+    emit_s(c, " = store(");
+    emit_s(c, &ps[0]);
+    emit_s(c, ", ");
+    emit_s(c, &vs[0]);
+    emit_s(c, ");\n");
+}
+
 fn void emit_stmt(Ctx* c, Node* e)
 {
     if (c.err != null || e == null) { return; }
@@ -2887,7 +3143,17 @@ fn void emit_stmt(Ctx* c, Node* e)
         case Nk.N_STMT_ASSIGN:
         case Nk.N_EXPR_ASSIGN:
         {
-            if (e.child_count < 2 || e.children[0].kind != Nk.N_EXPR_IDENT)
+            if (e.child_count < 2)
+            {
+                fail(c, e, (char*)"only assignment to plain locals is lowered");
+                return;
+            }
+            if (e.children[0].kind == Nk.N_EXPR_DEREF)
+            {
+                emit_store_deref(c, e);
+                return;
+            }
+            if (e.children[0].kind != Nk.N_EXPR_IDENT)
             {
                 fail(c, e, (char*)"only assignment to plain locals is lowered");
                 return;
@@ -3188,6 +3454,10 @@ fn Val lower_val(Ctx* c, Node* e, char* preferred, TyInfo* exp)
             if (c.err != null || idx < 0) { return val_lit(0, pri, true); }
             return join_primary_val(c, idx);
         }
+        case Nk.N_EXPR_DEREF:
+            return lower_deref(c, e, preferred);
+        case Nk.N_EXPR_INDEX:
+            return lower_index(c, e, preferred);
         default:
             char[200] tm;
             snprintf(&tm[0], 200, "expression is not yet lowered to AIR 4: %s", pfront_core::kind_name(e.kind));

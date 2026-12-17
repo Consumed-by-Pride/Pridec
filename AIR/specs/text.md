@@ -12,7 +12,7 @@ global  = "@", name ;
 local   = "%", name ;
 dest    = "^", name ;
 natural = "0" | ("1" … "9"), {digit} ;
-type    = "i1" | "i8" | "i16" | "i32" | "i64" ;
+type    = "i1" | "i8" | "i16" | "i32" | "i64" | "ptr" ;
 param   = local, ":", type ;
 params  = "(", [param, {",", param}], ")" ;
 ```
@@ -42,6 +42,16 @@ Three conversion operators change the width. Each takes one input and names its 
 | `sext` | `iN` | `iM`, M > N | the input with bit N−1 copied into every position at or above N |
 
 A conversion whose result width equals its input width is not a conversion and is rejected. The three conversions are pure and total like the five operators. Signedness is not part of an `iN`: a producer that knows a value is negative chooses `sext`, one that knows it is not chooses `zext`.
+
+`ptr` is an opaque address; the IR carries no pointee type. Three memory operations give it meaning, and each is an ordered binding like `call` — its position in the binding list is its order:
+
+| Operation | Inputs | Output | Exact meaning |
+|---|---|---|---|
+| `load` | `ptr` | the annotated type | the value stored at the address |
+| `store` | `ptr`, `T` | `T` | writes the value at the address; returns that value |
+| `addr` | `ptr`, `iN` | `ptr` | the address advanced by the offset's **byte** value |
+
+`load` names its result type because the pointer does not. `store` returns its value operand: the binding grammar always binds a result, and returning the value keeps the write forwardable. `addr` scales nothing — a producer that thinks in elements multiplies before the call. The verifier checks types, not provenance: address spaces, alignment and bounds are reserved refinements, not current rules.
 
 ### Text stability goal
 

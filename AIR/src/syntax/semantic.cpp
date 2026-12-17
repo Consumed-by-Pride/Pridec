@@ -40,6 +40,9 @@ string semantic_class(const Snapshot& doc, size_t i) {
     case Tag::Trunc:
     case Tag::Zext:
     case Tag::Sext:
+    case Tag::Load:
+    case Tag::Store:
+    case Tag::Addr:
     case Tag::Equal:
     case Tag::Arrow:
     case Tag::Bar:

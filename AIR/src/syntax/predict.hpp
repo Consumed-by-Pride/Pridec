@@ -74,7 +74,7 @@ struct Symbol {
 };
 
 class Grammar {
-    static constexpr size_t tag_count = static_cast<size_t>(Tag::Sext) + 1;
+    static constexpr size_t tag_count = static_cast<size_t>(Tag::Addr) + 1;
     static constexpr size_t rule_count = static_cast<size_t>(RuleId::Count);
     using Set = std::bitset<tag_count>;
     struct Starts {

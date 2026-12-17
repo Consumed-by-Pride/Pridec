@@ -37,10 +37,10 @@ struct Checker {
             uint64_t bits;
             auto r = std::from_chars(v.text.data(), v.text.data() + v.text.size(), bits);
             if (r.ec != std::errc{} || (w < 64 && bits >= (uint64_t{1} << w)))
-                v.at.fail("literal out of range for i" + std::to_string(w));
+                v.at.fail("literal out of range for " + width_name(w));
         }
-        if (expected && w != expected) v.at.fail("expected i" + std::to_string(expected) +
-                                               ", got i" + std::to_string(w));
+        if (expected && w != expected)
+            v.at.fail("expected " + width_name(expected) + ", got " + width_name(w));
         return w;
     }
     void arguments(Location at, const vector<Value>& args, const Params& params) const {
@@ -66,6 +66,27 @@ struct Checker {
                                  " does not differ from operand i" + std::to_string(in) +
                                  (narrower ? " in the narrowing direction"
                                            : " in the widening direction"));
+            } else if (inst.op == "load") {
+                if (inst.args.size() != 1) inst.at.fail("load takes exactly one operand");
+                if (!inst.width) inst.at.fail("load needs a result type");
+                if (value(inst.args[0]) != kPtrWidth)
+                    inst.at.fail("load operand must be ptr");
+            } else if (inst.op == "store") {
+                if (inst.args.size() != 2)
+                    inst.at.fail("store takes a pointer and a value");
+                if (value(inst.args[0]) != kPtrWidth)
+                    inst.at.fail("store target must be ptr");
+                inst.width = value(inst.args[1], inst.width);
+            } else if (inst.op == "addr") {
+                if (inst.args.size() != 2)
+                    inst.at.fail("addr takes a pointer and an offset");
+                if (value(inst.args[0]) != kPtrWidth)
+                    inst.at.fail("addr base must be ptr");
+                if (value(inst.args[1]) == kPtrWidth)
+                    inst.at.fail("addr offset must be an integer");
+                if (inst.width && inst.width != kPtrWidth)
+                    inst.at.fail("addr result must be ptr");
+                inst.width = kPtrWidth;
             } else {
                 inst.width = value(inst.args[0], inst.width);
                 value(inst.args[1], inst.width);

@@ -82,7 +82,7 @@ string describe(Tag tag) {
     case Tag::Global:
         return "@global";
     case Tag::Type:
-        return "i1, i8, i16, i32 or i64";
+        return "i1, i8, i16, i32, i64 or ptr";
     case Tag::Integer:
         return "unsigned decimal literal";
     default:
@@ -113,6 +113,16 @@ bool conversion(Tag tag) {
     case Tag::Trunc:
     case Tag::Zext:
     case Tag::Sext:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool memory(Tag tag) {
+    switch (tag) {
+    case Tag::Store:
+    case Tag::Addr:
         return true;
     default:
         return false;
