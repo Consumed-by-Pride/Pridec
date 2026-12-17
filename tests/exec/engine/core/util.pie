@@ -1,0 +1,55 @@
+-- Leaf utilities of the event system: pure, small, and the last hop of the
+-- three-module call chain (entry -> engine.dispatch.route ->
+-- engine.core.reduce -> this module).
+mod engine.core.util
+
+-- Hash-style mixing of two integers: the workhorse of the checksum fold.
+-- xor-shift-multiply, no overflow diagnostics because every step is a
+-- wrapping-friendly integer op the emitter already lowers.
+pub fn mix : (i64, i64) -> i64
+  | (a, b) ->
+      let x = a * 1000003i64
+      let y = b + 65537i64
+      let z = x ^ y
+      z - z / 251i64 * 251i64
+
+pub fn clampv : (i64, i64, i64) -> i64
+  | (v, lo, hi) ->
+      if v < lo then lo else if v > hi then hi else v
+
+pub fn abs : i64 -> i64
+  | x -> if x < 0i64 then 0i64 - x else x
+
+pub fn max2 : (i64, i64) -> i64
+  | (a, b) -> if a > b then a else b
+
+pub fn min2 : (i64, i64) -> i64
+  | (a, b) -> if a < b then a else b
+
+-- 1 when even, 0 when odd. Consumed by reduce.count_even.
+pub fn even : i64 -> i64
+  | x -> if x - x / 2i64 * 2i64 == 0i64 then 1i64 else 0i64
+
+-- Rotate the low 8 bits of x left by k (k in 0..8). Used by the checksum
+-- so the fold mixes bits, not only magnitudes:
+--   rotl8(x, k) = ((x & 255) << k | (x & 255) >> (8-k)) & 255
+pub fn rotl8 : (i64, i64) -> i64
+  | (x, k) ->
+      let low = x - x / 256i64 * 256i64
+      let lo_shift = low * power2(k)
+      let hi = low / power2(8i64 - k)
+      let combined = lo_shift + hi
+      combined - combined / 256i64 * 256i64
+
+fn power2 : i64 -> i64
+  | n ->
+      let mut r = 1i64
+      let mut i = 0i64
+      while i < n
+        r = r * 2i64
+        i = i + 1i64
+      r
+
+-- Saturating subtraction: a - b floored at 0.
+pub fn sat_sub : (i64, i64) -> i64
+  | (a, b) -> if a > b then a - b else 0i64

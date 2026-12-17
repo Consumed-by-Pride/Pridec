@@ -1,0 +1,55 @@
+-- Reductions over the state store: the middle hop of the three-module call
+-- chain (entry -> engine.dispatch.route -> engine.core.reduce ->
+-- engine.core.util). Every function here folds an *[i64; 8] through a
+-- util-level combinator so that a single scheduler tick exercises the whole
+-- chain.
+mod engine.core.reduce
+
+use engine.core.util
+
+-- Mix-fold the store with a salt: seed the accumulator with the salt, then
+-- fold util.mix over every slot. The deep chain's workhorse.
+pub fn fold_ptr : (*[i64; 8], i64) -> i64
+  | (p, salt) ->
+      let mut acc = util.mix(salt, 17i64)
+      let mut i = 0i64
+      while i < 8i64
+        acc = util.mix(acc, (*p)[i])
+        i = i + 1i64
+      acc
+
+-- Checksum: fold with rotl8 so consecutive equal values still produce a
+-- position-dependent result.
+pub fn checksum : (*[i64; 8]) -> i64
+  | p ->
+      let mut acc = 2166136261i64
+      let mut i = 0i64
+      while i < 8i64
+        let v = (*p)[i] + i
+        acc = util.mix(acc, util.rotl8(v, i))
+        i = i + 1i64
+      acc
+
+-- How many slots hold an even number. Exercises util.even per slot.
+pub fn count_even : (*[i64; 8]) -> i64
+  | p ->
+      let mut n = 0i64
+      let mut i = 0i64
+      while i < 8i64
+        n = n + util.even((*p)[i])
+        i = i + 1i64
+      n
+
+-- Spread of the store: hi - lo, floored at zero through util.sat_sub.
+-- Exercises util.min2 / util.max2 / util.sat_sub in one pass.
+pub fn span : (*[i64; 8]) -> i64
+  | p ->
+      let mut lo = (*p)[0]
+      let mut hi = (*p)[0]
+      let mut i = 1i64
+      while i < 8i64
+        let v = (*p)[i]
+        lo = util.min2(lo, v)
+        hi = util.max2(hi, v)
+        i = i + 1i64
+      util.sat_sub(hi, lo)

@@ -1,0 +1,843 @@
+-- 91_effects_engine -- an event system built on algebraic effects.
+--
+-- Round 02, agent 010. This is a LARGE program on purpose: the effect
+-- system, handlers, generics, and modules are the least-exercised parts of
+-- the emitter, and a 20-line showcase demonstrates them without testing
+-- them. Everything below is built only from constructs measured on
+-- 2026-12-14 (c3c 0.8.7 build); where the checker and the lowerer disagree,
+-- the disagreement is recorded in 91_effects_engine.notes.md rather than
+-- routed around silently.
+--
+-- The four laws (see docs/agents/round-02/skeleton.pie -- do not break):
+--   1. multi-parameter functions need a tuple type AND a tuple pattern:
+--        fn f : (i64, i64) -> i64
+--          | (a, b) -> a + b
+--   2. enum payloads are i64-valued: scalar, pointer, or the enum itself.
+--      A struct payload is illegal (E3353) -- box it behind *T.
+--   3. higher-order code passes a function BY NAME; `|x| expr` in a let
+--      does not parse. (see negate / apply_i below)
+--   4. `.len` needs a named alias (`type Str = str`), not a raw `str`.
+--
+-- What this file is, in one paragraph: four effects (Log, Ask, Audit,
+-- Fail) declared in a shared module; a state store of eight integer slots
+-- keyed by id; a ring of tagged events (six payload shapes) dispatched by
+-- match; four handlers -- one that forwards an arm's work to a SECOND
+-- effect (nesting), one that aborts without resuming, two that thread
+-- state through the handler by pointer instead of by global; a scheduler
+-- whose handler is installed AROUND THE LOOP whose dispatch calls a
+-- function three modules deep; and generic containers instantiated at two
+-- types each. main wires all of it into one checksum.
+--
+-- There is no `-- EXPECT:` line: nothing executes .air yet (no backend),
+-- so any expected output would be a number no command in this repository
+-- can check. See the notes file.
+
+mod tests.exec.test_91_effects_engine
+
+use engine.effects
+use engine.dispatch.route
+use engine.core.reduce
+use engine.core.util
+
+-- ── §1 core types ───────────────────────────────────────────────────────
+
+type Str = str
+
+-- A route between two ids. Events carry it boxed (*RouteRec) per law 2.
+struct RouteRec
+  src : i64
+  dst : i64
+
+-- Lifecycle tag carried by Event.Tagged; the enum-as-payload case.
+enum Phase
+  | Ready
+  | Running(i64)
+  | Blocked
+  | Done
+
+-- The scheduler's event vocabulary: six variants, five payload shapes
+-- (scalar, *i64, *struct, enum, two scalars) plus one nullary. Dispatched
+-- by match in dispatch_one -- never bound inside a handler arm, because
+-- the lowerer refuses tuple/multi-word patterns in arms (see notes).
+enum Event
+  | Tick(i64)
+  | Input(*i64)
+  | Route(*RouteRec)
+  | Tagged(Phase)
+  | Batch(i64, i64)
+  | Quit
+
+-- Generic containers. Each is instantiated at more than one type in this
+-- program: Cell at i64 and *i64, Pair at (i64, i64) and (*i64, i64).
+struct Cell<T>
+  v : T
+
+struct Pair<A, B>
+  left : A
+  right : B
+
+-- A three-slot generic bag: the second container, also instantiated at
+-- two types (Bag<i64> and Bag<*i64>) so monomorphisation has at least two
+-- instances of more than one generic in one program.
+struct Bag<T>
+  a : T
+  b : T
+  n : i64
+
+-- ── §2 generic containers ───────────────────────────────────────────────
+
+fn cell_of : i64 -> Cell<i64>
+  | x -> Cell { v: x }
+
+fn cell_get : Cell<i64> -> i64
+  | c -> c.v
+
+fn cell_of_p : *i64 -> Cell<*i64>
+  | p -> Cell { v: p }
+
+fn cell_get_p : Cell<*i64> -> *i64
+  | c -> c.v
+
+fn pair_ii_of : (i64, i64) -> Pair<i64, i64>
+  | (a, b) -> Pair { left: a, right: b }
+
+fn pair_ii_sum : Pair<i64, i64> -> i64
+  | p -> p.left + p.right
+
+fn pair_pi_of : (*i64, i64) -> Pair<*i64, i64>
+  | (p, n) -> Pair { left: p, right: n }
+
+-- The pointer instantiation carries a mutable cell: apply the delta to it
+-- and return the new value.
+fn pair_pi_apply : Pair<*i64, i64> -> i64
+  | p ->
+      let q = p.left
+      *q = *q + p.right
+      *q
+
+fn bag_of : (i64, i64, i64) -> Bag<i64>
+  | (a, b, n) -> Bag { a: a, b: b, n: n }
+
+fn bag_total : Bag<i64> -> i64
+  | g -> g.a + g.b + g.n
+
+fn bag_max : Bag<i64> -> i64
+  | g -> util.max2(util.max2(g.a, g.b), g.n)
+
+fn bag_of_p : (*i64, *i64, i64) -> Bag<*i64>
+  | (p, q, n) -> Bag { a: p, b: q, n: n }
+
+fn bag_deref_total : Bag<*i64> -> i64
+  | g -> *g.a + *g.b + g.n
+
+-- ── §3 higher-order and Str (laws 3 and 4) ──────────────────────────────
+
+fn negate : i64 -> i64
+  | x -> 0i64 - x
+
+-- The higher-order shape the emitter supports: function passed BY NAME.
+fn apply_i : (i64 -> i64, i64) -> i64
+  | (f, x) -> f(x)
+
+-- `.len` is refused on a raw `str` local; the alias is law 4.
+fn label_len : Str -> i64
+  | s -> s.len
+
+-- ── §4 state store: eight integer slots, keyed by id ────────────────────
+-- The store is never a global. It is created in main, threaded into the
+-- scheduler by pointer, read from inside handler arms (reads of outer
+-- locals are legal), and written only through functions -- never by direct
+-- assignment in an arm, which E3360 rejects.
+
+fn store_init : (*[i64; 8], i64) -> i64
+  | (p, base) ->
+      let mut i = 0i64
+      while i < 8i64
+        (*p)[i] = base + i
+        i = i + 1i64
+      base
+
+fn store_peek : (*[i64; 8], i64) -> i64
+  | (p, id) ->
+      if id < 0i64 || id >= 8i64 then 0i64 - 1i64 else (*p)[id]
+
+fn store_poke : (*[i64; 8], i64, i64) -> i64
+  | (p, id, v) ->
+      if id < 0i64 || id >= 8i64 then 0i64 - 1i64 else poke_at(p, id, v)
+
+fn poke_at : (*[i64; 8], i64, i64) -> i64
+  | (p, id, v) ->
+      (*p)[id] = v
+      v
+
+fn store_swap : (*[i64; 8], i64, i64) -> i64
+  | (p, a, b) ->
+      let x = (*p)[a]
+      let y = (*p)[b]
+      (*p)[a] = y
+      (*p)[b] = x
+      x + y
+
+fn store_sum : (*[i64; 8]) -> i64
+  | p ->
+      let mut s = 0i64
+      let mut i = 0i64
+      while i < 8i64
+        s = s + (*p)[i]
+        i = i + 1i64
+      s
+
+fn store_scale : (*[i64; 8], i64) -> i64
+  | (p, k) ->
+      let mut i = 0i64
+      while i < 8i64
+        (*p)[i] = (*p)[i] * k
+        i = i + 1i64
+      k
+
+-- |max - min| over the slots, through the util module.
+fn store_range : (*[i64; 8]) -> i64
+  | p ->
+      let mut lo = (*p)[0]
+      let mut hi = (*p)[0]
+      let mut i = 1i64
+      while i < 8i64
+        let v = (*p)[i]
+        lo = util.min2(lo, v)
+        hi = util.max2(hi, v)
+        i = i + 1i64
+      util.abs(hi - lo)
+
+-- First id whose value is >= v, else -1.
+fn store_find : (*[i64; 8], i64) -> i64
+  | (p, v) ->
+      let mut i = 0i64
+      let mut found = 0i64 - 1i64
+      while i < 8i64
+        if found < 0i64 && (*p)[i] >= v
+          found = i
+        i = i + 1i64
+      found
+
+-- Rotate left by one; returns the slot that wrapped around.
+fn store_rot : (*[i64; 8]) -> i64
+  | p ->
+      let first = (*p)[0]
+      let mut i = 0i64
+      while i < 7i64
+        (*p)[i] = (*p)[i + 1i64]
+        i = i + 1i64
+      (*p)[7i64] = first
+      first
+
+-- Clamp every slot into [lo, hi]; returns how many moved.
+fn store_clamp : (*[i64; 8], i64, i64) -> i64
+  | (p, lo, hi) ->
+      let mut i = 0i64
+      let mut changed = 0i64
+      while i < 8i64
+        let v = (*p)[i]
+        let c = util.clampv(v, lo, hi)
+        if c != v
+          changed = changed + 1i64
+        (*p)[i] = c
+        i = i + 1i64
+      changed
+
+-- First id holding the minimum / maximum value; -1 never (store always
+-- has 8 slots), ties go to the lowest id.
+fn store_min_id : (*[i64; 8]) -> i64
+  | p ->
+      let mut best = 0i64
+      let mut i = 1i64
+      while i < 8i64
+        if (*p)[i] < (*p)[best]
+          best = i
+        i = i + 1i64
+      best
+
+fn store_max_id : (*[i64; 8]) -> i64
+  | p ->
+      let mut best = 0i64
+      let mut i = 1i64
+      while i < 8i64
+        if (*p)[i] > (*p)[best]
+          best = i
+        i = i + 1i64
+      best
+
+-- Fill slots [lo, hi) with v; returns how many were written.
+fn store_fill : (*[i64; 8], i64, i64, i64) -> i64
+  | (p, lo, hi, v) ->
+      let mut i = lo
+      let mut written = 0i64
+      while i < hi && i < 8i64
+        if i >= 0i64
+          (*p)[i] = v
+          written = written + 1i64
+        i = i + 1i64
+      written
+
+-- Copy n slots starting at src over dst (forward, no overlap handling
+-- beyond direction); returns the last value written.
+fn store_copy : (*[i64; 8], i64, i64, i64) -> i64
+  | (p, src, dst, n) ->
+      let mut k = 0i64
+      let mut last = 0i64
+      while k < n
+        let from = src + k
+        let to = dst + k
+        if from >= 0i64 && from < 8i64 && to >= 0i64 && to < 8i64
+          last = (*p)[from]
+          (*p)[to] = last
+        k = k + 1i64
+      last
+
+-- Reverse the slots in place; returns the new middle pair sum.
+fn store_reverse : (*[i64; 8]) -> i64
+  | p ->
+      let mut i = 0i64
+      let mut j = 7i64
+      while i < j
+        let x = (*p)[i]
+        let y = (*p)[j]
+        (*p)[i] = y
+        (*p)[j] = x
+        i = i + 1i64
+        j = j - 1i64
+      (*p)[3i64] + (*p)[4i64]
+
+-- How many slots hold a value >= v.
+fn store_count_ge : (*[i64; 8], i64) -> i64
+  | (p, v) ->
+      let mut n = 0i64
+      let mut i = 0i64
+      while i < 8i64
+        if (*p)[i] >= v
+          n = n + 1i64
+        i = i + 1i64
+      n
+
+-- Add k to every slot (wraps by construction); returns the sum afterwards.
+fn store_shift : (*[i64; 8], i64) -> i64
+  | (p, k) ->
+      let mut i = 0i64
+      while i < 8i64
+        (*p)[i] = (*p)[i] + k
+        i = i + 1i64
+      store_sum(p)
+
+-- Swap adjacent pairs (0<->1, 2<->3, ...); returns slots touched.
+fn store_swap_pairs : (*[i64; 8]) -> i64
+  | p ->
+      let mut i = 0i64
+      let mut touched = 0i64
+      while i < 7i64
+        let x = (*p)[i]
+        let y = (*p)[i + 1i64]
+        (*p)[i] = y
+        (*p)[i + 1i64] = x
+        touched = touched + 2i64
+        i = i + 2i64
+      touched
+
+-- 1 when the slots are non-decreasing, 0 otherwise.
+fn store_is_sorted : (*[i64; 8]) -> i64
+  | p ->
+      let mut ok = 1i64
+      let mut i = 0i64
+      while i < 7i64
+        if (*p)[i] > (*p)[i + 1i64]
+          ok = 0i64
+        i = i + 1i64
+      ok
+
+-- Add delta to a single slot (bounds-checked); returns the new value.
+fn store_add_to : (*[i64; 8], i64, i64) -> i64
+  | (p, id, delta) ->
+      if id < 0i64 || id >= 8i64
+        0i64 - 1i64
+      else
+        let cur = (*p)[id]
+        (*p)[id] = cur + delta
+        cur + delta
+
+-- Sum of slots from id upward (inclusive); used to compare prefixes.
+fn store_tail_sum : (*[i64; 8], i64) -> i64
+  | (p, from) ->
+      let mut s = 0i64
+      let mut i = if from < 0i64 then 0i64 else from
+      while i < 8i64
+        s = s + (*p)[i]
+        i = i + 1i64
+      s
+
+-- Clamp a single slot into [lo, hi]; returns 1 when it moved.
+fn store_clamp_by_id : (*[i64; 8], i64, i64, i64) -> i64
+  | (p, id, lo, hi) ->
+      if id < 0i64 || id >= 8i64
+        0i64
+      else
+        let v = (*p)[id]
+        let c = util.clampv(v, lo, hi)
+        if c != v
+          (*p)[id] = c
+          1i64
+        else
+          0i64
+
+-- Write 0 into a slot; returns the value that was there.
+fn store_zero : (*[i64; 8], i64) -> i64
+  | (p, id) ->
+      if id < 0i64 || id >= 8i64
+        0i64
+      else
+        let old = (*p)[id]
+        (*p)[id] = 0i64
+        old
+
+-- Bounds-checked swap of two slots; returns their product, or -1 when
+-- either id is outside the store.
+fn store_swap_id : (*[i64; 8], i64, i64) -> i64
+  | (p, a, b) ->
+      if a < 0i64 || a >= 8i64 || b < 0i64 || b >= 8i64
+        0i64 - 1i64
+      else
+        let va = (*p)[a]
+        let vb = (*p)[b]
+        (*p)[a] = vb
+        (*p)[b] = va
+        va * vb
+
+-- Sum of the slots in [lo, hi), clamped to the store bounds.
+fn store_sum_range : (*[i64; 8], i64, i64) -> i64
+  | (p, lo, hi) ->
+      let mut s = 0i64
+      let mut i = if lo < 0i64 then 0i64 else lo
+      let stop = if hi > 8i64 then 8i64 else hi
+      while i < stop
+        s = s + (*p)[i]
+        i = i + 1i64
+      s
+
+-- ── §5 event constructors and classification ────────────────────────────
+
+fn ev_tick : i64 -> Event
+  | n -> Event.Tick(n)
+
+fn ev_input : *i64 -> Event
+  | p -> Event.Input(p)
+
+fn ev_route : *RouteRec -> Event
+  | r -> Event.Route(r)
+
+fn ev_tagged : Phase -> Event
+  | ph -> Event.Tagged(ph)
+
+fn ev_batch : (i64, i64) -> Event
+  | (a, b) -> Event.Batch(a, b)
+
+fn ev_quit : () -> Event
+  | () -> Event.Quit
+
+fn phase_code : Phase -> i64
+  | ph ->
+      match ph
+        | Phase.Ready -> 0i64
+        | Phase.Running(t) -> t
+        | Phase.Blocked -> 2i64
+        | Phase.Done -> 3i64
+
+-- Variant id: the slot this event's payload lands in.
+fn event_tag : Event -> i64
+  | e ->
+      match e
+        | Event.Tick(_) -> 0i64
+        | Event.Input(_) -> 1i64
+        | Event.Route(_) -> 2i64
+        | Event.Tagged(_) -> 3i64
+        | Event.Batch(_, _) -> 4i64
+        | Event.Quit -> 5i64
+
+-- Size of the payload, by shape: scalar doubles, pointer derefs, struct
+-- fields add, the carried phase codes itself, the pair sums.
+fn event_weight : Event -> i64
+  | e ->
+      match e
+        | Event.Tick(n) -> n * 2i64
+        | Event.Input(p) -> *p
+        | Event.Route(r) -> r.src + r.dst
+        | Event.Tagged(ph) -> phase_code(ph) * 10i64
+        | Event.Batch(a, b) -> a + b
+        | Event.Quit -> 0i64
+
+fn event_score : Event -> i64
+  | e -> event_tag(e) * 100i64 + event_weight(e)
+
+fn event_is_quit : Event -> i64
+  | e ->
+      match e
+        | Event.Quit -> 1i64
+        | Event.Tick(_) -> 0i64
+        | Event.Input(_) -> 0i64
+        | Event.Route(_) -> 0i64
+        | Event.Tagged(_) -> 0i64
+        | Event.Batch(_, _) -> 0i64
+
+-- Phase state machine: Ready -> Running(n) -> ... -> Done, Blocked
+-- restarts, Done is terminal. The enum-in, enum-out case.
+fn phase_next : Phase -> Phase
+  | ph ->
+      match ph
+        | Phase.Ready -> Phase.Running(1i64)
+        | Phase.Running(t) -> if t > 3i64 then Phase.Done else Phase.Running(t + 1i64)
+        | Phase.Blocked -> Phase.Ready
+        | Phase.Done -> Phase.Done
+
+fn phase_is_terminal : Phase -> i64
+  | ph ->
+      match ph
+        | Phase.Done -> 1i64
+        | Phase.Ready -> 0i64
+        | Phase.Running(_) -> 0i64
+        | Phase.Blocked -> 0i64
+
+-- Scheduler priority: quit drains first, then inputs, ticks, routes,
+-- phases, batches. Lower number = earlier.
+fn event_rank : Event -> i64
+  | e ->
+      match e
+        | Event.Quit -> 0i64
+        | Event.Input(_) -> 1i64
+        | Event.Tick(_) -> 2i64
+        | Event.Route(_) -> 3i64
+        | Event.Tagged(_) -> 4i64
+        | Event.Batch(_, _) -> 5i64
+
+-- Weight band 0..3 (negative / <10 / <100 / >=100). Used by the
+-- classifier sanity pass in main.
+fn event_bucket : Event -> i64
+  | e ->
+      let w = event_weight(e)
+      if w < 0i64 then 0i64 else if w < 10i64 then 1i64 else if w < 100i64 then 2i64 else 3i64
+
+-- Reify any event's payload as a Pair<i64, i64>: the generic container
+-- fed from the enum dispatch. Every shape lands in the pair somehow.
+fn event_pair : Event -> Pair<i64, i64>
+  | e ->
+      match e
+        | Event.Tick(n) -> pair_ii_of(n, 0i64)
+        | Event.Input(p) -> pair_ii_of(*p, 1i64)
+        | Event.Route(r) -> pair_ii_of(r.src, r.dst)
+        | Event.Tagged(ph) -> pair_ii_of(phase_code(ph), 2i64)
+        | Event.Batch(a, b) -> pair_ii_of(a, b)
+        | Event.Quit -> pair_ii_of(0i64, 0i64)
+
+-- Invariant check used by dispatch: the event's tag must equal the slot
+-- its payload is written to (dispatch writes every payload at `slot`).
+fn event_matches_slot : (Event, i64) -> i64
+  | (e, slot) ->
+      if event_tag(e) == slot then 1i64 else 0i64
+
+-- The scheduler's gate: quit events drain the queue but are never
+-- dispatched -- dispatch_one still carries a Quit arm for completeness,
+-- it is simply not reached with the queue main builds.
+fn should_dispatch : Event -> i64
+  | e -> if event_is_quit(e) == 1i64 then 0i64 else 1i64
+
+-- Two events share a store slot exactly when their tags agree -- the
+-- queue-level test for folding same-slot work.
+fn event_same_slot : (Event, Event) -> i64
+  | (a, b) ->
+      if event_tag(a) == event_tag(b)
+        1i64
+      else
+        0i64
+
+-- ── §6 handlers ─────────────────────────────────────────────────────────
+-- Four handlers, four different jobs. All state they touch lives in
+-- locals of the surrounding function (or behind a pointer to one) --
+-- there are no globals in this file.
+
+-- Tally through a pointer. This is the workaround for E3360: an arm may
+-- not ASSIGN an outer local ("handler frames do not persist outer state"),
+-- but it may take the address of one and call a function. Whether such
+-- writes actually persist across performs is untestable without a
+-- runtime -- see the notes.
+fn tally : (*i64, i64) -> i64
+  | (cell, d) ->
+      *cell = *cell + d
+      *cell
+
+-- Handler #1: performs Log three times; the handler below counts them.
+fn triple_log : i64 -> i64 ! [Log]
+  | n ->
+      Log.write(n)
+      Log.write(n + 1i64)
+      Log.write(n + 2i64)
+      n * 10i64
+
+-- Handler #2: logs, then aborts on negative input WITHOUT resuming.
+fn guarded : i64 -> i64 ! [Log, Fail]
+  | n ->
+      Log.write(n)
+      if n < 0i64 then Fail.abort(0i64 - n) else n * 3i64
+
+-- Handler #3 (the nesting case): the Ask arm does not resume the
+-- continuation -- it PERFORMS Audit instead, so Audit escapes this handle
+-- and must be handled further out. The row lists both effects honestly
+-- (W4180 pins the dishonest shape).
+fn audited : i64 -> i64 ! [Ask, Audit]
+  | n ->
+      handle Ask.ask(n)
+        | Ask.ask q k -> perform Audit.note(q * 2i64)
+
+-- Handler #4's computation: two Asks answered from a local table. The
+-- table lives in main, the arm only reads it -- state through the
+-- handler, no global, no mutation in the arm.
+fn sampled : i64 -> i64 ! [Ask]
+  | n ->
+      let a = Ask.ask(n)
+      let b = Ask.ask(n + 1i64)
+      a + b
+
+-- Handler #5: two handles in one expression (the tests/lowering/e05
+-- shape). The inner handle catches Log; the Ask it does not catch
+-- escapes outward to the arm that does.
+fn nested_pair : i64 -> i64 ! [Log, Ask]
+  | n ->
+      handle
+        handle
+          Log.write(n)
+          Ask.ask(n)
+        | Log.write v k -> k ()
+      | Ask.ask q k -> k (q + 100i64)
+
+-- Handler #6's computation: a SECOND loop that performs as it goes. The
+-- handle that catches these Log writes sits in main, around the call --
+-- so this loop, too, runs inside a handler's dynamic extent.
+fn replay : (*[i64; 8], i64) -> i64 ! [Log]
+  | (sp, n) ->
+      let mut i = 0i64
+      let mut acc = 0i64
+      while i < n
+        let v = store_peek(sp, i)
+        Log.write(v)
+        acc = acc + v
+        i = i + 1i64
+      acc
+
+-- ── §7 the deep pipeline ────────────────────────────────────────────────
+-- dispatch_one -> route.pump -> reduce -> util: three module boundaries
+-- below the handler that wraps the scheduler loop. pump performs Log and
+-- Ask from down there; the wrapper handler discharges both.
+
+fn dispatch_one : (*[i64; 8], Event) -> i64 ! [Log, Ask, Fail, Audit]
+  | (sp, ev) ->
+      let slot = event_tag(ev)
+      let base = event_score(ev)
+      let routed =
+        match ev
+          | Event.Tick(n) ->
+              dispatch_tick(sp, slot, n)
+          | Event.Input(p) ->
+              dispatch_input(sp, slot, *p)
+          | Event.Route(r) ->
+              store_poke(sp, slot, route.pump(sp, r.src * 10i64 + r.dst))
+          | Event.Tagged(ph) ->
+              store_poke(sp, slot, audited(phase_code(phase_next(ph))))
+          | Event.Batch(a, b) ->
+              dispatch_batch(sp, slot, a, b)
+          | Event.Quit ->
+              store_poke(sp, slot, 0i64)
+      routed + base
+
+-- The Tick arm, extracted: the slot invariant (event_matches_slot) is
+-- checked here for every tick before the payload lands.
+fn dispatch_tick : (*[i64; 8], i64, i64) -> i64
+  | (sp, slot, n) ->
+      let ok = event_matches_slot(ev_tick(n), slot)
+      let w = event_weight(ev_tick(n)) + ok
+      store_poke(sp, slot, n * 3i64 + w)
+
+-- The Input arm, extracted: a negative input performs Fail (which aborts
+-- the whole scheduler handle upstream), a positive one asks the handler
+-- where to land and writes the answer.
+fn dispatch_input : (*[i64; 8], i64, i64) -> i64 ! [Fail, Ask]
+  | (sp, slot, v) ->
+      if v < 0i64
+        Fail.abort(0i64 - v)
+      else
+        store_poke(sp, slot, v + Ask.ask(v))
+
+-- The Batch arm, extracted: two scalars packed into one slot.
+fn dispatch_batch : (*[i64; 8], i64, i64, i64) -> i64
+  | (sp, slot, a, b) ->
+      store_poke(sp, slot, a * 1000i64 + b)
+
+-- ── §8 the scheduler ────────────────────────────────────────────────────
+-- The handler is installed AROUND THE LOOP: the `while` below runs inside
+-- `handle`, every perform from every depth (this module, route, audited's
+-- inner handle) lands in one of the four arms, and the loop keeps running
+-- until the queue is drained.
+
+fn run_scheduler : *[i64; 8] -> i64
+  | sp ->
+      let mut in_a = 7i64
+      let mut in_b = 5i64
+      let r1 = RouteRec { src: 2i64, dst: 5i64 }
+      let r2 = RouteRec { src: 3i64, dst: 1i64 }
+      let queue =
+        [ ev_input(&in_a), ev_tick(1i64), ev_route(&r1), ev_tagged(Phase.Ready),
+          ev_batch(3i64, 4i64), ev_input(&in_b), ev_route(&r2), ev_quit() ]
+      let mut log_writes = 0i64
+      let out : i64 = handle
+        let mut acc = 0i64
+        let mut head = 0i64
+        while head < 8i64
+          let ev = queue[head]
+          head = head + 1i64
+          if should_dispatch(ev) == 1i64
+            acc = acc + dispatch_one(sp, ev)
+        acc
+      | Log.write v k ->
+          let _t = tally(&log_writes, v)
+          k ()
+      | Ask.ask q k ->
+          k (store_peek(sp, q))
+      | Audit.note v k ->
+          resume (util.mix(v, 1i64))
+      | Fail.abort c k ->
+          c * 100i64
+      out + log_writes
+
+-- ── §9 entry point ──────────────────────────────────────────────────────
+-- Every function above is reachable from here; the tail of main folds the
+-- results through the same util/reduce chain the scheduler used.
+
+fn main : () -> i64
+  | () ->
+      -- §A seed the store
+      let mut store = [0i64; 8]
+      let inited = store_init(&store, 3i64)
+      let s0 = store_poke(&store, 0i64, 42i64)
+      let s7 = store_poke(&store, 7i64, 0i64 - 9i64)
+
+      -- §B generic containers, two instantiations of each of the three
+      let ci = cell_of(11i64)
+      let mut head = 0i64
+      let cp = cell_of_p(&head)
+      let pii = pair_ii_of(4i64, 6i64)
+      let ppi = pair_pi_of(&head, 5i64)
+      let mut x1 = 10i64
+      let mut x2 = 20i64
+      let bg = bag_of(1i64, 2i64, 3i64)
+      let bgp = bag_of_p(&x1, &x2, 5i64)
+
+      -- §C higher-order by name, and the Str alias
+      let neg = apply_i(negate, 9i64)
+      let label = label_len("scheduler")
+
+      -- §D classifier sanity: every classification function sees a real
+      -- event here, before the scheduler is allowed to trust any of them
+      let syn_a = ev_batch(4i64, 40i64)
+      let syn_b = ev_tagged(Phase.Blocked)
+      let cls_a = event_tag(syn_a) + event_weight(syn_a) + event_score(syn_a)
+      let cls_b = event_rank(syn_a) + event_bucket(syn_a) + event_is_quit(syn_a)
+      let cls_c = pair_ii_sum(event_pair(syn_a)) + event_matches_slot(syn_a, 4i64)
+      let cls_d = event_tag(syn_b) + event_weight(syn_b) + event_score(syn_b)
+      let cls_e = event_rank(syn_b) + event_bucket(syn_b) + event_is_quit(syn_b)
+      let cls_f = pair_ii_sum(event_pair(syn_b)) + event_matches_slot(syn_b, 3i64)
+      let cls_g = phase_code(phase_next(Phase.Blocked)) + phase_is_terminal(Phase.Done)
+      let cls_h = phase_is_terminal(Phase.Ready) + phase_code(phase_next(Phase.Ready))
+      let cls_i = event_same_slot(syn_a, ev_tick(4i64)) + event_same_slot(syn_a, syn_b)
+
+      -- handler #1: count three writes into a local cell
+      let mut tl_log = 0i64
+      let tl : i64 = handle triple_log(5i64)
+        | Log.write v k ->
+            let _t1 = tally(&tl_log, v)
+            k ()
+
+      -- handler #2: log it, then take the abort arm on the negative input
+      let mut g_log = 0i64
+      let g : i64 = handle guarded(-4i64)
+        | Log.write v k ->
+            let _t2 = tally(&g_log, v)
+            k ()
+        | Fail.abort c k ->
+            c * 10i64
+
+      -- handler #3: the Audit that audited() performed escapes its inner
+      -- handle and is caught right here
+      let a1 : i64 = handle audited(6i64)
+        | Audit.note v k ->
+            resume (v + 1i64)
+
+      -- handler #4: two Asks answered from a table that lives in this
+      -- frame -- the arm reads outer state, it never assigns it
+      let table = [2i64, 4i64, 6i64, 8i64]
+      let sm : i64 = handle sampled(1i64)
+        | Ask.ask q k ->
+            k (table[q - q / 4i64 * 4i64])
+
+      -- handler #5: nested handles in one expression -- inner catches
+      -- Log, the uncaught Ask escapes to this arm
+      let np : i64 = handle nested_pair(7i64)
+        | Ask.ask q k ->
+            k (q + 100i64)
+
+      -- handler #6: the replay loop runs inside this handle's extent
+      let mut rp_log = 0i64
+      let rp : i64 = handle replay(&store, 4i64)
+        | Log.write v k ->
+            let _t3 = tally(&rp_log, v)
+            k ()
+
+      -- §E the scheduler: its handler is installed around the dispatch
+      -- loop, whose Route ticks call three modules down
+      let sched = run_scheduler(&store)
+
+      -- §F audit the store through every op in section 4
+      let sum1 = store_sum(&store)
+      let scaled = store_scale(&store, 2i64)
+      let swapped = store_swap(&store, 0i64, 7i64)
+      let spread = store_range(&store)
+      let found = store_find(&store, 10i64)
+      let rotated = store_rot(&store)
+      let clamped = store_clamp(&store, 0i64, 100i64)
+      let min_id = store_min_id(&store)
+      let max_id = store_max_id(&store)
+      let filled = store_fill(&store, 0i64, 4i64, 7i64)
+      let copied = store_copy(&store, 4i64, 0i64, 3i64)
+      let reversed = store_reverse(&store)
+      let ge10 = store_count_ge(&store, 10i64)
+      let shifted = store_shift(&store, 1i64)
+      let touched = store_swap_pairs(&store)
+      let sorted = store_is_sorted(&store)
+      let added = store_add_to(&store, 2i64, 5i64)
+      let tail = store_tail_sum(&store, 3i64)
+      let one_clamped = store_clamp_by_id(&store, 5i64, 0i64, 50i64)
+      let zeroed = store_zero(&store, 1i64)
+      let swapped2 = store_swap_id(&store, 2i64, 6i64)
+      let ranged = store_sum_range(&store, 1i64, 5i64)
+
+      -- §G fold the final store through the module chain directly as well
+      let ck = reduce.checksum(&store)
+      let folded = reduce.fold_ptr(&store, 7i64)
+      let evens = reduce.count_even(&store)
+      let rng = reduce.span(&store)
+
+      -- §H combine everything into one checksum value. Single-line sums
+      -- only: a leading-`+` continuation line after a let re-scopes the
+      -- binding (measured -- see the notes file).
+      let part_a = tl + g + a1 + sm + np + rp + sched + sum1 + scaled + swapped + spread
+      let part_b = found + rotated + clamped + min_id + max_id + filled + copied + reversed
+      let part_c = ge10 + shifted + touched + sorted + added + tail + one_clamped + s0
+      let part_c2 = zeroed + swapped2 + ranged + s7 + cls_i
+      let part_d = ck + folded + evens + rng + cell_get(ci) + *cell_get_p(cp) + pair_ii_sum(pii)
+      let part_e = pair_pi_apply(ppi) + bag_total(bg) + bag_deref_total(bgp) + bag_max(bg) + neg
+      let part_f = label + tl_log + g_log + rp_log + inited + cls_a + cls_b + cls_c + cls_d
+      let part_g = cls_e + cls_f + cls_g + cls_h
+      let total = part_a + part_b + part_c + part_c2 + part_d + part_e + part_f + part_g
+      util.clampv(util.abs(total), 0i64, 1000000i64)

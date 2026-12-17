@@ -1,0 +1,27 @@
+-- Shared effect declarations for the 91_effects_engine event system.
+--
+-- The declarations live in their own module so that BOTH the deep pipeline
+-- modules (engine.dispatch.route, ...) and the entry module can perform them
+-- while every handler stays in the entry module. Cross-module perform ->
+-- cross-module handle is the shape this file exists to exercise: an effect
+-- declared here, performed three modules down, discharged by a `handle` in
+-- tests/exec/91_effects_engine.pie.
+mod engine.effects
+
+-- Log carries the value that was logged; the handler tallies it.
+effect Log
+  write : i64 -> ()
+
+-- Ask carries an integer id; the handler answers from the state store.
+effect Ask
+  ask : i64 -> i64
+
+-- Audit carries a value and returns the audited value. An Ask handler
+-- forwards to it (see `audited` in the entry module), which makes an arm
+-- PERFORM an effect instead of resuming -- the nesting case.
+effect Audit
+  note : i64 -> i64
+
+-- Fail carries a reason; its handler may abort without ever resuming.
+effect Fail
+  abort : i64 -> i64
