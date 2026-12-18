@@ -203,6 +203,7 @@ struct AggInfo
 {
     long size;
     int n;
+    bool un; // a union: tag (i32) at offset 0, every payload at 4
     AggField[64] f;
 }
 
@@ -394,6 +395,27 @@ fn AggInfo* agg_build_decl(Ctx* c, Node* decl)
     c.agg_map_n = c.agg_map_n + 1;
     ai.size = 0;
     ai.n = 0;
+    ai.un = decl.kind == Nk.N_DECL_UNION;
+    if (ai.un)
+    {
+        // Decision 4: a union is a tag plus its payload. The tag (i32)
+        // names the active field by index; every payload shares offset 4.
+        ai.size = 4;
+        for (usz i = 0; i < decl.child_count && ai.n < 64; i++)
+        {
+            Node* f = decl.children[i];
+            if (f == null || f.kind != Nk.N_DECL_FIELD) { continue; }
+            AggField* af = &ai.f[ai.n];
+            af.name_id = f.name_id;
+            af.off = 4;
+            af.ty = ty_unset();
+            ty_from_node(f.type_ann, c, &af.ty);
+            long fs = agg_size(c, f.type_ann);
+            if (4 + fs > ai.size) { ai.size = 4 + fs; }
+            ai.n = ai.n + 1;
+        }
+        return ai;
+    }
     for (usz i = 0; i < decl.child_count && ai.n < 64; i++)
     {
         Node* f = decl.children[i];
@@ -2754,6 +2776,129 @@ fn bool pat_test(Ctx* c, Node* pat, Val sv, Val* out)
             *out = val_name(nm, ty_i1());
             return true;
         }
+        case Nk.N_PAT_TUPLE:
+        {
+            // Irrefutable when every component is; a refutable component
+            // is tested against its slot in the tuple's layout.
+            if (pat.child_count == 0) { return false; }
+            if (!sv.ty.set || sv.ty.agg == null)
+            {
+                fail(c, pat, (char*)"tuple pattern needs an aggregate scrutinee");
+                return false;
+            }
+            AggInfo* ai = sv.ty.agg;
+            bool have = false;
+            Val acc;
+            char[160] ss;
+            val_str(&sv, &ss[0], 160);
+            for (usz i = 0; i < pat.child_count && i < (usz)ai.n; i++)
+            {
+                Node* sub = pat.children[i];
+                if (sub == null) { continue; }
+                if (sub.kind == Nk.N_PAT_IDENT || sub.kind == Nk.N_PAT_WILDCARD) { continue; }
+                char[32] ob;
+                snprintf(&ob[0], 32, "%d", (int)ai.f[i].off);
+                char* on = fresh(c, null);
+                if (c.err != null) { return false; }
+                emit_indent(c);
+                emit_s(c, "let %");
+                emit_s(c, on);
+                emit_s(c, " = addr(");
+                emit_s(c, &ss[0]);
+                emit_s(c, ", ");
+                emit_s(c, &ob[0]);
+                emit_s(c, ":i64);\n");
+                char* cn = fresh(c, null);
+                if (c.err != null) { return false; }
+                emit_indent(c);
+                emit_s(c, "let %");
+                emit_s(c, cn);
+                emit_s(c, " = load(%");
+                emit_s(c, on);
+                emit_s(c, ") : ");
+                emit_s(c, &ai.f[i].ty.air[0]);
+                emit_s(c, ";\n");
+                Val cv = val_name(cn, ai.f[i].ty);
+                Val t;
+                bool had = pat_test(c, sub, cv, &t);
+                if (c.err != null) { return false; }
+                if (!had) { continue; }
+                if (!have) { acc = t; have = true; }
+                else
+                {
+                    char[160] as;
+                    char[160] bs;
+                    val_str(&acc, &as[0], 160);
+                    val_str(&t, &bs[0], 160);
+                    char* mn = fresh(c, null);
+                    if (c.err != null) { return false; }
+                    emit_indent(c);
+                    emit_s(c, "let %");
+                    emit_s(c, mn);
+                    emit_s(c, " = mul(");
+                    emit_s(c, &as[0]);
+                    emit_s(c, ", ");
+                    emit_s(c, &bs[0]);
+                    emit_s(c, ");\n");
+                    acc = val_name(mn, ty_i1());
+                }
+            }
+            *out = acc;
+            return have;
+        }
+        case Nk.N_PAT_STRUCT:
+        {
+            // A union pattern tests the tag (decision 4: tag + payload); a
+            // struct pattern is irrefutable — the frontend already linted
+            // unknown fields, and the binder handles the miss.
+            TyInfo st = ty_unset();
+            if (pat.type_ann != null) { ty_from_node(pat.type_ann, c, &st); }
+            if (!st.set && sv.ty.set) { st = sv.ty; }
+            AggInfo* ai = st.agg != null ? st.agg : (sv.ty.set ? sv.ty.agg : null);
+            if (ai == null)
+            {
+                fail(c, pat, (char*)"struct pattern needs an aggregate scrutinee");
+                return false;
+            }
+            if (!ai.un) { return false; }
+            int ord = -1;
+            for (usz i = 0; i < pat.child_count; i++)
+            {
+                Node* f = pat.children[i];
+                if (f == null || f.kind != Nk.N_PAT_FIELD) { continue; }
+                for (int k = 0; k < ai.n; k++)
+                {
+                    if (f.name_id != 0 && ai.f[k].name_id == f.name_id) { ord = k; break; }
+                }
+                break;
+            }
+            if (ord < 0)
+            {
+                fail(c, pat, (char*)"union pattern names no variant");
+                return false;
+            }
+            char[160] ss;
+            val_str(&sv, &ss[0], 160);
+            char* tn = fresh(c, null);
+            if (c.err != null) { return false; }
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, tn);
+            emit_s(c, " = addr(");
+            emit_s(c, &ss[0]);
+            emit_s(c, ", 0:i64);\n");
+            char* tv = fresh(c, null);
+            if (c.err != null) { return false; }
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, tv);
+            emit_s(c, " = load(%");
+            emit_s(c, tn);
+            emit_s(c, ") : i32;\n");
+            *out = emit_cmp(c, (int)Tk.TOKEN_EQEQ, val_name(tv, ty_make((char*)"i32", 32, true)),
+                            val_lit((ulong)ord, ty_make((char*)"i32", 32, true), true), null, pat);
+            return !c.err;
+        }
         case Nk.N_PAT_OR:
         {
             Val acc;
@@ -2832,6 +2977,101 @@ fn void bind_pat_idents(Ctx* c, Node* pat, Val sv)
                 bind_pat_idents(c, k, sv);
             }
         }
+        return;
+    }
+    if (pat.kind == Nk.N_PAT_TUPLE)
+    {
+        if (!sv.ty.set || sv.ty.agg == null) { return; }
+        AggInfo* ai = sv.ty.agg;
+        char[160] ss;
+        val_str(&sv, &ss[0], 160);
+        for (usz i = 0; i < pat.child_count && i < (usz)ai.n; i++)
+        {
+            Node* sub = pat.children[i];
+            if (sub == null) { continue; }
+            char[32] ob;
+            snprintf(&ob[0], 32, "%d", (int)ai.f[i].off);
+            char* on = fresh(c, null);
+            if (c.err != null) { return; }
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, on);
+            emit_s(c, " = addr(");
+            emit_s(c, &ss[0]);
+            emit_s(c, ", ");
+            emit_s(c, &ob[0]);
+            emit_s(c, ":i64);\n");
+            char* cn = fresh(c, null);
+            if (c.err != null) { return; }
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, cn);
+            emit_s(c, " = load(%");
+            emit_s(c, on);
+            emit_s(c, ") : ");
+            emit_s(c, &ai.f[i].ty.air[0]);
+            emit_s(c, ";\n");
+            bind_pat_idents(c, sub, val_name(cn, ai.f[i].ty));
+            if (c.err != null) { return; }
+        }
+        return;
+    }
+    if (pat.kind == Nk.N_PAT_STRUCT)
+    {
+        TyInfo st = ty_unset();
+        if (pat.type_ann != null) { ty_from_node(pat.type_ann, c, &st); }
+        if (!st.set && sv.ty.set) { st = sv.ty; }
+        AggInfo* ai = st.agg != null ? st.agg : (sv.ty.set ? sv.ty.agg : null);
+        if (ai == null) { return; }
+        char[160] ss;
+        val_str(&sv, &ss[0], 160);
+        for (usz i = 0; i < pat.child_count; i++)
+        {
+            Node* f = pat.children[i];
+            if (f == null || f.kind != Nk.N_PAT_FIELD) { continue; }
+            Node* sub = f.child_count > 0 ? f.children[0] : null;
+            int fi = -1;
+            for (int k = 0; k < ai.n; k++)
+            {
+                if (f.name_id != 0 && ai.f[k].name_id == f.name_id) { fi = k; break; }
+            }
+            if (fi < 0)
+            {
+                // The frontend linted the unknown field; bind the name to
+                // the zero of the default type so the body still lowers.
+                if (sub != null && sub.kind == Nk.N_PAT_IDENT)
+                {
+                    char* src = c.names.text(sub.name_id);
+                    if (src != null) { reg_var(c, src, val_lit(0, ty_default(), false)); }
+                }
+                continue;
+            }
+            char[32] ob;
+            snprintf(&ob[0], 32, "%d", (int)ai.f[fi].off);
+            char* on = fresh(c, null);
+            if (c.err != null) { return; }
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, on);
+            emit_s(c, " = addr(");
+            emit_s(c, &ss[0]);
+            emit_s(c, ", ");
+            emit_s(c, &ob[0]);
+            emit_s(c, ":i64);\n");
+            char* cn = fresh(c, null);
+            if (c.err != null) { return; }
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, cn);
+            emit_s(c, " = load(%");
+            emit_s(c, on);
+            emit_s(c, ") : ");
+            emit_s(c, &ai.f[fi].ty.air[0]);
+            emit_s(c, ";\n");
+            if (sub != null) { bind_pat_idents(c, sub, val_name(cn, ai.f[fi].ty)); }
+            if (c.err != null) { return; }
+        }
+        return;
     }
 }
 
@@ -4018,7 +4258,9 @@ fn void emit_stmt(Ctx* c, Node* e)
                 for (usz i = 0; i < pat.child_count; i++)
                 {
                     Node* cp = pat.children[i];
-                    if (cp == null || cp.kind != Nk.N_PAT_IDENT)
+                    if (cp == null) { continue; }
+                    if (cp.kind == Nk.N_PAT_WILDCARD) { continue; }
+                    if (cp.kind != Nk.N_PAT_IDENT)
                     {
                         fail(c, pat, (char*)"only plain binders in a tuple binding");
                         return;
@@ -4921,6 +5163,15 @@ fn void bind_clause(Ctx* c, Node* pat)
         char* src = c.names.text(pat.name_id);
         Val* pv = lookup_var(c, c.slot_src[0]);
         if (src != null && pv != null) { reg_var(c, src, *pv); }
+        return;
+    }
+    // A single parameter matched as a whole aggregate (`P { x }`, or a
+    // tuple-typed parameter under its own pattern): the slot is the value.
+    if (c.arity == 1 &&
+        (pat.kind == Nk.N_PAT_STRUCT || pat.kind == Nk.N_PAT_TUPLE))
+    {
+        Val* pv = lookup_var(c, c.slot_src[0]);
+        if (pv != null) { bind_pat_idents(c, pat, *pv); }
         return;
     }
     if (pat.kind == Nk.N_PAT_TUPLE)
