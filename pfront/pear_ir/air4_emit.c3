@@ -360,6 +360,35 @@ fn long agg_size(Ctx* c, Node* tn)
 {
     if (tn == null) { return 8; }
     if (tn.kind == Nk.N_TY_CONSTRAINT && tn.child_count >= 1) { return agg_size(c, tn.children[0]); }
+    // An active monomorphization binding sizes the bound type; an applied
+    // generic sizes through its instantiated layout.
+    if (tn.kind == Nk.N_TY_NAME || tn.kind == Nk.N_TY_PATH)
+    {
+        char* bnm = c != null ? c.names.text(tn.name_id) : null;
+        if (c != null && c.tp_n > 0 && bnm != null)
+        {
+            for (int i = 0; i < c.tp_n; i++)
+            {
+                if (same(&c.tp_name[i][0], bnm))
+                {
+                    TyInfo b = c.tp_ty[i];
+                    if (b.agg != null) { return b.agg.size; }
+                    if (b.set && b.width > 0) { return (long)(b.width + 7) / 8; }
+                    return 8;
+                }
+            }
+        }
+    }
+    if (tn.kind == Nk.N_TY_GENERIC)
+    {
+        TyInfo g = ty_unset();
+        if (ty_from_node(tn, c, &g) == 0 && g.set)
+        {
+            if (g.agg != null) { return g.agg.size; }
+            if (g.width > 0) { return (long)(g.width + 7) / 8; }
+        }
+        return 8;
+    }
     if (tn.kind == Nk.N_TY_UNIT || tn.kind == Nk.N_TY_BOTTOM) { return 0; }
     if (tn.kind == Nk.N_TY_PTR || tn.kind == Nk.N_TY_REF) { return 8; }
     if (tn.kind == Nk.N_TY_SLICE) { return 16; }
@@ -437,11 +466,17 @@ fn AggInfo* agg_build_tuple(Ctx* c, Node* ty)
 fn AggInfo* agg_build_decl(Ctx* c, Node* decl)
 {
     if (c == null || decl == null) { return null; }
-    for (int i = 0; i < c.agg_map_n; i++)
+    // Under an active monomorphization the decl alone does not identify
+    // the layout: each argument list gets its own record (the write below
+    // still happens, so a self-referential instantiation cannot recurse).
+    if (c.tp_n == 0)
     {
-        if (c.agg_map_decl[i] == decl)
+        for (int i = 0; i < c.agg_map_n; i++)
         {
-            return c.agg_map_ai[i];
+            if (c.agg_map_decl[i] == decl)
+            {
+                return c.agg_map_ai[i];
+            }
         }
     }
     if (c.agg_n >= 512 || c.agg_map_n >= 512) { return null; }
@@ -875,6 +910,53 @@ fn int ty_from_node(Node* type, Ctx* c, TyInfo* out)
         TyInfo t = ty_ptr(c, elem);
         t.agg = sai;
         *out = t;
+        return 0;
+    }
+    // `Duo<i64, Box<i64>>` — a generic record applied to concrete
+    // arguments: bind the declaration's typarams to the arguments (the
+    // same tp table a monomorphized body uses) and lay out the record.
+    if (type.kind == Nk.N_TY_GENERIC)
+    {
+        if (type.child_count < 1) { return 2; }
+        Node* base = type.children[0];
+        Node* decl = base != null ? base.resolved : null;
+        if (decl == null) { return 2; }
+        if (decl.kind != Nk.N_DECL_STRUCT && decl.kind != Nk.N_DECL_UNION &&
+            decl.kind != Nk.N_DECL_ENUM) { return 2; }
+        // Type the arguments in the OUTER binding scope first: an argument
+        // may mention the enclosing instantiation's parameters.
+        TyInfo[8] gargs;
+        int ng = 0;
+        for (usz i = 1; i < type.child_count && ng < 8; i++)
+        {
+            TyInfo at = ty_unset();
+            if (ty_from_node(type.children[i], c, &at) != 0 || !at.set) { return 2; }
+            gargs[ng] = at;
+            ng = ng + 1;
+        }
+        int mark = c.tp_n;
+        int nb2 = 0;
+        for (usz i = 0; i < decl.child_count; i++)
+        {
+            Node* tp = decl.children[i];
+            if (tp == null || tp.kind != Nk.N_DECL_TYPEPARAM) { continue; }
+            if (nb2 >= ng || c.tp_n >= MAX_TPS) { c.tp_n = mark; return 2; }
+            char* tnm = c.names.text(tp.name_id);
+            if (tnm == null) { c.tp_n = mark; return 2; }
+            copy_str(&c.tp_name[c.tp_n][0], 16, tnm);
+            c.tp_ty[c.tp_n] = gargs[nb2];
+            c.tp_n = c.tp_n + 1;
+            nb2 = nb2 + 1;
+        }
+        AggInfo* ai = agg_build_decl(c, decl);
+        c.tp_n = mark;
+        if (ai == null) { return 2; }
+        if (decl.kind == Nk.N_DECL_ENUM && ai.n == 0)
+        {
+            *out = ty_make((char*)"i32", 32, true);
+            return 0;
+        }
+        *out = ty_agg(c, ai);
         return 0;
     }
     if (type.kind != Nk.N_TY_NAME) { return 2; }
@@ -10243,6 +10325,17 @@ fn void emit_fn(Ctx* c, FnEnt* fe)
 // Registers one function declaration into fns[count]. Returns the new
 // count, or -1 with c.err set. Shared by the entry module's top-level scan
 // and by imported callees discovered lazily through resolved identifiers.
+fn bool type_is_forall(Node* t)
+{
+    if (t == null) { return false; }
+    if (t.kind == Nk.N_TY_FORALL) { return true; }
+    for (usz i = 0; i < t.child_count; i++)
+    {
+        if (type_is_forall(t.children[i])) { return true; }
+    }
+    return false;
+}
+
 fn bool decl_is_generic(Node* ch)
 {
     if (ch == null) { return false; }
@@ -10250,6 +10343,8 @@ fn bool decl_is_generic(Node* ch)
     {
         if (ch.children[i] != null && ch.children[i].kind == Nk.N_DECL_TYPEPARAM) { return true; }
     }
+    // `fn id : ∀ A . A -> A` keeps the quantifier inside the signature.
+    if (type_is_forall(ch.type_ann)) { return true; }
     return false;
 }
 
@@ -10271,6 +10366,89 @@ fn bool type_mentions_typaram(Node* t, Node* decl)
     for (usz i = 0; i < t.child_count; i++)
     {
         if (type_mentions_typaram(t.children[i], decl)) { return true; }
+    }
+    return false;
+}
+
+// Bind a parameter's typarams by matching its type SHAPE against the
+// argument's type annotation (tuple / fn / applied-generic structures);
+// plain typaram leaves bind to the aligned sub-type. Flat `bname` is
+// MAX_TPS x 16 bytes; returns false when the shapes do not align.
+fn bool bind_typaram_shape(Ctx* c, Node* pt, Node* at, Node* decl, char* bname, TyInfo* bty, int* nb)
+{
+    if (pt == null) { return true; }
+    if (at == null) { return false; }
+    // `A ! [..r]` wraps the result in a constraint node: match through it.
+    if (pt.kind == Nk.N_TY_CONSTRAINT)
+    {
+        Node* pu = pt.child_count >= 1 ? pt.children[0] : null;
+        Node* au = at;
+        if (au.kind == Nk.N_TY_CONSTRAINT && au.child_count >= 1) { au = au.children[0]; }
+        return bind_typaram_shape(c, pu, au, decl, bname, bty, nb);
+    }
+    if (pt.kind == Nk.N_TY_NAME && pt.resolved != null &&
+        pt.resolved.kind == Nk.N_DECL_TYPEPARAM)
+    {
+        TyInfo v = ty_unset();
+        if (ty_from_node(at, c, &v) != 0 || !v.set) { return false; }
+        char* tnm = c.names.text(pt.name_id);
+        if (tnm == null) { return false; }
+        for (int k = 0; k < *nb; k++)
+        {
+            if (same(bname + k * 16, tnm))
+            {
+                return same(&bty[k].air[0], &v.air[0]);
+            }
+        }
+        if (*nb >= MAX_TPS) { return false; }
+        copy_str(bname + (*nb) * 16, 16, tnm);
+        bty[*nb] = v;
+        *nb = *nb + 1;
+        return true;
+    }
+    if (pt.kind == Nk.N_TY_TUPLE)
+    {
+        if (at.kind != Nk.N_TY_TUPLE || at.child_count != pt.child_count) { return false; }
+        for (usz i = 0; i < pt.child_count; i++)
+        {
+            if (type_mentions_typaram(pt.children[i], decl) &&
+                !bind_typaram_shape(c, pt.children[i], at.children[i], decl, bname, bty, nb))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (pt.kind == Nk.N_TY_FN)
+    {
+        if (at.kind != Nk.N_TY_FN) { return false; }
+        for (usz i = 0; i < pt.child_count && i < 2; i++)
+        {
+            Node* pc = pt.children[i];
+            Node* ac = i < at.child_count ? at.children[i] : null;
+            if (type_mentions_typaram(pc, decl) &&
+                !bind_typaram_shape(c, pc, ac, decl, bname, bty, nb))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (pt.kind == Nk.N_TY_GENERIC)
+    {
+        if (at.kind != Nk.N_TY_GENERIC || at.child_count != pt.child_count) { return false; }
+        Node* pb = pt.children[0];
+        Node* ab = at.children[0];
+        if (pb == null || ab == null || pb.resolved == null || pb.resolved != ab.resolved) { return false; }
+        for (usz i = 1; i < pt.child_count; i++)
+        {
+            if (type_mentions_typaram(pt.children[i], decl) &&
+                !bind_typaram_shape(c, pt.children[i], at.children[i], decl, bname, bty, nb))
+            {
+                return false;
+            }
+        }
+        return true;
     }
     return false;
 }
@@ -10346,8 +10524,29 @@ fn FnEnt* instantiate_generic(Ctx* c, Node* call, Node* decl, int arg0, TyInfo* 
         {
             if (type_mentions_typaram(pt, decl))
             {
-                fail(c, call, (char*)"unsupported generic parameter shape (only plain type parameters are lowered)");
-                return null;
+                if (i >= nargs)
+                {
+                    fail(c, call, (char*)"cannot infer generic parameter from the call");
+                    return null;
+                }
+                Node* argnd = call.children[i + arg0];
+                Node* argty = expr_type_ann(argnd);
+                // A bare fn-value ident (`twice(inc_log, 10)`) carries its
+                // type on the declaration, not on the reference.
+                if (argty == null && argnd != null && argnd.kind == Nk.N_EXPR_IDENT &&
+                    argnd.resolved != null &&
+                    (argnd.resolved.kind == Nk.N_DECL_FN ||
+                     argnd.resolved.kind == Nk.N_DECL_TYPE))
+                {
+                    argty = argnd.resolved.type_ann;
+                }
+                if (argty == null ||
+                    !bind_typaram_shape(c, pt, argty, decl, &bname[0][0], &bty[0], &nb))
+                {
+                    fail(c, call, (char*)"cannot infer generic parameter from the call");
+                    return null;
+                }
+                continue;
             }
             continue;
         }
@@ -10384,6 +10583,16 @@ fn FnEnt* instantiate_generic(Ctx* c, Node* call, Node* decl, int arg0, TyInfo* 
     }
 
     // Resolve the parameter and result types through those bindings.
+    // The tp table may already hold an enclosing instantiation's entries:
+    // append, and restore the count afterwards.
+    int tp_mark = c.tp_n;
+    for (int k = 0; k < nb; k++)
+    {
+        if (c.tp_n >= MAX_TPS) { break; }
+        copy_str(&c.tp_name[c.tp_n][0], 16, &bname[k][0]);
+        c.tp_ty[c.tp_n] = bty[k];
+        c.tp_n = c.tp_n + 1;
+    }
     TyInfo[MAX_PARAMS] pty;
     for (int i = 0; i < arity; i++)
     {
@@ -10446,6 +10655,8 @@ fn FnEnt* instantiate_generic(Ctx* c, Node* call, Node* decl, int arg0, TyInfo* 
             return null;
         }
     }
+
+    c.tp_n = tp_mark;
 
     // Mangled name: base + bound type names, in declaration order.
     char* base = c.names.text(decl.name_id);

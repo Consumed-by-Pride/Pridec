@@ -316,3 +316,44 @@ Cleared: `135_array_length`, `119_field_init_and_repeat`,
 `139_index_base`, `140_for_iterable`, `129_for_binder_typed` (+1 more
 file whose only blocker was an array/slice path). `254_slice_basics` now
 refuses only at `syscall` — that half belongs to the externs rung.
+
+### Rung 10: generic instantiation — 444 → 445/497 (2026-12-18, this branch)
+
+*Status line (2026-12-18): coverage **445/497 valid sources lowered and
+verified, 52 gaps, 0 invalid**.* All gates green (test-pfront 261/0,
+test-pfront-air4 PASS, run.sh PASS, test-runtime PASS, roundtrip
+753/36/147 ≥ 709, `make -C AIR test` rc=0).
+
+- **Applied generic types monomorphize.** `ty_from_node` gains the
+  `N_TY_GENERIC` arm: `Duo<i64, Box<i64>>` binds the declaration's
+  typarams into the existing `c.tp_*` table (arguments typed in the
+  outer scope first), lays out the record under those bindings, and
+  restores the table. `agg_build_decl` skips its decl-keyed memo while a
+  binding is active so two instantiations never share a layout;
+  `agg_size` sizes bound typarams and applied generics. Clears
+  `246_nested_generic_app`.
+- **Structural parameter binding.** `instantiate_generic` no longer
+  refuses parameter shapes that mention typarams: `bind_typaram_shape`
+  matches tuple / fn / applied-generic / constraint structure against
+  the argument's type annotation (falling back to the callee
+  declaration's signature for bare fn-value idents) and binds the plain
+  typaram leaves. The bindings are activated in `c.tp_*` while the
+  parameter and result types are typed. `249_effect_row_polymorphism`
+  now instantiates `twice<A>` correctly and refuses only at its next
+  blocker — effectful function values (rung 11).
+- **∀-signatures are schemas.** `decl_is_generic` also detects a
+  quantifier inside the signature, so `fn graph_id : ∀ A . A -> A` is
+  skipped like any other schema (x10_graph_compiler now refuses at its
+  `quote` expressions instead — rung 11).
+- `s03_effects_data` passes its generic parameter (`Maybe<i64>`) and now
+  refuses at the known handler-arm capture limitation (rung 8 v1).
+
+Rung 9 follow-up (`2895910`, on the same branch): the array/slice work
+had grown the per-level frames of the deep-call chain (coerce's decay
+block, the field early-check, lower_array_lit) so that
+`x12_deep_rewrite` exhausted the default 8 MiB stack before the
+MAX_NEST guard fired (SIGSEGV instead of a located refusal; with a
+64 MiB stack it refused cleanly). The three blocks moved into
+`@noinline` helpers and MAX_NEST went 160 → 120 to restore headroom —
+raising remains forbidden, and the deep-nesting refusals are unchanged
+in kind.
