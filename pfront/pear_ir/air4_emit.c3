@@ -421,6 +421,48 @@ fn TyInfo ty_agg(Ctx* c, AggInfo* ai)
     return t;
 }
 
+// `mod.Type`: the resolver binds the path's `resolved` to the declaration.
+// A record path is a slot type like any other; a type alias follows its base;
+// a plain enum is the integer tag.  Anything else is not representable.
+fn int ty_from_path(Node* type, Ctx* c, TyInfo* out)
+{
+    if (type.resolved == null) { return 2; }
+    Node* r = type.resolved;
+    Node* base = r.type_ann;
+    if (base == null && r.child_count > 0 && r.kind != Nk.N_DECL_FN && r.kind != Nk.N_DECL_STRUCT && r.kind != Nk.N_DECL_UNION)
+    {
+        base = r.children[0];
+    }
+    if (r.kind == Nk.N_DECL_STRUCT || r.kind == Nk.N_DECL_UNION)
+    {
+        AggInfo* ai = agg_build_decl(c, r);
+        if (ai == null) { return 2; }
+        *out = ty_agg(c, ai);
+        return 0;
+    }
+    if (r.kind == Nk.N_DECL_TYPE || r.kind == Nk.N_DECL_NEWTYPE)
+    {
+        if (base != null) { return ty_from_node(base, c, out); }
+        return 2;
+    }
+    if (r.kind == Nk.N_DECL_ENUM)
+    {
+        for (usz i = 0; i < r.child_count; i++)
+        {
+            Node* v = r.children[i];
+            if (v == null || v.kind != Nk.N_DECL_VARIANT) { continue; }
+            for (usz j = 0; j < v.child_count; j++)
+            {
+                Node* pc = v.children[j];
+                if (pc != null && pfront_core::is_type(pc.kind)) { return 2; }
+            }
+        }
+        *out = ty_make((char*)"i32", 32, true);
+        return 0;
+    }
+    return 2;
+}
+
 fn int ty_from_node(Node* type, Ctx* c, TyInfo* out)
 {
     *out = ty_unset();
@@ -458,6 +500,7 @@ fn int ty_from_node(Node* type, Ctx* c, TyInfo* out)
         *out = ty_agg(c, ai);
         return 0;
     }
+    if (type.kind == Nk.N_TY_PATH) { return ty_from_path(type, c, out); }
     if (type.kind != Nk.N_TY_NAME) { return 2; }
     // A generic parameter resolves through the active instantiation.
     if (c != null && c.tp_n > 0)
@@ -509,36 +552,6 @@ fn int ty_from_node(Node* type, Ctx* c, TyInfo* out)
         if (base != null && base != type) { return ty_from_node(base, c, out); }
         return 2;
     }
-    if (type.kind == Nk.N_TY_PATH)
-    {
-        // `mod.Type`: the resolver binds the path to its declaration.
-        if (type.resolved != null && type.resolved.kind != Nk.N_TY_NAME)
-        {
-            Node* r = type.resolved;
-            Node* base = r.type_ann;
-            if (base == null && r.child_count > 0 && r.kind != Nk.N_DECL_FN) { base = r.children[0]; }
-            if (r.kind == Nk.N_DECL_TYPE || r.kind == Nk.N_DECL_NEWTYPE)
-            {
-                if (base != null) { return ty_from_node(base, c, out); }
-            }
-            if (r.kind == Nk.N_DECL_ENUM)
-            {
-                for (usz i = 0; i < r.child_count; i++)
-                {
-                    Node* v = r.children[i];
-                    if (v == null || v.kind != Nk.N_DECL_VARIANT) { continue; }
-                    for (usz j = 0; j < v.child_count; j++)
-                    {
-                        Node* pc = v.children[j];
-                        if (pc != null && pfront_core::is_type(pc.kind)) { return 2; }
-                    }
-                }
-                *out = ty_make((char*)"i32", 32, true);
-                return 0;
-            }
-        }
-        return 2;
-    }
     char* nm = c != null ? c.names.text(type.name_id) : null;
     if (nm == null) { return 2; }
     if (same(nm, "i8")) { *out = ty_make((char*)"i8", 8, true); return 0; }
@@ -557,6 +570,8 @@ fn int ty_from_node(Node* type, Ctx* c, TyInfo* out)
     if (same(nm, "never")) { *out = ty_unit(); return 0; }
     if (same(nm, "f32")) { *out = ty_make((char*)"f32", 32, true); return 0; }
     if (same(nm, "f64")) { *out = ty_make((char*)"f64", 64, true); return 0; }
+    // The bare `ptr` builtin is the opaque pointer; the pointee is unknown.
+    if (same(nm, "ptr")) { *out = ty_make((char*)"ptr", 1000, false); return 0; }
     // Plain enums are integer-backed (tagged by declaration index, like the
     // AIR 3.1 lowerer); enums with payload variants are aggregates.
     if (type.resolved != null && type.resolved.kind == Nk.N_DECL_ENUM)
