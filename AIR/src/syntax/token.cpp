@@ -82,7 +82,7 @@ string describe(Tag tag) {
     case Tag::Global:
         return "@global";
     case Tag::Type:
-        return "i1, i8, i16, i32 or i64";
+        return "i1, i8, i16, i32, i64, ptr, f32 or f64";
     case Tag::Integer:
         return "unsigned decimal literal";
     default:
@@ -95,24 +95,43 @@ string describe(Tag tag) {
 
 bool trivia(Tag tag) { return tag == Tag::Space || tag == Tag::Newline || tag == Tag::Comment; }
 
-bool primitive(Tag tag) {
-    switch (tag) {
+bool primitive(Tag tag) {    switch (tag) {
     case Tag::Add:
     case Tag::Sub:
     case Tag::Mul:
     case Tag::Eq:
     case Tag::Ult:
+    case Tag::Fdiv:
+    case Tag::Feq:
+    case Tag::Flt:
+    case Tag::Fle:
         return true;
     default:
         return false;
-    }
-}
+    }}
 
 bool conversion(Tag tag) {
     switch (tag) {
     case Tag::Trunc:
     case Tag::Zext:
     case Tag::Sext:
+    case Tag::Fpext:
+    case Tag::Fptrunc:
+    case Tag::Sitofp:
+    case Tag::Uitofp:
+    case Tag::Fptosi:
+    case Tag::Fptoui:
+    case Tag::Bitcast:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool memory(Tag tag) {
+    switch (tag) {
+    case Tag::Store:
+    case Tag::Addr:
         return true;
     default:
         return false;

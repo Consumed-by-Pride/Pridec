@@ -723,7 +723,7 @@ int main() {
     }
     string start = "air 4.0; module @m {def @f()->i1 as ^k ";
     string body = "{trap;}";
-    for (int i = 0; i < 255; ++i)
+    for (int i = 0; i < 4095; ++i)
         body = "{if 1:i1 " + body + " else {trap;}}";
     assert(probe(start + body + "}"));
     assert(!probe(start + "{if 1:i1 " + body + " else {trap;}}}"));

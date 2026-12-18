@@ -1394,10 +1394,11 @@ fn void sp_expr(Node* n, pfront_core::Interner* it, int min_prec, SrcOut* o)
         }
         case N_EXPR_TRANSMUTE:
         {
-            o.tok("transmute<");
-            sp_type(n.children[0], it, o);
-            o.tok(">(");
-            sp_expr(n.children[1], it, 0, o);
+            // The parser builds `transmute(e [, T])`: the operand is
+            // children[0] and the explicit target (when written) is type_ann.
+            o.tok("transmute(");
+            if (n.child_count > 0) { sp_expr(n.children[0], it, 0, o); }
+            if (n.type_ann != null) { o.tok(", "); sp_type(n.type_ann, it, o); }
             o.tok(")");
         }
         case N_EXPR_RESUME:

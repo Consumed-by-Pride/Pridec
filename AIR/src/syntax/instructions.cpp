@@ -56,8 +56,10 @@ void Parser::operation(Binding& inst) {
         auto start = here().span.begin;
         error("P031", "direct invocation requires 'call'", {}, Fix{{start, start}, "call "});
     }
-    if (conversion(tag())) {
-        Rule convert(*this, "conversion");
+    if (conversion(tag()) || at(Tag::Load) || at(Tag::Stack)) {
+        // A conversion, `load` and `stack` are the annotated unary bindings:
+        // the annotation is the result type, the operand carries its own width.
+        Rule convert(*this, at(Tag::Load) ? "load" : at(Tag::Stack) ? "stack" : "conversion");
         inst.op = take_text();
         if (build_ir)
             inst.args.reserve(1);
@@ -75,11 +77,20 @@ void Parser::operation(Binding& inst) {
         auto left = need(Tag::LeftParen);
         operand();
         expect_close(Tag::RightParen, left);
-        separator(Tag::Colon, "before conversion result type");
+        separator(Tag::Colon, inst.op == "conversion" || inst.op == "trunc" ||
+                                      inst.op == "zext" || inst.op == "sext" ||
+                                      inst.op == "fpext" || inst.op == "fptrunc" ||
+                                      inst.op == "sitofp" || inst.op == "uitofp" ||
+                                      inst.op == "fptosi" || inst.op == "fptoui" ||
+                                      inst.op == "bitcast"
+                                  ? "before conversion result type"
+                                  : "before " + inst.op + " result type");
         inst.width = type();
         return;
     }
-    if (!primitive(tag()))
+    // `store` and `addr` are operations too: binary operands, comma-separated
+    // in both surfaces.
+    if (!primitive(tag()) && !memory(tag()))
         unknown_operation();
     Rule binary(*this, "binary");
     inst.op = take_text();

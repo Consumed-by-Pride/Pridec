@@ -255,6 +255,7 @@ const Book& specification(bool low) {
 }
 bool lexical(string_view name) {
     return name == "letter" || name == "digit" || name == "name" || name == "local" ||
-           name == "global" || name == "dest" || name == "type" || name == "natural";
+           name == "global" || name == "dest" || name == "type" || name == "natural" ||
+           name == "decimal";
 }
 } // namespace air4::syntax::spec

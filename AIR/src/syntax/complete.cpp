@@ -22,7 +22,8 @@ bool word_like(Tag tag) {
     case Tag::Bad:
         return true;
     default:
-        return category(tag) == "keyword" || primitive(tag) || conversion(tag);
+        return category(tag) == "keyword" || primitive(tag) ||
+               conversion(tag) || memory(tag);
     }
 }
 
@@ -210,6 +211,9 @@ class Proposals {
         } else if (expected.tag == Tag::Integer) {
             append(expected, "0");
             append(expected, "1");
+        } else if (expected.role == Role::Decimal) {
+            // A value-position version token is a decimal literal.
+            append(expected, "1.5");
         } else {
             append(expected, expected.literal());
             if (expected.tag == Tag::CutOpen)

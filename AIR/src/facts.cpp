@@ -7,8 +7,11 @@
 namespace air4 {
 namespace {
 uint64_t max_of(unsigned width) {
-    if (width == 0 || width > 64)
+    if (width == 0)
         throw std::logic_error("range analysis saw an invalid width");
+    // A pointer's width is ir.hpp's kPtrWidth: the interval over an address is
+    // the full 64 bits, which keeps `Range::full` sound for `ptr` results.
+    if (width > 64) return ~uint64_t{0};
     return width == 64 ? ~uint64_t{0} : (uint64_t{1} << width) - 1;
 }
 bool is_literal(const Value& v) { return !v.text.starts_with('%'); }
@@ -105,9 +108,14 @@ struct Facts::State {
         bool ll = is_literal(l), rl = is_literal(r);
         if (ll == rl)
             return t;
+        // The constant-subject shortcut only knows integers: a decimal
+        // literal cannot become an equality/orderedness constant.
+        const Value& lit = ll ? l : r;
+        if (lit.text.find_first_not_of("0123456789") != std::string_view::npos)
+            return t;
         t.subject = ll ? r.text : l.text;
         t.subject_left = !ll;
-        t.constant = literal_bits(ll ? l.text : r.text);
+        t.constant = literal_bits(lit.text);
         t.width = inst.width;
         t.usable = true;
         return t;
@@ -151,6 +159,9 @@ struct Facts::State {
     Range range_of(const Env& env, const Value& v, unsigned expected) const {
         if (!is_literal(v))
             return range_in(env, v.text);
+        // A decimal literal claims no integer range — floats stay unknown.
+        if (v.text.find_first_not_of("0123456789") != std::string_view::npos)
+            return Range::full(expected);
         uint64_t bits = literal_bits(v.text);
         if (bits > max_of(expected))
             throw std::logic_error("range analysis saw an out-of-range literal");

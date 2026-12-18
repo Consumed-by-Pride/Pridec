@@ -177,14 +177,14 @@ int main() {
         compare(start + "trap;}}//" + byte, 1);
         compare(start + byte + "trap;}}", 1);
     }
-    for (unsigned depth : {255, 256}) {
+    for (unsigned depth : {4095, 4096}) {
         string text = start;
         for (unsigned i = 0; i < depth; ++i)
             text += "if %x {";
         text += "trap;";
         for (unsigned i = 0; i < depth; ++i)
             text += "}else{trap;}";
-        assert(compare(text + "}}", 7) == (depth == 255));
+        assert(compare(text + "}}", 7) == (depth == 4095));
     }
     assert(compare(start + "<" + string(1000000, '8') + ":i8|^r>}}//" + string(1000000, 'z'), 7));
     std::cout << checks << " DFA/LR chunk, mutation and parser agreement checks: PASS\n";
