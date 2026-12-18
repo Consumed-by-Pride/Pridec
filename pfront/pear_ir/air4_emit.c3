@@ -1774,6 +1774,100 @@ fn Val lower_index(Ctx* c, Node* e, char* preferred)
     return lower_ptr_load(c, a, base, e, preferred);
 }
 
+// True when any operand of a same-operator left spine is a pointer, in
+// which case lower_binary's pointer-arithmetic head path must keep handling
+// each level (the chain fold would skip it).  Only annotations and idents
+// are inspected: inferring through nested operand trees is what blew the
+// stack on deep expressions.
+fn bool spine_has_ptr(Ctx* c, Node* e, int op)
+{
+    Node* cur = e;
+    while (cur.kind == Nk.N_EXPR_BINARY && norm_binop(cur.p.op) == op)
+    {
+        Node*[2] xs2;
+        xs2[0] = cur.children[0];
+        xs2[1] = cur.children[1];
+        for (int i = 0; i < 2; i++)
+        {
+            Node* t = expr_type_ann(xs2[i]);
+            if (t != null && t.kind == Nk.N_TY_PTR) { return true; }
+            if (xs2[i].kind == Nk.N_EXPR_IDENT)
+            {
+                TyInfo li = infer_ty(c, xs2[i]);
+                if (li.set && same(&li.air[0], "ptr")) { return true; }
+            }
+        }
+        cur = cur.children[0];
+    }
+    return false;
+}
+
+// The `and`/`or` keywords share their token with the bitwise operators
+// after normalization; chain folding must compare operators the same way
+// the entry of lower_binary does.
+fn int norm_binop(int op)
+{
+    if (op == (int)Tk.TOKEN_KW_AND) { return (int)Tk.TOKEN_AMPAMP; }
+    if (op == (int)Tk.TOKEN_KW_OR) { return (int)Tk.TOKEN_PIPEPIPE; }
+    return op;
+}
+
+// Applies a binary operator to two already-lowered operands.  The nested
+// path and the chain-folding path both land here, so a long chain emits
+// exactly the bindings the nested tree would have produced.
+fn Val apply_binary(Ctx* c, int op, Val l, Val r, char* preferred, Node* e)
+{
+    if (is_comparison(op))
+    {
+        return emit_cmp(c, op, l, r, preferred, e);
+    }
+    TyInfo ot;
+    if (!unify_vals(c, &l, &r, &ot, e)) { return l; }
+    bool ok;
+    char* aop = air_arith_op(op, &ok);
+    if (!ok)
+    {
+        // Float division is a kernel operation; the software helpers that
+        // back `%`, shifts and the bitwise operators are integer-only.
+        if (op == (int)Tk.TOKEN_SLASH && ot.set && ot.air[0] == 'f')
+        {
+            char* nm = fresh(c, preferred);
+            if (c.err != null) { return l; }
+            char[160] ls;
+            char[160] rs;
+            val_str(&l, &ls[0], 160);
+            val_str(&r, &rs[0], 160);
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, nm);
+            emit_s(c, " = fdiv(");
+            emit_s(c, &ls[0]);
+            emit_s(c, ", ");
+            emit_s(c, &rs[0]);
+            emit_s(c, ");\n");
+            return val_name(nm, ot);
+        }
+        return emit_ext_binop(c, (Tk)op, l, r, preferred, ot, e);
+    }
+    char* nm = fresh(c, preferred);
+    if (c.err != null) { return l; }
+    char[160] ls;
+    char[160] rs;
+    val_str(&l, &ls[0], 160);
+    val_str(&r, &rs[0], 160);
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, nm);
+    emit_s(c, " = ");
+    emit_s(c, aop);
+    emit_s(c, "(");
+    emit_s(c, &ls[0]);
+    emit_s(c, ", ");
+    emit_s(c, &rs[0]);
+    emit_s(c, ");\n");
+    return val_name(nm, ot);
+}
+
 fn Val lower_binary(Ctx* c, Node* e, char* preferred, TyInfo* exp)
 {
     if (e.child_count != 2) { fail(c, e, (char*)"binary operator arity"); return val_lit(0, ty_default(), false); }
@@ -1782,6 +1876,119 @@ fn Val lower_binary(Ctx* c, Node* e, char* preferred, TyInfo* exp)
     else if (op == (int)Tk.TOKEN_KW_OR) { op = (int)Tk.TOKEN_PIPEPIPE; }
     Node* ln = e.children[0];
     Node* rn = e.children[1];
+
+    // Left-nested chains — `n + n + ...`, `n |> f |> f |>` — recurse through
+    // this function once per element and overflow the stack on the long
+    // inputs the corpus contains.  Fold the spine as a loop: each step
+    // applies the operator to the accumulated left value, building the same
+    // tree bottom-up the recursion would have, so the emitted bindings are
+    // unchanged.  Membership, short-circuit and pointer addition keep their
+    // head paths and stay on the recursive route.
+    if (ln.kind == Nk.N_EXPR_BINARY && norm_binop(ln.p.op) == op
+        && op != (int)Tk.TOKEN_ELEMENT && op != (int)Tk.TOKEN_AMPAMP
+        && op != (int)Tk.TOKEN_PIPEPIPE
+        && (op != (int)Tk.TOKEN_PLUS || !spine_has_ptr(c, e, op)))
+    {
+        int chain = 0;
+        Node* cur = e;
+        while (cur.kind == Nk.N_EXPR_BINARY && norm_binop(cur.p.op) == op)
+        {
+            chain = chain + 1;
+            cur = cur.children[0];
+        }
+        if (chain >= 2)
+        {
+            Node** levels = null;
+            levels = (Node**)calloc((usz)chain, @sizeof(levels[0]));
+            if (levels == null) { fail(c, e, (char*)"out of memory"); return val_lit(0, ty_default(), false); }
+            cur = e;
+            for (int i = 0; i < chain; i++)
+            {
+                levels[i] = cur;
+                cur = cur.children[0];
+            }
+            // `cur` is the base operand; levels[chain-1] is the innermost
+            // level, so the left fold runs from there outwards.
+            Val acc = lower_val(c, cur, null, exp);
+            if (c.err != null) { free(levels); return acc; }
+            if (op == (int)Tk.TOKEN_PIPELINE)
+            {
+                for (int k = chain - 1; k >= 0; k--)
+                {
+                    // `a |> f` is `f(a)`: the value flows in as an ident, so
+                    // materialise a literal accumulator into a binding first.
+                    if (acc.lit)
+                    {
+                        char* bn = fresh(c, null);
+                        if (c.err != null) { free(levels); return acc; }
+                        char[160] bs;
+                        val_str(&acc, &bs[0], 160);
+                        emit_indent(c);
+                        emit_s(c, "let %");
+                        emit_s(c, bn);
+                        emit_s(c, " = ");
+                        emit_s(c, &bs[0]);
+                        emit_s(c, ";\n");
+                        acc = val_name(bn, acc.ty);
+                    }
+                    Node* fnn = levels[k].children[1];
+                    Node** xs = null;
+                    Node* cn = null;
+                    Node* an = null;
+                    xs = (Node**)calloc(2, @sizeof(xs[0]));
+                    cn = (Node*)calloc(1, @sizeof(cn[0]));
+                    an = (Node*)calloc(1, @sizeof(an[0]));
+                    if (xs == null || cn == null || an == null)
+                    {
+                        free(xs); free(cn); free(an); free(levels);
+                        fail(c, e, (char*)"out of memory");
+                        return val_lit(0, ty_default(), false);
+                    }
+                    usz nl = 0;
+                    while (acc.name[nl] != 0) { nl = nl + 1; }
+                    // Guarantee the accumulator resolves: params are keyed by
+                    // their source spelling and temporaries may not be bound
+                    // at all, so register the value under its own name before
+                    // the synthetic ident looks it up.
+                    bool have = false;
+                    for (int vi = c.var_n - 1; vi >= 0; vi--)
+                    {
+                        if (c.vars[vi].alive && same(c.vars[vi].src, &acc.name[0])) { have = true; break; }
+                    }
+                    if (!have)
+                    {
+                        reg_var(c, &acc.name[0], acc);
+                        if (c.err != null) { free(levels); return acc; }
+                    }
+                    an.kind = Nk.N_EXPR_IDENT;
+                    an.name_id = (int)c.names.intern(&acc.name[0], nl);
+                    an.line = levels[k].line;
+                    an.col = levels[k].col;
+                    xs[0] = fnn;
+                    xs[1] = an;
+                    cn.kind = Nk.N_EXPR_CALL;
+                    cn.child_count = 2;
+                    cn.children = xs;
+                    cn.line = levels[k].line;
+                    cn.col = levels[k].col;
+                    acc = lower_call(c, cn, k == 0 ? preferred : null, exp);
+                    free(xs); free(cn); free(an);
+                    if (c.err != null) { free(levels); return acc; }
+                }
+                free(levels);
+                return acc;
+            }
+            for (int k = chain - 1; k >= 0; k--)
+            {
+                Val rv = lower_val(c, levels[k].children[1], null, acc.ty.set ? &acc.ty : exp);
+                if (c.err != null) { free(levels); return rv; }
+                acc = apply_binary(c, op, acc, rv, k == 0 ? preferred : null, levels[k]);
+                if (c.err != null) { free(levels); return acc; }
+            }
+            free(levels);
+            return acc;
+        }
+    }
 
     // `x ∈ set` — membership. A range right side `[lo, hi]` is the
     // inclusive test `lo <= x && x <= hi`; any other right side is the
@@ -1965,70 +2172,11 @@ fn Val lower_binary(Ctx* c, Node* e, char* preferred, TyInfo* exp)
         return pv;
     }
 
-    if (is_comparison(op))
-    {
-        Val l = lower_val(c, ln, null, exp);
-        if (c.err != null) { return l; }
-        Val r = lower_val(c, rn, null, l.ty.set ? &l.ty : exp);
-        if (c.err != null) { return r; }
-        return emit_cmp(c, op, l, r, preferred, e);
-    }
-
-    bool ok;
-    char* aop = air_arith_op(op, &ok);
-    if (!ok)
-    {
-        Val l = lower_val(c, ln, null, exp);
-        if (c.err != null) { return l; }
-        Val r = lower_val(c, rn, null, l.ty.set ? &l.ty : exp);
-        if (c.err != null) { return r; }
-        TyInfo ot;
-        if (!unify_vals(c, &l, &r, &ot, e)) { return l; }
-        // Float division is a kernel operation; the software helpers that
-        // back `%`, shifts and the bitwise operators are integer-only.
-        if (op == (int)Tk.TOKEN_SLASH && ot.set && ot.air[0] == 'f')
-        {
-            char* nm = fresh(c, preferred);
-            if (c.err != null) { return l; }
-            char[160] ls;
-            char[160] rs;
-            val_str(&l, &ls[0], 160);
-            val_str(&r, &rs[0], 160);
-            emit_indent(c);
-            emit_s(c, "let %");
-            emit_s(c, nm);
-            emit_s(c, " = fdiv(");
-            emit_s(c, &ls[0]);
-            emit_s(c, ", ");
-            emit_s(c, &rs[0]);
-            emit_s(c, ");\n");
-            return val_name(nm, ot);
-        }
-        return emit_ext_binop(c, (Tk)op, l, r, preferred, ot, e);
-    }
     Val l = lower_val(c, ln, null, exp);
     if (c.err != null) { return l; }
     Val r = lower_val(c, rn, null, l.ty.set ? &l.ty : exp);
     if (c.err != null) { return r; }
-    TyInfo ot;
-    if (!unify_vals(c, &l, &r, &ot, e)) { return l; }
-    char* nm = fresh(c, preferred);
-    if (c.err != null) { return l; }
-    char[160] ls;
-    char[160] rs;
-    val_str(&l, &ls[0], 160);
-    val_str(&r, &rs[0], 160);
-    emit_indent(c);
-    emit_s(c, "let %");
-    emit_s(c, nm);
-    emit_s(c, " = ");
-    emit_s(c, aop);
-    emit_s(c, "(");
-    emit_s(c, &ls[0]);
-    emit_s(c, ", ");
-    emit_s(c, &rs[0]);
-    emit_s(c, ");\n");
-    return val_name(nm, ot);
+    return apply_binary(c, op, l, r, preferred, e);
 }
 
 fn Val lower_unary(Ctx* c, Node* e, char* preferred, TyInfo* exp)
