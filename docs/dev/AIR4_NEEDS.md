@@ -227,3 +227,49 @@ first-class function types `ty-fn` (16), slices/arrays (9), extern calls (12),
 one `i128`, one `⊥`, one missing-field literal — plus the deep-nesting
 refusals. None of these are emitter bugs except the resolver/type gaps
 named above that were already fixed.
+
+### Follow-up round: 410 → 416/497 (2026-12-18, `ab4fcd1`)
+
+*Status line (2026-12-18): coverage **416/497 valid sources lowered and
+verified, 81 gaps, 0 invalid**.* All gates green (`make test` rc=0,
+`make test-pfront-air4` PASS, `make air-boundary` PASS).
+
+Merged from the remote branch's history (already ported onto the newer
+upstream tree):
+
+- `offset_of(T, field)` reads the aggregate layout (struct, union, tuple).
+- `expr_type_ann` reads a field declaration's annotation, so `p.field + n`
+  and `p.field[i]` type like an annotated ident.
+- A concrete `union` is an untagged C-union per `docs/reference/v.md` ("one
+  shared cell, fields reinterpret it"): members overlay at offset 0, size is
+  the widest member. The previous tagged layout made `u.b` read the wrong
+  bytes.
+- `coverage.py` reports a crashing/non-zero emitter exit or an
+  artifact/diagnostic mismatch as `EMITTER INFRA`, never as a lowering gap.
+- The deep-expression fix (`@noinline`, split large cases, heap argument
+  buffer) was already covered by this branch's `MAX_NEST` guard; the
+  `lower_call_args` heap buffer is not needed while the bound holds.
+
+New in this round:
+
+- **`&x` as a tail expression** — `N_EXPR_REF` was missing from `emit_end`'s
+  expression dispatch, so address-of worked only in `let` position.
+- **Or-pattern bindings** — `Circle(r) | Square(r) -> r` binds every
+  alternative's payload against the enum slot (variants share the payload
+  offset); the test is already an `i1` or over the alternatives.
+- **`unreachable` as a value** — opens the trap-join and yields a zero of
+  the context type (the statement form was already handled).
+- **Untyped runtime type errors are traps, not refusals** (Pride is untyped;
+  the frontend already warns): a decimal literal in an integer context
+  (`wants(2.5)`), a mismatched literal width, indexing or assigning through
+  a non-pointer, and a shift/bitwise/remainder on a float. Each opens the
+  trap-join (`join ^k { unreachable stmt } in { trap; }`) and the rest of
+  the block lowers in the unreachable continuation.
+
+Remaining 81 gaps by first refusal: effects `perform`/`handle`/`quote` (19),
+`ty-fn` first-class function values (13), `extern` calls (12), `ty-slice` (6),
+deep-expression `MAX_NEST` refusal (5), `syscall` (5), `ty-array` (3),
+pointer↔int casts (3, still deferred by decision 2 — `184_memory_layout`
+also hits `&` on floats), `lambda` (3), `fn` expressions in `rewrite` (3),
+globals (1), `ty-generic`/`ty-forall` (3), `i128` (1), array literals (2),
+`ref` on a non-local, `let _ : T = call(...)`, and `&` on a lifted type.
