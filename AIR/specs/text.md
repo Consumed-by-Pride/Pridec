@@ -46,15 +46,16 @@ Three conversion operators change the width. Each takes one input and names its 
 
 A conversion whose result width equals its input width is not a conversion and is rejected (the one exception is `bitcast`, which requires exactly equal bit sizes and reinterprets rather than converts). The three conversions are pure and total like the five operators. Signedness is not part of an `iN`: a producer that knows a value is negative chooses `sext`, one that knows it is not chooses `zext`.
 
-`ptr` is an opaque address; the IR carries no pointee type. Three memory operations give it meaning, and each is an ordered binding like `call` — its position in the binding list is its order:
+`ptr` is an opaque address; the IR carries no pointee type. Four memory operations give it meaning, and each is an ordered binding like `call` — its position in the binding list is its order:
 
 | Operation | Inputs | Output | Exact meaning |
 |---|---|---|---|
 | `load` | `ptr` | the annotated type | the value stored at the address |
 | `store` | `ptr`, `T` | `T` | writes the value at the address; returns that value |
 | `addr` | `ptr`, `iN` | `ptr` | the address advanced by the offset's **byte** value |
+| `stack` | `iN` | annotated `ptr` | a fresh data-stack slot of the argument's **byte** size |
 
-`load` names its result type because the pointer does not. `store` returns its value operand: the binding grammar always binds a result, and returning the value keeps the write forwardable. `addr` scales nothing — a producer that thinks in elements multiplies before the call. The verifier checks types, not provenance: address spaces, alignment and bounds are reserved refinements, not current rules.
+`load` names its result type because the pointer does not. `store` returns its value operand: the binding grammar always binds a result, and returning the value keeps the write forwardable. `addr` scales nothing — a producer that thinks in elements multiplies before the call. `stack` names its result type for the same reason as `load`: it produces a pointer out of a byte count. A `stack` slot belongs to the frame of the function whose body contains the binding — it is live from the binding until that function returns, and every execution of the binding (a loop body runs it each iteration) yields a distinct slot. The verifier checks types, not provenance: address spaces, alignment and bounds are reserved refinements, not current rules, and no rule ties a `ptr` back to the slot it came from.
 
 ### Text stability goal
 

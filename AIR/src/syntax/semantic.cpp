@@ -43,6 +43,7 @@ string semantic_class(const Snapshot& doc, size_t i) {
     case Tag::Load:
     case Tag::Store:
     case Tag::Addr:
+    case Tag::Stack:
     case Tag::Fdiv:
     case Tag::Feq:
     case Tag::Flt:

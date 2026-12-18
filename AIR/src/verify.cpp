@@ -126,6 +126,14 @@ struct Checker {
                 if (inst.width && inst.width != kPtrWidth)
                     inst.at.fail("addr result must be ptr");
                 inst.width = kPtrWidth;
+            } else if (inst.op == "stack") {
+                if (inst.args.size() != 1)
+                    inst.at.fail("stack takes exactly one operand");
+                if (value(inst.args[0]) == kPtrWidth)
+                    inst.at.fail("stack size must be an integer");
+                if (inst.width && inst.width != kPtrWidth)
+                    inst.at.fail("stack result must be ptr");
+                inst.width = kPtrWidth;
             } else if (inst.op == "fdiv" || inst.op == "feq" || inst.op == "flt" ||
                        inst.op == "fle") {
                 // AIR binary bindings carry no annotation; LAIR's does. The

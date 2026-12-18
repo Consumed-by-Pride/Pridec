@@ -56,10 +56,10 @@ void Parser::operation(Binding& inst) {
         auto start = here().span.begin;
         error("P031", "direct invocation requires 'call'", {}, Fix{{start, start}, "call "});
     }
-    if (conversion(tag()) || at(Tag::Load)) {
-        // A conversion and `load` are the annotated unary bindings: the
-        // annotation is the result type, the operand carries its own width.
-        Rule convert(*this, at(Tag::Load) ? "load" : "conversion");
+    if (conversion(tag()) || at(Tag::Load) || at(Tag::Stack)) {
+        // A conversion, `load` and `stack` are the annotated unary bindings:
+        // the annotation is the result type, the operand carries its own width.
+        Rule convert(*this, at(Tag::Load) ? "load" : at(Tag::Stack) ? "stack" : "conversion");
         inst.op = take_text();
         if (build_ir)
             inst.args.reserve(1);
@@ -77,8 +77,14 @@ void Parser::operation(Binding& inst) {
         auto left = need(Tag::LeftParen);
         operand();
         expect_close(Tag::RightParen, left);
-        separator(Tag::Colon, inst.op == "load" ? "before load result type"
-                                                : "before conversion result type");
+        separator(Tag::Colon, inst.op == "conversion" || inst.op == "trunc" ||
+                                      inst.op == "zext" || inst.op == "sext" ||
+                                      inst.op == "fpext" || inst.op == "fptrunc" ||
+                                      inst.op == "sitofp" || inst.op == "uitofp" ||
+                                      inst.op == "fptosi" || inst.op == "fptoui" ||
+                                      inst.op == "bitcast"
+                                  ? "before conversion result type"
+                                  : "before " + inst.op + " result type");
         inst.width = type();
         return;
     }

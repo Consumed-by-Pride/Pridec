@@ -42,9 +42,11 @@ struct Writer {
                        inst.op == "uitofp" || inst.op == "fptosi" || inst.op == "fptoui" ||
                        inst.op == "bitcast";
             // AIR prints a binding annotation only where the grammar has one:
-            // every LAIR binding, a conversion, and `load` (its result type is
-            // not recoverable from the operand).
-            if (low || cvt || inst.op == "load") out << " : " << width_name(inst.width);
+            // every LAIR binding, a conversion, and the annotated unary
+            // bindings `load` and `stack` (their result types are not
+            // recoverable from the operand).
+            if (low || cvt || inst.op == "load" || inst.op == "stack")
+                out << " : " << width_name(inst.width);
             out << ";\n";
         }
         const auto& e = block.end;

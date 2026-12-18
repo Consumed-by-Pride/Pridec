@@ -56,6 +56,8 @@ void Grammar::air() {
     add(R::AirOperation,
         {T::Load, T::LeftParen, R::AirValue, T::RightParen, T::Colon, T::Type});
     add(R::AirOperation,
+        {T::Stack, T::LeftParen, R::AirValue, T::RightParen, T::Colon, T::Type});
+    add(R::AirOperation,
         {T::Store, T::LeftParen, R::AirValue, T::Comma, R::AirValue, T::RightParen});
     add(R::AirOperation,
         {T::Addr, T::LeftParen, R::AirValue, T::Comma, R::AirValue, T::RightParen});
