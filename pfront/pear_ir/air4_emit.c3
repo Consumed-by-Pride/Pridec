@@ -248,6 +248,8 @@ struct AggInfo
     bool un;    // tagged: a union or an enum carries an active-variant tag
     int tag_w;  // tag width in bytes (4 = union i32, 8 = enum i64); 0 = struct
     Node* decl; // the record declaration (variant ordinals are its order)
+    bool arr;   // `[T; N]`: no named fields; f[0] is the element type
+    int cnt;    // element count of an array layout
     AggField[64] f;
 }
 
@@ -585,6 +587,84 @@ fn AggInfo* str_agg_of(Ctx* c)
     return ai;
 }
 
+// Layout of `[T; N]` (decision 8): the value IS the N-element slot —
+// inline data reached through a pointer — so it rides the aggregate rule
+// (decision 4). `n` stays 0 (no named fields); f[0] carries the element
+// type, `cnt` the element count, and `arr` marks the layout.
+fn AggInfo* agg_array_of(Ctx* c, TyInfo elem, long cnt)
+{
+    if (c == null || cnt < 0 || cnt > 1000000) { return null; }
+    if (c.agg_n >= 512) { return null; }
+    long es = 1;
+    if (elem.set)
+    {
+        if (elem.agg != null) { es = elem.agg.size; }
+        else if (elem.width > 0) { es = (long)(elem.width + 7) / 8; }
+    }
+    AggInfo* ai = &c.agg_pool[c.agg_n];
+    c.agg_n = c.agg_n + 1;
+    ai.size = es * cnt;
+    ai.n = 0;
+    ai.un = false;
+    ai.tag_w = 0;
+    ai.decl = null;
+    ai.arr = true;
+    ai.cnt = (int)cnt;
+    ai.f[0].name_id = 0;
+    ai.f[0].off = 0;
+    ai.f[0].ty = elem;
+    return ai;
+}
+
+fn AggInfo* agg_build_array(Ctx* c, Node* ty)
+{
+    if (ty == null || ty.child_count < 2) { return null; }
+    Node* cntn = ty.children[1];
+    if (cntn == null || cntn.kind != Nk.N_EXPR_INT) { return null; }
+    TyInfo elem = ty_unset();
+    if (ty_from_node(ty.children[0], c, &elem) != 0) { return null; }
+    return agg_array_of(c, elem, (long)cntn.p.ival);
+}
+
+// Layout of `[T]` (decision 8): the same (ptr, len) pair as `str`
+// (decision 7) — len counts ELEMENTS — memoized once per emit; the
+// element type rides the value's pointer metadata.
+fn AggInfo* slice_agg_of(Ctx* c)
+{
+    if (c == null) { return null; }
+    if (c.slice_ai != null) { return c.slice_ai; }
+    if (c.agg_n >= 512) { return null; }
+    AggInfo* ai = &c.agg_pool[c.agg_n];
+    c.agg_n = c.agg_n + 1;
+    ai.size = 16;
+    ai.n = 2;
+    ai.un = false;
+    ai.tag_w = 0;
+    ai.decl = null;
+    ai.arr = false;
+    ai.cnt = 0;
+    ai.f[0].name_id = (uint)c.names.intern((char*)"ptr", 3);
+    ai.f[0].off = 0;
+    ai.f[0].ty = ty_ptr(c, ty_unset());
+    ai.f[1].name_id = (uint)c.names.intern((char*)"len", 3);
+    ai.f[1].off = 8;
+    ai.f[1].ty = ty_make((char*)"i64", 64, true);
+    c.slice_ai = ai;
+    return ai;
+}
+
+// True for a slice layout (vs str or a plain record).
+fn bool is_slice_ai(Ctx* c, AggInfo* ai)
+{
+    return c != null && ai != null && ai == c.slice_ai;
+}
+
+// True for a str layout.
+fn bool is_str_ai(Ctx* c, AggInfo* ai)
+{
+    return c != null && ai != null && ai == c.str_ai;
+}
+
 // Layout of a function value (decision 5): a {fn, env} pair on the data
 // stack — code pointer at offset 0, environment pointer at 8. Memoized
 // per ty-fn NODE through the aggregate map so the arrow signature stays
@@ -775,6 +855,27 @@ fn int ty_from_node(Node* type, Ctx* c, TyInfo* out)
             }
         }
         return 2;
+    }
+    // `[T; N]` is an aggregate slot of inline elements (decision 8).
+    if (type.kind == Nk.N_TY_ARRAY)
+    {
+        AggInfo* ai = agg_build_array(c, type);
+        if (ai == null) { return 2; }
+        *out = ty_agg(c, ai);
+        return 0;
+    }
+    // `[T]` is the (ptr, len) pair slot; the element type rides the
+    // pointer metadata so `s[i]` knows what to load.
+    if (type.kind == Nk.N_TY_SLICE)
+    {
+        TyInfo elem = ty_unset();
+        if (type.child_count >= 1) { ty_from_node(type.children[0], c, &elem); }
+        AggInfo* sai = slice_agg_of(c);
+        if (sai == null) { return 2; }
+        TyInfo t = ty_ptr(c, elem);
+        t.agg = sai;
+        *out = t;
+        return 0;
     }
     if (type.kind != Nk.N_TY_NAME) { return 2; }
     // `str` is a Pfront type that lowers (decision 7): its AIR value is
@@ -1100,6 +1201,7 @@ struct Ctx
     AggInfo*[512] agg_map_ai;
     int agg_map_n;
     AggInfo* str_ai; // memoized `str` layout: (ptr, len) (decision 7)
+    AggInfo* slice_ai; // memoized `[T]` layout: (ptr, len), len in elements (decision 8)
     // Top-level type declarations by name (a `ty-path` like `geom::Vec2`
     // arrives without a resolved declaration; the emitter looks the last
     // segment up here, recursing into `module` blocks).
@@ -1439,6 +1541,62 @@ fn bool coerce(Ctx* c, Val* v, TyInfo want, Node* at)
             *v = val_lit(0, want, true);
             return true;
         }
+        return true;
+    }
+    // Array -> slice decay (decision 8): the slice wants a {ptr, len}
+    // pair slot, so wrap the array's data pointer and element count.
+    if (v.ty.set && v.ty.agg != null && v.ty.agg.arr &&
+        want.set && want.agg != null && is_slice_ai(c, want.agg))
+    {
+        AggInfo* ai = v.ty.agg;
+        Val sl = emit_stack_slot(c, 16, null);
+        if (c.err != null) { return false; }
+        sl.ty = want;
+        char[160] ss;
+        val_str(&sl, &ss[0], 160);
+        char[160] vs;
+        val_str(v, &vs[0], 160);
+        char* p0 = fresh(c, null);
+        if (c.err != null) { return false; }
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, p0);
+        emit_s(c, " = addr(");
+        emit_s(c, &ss[0]);
+        emit_s(c, ", 0:i64);\n");
+        char* u0 = fresh(c, null);
+        if (c.err != null) { return false; }
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, u0);
+        emit_s(c, " = store(%");
+        emit_s(c, p0);
+        emit_s(c, ", ");
+        emit_s(c, &vs[0]);
+        emit_s(c, ");\n");
+        char* p1 = fresh(c, null);
+        if (c.err != null) { return false; }
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, p1);
+        emit_s(c, " = addr(");
+        emit_s(c, &ss[0]);
+        emit_s(c, ", 8:i64);\n");
+        char* u1 = fresh(c, null);
+        if (c.err != null) { return false; }
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, u1);
+        emit_s(c, " = store(%");
+        emit_s(c, p1);
+        emit_s(c, ", ");
+        {
+            char[32] cb;
+            snprintf(&cb[0], 32, "%d:i64", ai.cnt);
+            emit_s(c, &cb[0]);
+        }
+        emit_s(c, ");\n");
+        *v = sl;
         return true;
     }
     if (!v.ty.set || !same(&v.ty.air[0], &want.air[0]))
@@ -2116,6 +2274,60 @@ fn TyInfo infer_ty(Ctx* c, Node* e)
             if (fai == null) { return ty_unset(); }
             return ty_agg(c, fai);
         }
+        case Nk.N_EXPR_ARRAY:
+        {
+            bool rep = e.p.aux == 8;
+            Node* first = null;
+            long cnt = 0;
+            if (rep)
+            {
+                if (e.child_count < 2) { return ty_unset(); }
+                first = e.children[0];
+                if (e.children[1] == null || e.children[1].kind != Nk.N_EXPR_INT) { return ty_unset(); }
+                cnt = (long)e.children[1].p.ival;
+            }
+            else
+            {
+                if (e.child_count > 0) { first = e.children[0]; }
+                cnt = (long)e.child_count;
+            }
+            TyInfo elem = ty_unset();
+            if (first != null) { elem = infer_ty(c, first); }
+            if (!elem.set || elem.width == 0) { elem = ty_make((char*)"i64", 64, true); }
+            AggInfo* ai = agg_array_of(c, elem, cnt);
+            if (ai == null) { return ty_unset(); }
+            return ty_agg(c, ai);
+        }
+        case Nk.N_EXPR_INDEX:
+        {
+            if (e.child_count < 2) { return ty_unset(); }
+            TyInfo bt = ty_unset();
+            Node* b = e.children[0];
+            Node* ann = b != null ? expr_type_ann(b) : null;
+            if (ann != null) { ty_from_node(ann, c, &bt); }
+            else if (b != null && b.kind == Nk.N_EXPR_IDENT)
+            {
+                char* src = c.names.text(b.name_id);
+                Val* v = src != null ? lookup_var(c, src) : null;
+                if (v != null) { bt = v.ty; }
+            }
+            else if (b != null && b.kind == Nk.N_EXPR_ARRAY) { bt = infer_ty(c, b); }
+            else if (b != null && b.kind == Nk.N_EXPR_INDEX) { bt = infer_ty(c, b); }
+            if (!bt.set || bt.agg == null) { return ty_unset(); }
+            TyInfo et = ty_unset();
+            if (bt.agg.arr) { et = bt.agg.f[0].ty; }
+            else if (is_slice_ai(c, bt.agg) || is_str_ai(c, bt.agg)) { et = ty_ptr_elem_of(&bt); }
+            else { return ty_unset(); }
+            if (e.children[1] != null && e.children[1].kind == Nk.N_EXPR_RANGE)
+            {
+                AggInfo* sai = slice_agg_of(c);
+                if (sai == null) { return ty_unset(); }
+                TyInfo t = ty_ptr(c, et);
+                t.agg = sai;
+                return t;
+            }
+            return et;
+        }
         case Nk.N_EXPR_UNIT: return ty_unit();
     case Nk.N_EXPR_RESUME:
         if (e.child_count > 0) { return infer_ty(c, e.children[0]); }
@@ -2720,12 +2932,385 @@ fn Val lower_deref(Ctx* c, Node* e, char* preferred) @noinline
 }
 
 // `p[i]` on a pointer is the load at the address `p + i`.
+// Probe an expression for an array / slice / string type without
+// lowering it (indices, literals, and typed names all resolve here).
+fn bool agg_probe(Ctx* c, Node* n, TyInfo* out)
+{
+    if (n == null || c == null) { return false; }
+    Node* ann = expr_type_ann(n);
+    if (ann != null)
+    {
+        TyInfo t = ty_unset();
+        if (ty_from_node(ann, c, &t) == 0 && t.set && t.agg != null) { *out = t; return true; }
+    }
+    if (n.kind == Nk.N_EXPR_IDENT)
+    {
+        char* src = c.names.text(n.name_id);
+        Val* bv = src != null ? lookup_var(c, src) : null;
+        if (bv != null && bv.ty.set && bv.ty.agg != null) { *out = bv.ty; return true; }
+    }
+    TyInfo t = infer_ty(c, n);
+    if (t.set && t.agg != null) { *out = t; return true; }
+    return false;
+}
+
+// Decision-8 element access: a range index builds a subslice; a single
+// index reads (or stores) behind a bounds gate whose other path traps.
+// `rhs` carries the stored value in store mode.
+fn Val agg_access(Ctx* c, Val base, Node* idxn, Node* rhs, bool do_store, char* preferred, Node* e)
+{
+    if (idxn == null) { fail(c, e, (char*)"index needs a target"); return val_lit(0, ty_default(), false); }
+    AggInfo* ai = base.ty.set ? base.ty.agg : null;
+    int kind = 0;
+    if (ai != null && ai.arr) { kind = 1; }
+    else if (is_slice_ai(c, ai)) { kind = 2; }
+    else if (is_str_ai(c, ai)) { kind = 3; }
+    if (kind == 0) { open_trap(c, e); return val_lit(0, ty_default(), false); }
+    TyInfo elem = ty_unset();
+    long es = 1;
+    Val data = base;
+    Val lenv = val_lit(0, ty_make((char*)"i64", 64, true), true);
+    if (kind == 1)
+    {
+        elem = ai.f[0].ty;
+        if (ai.cnt > 0 && ai.size > 0) { es = ai.size / ai.cnt; }
+        else if (elem.set && elem.agg != null) { es = elem.agg.size; }
+        else if (elem.set && elem.width > 0) { es = (long)(elem.width + 7) / 8; }
+        lenv = val_lit((ulong)ai.cnt, ty_make((char*)"i64", 64, true), true);
+    }
+    else
+    {
+        elem = kind == 3 ? ty_make((char*)"i8", 8, false) : ty_ptr_elem_of(&base.ty);
+        if (!elem.set || (elem.width == 0 && elem.agg == null)) { elem = kind == 3 ? ty_make((char*)"i8", 8, false) : ty_make((char*)"i8", 8, true); }
+        if (elem.agg != null) { es = elem.agg.size; }
+        else if (elem.width > 0) { es = (long)(elem.width + 7) / 8; }
+        // {ptr, len} out of the slot.
+        char* d0 = fresh(c, null);
+        if (c.err != null) { return val_lit(0, ty_default(), false); }
+        char[160] bs;
+        val_str(&base, &bs[0], 160);
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, d0);
+        emit_s(c, " = addr(");
+        emit_s(c, &bs[0]);
+        emit_s(c, ", 0:i64);\n");
+        char* dv = fresh(c, null);
+        if (c.err != null) { return val_lit(0, ty_default(), false); }
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, dv);
+        emit_s(c, " = load(%");
+        emit_s(c, d0);
+        emit_s(c, ") : ptr;\n");
+        data = val_name(dv, ty_ptr(c, elem));
+        char* l0 = fresh(c, null);
+        if (c.err != null) { return val_lit(0, ty_default(), false); }
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, l0);
+        emit_s(c, " = addr(");
+        emit_s(c, &bs[0]);
+        emit_s(c, ", 8:i64);\n");
+        char* lv = fresh(c, null);
+        if (c.err != null) { return val_lit(0, ty_default(), false); }
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, lv);
+        emit_s(c, " = load(%");
+        emit_s(c, l0);
+        emit_s(c, ") : i64;\n");
+        lenv = val_name(lv, ty_make((char*)"i64", 64, true));
+    }
+    // Range index -> subslice (lo..hi exclusive, ..= inclusive).
+    if (idxn.kind == Nk.N_EXPR_RANGE && idxn.child_count >= 2)
+    {
+        TyInfo i64t = ty_make((char*)"i64", 64, true);
+        Val lo = lower_val(c, idxn.children[0], null, &i64t);
+        if (c.err != null) { return val_lit(0, ty_default(), false); }
+        if (!coerce(c, &lo, i64t, idxn.children[0])) { return val_lit(0, ty_default(), false); }
+        Val hi = lower_val(c, idxn.children[1], null, &i64t);
+        if (c.err != null) { return val_lit(0, ty_default(), false); }
+        if (!coerce(c, &hi, i64t, idxn.children[1])) { return val_lit(0, ty_default(), false); }
+        AggInfo* sai = slice_agg_of(c);
+        if (sai == null) { fail(c, e, (char*)"slice layout is not representable in AIR 4"); return val_lit(0, ty_default(), false); }
+        Val sl = emit_stack_slot(c, 16, preferred);
+        if (c.err != null) { return val_lit(0, ty_default(), false); }
+        TyInfo sty = ty_ptr(c, elem);
+        sty.agg = sai;
+        sl.ty = sty;
+        char[160] ss;
+        val_str(&sl, &ss[0], 160);
+        char[160] ds;
+        val_str(&data, &ds[0], 160);
+        char[160] los;
+        val_str(&lo, &los[0], 160);
+        char[160] his;
+        val_str(&hi, &his[0], 160);
+        char[160] offs;
+        copy_str(&offs[0], 160, &los[0]);
+        if (es != 1)
+        {
+            char* mn = fresh(c, null);
+            if (c.err != null) { return val_lit(0, ty_default(), false); }
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, mn);
+            emit_s(c, " = mul(");
+            emit_s(c, &los[0]);
+            emit_s(c, ", ");
+            {
+                char[32] cb;
+                snprintf(&cb[0], 32, "%d:i64", (int)es);
+                emit_s(c, &cb[0]);
+            }
+            emit_s(c, ");\n");
+            offs[0] = 0;
+            append_str(&offs[0], 160, "%");
+            append_str(&offs[0], 160, mn);
+        }
+        char* aon = fresh(c, null);
+        if (c.err != null) { return val_lit(0, ty_default(), false); }
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, aon);
+        emit_s(c, " = addr(");
+        emit_s(c, &ds[0]);
+        emit_s(c, ", ");
+        emit_s(c, &offs[0]);
+        emit_s(c, ");\n");
+        char* p0 = fresh(c, null);
+        if (c.err != null) { return val_lit(0, ty_default(), false); }
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, p0);
+        emit_s(c, " = addr(");
+        emit_s(c, &ss[0]);
+        emit_s(c, ", 0:i64);\n");
+        char* u0 = fresh(c, null);
+        if (c.err != null) { return val_lit(0, ty_default(), false); }
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, u0);
+        emit_s(c, " = store(%");
+        emit_s(c, p0);
+        emit_s(c, ", %");
+        emit_s(c, aon);
+        emit_s(c, ");\n");
+        char* dn = fresh(c, null);
+        if (c.err != null) { return val_lit(0, ty_default(), false); }
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, dn);
+        emit_s(c, " = sub(");
+        emit_s(c, &his[0]);
+        emit_s(c, ", ");
+        emit_s(c, &los[0]);
+        emit_s(c, ");\n");
+        char* p1 = fresh(c, null);
+        if (c.err != null) { return val_lit(0, ty_default(), false); }
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, p1);
+        emit_s(c, " = addr(");
+        emit_s(c, &ss[0]);
+        emit_s(c, ", 8:i64);\n");
+        char* u1 = fresh(c, null);
+        if (c.err != null) { return val_lit(0, ty_default(), false); }
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, u1);
+        emit_s(c, " = store(%");
+        emit_s(c, p1);
+        emit_s(c, ", %");
+        emit_s(c, dn);
+        emit_s(c, ");\n");
+        return sl;
+    }
+    // Single index.
+    TyInfo i64t = ty_make((char*)"i64", 64, true);
+    Val iv = lower_val(c, idxn, null, &i64t);
+    if (c.err != null) { return val_lit(0, ty_default(), false); }
+    if (!coerce(c, &iv, i64t, idxn)) { return val_lit(0, ty_default(), false); }
+    Val sc = iv;
+    if (es != 1)
+    {
+        char[160] ivs;
+        val_str(&iv, &ivs[0], 160);
+        char* sn = fresh(c, null);
+        if (c.err != null) { return val_lit(0, ty_default(), false); }
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, sn);
+        emit_s(c, " = mul(");
+        emit_s(c, &ivs[0]);
+        emit_s(c, ", ");
+        {
+            char[32] cb;
+            snprintf(&cb[0], 32, "%d:i64", (int)es);
+            emit_s(c, &cb[0]);
+        }
+        emit_s(c, ");\n");
+        sc = val_name(sn, i64t);
+    }
+    // The bounds gate: a value join whose producer is `ok ? access : trap`.
+    if (c.join_n >= MAX_JOINS) { fail(c, e, (char*)"too many joins in function"); return val_lit(0, ty_default(), false); }
+    int jidx = c.join_n;
+    c.join_n = c.join_n + 1;
+    JoinEnt* j = &c.joins[jidx];
+    j.prod = (Buf*)malloc(256);
+    if (j.prod == null)
+    {
+        c.join_n = c.join_n - 1;
+        fail(c, e, (char*)"out of memory");
+        return val_lit(0, ty_default(), false);
+    }
+    buf_init(j.prod);
+    j.has_primary = true;
+    j.has_pri_src = false;
+    j.nargs = 1;
+    j.pri_ty = do_store ? i64t : elem;
+    j.pri_src[0] = 0;
+    char* lbl = fresh_prefixed(c, (char*)"air4_bd_", &c.label_n);
+    if (c.err != null) { return val_lit(0, ty_default(), false); }
+    copy_str(&j.label[0], 96, lbl);
+    char* pn = fresh(c, preferred);
+    if (c.err != null) { return val_lit(0, ty_default(), false); }
+    j.arg_src[0] = null;
+    j.arg_pri[0] = true;
+    j.arg_ty[0] = j.pri_ty;
+    j.arg_name[0] = pn;
+    emit_indent(c);
+    emit_s(c, "join ^");
+    emit_s(c, &j.label[0]);
+    emit_s(c, "(%");
+    emit_s(c, pn);
+    emit_s(c, ": ");
+    emit_s(c, &j.pri_ty.air[0]);
+    emit_s(c, ") {\n");
+    c.depth = c.depth + 1;
+    Buf* main_buf = c.cur;
+    int main_depth = c.depth;
+    bool was_term = c.terminated;
+    c.cur = j.prod;
+    c.depth = main_depth;
+    c.terminated = false;
+    region_push(c);
+    {
+        char[160] ivs;
+        val_str(&iv, &ivs[0], 160);
+        char[160] lvs;
+        val_str(&lenv, &lvs[0], 160);
+        char* okn = fresh(c, null);
+        if (c.err != null) { return val_lit(0, ty_default(), false); }
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, okn);
+        emit_s(c, " = ult(");
+        emit_s(c, &ivs[0]);
+        emit_s(c, ", ");
+        emit_s(c, &lvs[0]);
+        emit_s(c, ");\n");
+        emit_indent(c);
+        emit_s(c, "if %");
+        emit_s(c, okn);
+        emit_s(c, " {\n");
+        c.depth = c.depth + 1;
+        char* apn = fresh(c, null);
+        if (c.err != null) { return val_lit(0, ty_default(), false); }
+        char[160] dss;
+        val_str(&data, &dss[0], 160);
+        char[160] scs;
+        val_str(&sc, &scs[0], 160);
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, apn);
+        emit_s(c, " = addr(");
+        emit_s(c, &dss[0]);
+        emit_s(c, ", ");
+        emit_s(c, &scs[0]);
+        emit_s(c, ");\n");
+        if (do_store)
+        {
+            Val sv = lower_val(c, rhs, null, elem.set ? &elem : null);
+            if (c.err != null) { return val_lit(0, ty_default(), false); }
+            if (!coerce(c, &sv, elem, rhs)) { return val_lit(0, ty_default(), false); }
+            char* un = fresh(c, null);
+            if (c.err != null) { return val_lit(0, ty_default(), false); }
+            char[160] svs;
+            val_str(&sv, &svs[0], 160);
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, un);
+            emit_s(c, " = store(%");
+            emit_s(c, apn);
+            emit_s(c, ", ");
+            emit_s(c, &svs[0]);
+            emit_s(c, ");\n");
+            emit_indent(c);
+            emit_s(c, "\xe2\x9f\xa8 %");
+            emit_s(c, "0:i64");
+            emit_s(c, " | ^");
+            emit_s(c, &j.label[0]);
+            emit_s(c, "\xe2\x9f\xa9\n");
+        }
+        else
+        {
+            char* rvn = fresh(c, null);
+            if (c.err != null) { return val_lit(0, ty_default(), false); }
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, rvn);
+            emit_s(c, " = load(%");
+            emit_s(c, apn);
+            emit_s(c, ") : ");
+            emit_s(c, &elem.air[0]);
+            emit_s(c, ";\n");
+            emit_indent(c);
+            emit_s(c, "\xe2\x9f\xa8 %");
+            emit_s(c, rvn);
+            emit_s(c, " | ^");
+            emit_s(c, &j.label[0]);
+            emit_s(c, "\xe2\x9f\xa9\n");
+        }
+        c.depth = c.depth - 1;
+        emit_indent(c);
+        emit_s(c, "} else {\n");
+        c.depth = c.depth + 1;
+        emit_indent(c);
+        emit_s(c, "trap;\n");
+        c.depth = c.depth - 1;
+        emit_indent(c);
+        emit_s(c, "}\n");
+    }
+    region_pop(c);
+    c.cur = main_buf;
+    c.depth = main_depth;
+    c.terminated = was_term;
+    if (do_store) { return val_lit(0, ty_default(), false); }
+    return val_name(pn, elem);
+}
+
 fn Val lower_index(Ctx* c, Node* e, char* preferred) @noinline
 {
     if (e.child_count < 2) { fail(c, e, (char*)"malformed index"); return val_lit(0, ty_default(), false); }
     Node* base = e.children[0];
     Node* bty = expr_type_ann(base);
     if (bty == null && base.kind == Nk.N_TY_PTR) { bty = base; }
+    // Decision-8 paths: array, slice, and string bases (and chained
+    // index bases) reach their data through the aggregate rule — a
+    // scaled element access with a bounds gate, not a byte pointer.
+    {
+        TyInfo aggty = ty_unset();
+        if (agg_probe(c, base, &aggty) && aggty.agg != null &&
+            (aggty.agg.arr || is_slice_ai(c, aggty.agg) || is_str_ai(c, aggty.agg)))
+        {
+            Val ab = lower_val(c, base, preferred, null);
+            if (c.err != null) { return val_lit(0, ty_default(), false); }
+            if (ab.ty.set && ab.ty.agg == null && aggty.agg != null && same(&ab.ty.air[0], "ptr")) { ab.ty = aggty; }
+            return agg_access(c, ab, e.children[1], null, false, preferred, e);
+        }
+    }
     if (bty == null && base.kind == Nk.N_EXPR_IDENT)
     {
         // An unannotated local (a pattern binding like `| p ->`): the
@@ -2757,7 +3342,10 @@ fn Val lower_index(Ctx* c, Node* e, char* preferred) @noinline
             TyInfo i8t = ty_make((char*)"i8", 8, false);
             return lower_ptr_load(c, ap, null, e, preferred);
         }
-        fail(c, e, (char*)"index is not yet lowered to AIR 4: only pointers");
+        // Pride is untyped: indexing a non-pointer is a runtime type
+        // error (the frontend warned) — trap-join, like the annotated path.
+        open_trap(c, e);
+        if (c.err != null) { return val_lit(0, ty_default(), false); }
         return val_lit(0, ty_default(), false);
     }
     bool is_ptr = bty != null && bty.kind == Nk.N_TY_PTR;
@@ -4753,7 +5341,27 @@ fn void emit_for(Ctx* c, Node* e, Dest d)
     Node* range = e.children[1];
     Node* body = e.children[2];
     if (pat.kind != Nk.N_PAT_IDENT) { fail(c, pat, (char*)"for binder must be a plain name"); return; }
-    if (range.kind != Nk.N_EXPR_RANGE || range.child_count < 2) { fail(c, range, (char*)"for requires a range"); return; }
+    // `for x in iterable` over an array / slice / string walks elements
+    // (decision 8); any other non-range iterable is a runtime type error.
+    int iter_kind = 0;
+    TyInfo iter_ty = ty_unset();
+    if (range.kind != Nk.N_EXPR_RANGE || range.child_count < 2)
+    {
+        if (agg_probe(c, range, &iter_ty) && iter_ty.agg != null)
+        {
+            if (iter_ty.agg.arr) { iter_kind = 1; }
+            else if (is_slice_ai(c, iter_ty.agg)) { iter_kind = 2; }
+            else if (is_str_ai(c, iter_ty.agg)) { iter_kind = 3; }
+        }
+        if (iter_kind == 0)
+        {
+            open_trap(c, e);
+            if (c.err != null) { return; }
+            emit_indent(c);
+            emit_s(c, "trap;\n");
+            return;
+        }
+    }
     char* binder = c.names.text(pat.name_id);
     if (binder == null || !global_name(binder)) { fail(c, pat, (char*)"unsupported for binder"); return; }
 
@@ -4762,11 +5370,81 @@ fn void emit_for(Ctx* c, Node* e, Dest d)
     collect_assigned(c, e, &carry[0], &carry_n, 64);
     if (c.err != null) { return; }
 
-    Val lo = lower_val(c, range.children[0], fresh_prefixed(c, "air4_flo_", &c.label_n), null);
-    if (c.err != null) { return; }
-    TyInfo lo_ty = lo.ty;
-    Val hi = lower_val(c, range.children[1], fresh_prefixed(c, "air4_fhi_", &c.label_n), lo_ty.set ? &lo_ty : null);
-    if (c.err != null) { return; }
+    TyInfo i64t8 = ty_make((char*)"i64", 64, true);
+    Val lo = val_lit(0, i64t8, true);
+    Val hi = val_lit(0, i64t8, true);
+    Val it_base = val_lit(0, i64t8, true);
+    TyInfo it_elem = ty_unset();
+    long it_es = 1;
+    if (iter_kind == 0)
+    {
+        lo = lower_val(c, range.children[0], fresh_prefixed(c, "air4_flo_", &c.label_n), null);
+        if (c.err != null) { return; }
+        TyInfo lo_ty = lo.ty;
+        hi = lower_val(c, range.children[1], fresh_prefixed(c, "air4_fhi_", &c.label_n), lo_ty.set ? &lo_ty : null);
+        if (c.err != null) { return; }
+    }
+    else
+    {
+        // Loop-invariant bounds: 0 .. count (array) or 0 .. len (slice /
+        // string, loaded from the {ptr, len} slot).
+        lo = val_lit(0, i64t8, true);
+        Val bv = lower_val(c, range, null, null);
+        if (c.err != null) { return; }
+        if (iter_kind == 1)
+        {
+            AggInfo* ai = iter_ty.agg;
+            it_elem = ai.f[0].ty;
+            if (ai.cnt > 0 && ai.size > 0) { it_es = ai.size / ai.cnt; }
+            else if (it_elem.set && it_elem.agg != null) { it_es = it_elem.agg.size; }
+            else if (it_elem.set && it_elem.width > 0) { it_es = (long)(it_elem.width + 7) / 8; }
+            hi = val_lit((ulong)ai.cnt, i64t8, true);
+            it_base = bv;
+        }
+        else
+        {
+            it_elem = iter_kind == 3 ? ty_make((char*)"i8", 8, false) : ty_ptr_elem_of(&bv.ty);
+            if (!it_elem.set || (it_elem.width == 0 && it_elem.agg == null)) { it_elem = iter_kind == 3 ? ty_make((char*)"i8", 8, false) : ty_make((char*)"i8", 8, true); }
+            if (it_elem.agg != null) { it_es = it_elem.agg.size; }
+            else if (it_elem.width > 0) { it_es = (long)(it_elem.width + 7) / 8; }
+            char[160] bvs;
+            val_str(&bv, &bvs[0], 160);
+            char* d0 = fresh(c, null);
+            if (c.err != null) { return; }
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, d0);
+            emit_s(c, " = addr(");
+            emit_s(c, &bvs[0]);
+            emit_s(c, ", 0:i64);\n");
+            char* dv = fresh(c, null);
+            if (c.err != null) { return; }
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, dv);
+            emit_s(c, " = load(%");
+            emit_s(c, d0);
+            emit_s(c, ") : ptr;\n");
+            it_base = val_name(dv, ty_ptr(c, it_elem));
+            char* l0 = fresh(c, null);
+            if (c.err != null) { return; }
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, l0);
+            emit_s(c, " = addr(");
+            emit_s(c, &bvs[0]);
+            emit_s(c, ", 8:i64);\n");
+            char* lvn = fresh(c, null);
+            if (c.err != null) { return; }
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, lvn);
+            emit_s(c, " = load(%");
+            emit_s(c, l0);
+            emit_s(c, ") : i64;\n");
+            hi = val_name(lvn, i64t8);
+        }
+    }
     TyInfo it;
     if (!unify_vals(c, &lo, &hi, &it, range)) { return; }
 
@@ -4806,7 +5484,65 @@ fn void emit_for(Ctx* c, Node* e, Dest d)
 
     region_push(c);
     if (c.err != null) { c.depth--; region_pop(c); return; }
-    reg_var(c, binder, val_name(bp, it));
+    if (iter_kind == 0)
+    {
+        reg_var(c, binder, val_name(bp, it));
+    }
+    else
+    {
+        // The source binder names the ELEMENT; the loop index stays in
+        // %bp for the back-edge (the loop test keeps it in bounds).
+        char[160] ibs;
+        val_str(&it_base, &ibs[0], 160);
+        char[160] bps;
+        Val bpv = val_name(bp, it);
+        val_str(&bpv, &bps[0], 160);
+        char[160] eoffs;
+        copy_str(&eoffs[0], 160, &bps[0]);
+        if (it_es != 1)
+        {
+            char* mn = fresh(c, null);
+            if (c.err != null) { c.depth--; region_pop(c); return; }
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, mn);
+            emit_s(c, " = mul(");
+            emit_s(c, &bps[0]);
+            emit_s(c, ", ");
+            {
+                char[32] cb;
+                snprintf(&cb[0], 32, "%d:i64", (int)it_es);
+                emit_s(c, &cb[0]);
+            }
+            emit_s(c, ");\n");
+            eoffs[0] = 0;
+            append_str(&eoffs[0], 160, "%");
+            append_str(&eoffs[0], 160, mn);
+        }
+        char* el_a = fresh(c, null);
+        if (c.err != null) { c.depth--; region_pop(c); return; }
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, el_a);
+        emit_s(c, " = addr(");
+        emit_s(c, &ibs[0]);
+        emit_s(c, ", ");
+        emit_s(c, &eoffs[0]);
+        emit_s(c, ");\n");
+        char* el_v = fresh(c, null);
+        if (c.err != null) { c.depth--; region_pop(c); return; }
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, el_v);
+        emit_s(c, " = load(%");
+        emit_s(c, el_a);
+        emit_s(c, ") : ");
+        emit_s(c, &it_elem.air[0]);
+        emit_s(c, ";\n");
+        reg_var(c, binder, val_name(el_v, it_elem));
+        // The back-edge pushes the index, not the element.
+        reg_var(c, bp, val_name(bp, it));
+    }
     for (int i = 0; i < carry_n; i++) { reg_var(c, carry[i], val_name(pnames[i], ptys[i])); }
     if (c.err != null) { c.depth--; region_pop(c); return; }
 
@@ -4824,7 +5560,7 @@ fn void emit_for(Ctx* c, Node* e, Dest d)
     // a phase argument the join does not declare.
     lp.posttest = false;
     lp.p_ty[0] = edge_ty(c, it);
-    lp.p_src[0] = binder;
+    lp.p_src[0] = iter_kind == 0 ? binder : bp;
     for (int i = 0; i < carry_n; i++)
     {
         lp.p_src[i + 1] = carry[i];
@@ -5098,6 +5834,7 @@ fn void emit_end(Ctx* c, Node* e, Dest d)
         case Nk.N_EXPR_OFFSETOF:
         case Nk.N_EXPR_TUPLE:
         case Nk.N_EXPR_STRUCT_LIT:
+        case Nk.N_EXPR_ARRAY:
         case Nk.N_EXPR_ALLOC:
         case Nk.N_EXPR_FREE:
         {
@@ -5120,7 +5857,8 @@ fn void emit_end(Ctx* c, Node* e, Dest d)
             }
             TyInfo* rexp = null;
             if ((e.kind == Nk.N_EXPR_STRING || e.kind == Nk.N_EXPR_INTERP ||
-                 e.kind == Nk.N_EXPR_LAMBDA) && c.res.set) { rexp = &c.res; }
+                 e.kind == Nk.N_EXPR_LAMBDA ||
+                 e.kind == Nk.N_EXPR_ARRAY) && c.res.set) { rexp = &c.res; }
             Val v = lower_val(c, e, null, rexp);
             if (c.err != null) { return; }
             emit_edge(c, v, d, e);
@@ -5386,6 +6124,20 @@ fn void emit_store_index(Ctx* c, Node* e)
     }
     Node* base = idx.children[0];
     Node* bty = expr_type_ann(base);
+    // Decision-8 targets: array / slice / string element stores ride the
+    // aggregate rule (bounds-gated, element-scaled).
+    {
+        TyInfo aggty = ty_unset();
+        if (agg_probe(c, base, &aggty) && aggty.agg != null &&
+            (aggty.agg.arr || is_slice_ai(c, aggty.agg) || is_str_ai(c, aggty.agg)))
+        {
+            Val ab = lower_val(c, base, null, null);
+            if (c.err != null) { return; }
+            if (ab.ty.set && ab.ty.agg == null && aggty.agg != null && same(&ab.ty.air[0], "ptr")) { ab.ty = aggty; }
+            agg_access(c, ab, idx.children[1], e.children[1], true, null, e);
+            return;
+        }
+    }
     bool is_ptr = bty != null && bty.kind == Nk.N_TY_PTR;
     if (!is_ptr && bty != null)
     {
@@ -7806,6 +8558,132 @@ fn Val lower_val(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
     return r;
 }
 
+// Array literal (decision 8): a stack slot of inline elements. With an
+// array expectation the length is part of the type and a mismatch is a
+// runtime type error (trap-join); without one the element type is taken
+// from the expectation's element, the first element, or i64.
+fn Val lower_array_lit(Ctx* c, Node* e, char* preferred, TyInfo* exp)
+{
+    bool rep = e.p.aux == 8; // pfront_parse::ARRAY_REPEAT
+    long cnt = 0;
+    Node* repv = null;
+    if (rep)
+    {
+        if (e.child_count < 2) { fail(c, e, "malformed array repeat"); return val_lit(0, ty_default(), false); }
+        repv = e.children[0];
+        Node* repc = e.children[1];
+        if (repc == null || repc.kind != Nk.N_EXPR_INT) { fail(c, e, "array repeat count must be a constant"); return val_lit(0, ty_default(), false); }
+        cnt = (long)repc.p.ival;
+    }
+    else { cnt = (long)e.child_count; }
+    TyInfo elem = ty_unset();
+    AggInfo* ai = null;
+    if (exp != null && exp.set && exp.agg != null && exp.agg.arr)
+    {
+        if ((long)exp.agg.cnt != cnt)
+        {
+            open_trap(c, e);
+            if (c.err != null) { return val_lit(0, ty_default(), false); }
+            return val_lit(0, *exp, true);
+        }
+        elem = exp.agg.f[0].ty;
+        ai = exp.agg;
+    }
+    else
+    {
+        Node* first = rep ? repv : (e.child_count > 0 ? e.children[0] : null);
+        if (first != null)
+        {
+            elem = infer_ty(c, first);
+            if (!elem.set || elem.width == 0) { elem = ty_make((char*)"i64", 64, true); }
+        }
+        else { elem = ty_make((char*)"i64", 64, true); }
+        ai = agg_array_of(c, elem, cnt);
+        if (ai == null) { fail(c, e, "array literal is not representable in AIR 4"); return val_lit(0, ty_default(), false); }
+    }
+    long es = 1;
+    if (elem.agg != null) { es = elem.agg.size; }
+    else if (elem.width > 0) { es = (long)(elem.width + 7) / 8; }
+    Val slot = emit_stack_slot(c, ai.size, preferred);
+    if (c.err != null) { return slot; }
+    slot.ty = ty_agg(c, ai);
+    char[160] ss;
+    val_str(&slot, &ss[0], 160);
+    if (rep)
+    {
+        Val ev = lower_val(c, repv, null, elem.set ? &elem : null);
+        if (c.err != null) { return ev; }
+        if (!coerce(c, &ev, elem, repv)) { return ev; }
+        char[160] evs;
+        val_str(&ev, &evs[0], 160);
+        for (long i = 0; i < cnt; i++)
+        {
+            char* ap = fresh(c, null);
+            if (c.err != null) { return val_lit(0, ty_default(), false); }
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, ap);
+            emit_s(c, " = addr(");
+            emit_s(c, &ss[0]);
+            emit_s(c, ", ");
+            {
+                char[48] cb;
+                snprintf(&cb[0], 48, "%d:i64", (int)(i * es));
+                emit_s(c, &cb[0]);
+            }
+            emit_s(c, ");\n");
+            char* up = fresh(c, null);
+            if (c.err != null) { return val_lit(0, ty_default(), false); }
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, up);
+            emit_s(c, " = store(%");
+            emit_s(c, ap);
+            emit_s(c, ", ");
+            emit_s(c, &evs[0]);
+            emit_s(c, ");\n");
+        }
+        if (c.err != null) { return val_lit(0, ty_default(), false); }
+        return slot;
+    }
+    for (long i = 0; i < cnt; i++)
+    {
+        Val ev = lower_val(c, e.children[i], null, elem.set ? &elem : null);
+        if (c.err != null) { return ev; }
+        if (!coerce(c, &ev, elem, e.children[i])) { return ev; }
+        char* ap = fresh(c, null);
+        if (c.err != null) { return val_lit(0, ty_default(), false); }
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, ap);
+        emit_s(c, " = addr(");
+        emit_s(c, &ss[0]);
+        emit_s(c, ", ");
+        {
+            char[48] cb;
+            snprintf(&cb[0], 48, "%d:i64", (int)(i * es));
+            emit_s(c, &cb[0]);
+        }
+        emit_s(c, ");\n");
+        char* up = fresh(c, null);
+        if (c.err != null) { return val_lit(0, ty_default(), false); }
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, up);
+        emit_s(c, " = store(%");
+        emit_s(c, ap);
+        emit_s(c, ", ");
+        {
+            char[160] evs;
+            val_str(&ev, &evs[0], 160);
+            emit_s(c, &evs[0]);
+        }
+        emit_s(c, ");\n");
+    }
+    if (c.err != null) { return val_lit(0, ty_default(), false); }
+    return slot;
+}
+
 fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
 {
     if (c.err != null || e == null) { return val_lit(0, ty_default(), false); }
@@ -8168,6 +9046,34 @@ fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
         }
         case Nk.N_EXPR_FIELD:
         {
+            // `.len` / `.ptr` on an array value (decision 8): the count is
+            // part of the type; the pointer IS the value.
+            if (e.child_count >= 1)
+            {
+                char* fnm = e.name_id != 0 ? c.names.text(e.name_id) : null;
+                if (fnm != null && (same(fnm, (char*)"len") || same(fnm, (char*)"ptr")))
+                {
+                    TyInfo aty = ty_unset();
+                    if (agg_probe(c, e.children[0], &aty) && aty.agg != null && aty.agg.arr)
+                    {
+                        Val bv = lower_val(c, e.children[0], preferred, null);
+                        if (c.err != null) { return bv; }
+                        if (same(fnm, (char*)"ptr"))
+                        {
+                            TyInfo pt = ty_ptr(c, aty.agg.f[0].ty);
+                            if (!coerce(c, &bv, pt, e.children[0])) { return bv; }
+                            return bv;
+                        }
+                        TyInfo it8 = ty_make((char*)"i64", 64, true);
+                        Val lv = val_lit((ulong)aty.agg.cnt, it8, true);
+                        if (exp != null && exp.set)
+                        {
+                            if (!coerce(c, &lv, *exp, e)) { return lv; }
+                        }
+                        return lv;
+                    }
+                }
+            }
             // `Color.Red` (and a resolver-bound chain): a qualified variant
             // reference is the variant's integer tag.
             Node* vd = e.resolved;
@@ -8798,6 +9704,8 @@ fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
             return lower_ref(c, e, preferred);
         case Nk.N_EXPR_DEREF:
             return lower_deref(c, e, preferred);
+        case Nk.N_EXPR_ARRAY:
+            return lower_array_lit(c, e, preferred, exp);
         case Nk.N_EXPR_INDEX:
             return lower_index(c, e, preferred);
         case Nk.N_EXPR_OFFSETOF:

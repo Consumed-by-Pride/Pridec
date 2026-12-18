@@ -153,6 +153,9 @@ Adoption order follows the performance goal (1.3–1.5× vs hand-tuned C++):
 8. **Arrays/slices.** Layout types + addr arithmetic; bounds checks =
    compare + `trap` (removable by facts; `unchecked` is the escape hatch).
    Slice = `(ptr, len)`. SIMD deliberately out of scope (future dialect).
+   **Status: implemented in the emitter (this branch, rung 9) — array
+   layouts + addr scaling, `ult` + trap bounds gate, `(ptr, len)` slices,
+   element `for`. SIMD and `unchecked` remain future work.
 
 Open calls (not settled): floats in-kernel vs extended-artifact dialect;
 `calli` shape (value pair vs closure-object pointer); address-space count
@@ -273,3 +276,43 @@ pointer↔int casts (3, still deferred by decision 2 — `184_memory_layout`
 also hits `&` on floats), `lambda` (3), `fn` expressions in `rewrite` (3),
 globals (1), `ty-generic`/`ty-forall` (3), `i128` (1), array literals (2),
 `ref` on a non-local, `let _ : T = call(...)`, and `&` on a lifted type.
+
+### Rung 9: arrays and slices — 435 → 444/497 (2026-12-18, this branch)
+
+*Status line (2026-12-18): coverage **444/497 valid sources lowered and
+verified, 53 gaps, 0 invalid**.* All gates green (`test-pfront` 261/0,
+`test-pfront-air4` PASS, `run.sh` PASS, `test-runtime` PASS incl. HOSE,
+roundtrip 753/36/147 ≥ 709 floor, `make -C AIR test` rc=0).
+
+Decision 8 is implemented end to end in the AIR 4 emitter:
+
+- **Types.** `ty-array [T, N]` builds an inline aggregate layout
+  (`AggInfo.arr`, `cnt`, element type in `f[0]`, size = elems × count);
+  `ty-slice [T]` reuses the `(ptr, len)` pair layout of `str` (decision 7)
+  with len in elements and the element type on the value's pointer
+  metadata. Both ride the aggregate rule (decision 4): an array value is
+  its slot pointer, a slice value is its pair-slot pointer.
+- **Literals.** `lower_array_lit` writes each element into a stack slot;
+  an array expectation fixes the element type, and a length mismatch is a
+  runtime type error (trap-join, per the trap policy). Repeat form
+  (`p.aux == ARRAY_REPEAT`) stores one lowered value N times.
+- **Decay.** `coerce` wraps an array value into a `{ptr, len}` slot when
+  the expectation is a slice — `sum(arr)` and `let s : [T] = arr`.
+- **Access.** `lower_index` / `emit_store_index` dispatch array, slice and
+  string bases to `agg_access`: element-scaled `addr`, a bounds gate
+  (`ult` + `join` whose other path `trap`s), `load`/`store` at the element
+  type; a range index builds a subslice. Non-pointer indexes trap (the
+  `12_index_nonindex` precedent), never refuse.
+- **`.len` / `.ptr`.** Field access on an array value reads the count from
+  the type / yields the slot pointer; slice and `str` keep the `(ptr, len)`
+  field layout.
+- **`for x in iterable`.** `emit_for` accepts arrays (0..count), slices
+  and strings (0..len loaded before the loop); the binder names the
+  element while the loop index stays in the join parameter, so the
+  back-edge and the loop test carry no element values.
+
+Cleared: `135_array_length`, `119_field_init_and_repeat`,
+`68_rank3_tensor`, `136_array_to_slice`, `137_slice_type`,
+`139_index_base`, `140_for_iterable`, `129_for_binder_typed` (+1 more
+file whose only blocker was an array/slice path). `254_slice_basics` now
+refuses only at `syscall` — that half belongs to the externs rung.
