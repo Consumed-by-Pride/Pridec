@@ -386,12 +386,19 @@ fn long agg_size(Ctx* c, Node* tn)
         Node* decl = tn.resolved;
         if (decl != null && (decl.kind == Nk.N_DECL_STRUCT || decl.kind == Nk.N_DECL_UNION))
         {
+            // A struct packs its fields in sequence; a concrete union is an
+            // untagged C-union (docs/reference/v.md: "one shared cell, fields
+            // reinterpret it"), so every member overlays at offset 0 and the
+            // size is the widest member's.
+            bool is_union = decl.kind == Nk.N_DECL_UNION;
             long total = 0;
             for (usz i = 0; i < decl.child_count; i++)
             {
                 Node* f = decl.children[i];
                 if (f == null || f.kind != Nk.N_DECL_FIELD) { continue; }
-                total = total + agg_size(c, f.type_ann);
+                long fs = agg_size(c, f.type_ann);
+                if (is_union) { if (fs > total) { total = fs; } }
+                else { total = total + fs; }
             }
             return total;
         }
@@ -448,21 +455,26 @@ fn AggInfo* agg_build_decl(Ctx* c, Node* decl)
     ai.tag_w = 0;
     if (decl.kind == Nk.N_DECL_UNION)
     {
-        // Decision 4: a union is a tag plus its payload. The tag (i32)
-        // names the active field by index; every payload shares offset 4.
-        ai.tag_w = 4;
-        ai.size = 4;
+        // A concrete union is an untagged C-union (docs/reference/v.md: "one
+        // shared cell, fields reinterpret it"): every member overlays at
+        // offset 0 and the size is the widest member's.  There is no tag --
+        // constructing one writes exactly one field, reading one reinterprets
+        // the cell at its declared type.  (A union mentioning a type
+        // parameter is a tagged sum type, which is the generic case and is
+        // not laid out here.)
+        ai.tag_w = 0;
+        ai.size = 0;
         for (usz i = 0; i < decl.child_count && ai.n < 64; i++)
         {
             Node* f = decl.children[i];
             if (f == null || f.kind != Nk.N_DECL_FIELD) { continue; }
             AggField* af = &ai.f[ai.n];
             af.name_id = f.name_id;
-            af.off = 4;
+            af.off = 0;
             af.ty = ty_unset();
             ty_from_node(f.type_ann, c, &af.ty);
             long fs = agg_size(c, f.type_ann);
-            if (4 + fs > ai.size) { ai.size = 4 + fs; }
+            if (fs > ai.size) { ai.size = fs; }
             ai.n = ai.n + 1;
         }
         return ai;
@@ -2272,6 +2284,11 @@ fn Node* expr_type_ann(Node* e)
     if (e == null) { return null; }
     if (e.type_ann != null) { return e.type_ann; }
     if (e.kind == Nk.N_EXPR_IDENT && e.resolved != null) { return e.resolved.type_ann; }
+    // A field access resolves to the field declaration; the field's annotation
+    // is the access's type, so `p.field + n` and `p.field[i]` read it like an
+    // annotated ident does.
+    if (e.kind == Nk.N_EXPR_FIELD && e.resolved != null &&
+        e.resolved.kind == Nk.N_DECL_FIELD) { return e.resolved.type_ann; }
     return null;
 }
 
@@ -4680,6 +4697,7 @@ fn void emit_end(Ctx* c, Node* e, Dest d)
         case Nk.N_EXPR_UNCHECKED:
         case Nk.N_EXPR_UNSAFE:
         case Nk.N_EXPR_DEREF:
+        case Nk.N_EXPR_OFFSETOF:
         case Nk.N_EXPR_TUPLE:
         case Nk.N_EXPR_STRUCT_LIT:
         case Nk.N_EXPR_ALLOC:
@@ -6770,6 +6788,46 @@ fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp)
             return lower_deref(c, e, preferred);
         case Nk.N_EXPR_INDEX:
             return lower_index(c, e, preferred);
+        case Nk.N_EXPR_OFFSETOF:
+        {
+            // `offset_of(T, field)`: the packed byte offset of the field in the
+            // record's slot layout -- the same offset rule `base.field` reads.
+            // The result is the expected integer type (i64 in practice).
+            int off = -1;
+            if (e.type_ann != null && e.name_id != 0)
+            {
+                AggInfo* ai = null;
+                if (e.type_ann.kind == Nk.N_DECL_STRUCT || e.type_ann.kind == Nk.N_DECL_UNION)
+                {
+                    ai = agg_build_decl(c, e.type_ann);
+                }
+                else if (e.type_ann.resolved != null &&
+                         (e.type_ann.resolved.kind == Nk.N_DECL_STRUCT ||
+                          e.type_ann.resolved.kind == Nk.N_DECL_UNION))
+                {
+                    ai = agg_build_decl(c, e.type_ann.resolved);
+                }
+                else if (e.type_ann.kind == Nk.N_TY_TUPLE)
+                {
+                    ai = agg_build_tuple(c, e.type_ann);
+                }
+                if (ai != null)
+                {
+                    for (int i = 0; i < ai.n; i++)
+                    {
+                        if (ai.f[i].name_id == e.name_id) { off = (int)ai.f[i].off; break; }
+                    }
+                }
+            }
+            if (off < 0)
+            {
+                fail(c, e, (char*)"offset_of field is not in the type's layout");
+                return val_lit(0, ty_default(), false);
+            }
+            TyInfo t = ty_unset();
+            if (exp != null && exp.set) { t = *exp; }
+            return val_lit((ulong)off, t, false);
+        }
         case Nk.N_EXPR_SIZEOF:
         case Nk.N_EXPR_ALIGNOF:
         {
