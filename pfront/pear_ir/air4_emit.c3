@@ -2131,7 +2131,12 @@ fn Val emit_ext_binop(Ctx* c, Tk op, Val l, Val r, char* preferred, TyInfo ot, N
     // operators on floats have no AIR 4 lowering.
     if (ot.air[0] == 'f')
     {
-        fail(c, e, (char*)"operator is not defined for floats");
+        // Pride is untyped: a shift/bitwise/remainder on a float has no
+        // meaning, and the frontend already warned.  It is a runtime type
+        // error, so the path traps exactly and the rest of the block stays
+        // well formed in the unreachable continuation.
+        open_trap(c, e);
+        if (c.err != null) { return val_lit(0, ot, true); }
         return val_lit(0, ot, true);
     }
     char[96] hname;
