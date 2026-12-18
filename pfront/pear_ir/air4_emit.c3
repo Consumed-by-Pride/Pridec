@@ -11,7 +11,6 @@ module air4_emit;
 import pfront_core;
 import pfront_lex;
 import pfront_constfold;
-import air_lower;
 
 extern fn void* fopen(char* path, char* mode);
 extern fn int fputs(char* text, void* stream);
@@ -113,6 +112,48 @@ fn bool san_name(char* dst, usz cap, char* src)
     }
     dst[o] = 0;
     return o > 0;
+}
+
+
+// A string / byte-string token is the raw lexeme (`"a\n"` including the
+// quotes and the backslash escapes).  The AIR 4 emitter is its own side of
+// the AIR boundary (tests/air/boundary.sh): it may not import the AIR 3.1
+// lowering, so the lexeme decoding lives here.  Same rules: optional `b`
+// prefix, surrounding quotes, and the escapes \\ \" \' \n \t \r \0 \xHH.
+fn usz a4_lit_decode(char* s, usz len, char* buf)
+{
+    usz i = 0; usz end = len; usz o = 0;
+    if (len > 1 && s[0] == 'b' && s[1] == '"') { i = 1; }
+    if (i < len && s[i] == '"') { i++; if (end > i && s[end - 1] == '"') { end--; } }
+    while (i < end)
+    {
+        char c = s[i]; i++;
+        if (c != '\\' || i >= end) { buf[o] = c; o++; continue; }
+        char e = s[i]; i++;
+        switch (e)
+        {
+            case 'n': buf[o] = '\n'; o++;
+            case 't': buf[o] = '\t'; o++;
+            case 'r': buf[o] = '\r'; o++;
+            case '0': buf[o] = (char)0; o++;
+            case 'x':
+            {
+                int v = 0; int nd = 0;
+                while (nd < 2 && i < end)
+                {
+                    char h = s[i]; int d = -1;
+                    if (h >= '0' && h <= '9') { d = h - '0'; }
+                    else if (h >= 'a' && h <= 'f') { d = h - 'a' + 10; }
+                    else if (h >= 'A' && h <= 'F') { d = h - 'A' + 10; }
+                    if (d < 0) { break; }
+                    v = v * 16 + d; i++; nd++;
+                }
+                buf[o] = (char)v; o++;
+            }
+            default: buf[o] = e; o++;
+        }
+    }
+    return o;
 }
 
 fn void copy_str(char* dst, usz cap, char* src)
@@ -5020,7 +5061,7 @@ fn Val lower_interp(Ctx* c, Node* e, char* preferred, TyInfo* exp)
             if (sl > 0 && ch.p.sptr[sl - 1] == '"') { sl = sl - 1; }
             char[1024] dec;
             usz dl = 0;
-            if (sl > 0) { dl = air_lower::lit_decode(ch.p.sptr, sl, &dec[0]); }
+            if (sl > 0) { dl = a4_lit_decode(ch.p.sptr, sl, &dec[0]); }
             if (dl >= 1024)
             {
                 fail(c, ch, (char*)"interpolation chunk too long for AIR 4 lowering");
@@ -5362,7 +5403,7 @@ fn Val lower_val(Ctx* c, Node* e, char* preferred, TyInfo* exp)
             usz sl = e.p.sptr == null ? 0 : (usz)e.p.slen;
             char[1024] dec;
             usz dl = 0;
-            if (sl > 0) { dl = air_lower::lit_decode(e.p.sptr, sl, &dec[0]); }
+            if (sl > 0) { dl = a4_lit_decode(e.p.sptr, sl, &dec[0]); }
             if (dl >= 1024)
             {
                 fail(c, e, (char*)"string literal too long for AIR 4 lowering");
