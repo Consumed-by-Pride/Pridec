@@ -618,6 +618,37 @@ fn int ty_from_node(Node* type, Ctx* c, TyInfo* out)
         *out = ty_agg(c, ai);
         return 0;
     }
+    // A set-theoretic union annotation (`i32 ∪ i64`, `Num ∪ (i8 ∪ i16)`):
+    // every member shares the value representation, so the widest
+    // representable member is the runtime type.  An intersection narrows to
+    // its narrowest representable member (a value of `A ∩ B` is both); a
+    // complement `¬A` is representable whenever A is, with A's shape.
+    if (type.kind == Nk.N_TY_UNION || type.kind == Nk.N_TY_INTERSECT)
+    {
+        TyInfo best = ty_unset();
+        bool want_wide = type.kind == Nk.N_TY_UNION;
+        for (usz i = 0; i < type.child_count; i++)
+        {
+            TyInfo m;
+            if (ty_from_node(type.children[i], c, &m) != 0) { continue; }
+            if (!m.set) { continue; }
+            if (!best.set) { best = m; continue; }
+            if (m.agg != null && best.agg == null) { best = m; continue; }
+            if (best.agg != null && m.agg == null) { continue; }
+            if (m.agg == null && best.agg == null && m.width != best.width)
+            {
+                if (want_wide ? (m.width > best.width) : (m.width < best.width)) { best = m; }
+            }
+        }
+        if (!best.set) { return 2; }
+        *out = best;
+        return 0;
+    }
+    if (type.kind == Nk.N_TY_NEGATION)
+    {
+        if (type.child_count != 1) { return 2; }
+        return ty_from_node(type.children[0], c, out);
+    }
     if (type.kind != Nk.N_TY_NAME) { return 2; }
     // `str` is a Pfront type that lowers (decision 7): its AIR value is
     // the (ptr, len) pair slot, so it lays out like a two-field record.
@@ -736,6 +767,11 @@ fn int ty_from_node(Node* type, Ctx* c, TyInfo* out)
     if (same(nm, "never")) { *out = ty_unit(); return 0; }
     if (same(nm, "f32")) { *out = ty_make((char*)"f32", 32, true); return 0; }
     if (same(nm, "f64")) { *out = ty_make((char*)"f64", 64, true); return 0; }
+    // The bare `ptr` builtin is the opaque pointer; the pointee is unknown
+    // (it is `*u8` in the legacy model, but AIR's `ptr` carries no pointee).
+    // The bare `ptr` builtin: an opaque pointer whose element is a byte
+    // (`*u8`), so `p[i]` scales by one and a deref loads a byte.
+    if (same(nm, "ptr")) { *out = ty_ptr(c, ty_make((char*)"i8", 8, false)); return 0; }
     // Plain enums are integer-backed (tagged by declaration index, like the
     // AIR 3.1 lowerer); enums with payload variants are aggregates.
     if (type.resolved != null && type.resolved.kind == Nk.N_DECL_ENUM)
@@ -2125,6 +2161,7 @@ fn Val lower_ptr_addr(Ctx* c, Node* pn, Node* in, char* preferred)
     TyInfo elem = ty_unset();
     if (!pointee_ty(pn, c, &elem)) { elem = ty_ptr_elem_of(&p.ty); }
     if (elem.set && elem.width > 0) { scale = (elem.width + 7) / 8; }
+    else if (elem.set && elem.agg != null && elem.agg.size > 0) { scale = (int)elem.agg.size; }
     if (scale != 1)
     {
         char[160] is;
@@ -2165,7 +2202,8 @@ fn Val lower_ptr_addr(Ctx* c, Node* pn, Node* in, char* preferred)
 fn Val lower_ptr_load(Ctx* c, Val p, Node* pty_node, Node* e, char* preferred)
 {
     TyInfo res = ty_unset();
-    if (!pointee_ty(pty_node, c, &res)) { res = ty_ptr_elem_of(&p.ty); }
+    if (pty_node != null && !pointee_ty(pty_node, c, &res)) { res = ty_ptr_elem_of(&p.ty); }
+    else if (pty_node == null) { res = ty_ptr_elem_of(&p.ty); }
     if (!res.set && e.type_ann != null)
     {
         TyInfo maybe = ty_unset();
@@ -2174,8 +2212,9 @@ fn Val lower_ptr_load(Ctx* c, Val p, Node* pty_node, Node* e, char* preferred)
     }
     if (!res.set)
     {
-        fail(c, e, (char*)"deref result type is not inferable from the source");
-        return val_lit(0, ty_default(), false);
+        // The IR carries no pointee: with nothing narrower to go on, the
+        // load is a byte (the bare `ptr` element type).
+        res = ty_make((char*)"i8", 8, false);
     }
     char* rname = fresh(c, preferred);
     if (c.err != null) { return val_lit(0, ty_default(), false); }
@@ -2192,22 +2231,119 @@ fn Val lower_ptr_load(Ctx* c, Val p, Node* pty_node, Node* e, char* preferred)
     return val_name(rname, res);
 }
 
+
+// `&expr` — decision 2 v1: the AIR 4 kernel has no address-of op, only
+// data-stack slots.  An address therefore has to name a slot that already
+// exists: a local binding's aggregate value IS its slot pointer, and a
+// scalar local is copied into a fresh one-word slot (the copy is the
+// slot; the pointer never escapes the frame).  A non-local operand has no
+// slot to take, so it is a located refusal rather than a new op.
+fn Val lower_ref(Ctx* c, Node* e, char* preferred)
+{
+    if (e.child_count < 1)
+    {
+        fail(c, e, (char*)"malformed ref");
+        return val_lit(0, ty_default(), false);
+    }
+    Node* inner = e.children[0];
+    if (inner.kind == Nk.N_EXPR_IDENT)
+    {
+        char* src = c.names.text(inner.name_id);
+        Val* v = src != null ? lookup_var(c, src) : null;
+        if (v == null)
+        {
+            fail(c, e, (char*)"address-of needs a local binding in AIR 4");
+            return val_lit(0, ty_default(), false);
+        }
+        // An aggregate binding already is its data-stack slot pointer.
+        if (v.ty.set && v.ty.agg != null) { return *v; }
+        Val bval = *v;
+        if (!bval.ty.set) { bval.ty = ty_default(); }
+        long fsz = ty_size_of(&bval.ty);
+        if (fsz < 1) { fsz = 8; }
+        Val slt = emit_stack_slot(c, fsz, preferred);
+        if (c.err != null) { return slt; }
+        char[160] ss;
+        val_str(&slt, &ss[0], 160);
+        char[160] vstxt;
+        val_str(&bval, &vstxt[0], 160);
+        char* sn = fresh(c, null);
+        if (c.err != null) { return slt; }
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, sn);
+        emit_s(c, " = store(");
+        emit_s(c, &ss[0]);
+        emit_s(c, ", ");
+        emit_s(c, &vstxt[0]);
+        emit_s(c, ");\n");
+        return slt;
+    }
+    // Any other operand: lower to a value; a slot pointer is the address,
+    // a scalar is copied into one (same rule as a local).
+    Val v = lower_val(c, inner, null, null);
+    if (c.err != null) { return v; }
+    if (v.ty.set && v.ty.air[0] == '%') { return v; }
+    if (v.ty.set && (same(&v.ty.air[0], "ptr") || v.ty.agg != null)) { return v; }
+    if (!v.ty.set) { v.ty = ty_default(); }
+    long fsz = ty_size_of(&v.ty);
+    if (fsz < 1) { fsz = 8; }
+    Val slt = emit_stack_slot(c, fsz, preferred);
+    if (c.err != null) { return slt; }
+    char[160] ss;
+    val_str(&slt, &ss[0], 160);
+    char[160] vstxt;
+    val_str(&v, &vstxt[0], 160);
+    char* sn = fresh(c, null);
+    if (c.err != null) { return slt; }
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, sn);
+    emit_s(c, " = store(");
+    emit_s(c, &ss[0]);
+    emit_s(c, ", ");
+    emit_s(c, &vstxt[0]);
+    emit_s(c, ");\n");
+    return slt;
+}
+
 // `*p` loads through the pointer; the load names the pointee the source
 // annotation carries, because the IR's `ptr` does not. Split out of
 // lower_val so the deep-expression recursion keeps one small frame per level.
 fn Val lower_deref(Ctx* c, Node* e, char* preferred)
 {
     if (e.child_count < 1) { fail(c, e, (char*)"malformed deref"); return val_lit(0, ty_default(), false); }
-    Node* pe = e.children[0];
+    Node* pn = e.children[0];
     TyInfo want = ty_ptr(c, ty_unset());
-    Val p = lower_val(c, pe, null, &want);
+    Val p = lower_val(c, pn, null, &want);
     if (c.err != null) { return p; }
     if (!p.ty.set || !same(&p.ty.air[0], "ptr"))
     {
         fail(c, e, (char*)"deref of a non-pointer");
         return val_lit(0, ty_default(), false);
     }
-    return lower_ptr_load(c, p, pe, e, preferred);
+    Node* pty = expr_type_ann(pn);
+    TyInfo res = ty_unset();
+    if (pty == null || pty.kind != Nk.N_TY_PTR || !pointee_ty(pty, c, &res) || !res.set)
+    {
+        // A `ptr` annotation carries no pointee: the load is a word.
+        TyInfo elem = ty_ptr_elem_of(&p.ty);
+        if (elem.set && elem.width > 0) { res = elem; }
+        else { res = ty_make((char*)"i8", 8, false); }
+    }
+    char[160] ps;
+    val_str(&p, &ps[0], 160);
+    char* rname = fresh(c, preferred);
+    if (c.err != null) { return val_lit(0, ty_default(), false); }
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, rname);
+    emit_s(c, " = load(");
+    emit_s(c, &ps[0]);
+    emit_s(c, ") : ");
+    emit_s(c, &res.air[0]);
+    emit_s(c, ";\n");
+    return val_name(rname, res);
 }
 
 // `p[i]` on a pointer is the load at the address `p + i`.
@@ -2216,7 +2352,51 @@ fn Val lower_index(Ctx* c, Node* e, char* preferred)
     if (e.child_count < 2) { fail(c, e, (char*)"malformed index"); return val_lit(0, ty_default(), false); }
     Node* base = e.children[0];
     Node* bty = expr_type_ann(base);
-    if (bty == null || bty.kind != Nk.N_TY_PTR)
+    if (bty == null && base.kind == Nk.N_TY_PTR) { bty = base; }
+    if (bty == null && base.kind == Nk.N_EXPR_IDENT)
+    {
+        // An unannotated local (a pattern binding like `| p ->`): the
+        // lowered value's type is the only type there is.  It indexes as
+        // bytes when nothing narrower is known.
+        char* bsrc = c.names.text(base.name_id);
+        Val* bv = bsrc != null ? lookup_var(c, bsrc) : null;
+        if (bv != null && bv.ty.set && same(&bv.ty.air[0], "ptr"))
+        {
+            TyInfo idef = ty_default();
+            Val idx = lower_val(c, e.children[1], null, &idef);
+            if (c.err != null) { return idx; }
+            Val p = *bv;
+            char[160] ps;
+            val_str(&p, &ps[0], 160);
+            char[160] is;
+            val_str(&idx, &is[0], 160);
+            char* qn = fresh(c, null);
+            if (c.err != null) { return p; }
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, qn);
+            emit_s(c, " = addr(");
+            emit_s(c, &ps[0]);
+            emit_s(c, ", ");
+            emit_s(c, &is[0]);
+            emit_s(c, ");\n");
+            Val ap = val_name(qn, ty_ptr(c, ty_make((char*)"i8", 8, false)));
+            TyInfo i8t = ty_make((char*)"i8", 8, false);
+            return lower_ptr_load(c, ap, null, e, preferred);
+        }
+        fail(c, e, (char*)"index is not yet lowered to AIR 4: only pointers");
+        return val_lit(0, ty_default(), false);
+    }
+    bool is_ptr = bty != null && bty.kind == Nk.N_TY_PTR;
+    if (!is_ptr && bty != null)
+    {
+        // A parameter annotation spelled as a name (`fn f : ptr -> i64`):
+        // the type node is a name, not a `*T`; ask the type mapper whether
+        // it is a pointer after all.
+        TyInfo bt = ty_unset();
+        if (ty_from_node(bty, c, &bt) == 0 && bt.set && same(&bt.air[0], "ptr")) { is_ptr = true; }
+    }
+    if (!is_ptr)
     {
         fail(c, e, (char*)"index is not yet lowered to AIR 4: only pointers");
         return val_lit(0, ty_default(), false);
@@ -4589,7 +4769,13 @@ fn void emit_store_index(Ctx* c, Node* e)
     }
     Node* base = idx.children[0];
     Node* bty = expr_type_ann(base);
-    if (bty == null || bty.kind != Nk.N_TY_PTR)
+    bool is_ptr = bty != null && bty.kind == Nk.N_TY_PTR;
+    if (!is_ptr && bty != null)
+    {
+        TyInfo bt = ty_unset();
+        if (ty_from_node(bty, c, &bt) == 0 && bt.set && same(&bt.air[0], "ptr")) { is_ptr = true; }
+    }
+    if (!is_ptr)
     {
         fail(c, e, (char*)"index is not yet lowered to AIR 4: only pointers");
         return;
@@ -6228,6 +6414,8 @@ fn Val lower_val(Ctx* c, Node* e, char* preferred, TyInfo* exp)
             // corpus, so nothing is emitted for it either.
             return val_lit(0, ty_unit(), true);
         }
+        case Nk.N_EXPR_REF:
+            return lower_ref(c, e, preferred);
         case Nk.N_EXPR_DEREF:
             return lower_deref(c, e, preferred);
         case Nk.N_EXPR_INDEX:
