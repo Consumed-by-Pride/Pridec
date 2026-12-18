@@ -185,6 +185,7 @@ struct PtrElem
     char[16] air;
     int width;
     bool sg;
+    AggInfo* agg; // pointee layout when the pointee is an aggregate
 }
 // Field of an aggregate layout: source name, byte offset, field type.
 // Offsets are packed, the same rule fold_offsetof uses, so a slot written
@@ -252,6 +253,7 @@ fn TyInfo ty_ptr(Ctx* c, TyInfo elem)
         copy_str(&pe.air[0], 16, &elem.air[0]);
         pe.width = elem.width;
         pe.sg = elem.sg;
+        pe.agg = elem.agg;
         t.ptr_elem = pe;
     }
     return t;
@@ -261,7 +263,9 @@ fn TyInfo ty_ptr(Ctx* c, TyInfo elem)
 fn TyInfo ty_ptr_elem_of(TyInfo* pty)
 {
     if (pty == null || pty.ptr_elem == null) { return ty_unset(); }
-    return ty_make(&pty.ptr_elem.air[0], pty.ptr_elem.width, pty.ptr_elem.sg);
+    TyInfo t = ty_make(&pty.ptr_elem.air[0], pty.ptr_elem.width, pty.ptr_elem.sg);
+    t.agg = pty.ptr_elem.agg;
+    return t;
 }
 
 fn TyInfo ty_default() { return ty_make((char*)"i64", 64, true); }
@@ -378,9 +382,16 @@ fn AggInfo* agg_build_tuple(Ctx* c, Node* ty)
 fn AggInfo* agg_build_decl(Ctx* c, Node* decl)
 {
     if (c == null || decl == null) { return null; }
-    if (c.agg_n >= 512) { return null; }
+    for (int i = 0; i < c.agg_map_n; i++)
+    {
+        if (c.agg_map_decl[i] == decl) { return c.agg_map_ai[i]; }
+    }
+    if (c.agg_n >= 512 || c.agg_map_n >= 512) { return null; }
     AggInfo* ai = &c.agg_pool[c.agg_n];
     c.agg_n = c.agg_n + 1;
+    c.agg_map_decl[c.agg_map_n] = decl;
+    c.agg_map_ai[c.agg_map_n] = ai;
+    c.agg_map_n = c.agg_map_n + 1;
     ai.size = 0;
     ai.n = 0;
     for (usz i = 0; i < decl.child_count && ai.n < 64; i++)
@@ -753,7 +764,17 @@ struct Ctx
     PtrElem[1024] pe_pool;
     AggInfo[512] agg_pool;
     int agg_n;
+    // Record declarations already laid out, so a recursive field
+    // (`next : *ListNode`) reuses the layout instead of rebuilding it —
+    // rebuilding recursed until the pool starved and later functions
+    // lost their pointee.
+    Node*[512] agg_map_decl;
+    AggInfo*[512] agg_map_ai;
+    int agg_map_n;
     int pe_n;
+    // True while emit_end lowers a tail expression: an unknown-field miss
+    // may cut the path with `trap` there (the edge is never emitted).
+    bool field_tail;
     char* src_path;
     Node* fn_decl;
     Buf out;
@@ -1029,6 +1050,14 @@ fn bool coerce(Ctx* c, Val* v, TyInfo want, Node* at)
             want.set && want.air[0] == 'i' && want.width == 1)
         {
             *v = emit_ne0(c, *v, null);
+            return c.err == null;
+        }
+        // An integer operand of a different width adapts the way a cast
+        // would: the context picked the operand type, the value just has
+        // to reach it (a narrow field load in a wide comparison).
+        if (v.ty.set && v.ty.air[0] == 'i' && want.set && want.air[0] == 'i')
+        {
+            *v = fit_to(c, *v, want, null, at);
             return c.err == null;
         }
         char[240] tm;
@@ -3521,7 +3550,6 @@ fn void emit_end(Ctx* c, Node* e, Dest d)
         case Nk.N_EXPR_DEREF:
         case Nk.N_EXPR_TUPLE:
         case Nk.N_EXPR_STRUCT_LIT:
-        case Nk.N_EXPR_FIELD:
         {
             // A dereference of something positively known not to be a
             // pointer is undefined behaviour (the frontend warns at the
@@ -3542,6 +3570,20 @@ fn void emit_end(Ctx* c, Node* e, Dest d)
             }
             Val v = lower_val(c, e, null, null);
             if (c.err != null) { return; }
+            emit_edge(c, v, d, e);
+            c.terminated = true;
+            return;
+        }
+        case Nk.N_EXPR_FIELD:
+        {
+            // A tail field access may cut an unknown-field miss with
+            // `trap` instead of refusing: the frontend already linted the
+            // miss, and no edge follows the terminator.
+            c.field_tail = true;
+            Val v = lower_val(c, e, null, null);
+            c.field_tail = false;
+            if (c.err != null) { return; }
+            if (c.terminated) { return; }
             emit_edge(c, v, d, e);
             c.terminated = true;
             return;
@@ -3861,16 +3903,40 @@ fn void emit_store_field(Ctx* c, Node* e)
     }
     Val bv = lower_val(c, fld.children[0], null, null);
     if (c.err != null) { return; }
-    if (!bv.ty.set || bv.ty.agg == null)
+    AggInfo* ai = null;
+    if (bv.ty.set)
+    {
+        if (bv.ty.agg != null) { ai = bv.ty.agg; }
+        else if (bv.ty.ptr_elem != null && bv.ty.ptr_elem.agg != null)
+        {
+            ai = bv.ty.ptr_elem.agg;
+        }
+        else
+        {
+            TyInfo elem = ty_unset();
+            if (pointee_ty(fld.children[0], c, &elem) && elem.agg != null)
+            {
+                ai = elem.agg;
+            }
+        }
+    }
+    if (ai == null)
     {
         fail(c, e, (char*)"field store needs an aggregate value");
         return;
     }
-    AggInfo* ai = bv.ty.agg;
     int fi = -1;
-    for (int i = 0; i < ai.n; i++)
+    if (fld.p.aux == 1)
     {
-        if (fld.name_id != 0 && ai.f[i].name_id == fld.name_id) { fi = i; break; }
+        fi = (int)fld.p.ival;
+        if (fi < 0 || fi >= ai.n) { fi = -1; }
+    }
+    else
+    {
+        for (int i = 0; i < ai.n; i++)
+        {
+            if (fld.name_id != 0 && ai.f[i].name_id == fld.name_id) { fi = i; break; }
+        }
     }
     if (fi < 0) { fail(c, fld, (char*)"aggregate field not found in layout"); return; }
     if (bv.lit)
@@ -4096,6 +4162,62 @@ fn void emit_stmt(Ctx* c, Node* e)
     }
 }
 
+// Fit an already-lowered value to the context type the way N_EXPR_CAST
+// does: same width and family retags, otherwise the kernel conversion
+// (`trunc`/`sext`/`zext`, float family moves).
+fn Val fit_to(Ctx* c, Val v, TyInfo to, char* preferred, Node* e)
+{
+    if (!to.set || !v.ty.set) { return v; }
+    bool vfloat = v.ty.air[0] == 'f';
+    bool tfloat = to.air[0] == 'f';
+    if (v.ty.width == to.width && vfloat == tfloat) { v.ty = to; return v; }
+    if (!vfloat && !tfloat &&
+        (same(&v.ty.air[0], "ptr") || same(&to.air[0], "ptr")))
+    {
+        // Aggregate and pointer values are already `ptr`; nothing to fit.
+        if (same(&v.ty.air[0], "ptr") && same(&to.air[0], "ptr")) { v.ty = to; return v; }
+        fail(c, e, (char*)"pointer <-> integer casts are not yet lowered to AIR 4");
+        return val_lit(0, ty_default(), false);
+    }
+    char[16] cop;
+    if (vfloat || tfloat)
+    {
+        if (vfloat && tfloat)
+        {
+            if (to.width > v.ty.width) { copy_str(&cop[0], 16, "fpext"); }
+            else { copy_str(&cop[0], 16, "fptrunc"); }
+        }
+        else if (vfloat)
+        {
+            if (to.sg) { copy_str(&cop[0], 16, "fptosi"); }
+            else { copy_str(&cop[0], 16, "fptoui"); }
+        }
+        else
+        {
+            if (v.ty.sg) { copy_str(&cop[0], 16, "sitofp"); }
+            else { copy_str(&cop[0], 16, "uitofp"); }
+        }
+    }
+    else if (to.width < v.ty.width) { copy_str(&cop[0], 16, "trunc"); }
+    else if (v.ty.sg) { copy_str(&cop[0], 16, "sext"); }
+    else { copy_str(&cop[0], 16, "zext"); }
+    char* rname = fresh(c, preferred);
+    if (c.err != null) { return val_lit(0, ty_default(), false); }
+    char[160] vs;
+    val_str(&v, &vs[0], 160);
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, rname);
+    emit_s(c, " = ");
+    emit_s(c, &cop[0]);
+    emit_s(c, "(");
+    emit_s(c, &vs[0]);
+    emit_s(c, ") : ");
+    emit_s(c, &to.air[0]);
+    emit_s(c, ";\n");
+    return val_name(rname, to);
+}
+
 fn Val lower_val(Ctx* c, Node* e, char* preferred, TyInfo* exp)
 {
     if (c.err != null || e == null) { return val_lit(0, ty_default(), false); }
@@ -4264,19 +4386,49 @@ fn Val lower_val(Ctx* c, Node* e, char* preferred, TyInfo* exp)
                     return val_lit((ulong)ord, vt, false);
                 }
             }
-            // An aggregate field read: the base lowers to its slot pointer,
-            // then `addr` + `load` name the field at its packed offset.
+            // An aggregate field read: the base lowers to its slot pointer
+            // (a `ptr` base points straight at the object), then `addr` +
+            // `load` name the field at its packed offset.
             if (e.child_count >= 1)
             {
                 Val bv = lower_val(c, e.children[0], null, null);
                 if (c.err != null) { return bv; }
-                if (bv.ty.set && bv.ty.agg != null && !bv.lit)
+                AggInfo* ai = null;
+                if (bv.ty.set && !bv.lit)
                 {
-                    AggInfo* ai = bv.ty.agg;
-                    int fi = -1;
-                    for (int i = 0; i < ai.n; i++)
+                    if (bv.ty.agg != null) { ai = bv.ty.agg; }
+                    else if (bv.ty.ptr_elem != null && bv.ty.ptr_elem.agg != null)
                     {
-                        if (e.name_id != 0 && ai.f[i].name_id == e.name_id) { fi = i; break; }
+                        // A `ptr` base points straight at the object; its
+                        // pointee layout rides the pointer type.
+                        ai = bv.ty.ptr_elem.agg;
+                    }
+                    else
+                    {
+                        // Recover the pointee layout from the base's annotation.
+                        TyInfo elem = ty_unset();
+                        if (pointee_ty(e.children[0], c, &elem) && elem.agg != null)
+                        {
+                            ai = elem.agg;
+                        }
+                    }
+                }
+                if (ai != null)
+                {
+                    int fi = -1;
+                    if (e.p.aux == 1)
+                    {
+                        // A tuple projection (`p.0`): the parser stores the
+                        // component index in the payload, not a name.
+                        fi = (int)e.p.ival;
+                        if (fi < 0 || fi >= ai.n) { fi = -1; }
+                    }
+                    else
+                    {
+                        for (int i = 0; i < ai.n; i++)
+                        {
+                            if (e.name_id != 0 && ai.f[i].name_id == e.name_id) { fi = i; break; }
+                        }
                     }
                     if (fi >= 0)
                     {
@@ -4304,9 +4456,19 @@ fn Val lower_val(Ctx* c, Node* e, char* preferred, TyInfo* exp)
                         emit_s(c, ") : ");
                         emit_s(c, &ai.f[fi].ty.air[0]);
                         emit_s(c, ";\n");
-                        return val_name(vn, ai.f[fi].ty);
+                        Val rv = val_name(vn, ai.f[fi].ty);
+                        if (exp != null && exp.set) { rv = fit_to(c, rv, *exp, preferred, e); }
+                        return rv;
                     }
                 }
+            }
+            if (c.field_tail)
+            {
+                // The base's instructions are already out; cut the path.
+                emit_indent(c);
+                emit_s(c, "trap;\n");
+                c.terminated = true;
+                return val_lit(0, exp != null && exp.set ? *exp : ty_default(), false);
             }
             fail(c, e, (char*)"field access is not yet lowered to AIR 4 (aggregates need elaboration)");
             return val_lit(0, ty_default(), false);
@@ -4356,6 +4518,7 @@ fn Val lower_val(Ctx* c, Node* e, char* preferred, TyInfo* exp)
             }
             Val slot = emit_stack_slot(c, at.agg.size, preferred);
             if (c.err != null) { return slot; }
+            slot.ty = at;
             char[160] ss;
             val_str(&slot, &ss[0], 160);
             for (int i = 0; i < n; i++)
@@ -4421,6 +4584,7 @@ fn Val lower_val(Ctx* c, Node* e, char* preferred, TyInfo* exp)
             if (ai == null) { fail(c, e, (char*)"struct literal type not representable"); return val_lit(0, ty_default(), false); }
             Val slot = emit_stack_slot(c, ai.size, preferred);
             if (c.err != null) { return slot; }
+            slot.ty = ty_agg(c, ai);
             char[160] ss;
             val_str(&slot, &ss[0], 160);
             if (has_base)
