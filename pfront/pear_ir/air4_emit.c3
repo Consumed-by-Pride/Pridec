@@ -874,6 +874,7 @@ struct FnEnt
     Node* decl;
     char* name;
     bool pub;
+    bool eff; // declared `! [..]` — takes the handler-stack pointer
     TyInfo res;
     int arity;
     TyInfo[MAX_PARAMS] param_ty;
@@ -962,6 +963,11 @@ struct Ctx
     int agg_map_n;
     AggInfo* str_ai; // memoized `str` layout: (ptr, len) (decision 7)
     AggInfo* fn_ai; // memoized layout-only {fn, env} pair (null-key, decision 5)
+    Node* root; // the program, for effect/op declaration lookup (decision 6)
+    char[64][64] op_keys; // "Effect.op" interning: one op id per file
+    int op_n;
+    Node* k_pat; // the resume-continuation binder of the arm being lowered
+    int arm_n; // generated handler-arm counter
     int pe_n;
     // True while emit_end lowers a tail expression: an unknown-field miss
     // may cut the path with `trap` there (the edge is never emitted).
@@ -1911,6 +1917,22 @@ fn TyInfo infer_ty(Ctx* c, Node* e)
             return ty_agg(c, fai);
         }
         case Nk.N_EXPR_UNIT: return ty_unit();
+    case Nk.N_EXPR_RESUME:
+        if (e.child_count > 0) { return infer_ty(c, e.children[0]); }
+        return ty_unset();
+    case Nk.N_EXPR_HANDLE:
+        if (e.child_count > 0) { return infer_ty(c, e.children[0]); }
+        return ty_unset();
+    case Nk.N_EXPR_PERFORM:
+    {
+        Node* opn = perform_op_node(c, e);
+        if (opn == null) { return ty_unset(); }
+        TyInfo[MAX_PARAMS] aps;
+        int anp = 0;
+        TyInfo art = ty_unset();
+        if (!eff_op_sig(c, opn, &aps[0], &anp, &art)) { return ty_unset(); }
+        return art;
+    }
         case Nk.N_EXPR_TUPLE:
         {
             if (e.type_ann != null)
@@ -2860,6 +2882,21 @@ fn Val lower_call_args(Ctx* c, Node* e, Node* callee, int arg0, char* preferred,
         fail(c, e, (char*)"only direct calls to same-module functions are lowered");
         return val_lit(0, ty_default(), false);
     }
+    // The arm's resume continuation: a tail `k(x)` is the resumption value
+    // itself — the arm returns it and the perform site receives it.
+    if (c.k_pat != null && callee.kind == Nk.N_EXPR_IDENT &&
+        callee.resolved == c.k_pat)
+    {
+        if ((int)e.child_count - arg0 != 1)
+        {
+            fail(c, e, (char*)"resume continuation takes exactly one argument");
+            return val_lit(0, ty_default(), false);
+        }
+        Val kv = lower_val(c, e.children[arg0], preferred, c.res.set ? &c.res : exp);
+        if (c.err != null) { return kv; }
+        if (!coerce(c, &kv, c.res.set ? c.res : kv.ty, e.children[arg0])) { return kv; }
+        return kv;
+    }
     // Calling a literal (`("nope")()`) is a runtime type error — trap.
     {
         Nk ck = callee.kind;
@@ -3227,6 +3264,14 @@ fn Val lower_call_args(Ctx* c, Node* e, Node* callee, int arg0, char* preferred,
     }
     char[4096] args;
     args[0] = 0;
+    if (fe.eff)
+    {
+        char* hpn2 = hp_var(c, e);
+        if (c.err != null) { return val_lit(0, ty_default(), false); }
+        append_str(&args[0], 4096, "%");
+        append_str(&args[0], 4096, hpn2);
+        if (nargs > 0) { append_str(&args[0], 4096, ", "); }
+    }
     for (int i = 0; i < nargs; i++)
     {
         TyInfo want = fe.param_ty[i];
@@ -4557,6 +4602,9 @@ fn void emit_end(Ctx* c, Node* e, Dest d)
         case Nk.N_EXPR_STRING:
         case Nk.N_EXPR_INTERP:
         case Nk.N_EXPR_LAMBDA:
+        case Nk.N_EXPR_PERFORM:
+        case Nk.N_EXPR_HANDLE:
+        case Nk.N_EXPR_RESUME:
         case Nk.N_EXPR_UNIT:
         case Nk.N_EXPR_IDENT:
         case Nk.N_EXPR_TRANSMUTE:
@@ -5743,6 +5791,11 @@ fn Val to_closure(Ctx* c, FnEnt* fe, char* preferred, TyInfo* exp, Node* at)
         fail(c, at, (char*)"function value has no target");
         return val_lit(0, ty_default(), false);
     }
+    if (fe.eff)
+    {
+        fail(c, at, (char*)"effectful function values are not yet lowered to AIR 4");
+        return val_lit(0, ty_default(), false);
+    }
     char[160] adn;
     snprintf(&adn[0], 160, "%s.clo", fe.name);
     if (!gen_seen(c, &adn[0]))
@@ -6193,6 +6246,986 @@ fn Val lower_lambda(Ctx* c, Node* e, char* preferred, TyInfo* exp)
     return slot;
 }
 
+// ── effects (decision 6): a runtime handler stack ──────────────────────────
+//
+// Every function with an effect row takes a handler-stack pointer (the
+// `$hp` binding). A `handle` builds a frame on its data stack — {parent,
+// depth, count} then {id, fn, env} entries — and rebinds `$hp` for the
+// body. A `perform` walks the chain (depth counts frames) and calls the
+// arm carrying its operation id; the arm's return IS the resumption value,
+// so a tail `resume(x)` / `k(x)` is identity. An empty chain traps: an
+// unhandled effect is a runtime type error.
+
+fn void eff_join_hdr(Ctx* c, char* lbl, char* params)
+{
+    emit_indent(c);
+    emit_s(c, "join ^");
+    emit_s(c, lbl);
+    emit_s(c, "(");
+    emit_s(c, params);
+    emit_s(c, ") {\n");
+    c.depth = c.depth + 1;
+}
+
+fn void eff_join_entry(Ctx* c, char* entry)
+{
+    c.depth = c.depth - 1;
+    emit_indent(c);
+    emit_s(c, "} in {\n");
+    c.depth = c.depth + 1;
+    emit_indent(c);
+    emit_s(c, entry);
+    c.depth = c.depth - 1;
+    emit_indent(c);
+    emit_s(c, "}\n");
+}
+
+// `perform E.op(args)` — walk the chain, call the arm, trap on empty.
+fn Val perform_core(Ctx* c, Node* e, char* effnm, char* opnm, int arg0,
+                    char* preferred, TyInfo* exp)
+{
+    Node* op = find_effect_op(c, effnm, opnm);
+    if (op == null)
+    {
+        fail(c, e, (char*)"perform of an unknown effect operation");
+        return val_lit(0, ty_default(), false);
+    }
+    TyInfo[MAX_PARAMS] ps;
+    int np = 0;
+    TyInfo ret = ty_unset();
+    if (!eff_op_sig(c, op, &ps[0], &np, &ret))
+    {
+        fail(c, e, (char*)"effect operation signature is not representable in AIR 4");
+        return val_lit(0, ty_default(), false);
+    }
+    int opid = op_id_of(c, effnm, opnm);
+    if (opid < 0)
+    {
+        fail(c, e, (char*)"too many effect operations");
+        return val_lit(0, ty_default(), false);
+    }
+    int nargs = (int)e.child_count - arg0;
+    if (nargs != np)
+    {
+        open_trap(c, e);
+        return val_lit(0, ret, true);
+    }
+    char* hp = hp_var(c, e);
+    if (c.err != null) { return val_lit(0, ret, false); }
+    char[4096] argz;
+    argz[0] = 0;
+    for (int i = 0; i < np; i++)
+    {
+        TyInfo want = ps[i];
+        Val a = lower_val(c, e.children[i + arg0], null, want.set ? &want : null);
+        if (c.err != null) { return a; }
+        if (!coerce(c, &a, want, e.children[i + arg0])) { return a; }
+        char[160] piece;
+        val_str(&a, &piece[0], 160);
+        if (i > 0) { append_str(&argz[0], 4096, ", "); }
+        append_str(&argz[0], 4096, &piece[0]);
+    }
+    if (c.err != null) { return val_lit(0, ret, false); }
+
+    // The value join: the continuation lands in its body; the walk is its
+    // producer (side buffer) — the same shape an if-expression's join uses.
+    if (c.join_n >= MAX_JOINS)
+    {
+        fail(c, c.fn_decl, (char*)"too many joins in function");
+        return val_lit(0, ret, false);
+    }
+    int idx = c.join_n;
+    c.join_n = c.join_n + 1;
+    JoinEnt* j = &c.joins[idx];
+    j.prod = (Buf*)malloc(256);
+    if (j.prod == null)
+    {
+        c.join_n = c.join_n - 1;
+        fail(c, c.fn_decl, (char*)"out of memory");
+        return val_lit(0, ret, false);
+    }
+    buf_init(j.prod);
+    j.has_primary = true;
+    j.has_pri_src = false;
+    j.nargs = 1;
+    j.pri_ty = ret;
+    j.pri_src[0] = 0;
+    char* lbl = fresh_prefixed(c, (char*)"air4_pd_", &c.label_n);
+    if (c.err != null) { return val_lit(0, ret, false); }
+    copy_str(&j.label[0], 96, lbl);
+    char* pn = fresh(c, preferred);
+    if (c.err != null) { return val_lit(0, ret, false); }
+    j.arg_src[0] = null;
+    j.arg_pri[0] = true;
+    j.arg_ty[0] = edge_ty(c, ret);
+    j.arg_name[0] = pn;
+
+    emit_indent(c);
+    emit_s(c, "join ^");
+    emit_s(c, &j.label[0]);
+    emit_s(c, "(%");
+    emit_s(c, pn);
+    emit_s(c, ": ");
+    emit_s(c, &ret.air[0]);
+    emit_s(c, ") {\n");
+    c.depth = c.depth + 1;
+
+    Buf* main_buf = c.cur;
+    int main_depth = c.depth;
+    bool was_term = c.terminated;
+    c.cur = j.prod;
+    c.depth = main_depth;
+    c.terminated = false;
+    region_push(c);
+
+    char[96] ptl;
+    char[96] pwl;
+    char[96] pfl;
+    char* a1 = fresh_prefixed(c, (char*)"air4_pt_", &c.label_n);
+    copy_str(&ptl[0], 96, a1);
+    char* a2 = fresh_prefixed(c, (char*)"air4_pw_", &c.label_n);
+    copy_str(&pwl[0], 96, a2);
+    char* a3 = fresh_prefixed(c, (char*)"air4_pf_", &c.label_n);
+    copy_str(&pfl[0], 96, a3);
+
+    // Every name is fresh: one function may perform more than once.
+    char* n_e0 = fresh(c, null);
+    char* n_e1 = fresh(c, null);
+    char* n_f = fresh(c, null);
+    char* n_d = fresh(c, null);
+    char* n_dz = fresh(c, null);
+    char* n_i = fresh(c, null);
+    char* n_nl = fresh(c, null);
+    char* n_nn = fresh(c, null);
+    char* n_ge = fresh(c, null);
+    char* n_pp = fresh(c, null);
+    char* n_d2 = fresh(c, null);
+    char* n_ib = fresh(c, null);
+    char* n_io = fresh(c, null);
+    char* n_ep = fresh(c, null);
+    char* n_ide = fresh(c, null);
+    char* n_hit = fresh(c, null);
+    char* n_fl8 = fresh(c, null);
+    char* n_fnv = fresh(c, null);
+    char* n_el16 = fresh(c, null);
+    char* n_envv = fresh(c, null);
+    char* n_rv0 = fresh(c, null);
+    char* n_i2 = fresh(c, null);
+    if (c.err == null)
+    {
+    // join ^pt() { trap; } in { <walk> }
+    eff_join_hdr(c, &ptl[0], (char*)"");
+    emit_indent(c);
+    emit_s(c, "trap;\n");
+    c.depth = c.depth - 1;
+    emit_indent(c);
+    emit_s(c, "} in {\n");
+    c.depth = c.depth + 1;
+
+    // walk setup: current frame and its depth counter
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, n_e0);
+    emit_s(c, " = addr(%");
+    emit_s(c, hp);
+    emit_s(c, ", 8:i64);\n");
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, n_e1);
+    emit_s(c, " = load(%");
+    emit_s(c, n_e0);
+    emit_s(c, ") : i64;\n");
+
+    // join ^pw(%f: ptr, %d: i64) { ... } in { jump ^pw(<hp>, <depth>); }
+    {
+        char[160] pwh;
+        pwh[0] = 0;
+        append_str(&pwh[0], 160, "%");
+        append_str(&pwh[0], 160, n_f);
+        append_str(&pwh[0], 160, ": ptr, %");
+        append_str(&pwh[0], 160, n_d);
+        append_str(&pwh[0], 160, ": i64");
+        eff_join_hdr(c, &pwl[0], &pwh[0]);
+    }
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, n_dz);
+    emit_s(c, " = eq(%");
+    emit_s(c, n_d);
+    emit_s(c, ", 0:i64);\n");
+    emit_indent(c);
+    emit_s(c, "if %");
+    emit_s(c, n_dz);
+    emit_s(c, " {\n");
+    c.depth = c.depth + 1;
+    {
+        char[96] jt;
+        jt[0] = 0;
+        append_str(&jt[0], 96, "jump ^");
+        append_str(&jt[0], 96, &ptl[0]);
+        append_str(&jt[0], 96, "();\n");
+        emit_indent(c);
+        emit_s(c, &jt[0]);
+    }
+    c.depth = c.depth - 1;
+    emit_indent(c);
+    emit_s(c, "} else {\n");
+    c.depth = c.depth + 1;
+
+    // join ^pf(%i: i64) { scan entries } in { jump ^pf(0:i64); }
+    {
+        char[96] pfh;
+        pfh[0] = 0;
+        append_str(&pfh[0], 96, "%");
+        append_str(&pfh[0], 96, n_i);
+        append_str(&pfh[0], 96, ": i64");
+        eff_join_hdr(c, &pfl[0], &pfh[0]);
+    }
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, n_nl);
+    emit_s(c, " = addr(%");
+    emit_s(c, n_f);
+    emit_s(c, ", 16:i64);\n");
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, n_nn);
+    emit_s(c, " = load(%");
+    emit_s(c, n_nl);
+    emit_s(c, ") : i64;\n");
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, n_ge);
+    emit_s(c, " = eq(%");
+    emit_s(c, n_i);
+    emit_s(c, ", %");
+    emit_s(c, n_nn);
+    emit_s(c, ");\n");
+    emit_indent(c);
+    emit_s(c, "if %");
+    emit_s(c, n_ge);
+    emit_s(c, " {\n");
+    c.depth = c.depth + 1;
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, n_pp);
+    emit_s(c, " = load(%");
+    emit_s(c, n_f);
+    emit_s(c, ") : ptr;\n");
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, n_d2);
+    emit_s(c, " = sub(%");
+    emit_s(c, n_d);
+    emit_s(c, ", 1:i64);\n");
+    {
+        char[160] jp;
+        jp[0] = 0;
+        append_str(&jp[0], 160, "jump ^");
+        append_str(&jp[0], 160, &pwl[0]);
+        append_str(&jp[0], 160, "(%");
+        append_str(&jp[0], 160, n_pp);
+        append_str(&jp[0], 160, ", %");
+        append_str(&jp[0], 160, n_d2);
+        append_str(&jp[0], 160, ");\n");
+        emit_indent(c);
+        emit_s(c, &jp[0]);
+    }
+    c.depth = c.depth - 1;
+    emit_indent(c);
+    emit_s(c, "} else {\n");
+    c.depth = c.depth + 1;
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, n_ib);
+    emit_s(c, " = mul(%");
+    emit_s(c, n_i);
+    emit_s(c, ", 24:i64);\n");
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, n_io);
+    emit_s(c, " = add(%");
+    emit_s(c, n_ib);
+    emit_s(c, ", 24:i64);\n");
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, n_ep);
+    emit_s(c, " = addr(%");
+    emit_s(c, n_f);
+    emit_s(c, ", %");
+    emit_s(c, n_io);
+    emit_s(c, ");\n");
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, n_ide);
+    emit_s(c, " = load(%");
+    emit_s(c, n_ep);
+    emit_s(c, ") : i64;\n");
+    {
+        char[96] heq;
+        snprintf(&heq[0], 96, "let %%hit = eq(%%ide, %d:i64);\n", opid);
+        // rebuilt below with fresh names
+        (void)heq;
+    }
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, n_hit);
+    emit_s(c, " = eq(%");
+    emit_s(c, n_ide);
+    {
+        char[32] idi;
+        snprintf(&idi[0], 32, ", %d:i64);\n", opid);
+        emit_s(c, &idi[0]);
+    }
+    emit_indent(c);
+    emit_s(c, "if %");
+    emit_s(c, n_hit);
+    emit_s(c, " {\n");
+    c.depth = c.depth + 1;
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, n_fl8);
+    emit_s(c, " = addr(%");
+    emit_s(c, n_ep);
+    emit_s(c, ", 8:i64);\n");
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, n_fnv);
+    emit_s(c, " = load(%");
+    emit_s(c, n_fl8);
+    emit_s(c, ") : ptr;\n");
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, n_el16);
+    emit_s(c, " = addr(%");
+    emit_s(c, n_ep);
+    emit_s(c, ", 16:i64);\n");
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, n_envv);
+    emit_s(c, " = load(%");
+    emit_s(c, n_el16);
+    emit_s(c, ") : ptr;\n");
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, n_rv0);
+    emit_s(c, " = calli(%");
+    emit_s(c, n_fnv);
+    emit_s(c, ", %");
+    emit_s(c, n_envv);
+    emit_s(c, ", %");
+    emit_s(c, n_f);
+    if (np > 0)
+    {
+        emit_s(c, ", ");
+        emit_s(c, &argz[0]);
+    }
+    emit_s(c, ") : ");
+    emit_s(c, &ret.air[0]);
+    emit_s(c, ";\n");
+    {
+        char[160] jf;
+        jf[0] = 0;
+        append_str(&jf[0], 160, "\xe2\x9f\xa8 %");
+        append_str(&jf[0], 160, n_rv0);
+        append_str(&jf[0], 160, " | ^");
+        append_str(&jf[0], 160, &lbl[0]);
+        append_str(&jf[0], 160, "\xe2\x9f\xa9\n");
+        emit_indent(c);
+        emit_s(c, &jf[0]);
+    }
+    c.depth = c.depth - 1;
+    emit_indent(c);
+    emit_s(c, "} else {\n");
+    c.depth = c.depth + 1;
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, n_i2);
+    emit_s(c, " = add(%");
+    emit_s(c, n_i);
+    emit_s(c, ", 1:i64);\n");
+    {
+        char[96] jfi;
+        jfi[0] = 0;
+        append_str(&jfi[0], 96, "jump ^");
+        append_str(&jfi[0], 96, &pfl[0]);
+        append_str(&jfi[0], 96, "(%");
+        append_str(&jfi[0], 96, n_i2);
+        append_str(&jfi[0], 96, ");\n");
+        emit_indent(c);
+        emit_s(c, &jfi[0]);
+    }
+    c.depth = c.depth - 1;
+    emit_indent(c);
+    emit_s(c, "}\n"); // end if/else of the scan loop
+    c.depth = c.depth - 1;
+    emit_indent(c);
+    emit_s(c, "}\n"); // end the scan loop's else branch
+    {
+        char[96] entf;
+        entf[0] = 0;
+        append_str(&entf[0], 96, "jump ^");
+        append_str(&entf[0], 96, &pfl[0]);
+        append_str(&entf[0], 96, "(0:i64);\n");
+        eff_join_entry(c, &entf[0]);
+    }
+    c.depth = c.depth - 1;
+    emit_indent(c);
+    emit_s(c, "}\n");
+    {
+        char[192] entw;
+        entw[0] = 0;
+        append_str(&entw[0], 192, "jump ^");
+        append_str(&entw[0], 192, &pwl[0]);
+        append_str(&entw[0], 192, "(%");
+        append_str(&entw[0], 192, hp);
+        append_str(&entw[0], 192, ", %");
+        append_str(&entw[0], 192, n_e1);
+        append_str(&entw[0], 192, ");\n");
+        eff_join_entry(c, &entw[0]);
+    }
+    c.depth = c.depth - 1;
+    emit_indent(c);
+    emit_s(c, "}\n"); // end ^pt in-branch
+    } // if (c.err == null)
+    region_pop(c);
+    c.cur = main_buf;
+    c.depth = main_depth;
+    c.terminated = was_term;
+    if (c.err != null) { return val_lit(0, ret, false); }
+    return val_name(pn, ret);
+}
+
+fn Val lower_perform(Ctx* c, Node* e, char* preferred, TyInfo* exp)
+{
+    if (e.child_count < 1)
+    {
+        fail(c, e, (char*)"malformed perform");
+        return val_lit(0, ty_default(), false);
+    }
+    Node* path = e.children[0];
+    char[64] effnm;
+    char[64] opname;
+    effnm[0] = 0;
+    opname[0] = 0;
+    if (path != null && path.child_count >= 2)
+    {
+        char* a = c.names.text(path.children[0].name_id);
+        char* b = c.names.text(path.children[1].name_id);
+        if (a != null) { copy_str(&effnm[0], 64, a); }
+        if (b != null) { copy_str(&opname[0], 64, b); }
+    }
+    if (effnm[0] == 0 || opname[0] == 0)
+    {
+        fail(c, e, (char*)"perform of an unknown effect operation");
+        return val_lit(0, ty_default(), false);
+    }
+    return perform_core(c, e, &effnm[0], &opname[0], 1, preferred, exp);
+}
+
+// `State.get()` — a method whose receiver is an effect declaration.
+fn Val lower_perform_method(Ctx* c, Node* e, char* preferred, TyInfo* exp)
+{
+    Node* recv = e.children[0];
+    char* effnm = c.names.text(recv.name_id);
+    char* opnm = c.names.text(e.name_id);
+    if (effnm == null || opnm == null)
+    {
+        fail(c, e, (char*)"perform of an unknown effect operation");
+        return val_lit(0, ty_default(), false);
+    }
+    return perform_core(c, e, effnm, opnm, 1, preferred, exp);
+}
+
+// `resume x` — the resumption value itself (tail resume: the arm returns it).
+fn Val lower_resume(Ctx* c, Node* e, char* preferred, TyInfo* exp)
+{
+    if (e.child_count < 1)
+    {
+        fail(c, e, (char*)"resume without a value");
+        return val_lit(0, ty_default(), false);
+    }
+    TyInfo want = ty_unset();
+    if (exp != null && exp.set) { want = *exp; }
+    else if (c.res.set) { want = c.res; }
+    Val v = lower_val(c, e.children[0], preferred, want.set ? &want : null);
+    if (c.err != null) { return v; }
+    if (want.set && !coerce(c, &v, want, e.children[0])) { return v; }
+    return v;
+}
+
+// Collect an arm's binder patterns (op arguments + optional continuation).
+// Returns the binder count, or -1 on a shape the v1 lowering refuses.
+fn int arm_binders(Node* arm, Node** out, int cap)
+{
+    int nb = 0;
+    for (usz i = 1; i + 1 < arm.child_count; i++)
+    {
+        Node* b = arm.children[i];
+        if (b == null) { continue; }
+        if (b.kind == Nk.N_PAT_TUPLE)
+        {
+            for (usz k = 0; k < b.child_count; k++)
+            {
+                Node* sub = b.children[k];
+                if (sub == null) { continue; }
+                if (sub.kind == Nk.N_PAT_IDENT || sub.kind == Nk.N_PAT_WILDCARD)
+                {
+                    if (nb >= cap) { return -1; }
+                    out[nb] = sub;
+                    nb = nb + 1;
+                }
+            }
+        }
+        else if (b.kind == Nk.N_PAT_IDENT || b.kind == Nk.N_PAT_WILDCARD)
+        {
+            if (nb >= cap) { return -1; }
+            out[nb] = b;
+            nb = nb + 1;
+        }
+        else { return -1; }
+    }
+    return nb;
+}
+
+fn bool node_within(Node* n, Node* anc)
+{
+    while (n != null)
+    {
+        if (n == anc) { return true; }
+        n = n.parent;
+    }
+    return false;
+}
+
+// v1: an arm body that reads a binding from OUTSIDE the arm would need a
+// closure environment — refuse until closure-heap (decision 5 follow-up).
+fn bool arm_uses_outer(Node* n, Node* arm)
+{
+    if (n == null) { return false; }
+    if (n.kind == Nk.N_EXPR_IDENT && n.resolved != null && pfront_core::is_pattern(n.resolved.kind))
+    {
+        if (!node_within(n.resolved, arm)) { return true; }
+    }
+    for (usz i = 0; i < n.child_count; i++)
+    {
+        if (arm_uses_outer(n.children[i], arm)) { return true; }
+    }
+    return false;
+}
+
+// One generated arm def: (env, hp, op-args...) -> op-result. Its return is
+// the resumption value the perform site receives.
+fn void emit_arm_def(Ctx* c, Node* arm, char* armn, TyInfo* ps, int np, TyInfo ret)
+{
+    Node* body = arm.child_count > 0 ? arm.children[arm.child_count - 1] : null;
+    if (body == null)
+    {
+        fail(c, arm, (char*)"handler arm without a body");
+        return;
+    }
+    Node*[MAX_PARAMS + 1] bind;
+    int nb = arm_binders(arm, &bind[0], MAX_PARAMS + 1);
+    if (nb < 0 || (nb != np && nb != np + 1))
+    {
+        fail(c, arm, (char*)"handler arm arity does not match the operation");
+        return;
+    }
+    Node* kpat = null;
+    if (nb == np + 1) { kpat = bind[np]; }
+    if (arm_uses_outer(body, arm))
+    {
+        fail(c, arm, (char*)"handler arm captures an outer binding (not yet lowered to AIR 4)");
+        return;
+    }
+
+    Buf lb;
+    buf_init(&lb);
+    Buf* scur = c.cur;
+    c.cur = &lb;
+    int sd = c.depth;
+    c.depth = 0;
+    bool sterm = c.terminated;
+    TyInfo sres = c.res;
+    Node* sfn = c.fn_decl;
+    int sarity = c.arity;
+    int svarn = c.var_n;
+    int sscope = c.scope;
+    int sjoin = c.join_n;
+    int sloop = c.loop_n;
+    int sreg = c.region_n;
+    Node* sk = c.k_pat;
+    c.terminated = false;
+    c.res = ret;
+    c.fn_decl = arm;
+    c.arity = np;
+    c.k_pat = kpat;
+
+    char* ehp = fresh(c, (char*)"ehp");
+
+    if (c.err == null)
+    {
+    emit_s(c, "  def @");
+    emit_s(c, armn);
+    emit_s(c, "(%env: ptr, %");
+    emit_s(c, ehp);
+    emit_s(c, ": ptr");
+    for (int i = 0; i < np; i++)
+    {
+        char[32] pn;
+        snprintf(&pn[0], 32, ", %%a%d: ", i);
+        emit_s(c, &pn[0]);
+        emit_s(c, &ps[i].air[0]);
+    }
+    emit_s(c, ") -> ");
+    emit_s(c, &ret.air[0]);
+    emit_s(c, " as ^done {\n");
+    c.depth = 1;
+    region_push(c);
+    reg_var(c, "$hp", val_name(ehp, ty_ptr(c, ty_unset())));
+    for (int i = 0; i < np; i++)
+    {
+        Node* b = bind[i];
+        if (b == null || b.kind != Nk.N_PAT_IDENT) { continue; }
+        char* src = c.names.text(b.name_id);
+        char[32] an;
+        snprintf(&an[0], 32, "a%d", i);
+        reg_var(c, src, val_name(&an[0], ps[i]));
+    }
+    if (kpat != null && kpat.kind == Nk.N_PAT_IDENT)
+    {
+        char* ksrc = c.names.text(kpat.name_id);
+        reg_var(c, ksrc, val_name((char*)"$k", ty_unset()));
+    }
+    if (c.err == null) { emit_end(c, body, dest_done()); }
+    region_pop(c);
+    if (c.err == null)
+    {
+        c.depth = 0;
+        emit_s(c, "  }\n");
+    }
+    }
+
+    c.cur = scur;
+    c.depth = sd;
+    c.terminated = sterm;
+    c.res = sres;
+    c.fn_decl = sfn;
+    c.arity = sarity;
+    c.var_n = svarn;
+    c.scope = sscope;
+    c.join_n = sjoin;
+    c.loop_n = sloop;
+    c.region_n = sreg;
+    c.k_pat = sk;
+    if (c.err != null) { buf_free(&lb); return; }
+    buf_add(&c.gen, lb.data);
+    buf_free(&lb);
+}
+
+// `handle body | arms` — build the frame, rebind `$hp`, lower the body.
+fn Val lower_handle(Ctx* c, Node* e, char* preferred, TyInfo* exp)
+{
+    if (e.child_count < 2)
+    {
+        fail(c, e, (char*)"handle without arms");
+        return val_lit(0, ty_default(), false);
+    }
+    Node* body = e.children[0];
+    Node*[16] arms;
+    int narr = 0;
+    for (usz i = 1; i < e.child_count; i++)
+    {
+        Node* a = e.children[i];
+        if (a == null || a.kind != Nk.N_HANDLER_ARM)
+        {
+            fail(c, e, (char*)"unsupported handle arm");
+            return val_lit(0, ty_default(), false);
+        }
+        if (narr >= 16)
+        {
+            fail(c, e, (char*)"more than 16 handler arms");
+            return val_lit(0, ty_default(), false);
+        }
+        arms[narr] = a;
+        narr = narr + 1;
+    }
+
+    // Pass 1: resolve every arm, refuse what v1 cannot lower, emit entries.
+    char[16 * 192] arm_names;
+    for (int i = 0; i < narr; i++)
+    {
+        Node* arm = arms[i];
+        Node* path = arm.child_count > 0 ? arm.children[0] : null;
+        char[64] effnm;
+        char[64] opname;
+        effnm[0] = 0;
+        opname[0] = 0;
+        if (path != null && path.child_count >= 2)
+        {
+            char* a = c.names.text(path.children[0].name_id);
+            char* b = c.names.text(path.children[1].name_id);
+            if (a != null) { copy_str(&effnm[0], 64, a); }
+            if (b != null) { copy_str(&opname[0], 64, b); }
+        }
+        if (effnm[0] == 0 || opname[0] == 0)
+        {
+            fail(c, arm, (char*)"handler return clauses are not yet lowered to AIR 4");
+            return val_lit(0, ty_default(), false);
+        }
+        Node* op = find_effect_op(c, &effnm[0], &opname[0]);
+        if (op == null)
+        {
+            fail(c, arm, (char*)"handler arm for an unknown effect operation");
+            return val_lit(0, ty_default(), false);
+        }
+        TyInfo[MAX_PARAMS] aps;
+        int anp = 0;
+        TyInfo art = ty_unset();
+        if (!eff_op_sig(c, op, &aps[0], &anp, &art))
+        {
+            fail(c, arm, (char*)"effect operation signature is not representable in AIR 4");
+            return val_lit(0, ty_default(), false);
+        }
+        Node*[MAX_PARAMS + 1] bind;
+        int nb = arm_binders(arm, &bind[0], MAX_PARAMS + 1);
+        if (nb < 0 || (nb != anp && nb != anp + 1))
+        {
+            fail(c, arm, (char*)"handler arm arity does not match the operation");
+            return val_lit(0, ty_default(), false);
+        }
+        int opid = op_id_of(c, &effnm[0], &opname[0]);
+        if (opid < 0)
+        {
+            fail(c, e, (char*)"too many effect operations");
+            return val_lit(0, ty_default(), false);
+        }
+        c.arm_n = c.arm_n + 1;
+        {
+            char[96] fnm;
+            fnm[0] = 0;
+            if (c.fn_decl != null && c.fn_decl.name_id != 0)
+            {
+                char* t = c.names.text(c.fn_decl.name_id);
+                if (t != null) { copy_str(&fnm[0], 96, t); }
+            }
+            if (fnm[0] == 0) { copy_str(&fnm[0], 96, "fn"); }
+            snprintf(&arm_names[i * 192], 192, "%s.h%d", &fnm[0], (int)c.arm_n);
+        }
+        (void)opid;
+    }
+
+    // Frame slot.
+    int fsz = 24 + narr * 24;
+    Val frm = emit_stack_slot(c, fsz, null);
+    if (c.err != null) { return val_lit(0, ty_default(), false); }
+    char[160] fs;
+    val_str(&frm, &fs[0], 160);
+
+    char* par = hp_var(c, e);
+    if (c.err != null) { return val_lit(0, ty_default(), false); }
+    // parent
+    {
+        char[256] t;
+        snprintf(&t[0], 256, "let %%h0 = addr(");
+        append_str(&t[0], 256, &fs[0]);
+        append_str(&t[0], 256, ", 0:i64);\n");
+        emit_indent(c);
+        emit_s(c, &t[0]);
+    }
+    {
+        char[192] t;
+        snprintf(&t[0], 192, "let %%u0 = store(%%h0, %%");
+        append_str(&t[0], 192, par);
+        append_str(&t[0], 192, ");\n");
+        emit_indent(c);
+        emit_s(c, &t[0]);
+    }
+    // depth = parent.depth + 1
+    {
+        char[192] t;
+        snprintf(&t[0], 192, "let %%h1 = addr(%%");
+        append_str(&t[0], 192, par);
+        append_str(&t[0], 192, ", 8:i64);\n");
+        emit_indent(c);
+        emit_s(c, &t[0]);
+    }
+    emit_indent(c);
+    emit_s(c, "let %u1 = load(%h1) : i64;\n");
+    emit_indent(c);
+    emit_s(c, "let %u2 = add(%u1, 1:i64);\n");
+    {
+        char[256] t;
+        snprintf(&t[0], 256, "let %%h2 = addr(");
+        append_str(&t[0], 256, &fs[0]);
+        append_str(&t[0], 256, ", 8:i64);\n");
+        emit_indent(c);
+        emit_s(c, &t[0]);
+    }
+    emit_indent(c);
+    emit_s(c, "let %u3 = store(%h2, %u2);\n");
+    // count
+    {
+        char[320] t;
+        snprintf(&t[0], 320, "let %%h3 = addr(");
+        append_str(&t[0], 320, &fs[0]);
+        append_str(&t[0], 320, ", 16:i64);\n");
+        emit_indent(c);
+        emit_s(c, &t[0]);
+    }
+    {
+        char[96] t;
+        snprintf(&t[0], 96, "let %%u4 = store(%%h3, %d:i64);\n", narr);
+        emit_indent(c);
+        emit_s(c, &t[0]);
+    }
+    // entries
+    for (int i = 0; i < narr; i++)
+    {
+        Node* arm = arms[i];
+        Node* path = arm.children[0];
+        char[64] effnm;
+        char[64] opname;
+        copy_str(&effnm[0], 64, c.names.text(path.children[0].name_id));
+        copy_str(&opname[0], 64, c.names.text(path.children[1].name_id));
+        int opid = op_id_of(c, &effnm[0], &opname[0]);
+        char[64] ob;
+        snprintf(&ob[0], 64, "%d", 24 + i * 24);
+        // base
+        {
+            char[320] t;
+            snprintf(&t[0], 320, "let %%e");
+            char[8] num;
+            snprintf(&num[0], 8, "%d", i);
+            append_str(&t[0], 320, &num[0]);
+            append_str(&t[0], 320, " = addr(");
+            append_str(&t[0], 320, &fs[0]);
+            append_str(&t[0], 320, ", ");
+            append_str(&t[0], 320, &ob[0]);
+            append_str(&t[0], 320, ":i64);\n");
+            emit_indent(c);
+            emit_s(c, &t[0]);
+        }
+        {
+            char[128] base;
+            snprintf(&base[0], 128, "%%e%d", i);
+            char[192] t;
+            snprintf(&t[0], 192, "let %%v");
+            char[8] num;
+            snprintf(&num[0], 8, "%d", i);
+            append_str(&t[0], 192, &num[0]);
+            append_str(&t[0], 192, " = addr(");
+            append_str(&t[0], 192, &base[0]);
+            append_str(&t[0], 192, ", 0:i64);\n");
+            emit_indent(c);
+            emit_s(c, &t[0]);
+            char[160] t2;
+            snprintf(&t2[0], 160, "let %%w");
+            append_str(&t2[0], 160, &num[0]);
+            append_str(&t2[0], 160, " = store(");
+            char[128] b2;
+            snprintf(&b2[0], 128, "%%v%d", i);
+            append_str(&t2[0], 160, &b2[0]);
+            char[32] idbuf;
+            snprintf(&idbuf[0], 32, ", %d:i64);\n", opid);
+            append_str(&t2[0], 160, &idbuf[0]);
+            emit_indent(c);
+            emit_s(c, &t2[0]);
+            // fn
+            char[256] t3;
+            snprintf(&t3[0], 256, "let %%x");
+            append_str(&t3[0], 256, &num[0]);
+            append_str(&t3[0], 256, " = addr(");
+            append_str(&t3[0], 256, &base[0]);
+            append_str(&t3[0], 256, ", 8:i64);\n");
+            emit_indent(c);
+            emit_s(c, &t3[0]);
+            char[320] t4;
+            snprintf(&t4[0], 320, "let %%y");
+            append_str(&t4[0], 320, &num[0]);
+            append_str(&t4[0], 320, " = fnptr(@");
+            append_str(&t4[0], 320, &arm_names[i * 192]);
+            append_str(&t4[0], 320, ") : ptr;\n");
+            emit_indent(c);
+            emit_s(c, &t4[0]);
+            char[192] t5;
+            snprintf(&t5[0], 192, "let %%z");
+            append_str(&t5[0], 192, &num[0]);
+            append_str(&t5[0], 192, " = store(");
+            char[128] b3;
+            snprintf(&b3[0], 128, "%%x%d", i);
+            append_str(&t5[0], 192, &b3[0]);
+            append_str(&t5[0], 192, ", %");
+            char[128] b4;
+            snprintf(&b4[0], 128, "y%d", i);
+            append_str(&t5[0], 192, &b4[0]);
+            append_str(&t5[0], 192, ");\n");
+            emit_indent(c);
+            emit_s(c, &t5[0]);
+            // env
+            char[256] t6;
+            snprintf(&t6[0], 256, "let %%g");
+            append_str(&t6[0], 256, &num[0]);
+            append_str(&t6[0], 256, " = addr(");
+            append_str(&t6[0], 256, &base[0]);
+            append_str(&t6[0], 256, ", 16:i64);\n");
+            emit_indent(c);
+            emit_s(c, &t6[0]);
+            char[160] t7;
+            snprintf(&t7[0], 160, "let %%q");
+            append_str(&t7[0], 160, &num[0]);
+            append_str(&t7[0], 160, " = stack(1:i64) : ptr;\n");
+            emit_indent(c);
+            emit_s(c, &t7[0]);
+            char[192] t8;
+            snprintf(&t8[0], 192, "let %%s");
+            append_str(&t8[0], 192, &num[0]);
+            append_str(&t8[0], 192, " = store(");
+            char[128] b5;
+            snprintf(&b5[0], 128, "%%g%d", i);
+            append_str(&t8[0], 192, &b5[0]);
+            append_str(&t8[0], 192, ", %");
+            char[128] b6;
+            snprintf(&b6[0], 128, "q%d", i);
+            append_str(&t8[0], 192, &b6[0]);
+            append_str(&t8[0], 192, ");\n");
+            emit_indent(c);
+            emit_s(c, &t8[0]);
+        }
+    }
+
+    // Rebind `$hp` for the body (manual var-table restore: the body's
+    // value join must stay open across the handle).
+    int svn = c.var_n;
+    reg_var(c, "$hp", frm);
+    Val bv = lower_val(c, body, preferred, exp);
+    c.var_n = svn;
+    if (c.err != null) { return val_lit(0, ty_default(), false); }
+
+    // Pass 2: the arm defs.
+    for (int i = 0; i < narr; i++)
+    {
+        Node* arm = arms[i];
+        Node* path = arm.children[0];
+        char[64] effnm;
+        char[64] opname;
+        copy_str(&effnm[0], 64, c.names.text(path.children[0].name_id));
+        copy_str(&opname[0], 64, c.names.text(path.children[1].name_id));
+        Node* op = find_effect_op(c, &effnm[0], &opname[0]);
+        TyInfo[MAX_PARAMS] aps;
+        int anp = 0;
+        TyInfo art = ty_unset();
+        if (op == null || !eff_op_sig(c, op, &aps[0], &anp, &art))
+        {
+            fail(c, arm, (char*)"effect operation signature is not representable in AIR 4");
+            return val_lit(0, ty_default(), false);
+        }
+        emit_arm_def(c, arm, &arm_names[i * 192], &aps[0], anp, art);
+        if (c.err != null) { return val_lit(0, ty_default(), false); }
+    }
+    return bv;
+}
+
 fn Val lower_val(Ctx* c, Node* e, char* preferred, TyInfo* exp)
 {
     if (c.err != null || e == null) { return val_lit(0, ty_default(), false); }
@@ -6381,6 +7414,12 @@ fn Val lower_val(Ctx* c, Node* e, char* preferred, TyInfo* exp)
             slot.ty = ty_agg(c, str_agg_of(c));
             return slot;
         }
+        case Nk.N_EXPR_PERFORM:
+            return lower_perform(c, e, preferred, exp);
+        case Nk.N_EXPR_HANDLE:
+            return lower_handle(c, e, preferred, exp);
+        case Nk.N_EXPR_RESUME:
+            return lower_resume(c, e, preferred, exp);
         case Nk.N_EXPR_LAMBDA:
             return lower_lambda(c, e, preferred, exp);
         case Nk.N_EXPR_INTERP:
@@ -6468,11 +7507,24 @@ fn Val lower_val(Ctx* c, Node* e, char* preferred, TyInfo* exp)
                     emit_s(c, rname);
                     emit_s(c, " = call @");
                     emit_s(c, fe.name);
-                    emit_s(c, "();\n");
+                    emit_s(c, "(");
+                    if (fe.eff)
+                    {
+                        char* hpn3 = hp_var(c, e);
+                        if (c.err != null) { return val_lit(0, ty_default(), false); }
+                        emit_s(c, "%");
+                        emit_s(c, hpn3);
+                    }
+                    emit_s(c, ");\n");
                     return val_name(rname, fe.res);
                 }
                 if (fe != null) { return to_closure(c, fe, preferred, exp, e); }
                 fail(c, e, (char*)"identifier is not a local binding (globals and imports are not yet lowered)");
+                return val_lit(0, ty_default(), false);
+            }
+            if (v.name[0] == '$')
+            {
+                fail(c, e, (char*)"resume continuation used outside its call");
                 return val_lit(0, ty_default(), false);
             }
             return *v;
@@ -6984,6 +8036,11 @@ fn Val lower_val(Ctx* c, Node* e, char* preferred, TyInfo* exp)
             // receiver — the same rule the AIR 3.1 lowerer uses.
             if (e.child_count < 1) { fail(c, e, (char*)"malformed method call"); return val_lit(0, ty_default(), false); }
             Node* recv = e.children[0];
+            // `E.op(args)` with the effect as receiver is a perform.
+            if (recv.resolved != null && recv.resolved.kind == Nk.N_DECL_EFFECT)
+            {
+                return lower_perform_method(c, e, preferred, exp);
+            }
             bool qualified = recv.resolved != null &&
                 (recv.resolved.kind == Nk.N_PROGRAM || recv.resolved.kind == Nk.N_MODULE);
             bool ty_recv = recv.kind == Nk.N_EXPR_IDENT && recv.resolved != null &&
@@ -7462,10 +8519,18 @@ fn void emit_fn(Ctx* c, FnEnt* fe)
         }
     }
 
+    char* hpn = null;
+    if (fe.eff)
+    {
+        hpn = fresh(c, (char*)"ehp");
+        if (c.err != null) { return; }
+    }
+
     for (int i = 0; i < fe.arity; i++)
     {
         reg_var(c, c.slot_src[i], val_name(pnames[i], fe.param_ty[i]));
     }
+    if (fe.eff) { reg_var(c, "$hp", val_name(hpn, ty_ptr(c, ty_unset()))); }
     if (c.err != null) { return; }
 
     // Pride's annotations are advisory. When every clause body disagrees
@@ -7502,9 +8567,15 @@ fn void emit_fn(Ctx* c, FnEnt* fe)
     emit_s(c, "def @");
     emit_s(c, fe.name);
     emit_s(c, "(");
+    if (fe.eff)
+    {
+        emit_s(c, "%");
+        emit_s(c, hpn);
+        emit_s(c, ": ptr");
+    }
     for (int i = 0; i < fe.arity; i++)
     {
-        if (i > 0) { emit_s(c, ", "); }
+        if (i > 0 || fe.eff) { emit_s(c, ", "); }
         emit_s(c, "%");
         emit_s(c, pnames[i]);
         emit_s(c, ": ");
@@ -7788,6 +8859,7 @@ fn FnEnt* instantiate_generic(Ctx* c, Node* call, Node* decl, int arg0, TyInfo* 
     fe.decl = decl;
     fe.name = nm;
     fe.pub = (decl.flags & pfront_core::NF_PUB) != 0;
+    fe.eff = decl_eff(decl);
     fe.res = res;
     fe.arity = arity;
     for (int k = 0; k < arity; k++)
@@ -7813,6 +8885,155 @@ fn FnEnt* instantiate_generic(Ctx* c, Node* call, Node* decl, int arg0, TyInfo* 
     }
     c.fn_n = c.fn_n + 1;
     return fe;
+}
+
+// The effect-op declaration a `perform E.op(...)` names.
+fn Node* perform_op_node(Ctx* c, Node* e)
+{
+    if (e == null || e.kind != Nk.N_EXPR_PERFORM || e.child_count < 1) { return null; }
+    Node* path = e.children[0];
+    if (path == null) { return null; }
+    char[64] eff;
+    char[64] opn;
+    eff[0] = 0;
+    opn[0] = 0;
+    if (path.kind == Nk.N_EXPR_PATH || path.name_id != 0)
+    {
+        // module-path: two path-seg children.
+        if (path.child_count >= 2 &&
+            path.children[0] != null && path.children[1] != null)
+        {
+            char* a = c.names.text(path.children[0].name_id);
+            char* b = c.names.text(path.children[1].name_id);
+            if (a != null) { copy_str(&eff[0], 64, a); }
+            if (b != null) { copy_str(&opn[0], 64, b); }
+        }
+    }
+    if (eff[0] == 0 || opn[0] == 0) { return null; }
+    return find_effect_op(c, &eff[0], &opn[0]);
+}
+
+// A declaration whose type carries an effect row (`fn f : T -> R ! [E]`).
+fn bool decl_eff(Node* ch)
+{
+    if (ch == null || ch.type_ann == null || ch.type_ann.kind != Nk.N_TY_FN) { return false; }
+    usz cc = ch.type_ann.child_count;
+    return cc >= 1 && ch.type_ann.children[cc - 1] != null &&
+           ch.type_ann.children[cc - 1].kind == Nk.N_TY_EFFECT_ROW;
+}
+
+// `E.op` from a perform/handler path: the effect declaration then the op.
+fn Node* find_effect_op(Ctx* c, char* effnm, char* opnm)
+{
+    if (c == null || c.root == null || effnm == null || opnm == null) { return null; }
+    for (usz i = 0; i < c.root.child_count; i++)
+    {
+        Node* ch = c.root.children[i];
+        if (ch == null || ch.kind != Nk.N_DECL_EFFECT) { continue; }
+        char* en = c.names.text(ch.name_id);
+        if (en == null || !same(en, effnm)) { continue; }
+        for (usz j = 0; j < ch.child_count; j++)
+        {
+            Node* op = ch.children[j];
+            if (op == null || op.kind != Nk.N_DECL_EFFECT_OP) { continue; }
+            char* on = c.names.text(op.name_id);
+            if (on != null && same(on, opnm)) { return op; }
+        }
+        return null;
+    }
+    return null;
+}
+
+// An effect-op declaration is a two-node arrow: [domain, result].
+fn bool eff_op_sig(Ctx* c, Node* op, TyInfo* ps, int* np, TyInfo* ret)
+{
+    if (op == null || op.kind != Nk.N_DECL_EFFECT_OP || op.child_count < 2) { return false; }
+    Node* dom = op.children[0];
+    *np = 0;
+    if (dom != null && dom.kind == Nk.N_TY_UNIT) { }
+    else if (dom != null && dom.kind == Nk.N_TY_TUPLE)
+    {
+        for (usz i = 0; i < dom.child_count; i++)
+        {
+            if (*np >= MAX_PARAMS) { return false; }
+            if (ty_from_node(dom.children[i], c, &ps[*np]) != 0) { return false; }
+            *np = *np + 1;
+        }
+    }
+    else
+    {
+        if (ty_from_node(dom, c, &ps[0]) != 0) { return false; }
+        *np = 1;
+    }
+    return ty_from_node(op.children[1], c, ret) == 0;
+}
+
+// One integer id per (effect, operation) for the whole file — perform and
+// handle sites agree on it through the key.
+fn int op_id_of(Ctx* c, char* effnm, char* opnm)
+{
+    char[128] key;
+    snprintf(&key[0], 128, "%s.%s", effnm, opnm);
+    for (int i = 0; i < c.op_n; i++)
+    {
+        if (same(&c.op_keys[i][0], &key[0])) { return i; }
+    }
+    if (c.op_n >= 64) { return -1; }
+    copy_str(&c.op_keys[c.op_n][0], 64, &key[0]);
+    c.op_n = c.op_n + 1;
+    return c.op_n - 1;
+}
+
+// The current handler-stack pointer: the `$hp` binding when one exists,
+// otherwise a fresh depth-0 root frame (every perform against it traps).
+fn char* hp_var(Ctx* c, Node* at)
+{
+    Val* v = lookup_var(c, "$hp");
+    if (v != null && v.ty.set) { return &v.name[0]; }
+    Val root = emit_stack_slot(c, 24, null);
+    if (c.err != null) { return null; }
+    char[160] rs;
+    val_str(&root, &rs[0], 160);
+    char* d8 = fresh(c, null);
+    if (c.err != null) { return null; }
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, d8);
+    emit_s(c, " = addr(");
+    emit_s(c, &rs[0]);
+    emit_s(c, ", 8:i64);\n");
+    char* u8 = fresh(c, null);
+    if (c.err != null) { return null; }
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, u8);
+    emit_s(c, " = store(%");
+    emit_s(c, d8);
+    emit_s(c, ", 0:i64);\n");
+    char* d16 = fresh(c, null);
+    if (c.err != null) { return null; }
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, d16);
+    emit_s(c, " = addr(");
+    emit_s(c, &rs[0]);
+    emit_s(c, ", 16:i64);\n");
+    char* u16 = fresh(c, null);
+    if (c.err != null) { return null; }
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, u16);
+    emit_s(c, " = store(%");
+    emit_s(c, d16);
+    emit_s(c, ", 0:i64);\n");
+    reg_var(c, "$hp", root);
+    Val* pv = lookup_var(c, "$hp");
+    if (pv == null)
+    {
+        fail(c, at, (char*)"handler-stack root is not bound");
+        return null;
+    }
+    return &pv.name[0];
 }
 
 fn int register_fn(Ctx* c, Node* ch, FnEnt* fns, int count)
@@ -8078,6 +9299,7 @@ fn int register_fn(Ctx* c, Node* ch, FnEnt* fns, int count)
         fns[count].pub = (ch.flags & pfront_core::NF_PUB) != 0;
         fns[count].res = res;
         fns[count].arity = arity;
+        fns[count].eff = decl_eff(ch);
         for (int k = 0; k < arity; k++)
         {
             fns[count].param_ty[k] = ptys[k];
@@ -8575,6 +9797,7 @@ fn int emit(Node* root, pfront_core::Interner* names, char* source_path, char* o
         return 1;
     }
     c.names = names;
+    c.root = root;
     c.src_path = source_path;
     c.depth = 0;
     c.err = null;
