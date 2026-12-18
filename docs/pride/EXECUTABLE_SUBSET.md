@@ -146,7 +146,11 @@ that handles them.
 
 * `defer`: `c17_defer.pie` records `-- LOW-EXIT: 1`, i.e. the observable behaviour
   differs from the naive reading. Do not rely on `defer` for correctness.
-* Effects: `fx01`–`fx06` pass, but they need `runtime/compiler_rt.c` linked in.
+* Effects: `fx01`–`fx06` pass, but they need the effects runtime linked in. The
+  four fiber symbols the AIR lowering calls are `runtime/pride_fiber.c`
+  (`docs/specs/RUNTIME_ABI.md`); the rest of the `__pride_*` surface named by
+  `stdlib/pride/effects.pie` and `stdlib/sys/mem_ops.pie` was `compiler_rt.c`,
+  deleted at the 2026-11-27 boundary and still owed by the rebuilt backend.
   A program that avoids effects avoids that dependency entirely. Prefer explicit
   state-passing.
 * `05_mutual_recursion` and `30_enum_ctor_match` appear in `tests/exec/XFAIL.tsv`,

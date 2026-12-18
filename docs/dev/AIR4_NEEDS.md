@@ -52,9 +52,31 @@ needs a spec answer before lowering work starts. Counts are gap instances
 - **Permanent refusals** (3): mixed-width operands (`x01_precedence_matrix.pie`
   chained `a < b < c`, `08`, `137`) — strict first-operand-wins / exact-match
   call typing is frozen behavior, documented in the migration log.
-- **Known crash**: `fuzz/grammar/s02_0700.pie` panics in
-  `air4_emit.lower_call` (air4_emit.c3:1822) instead of refusing — must
-  become a located refusal.
+- **Was a crash, now a located refusal** (2026-12-18): `fuzz/grammar/s02_0700.pie`
+  (a 700-deep `|>` chain) recursed through `lower_val -> lower_binary ->
+  lower_call_args` (a 4 KiB frame per level) and died by SIGSEGV. `lower_val` is
+  now a depth-bounded wrapper (`MAX_NEST = 160` in `air4_emit.c3`) around
+  `lower_val_inner`, so the same source reports
+  `s02_0700.pie:3:2707: AIR 4 lowering: expression nests too deeply for AIR 4`
+  and writes no file. The two `s02_*` deep-pipeline fixtures are now in the
+  control-flow-depth family below.
+- **Nested generic call inference** (fixed 2026-12-17): `id(id(n))` over
+  `fn id<T> : T -> T` failed with `value type does not match the AIR 4 operand
+  type: have i32 want i64` — `infer_ty` only looked up the callee by its
+  schema name, saw the monomorphized `id_i32` was not registered yet, and
+  returned `unset`, so the outer instantiation bound `T` to the `i64` default.
+  `infer_ty`'s `N_EXPR_CALL` arm now instantiates a generic callee on demand
+  (the same `instantiate_generic` path `lower_call_args` uses), so nested
+  applications monomorphize to the concrete result type
+  (`conformance/cases/42_nested_generic_ok.pie` now lowers and checks).
+- **Mixed-width shift counts** (fixed 2026-12-17): `v >> n` with `v : u64`,
+  `n : i32` refused with `operands have different AIR 4 widths`; `air_low`
+  coerces the count to the value's type, and the AIR 4 helper takes both
+  operands at one width. `lower_binary` now emits the explicit conversion
+  (`sext`/`zext`/`trunc`, via `emit_conv`) for a shift count, so
+  `conformance/cases/137_bitwise_ops.pie` lowers and checks.
+  The census after both fixes is **276/495** with 0 PFRONT INFRA rows (was
+  270/494 with the crash, 274/495 after the nesting guard).
 
 ## Proposed decisions (design records, 2026-12-17)
 

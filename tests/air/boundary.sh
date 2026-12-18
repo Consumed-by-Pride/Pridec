@@ -28,6 +28,9 @@ emit=$(sed -n '/^AIR_EMIT  :=/,/[^\\]$/p' Makefile | tr -d '\\' | tr ' ' '\n' | 
 use=$(sed -n '/^AIR_USE   :=/,/[^\\]$/p' Makefile | tr -d '\\' | tr ' ' '\n' | grep -v '^$' | sed 's|.*/||;s|\.c3||' | grep -v 'AIR_USE')
 # MID reads, rewrites and writes: it may import both sides. Only the tools link it.
 mid=$(sed -n '/^AIR_MID   :=/,/[^\\]$/p' Makefile | tr -d '\\' | tr ' ' '\n' | grep -v '^$' | sed 's|.*/||;s|\.c3||' | grep -v 'AIR_MID')
+# AIR4_EMIT is the independent AIR 4.0 emitter: it imports neither AIR 3.1 side,
+# so it is a SIDE OF ITS OWN (one file, one side), not part of either.
+air4=$(sed -n 's/^AIR4_EMIT := //p' Makefile | tr -d '\\' | tr ' ' '\n' | grep -v '^$' | sed 's|.*/||;s|\.c3||')
 
 fail=0
 check() {   # check SIDE FILE IMPORTED_SIDE NAME
@@ -53,6 +56,9 @@ for f in $mid; do
     esac
     check MID "$f" "air_low air_lower air_emit" "EMIT/lowering"
 done
+# AIR 4 is expressible without the AIR 3.1 IR; it must stay that way or the
+# independent verifier stops being independent.
+for f in $air4; do check AIR4 "$f" "$core $emit $use $mid" "AIR 3.1"; done
 
 # Every file in the directory must be on exactly one side (or the floor). A file
 # that is on none is invisible to the build until something references it, which
@@ -60,7 +66,7 @@ done
 for path in pfront/pear_ir/*.c3; do
     name=$(basename "$path" .c3)
     on=0
-    for m in $core $emit $use $mid; do [ "$m" = "$name" ] && on=$((on+1)); done
+    for m in $core $emit $use $mid $air4; do [ "$m" = "$name" ] && on=$((on+1)); done
     if [ "$on" = 0 ]; then echo "FAIL: $name is on neither side of the boundary"; fail=1; fi
     if [ "$on" -gt 1 ]; then echo "FAIL: $name is named on $on sides"; fail=1; fi
 done

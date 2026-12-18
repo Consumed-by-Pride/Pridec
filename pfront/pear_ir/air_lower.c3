@@ -275,6 +275,12 @@ struct AirLower
     usz          lets;       // # of ACMD_LET (administrative and source)
     usz          total_prd;  // # of AirPrd allocated (debug)
     bool[4]      msp_used;    // meta primitives emitted this module (quote/splice/reify/eval): one `declare` each keeps the var uses bound
+    // Builtin FNs (panic/printf/len/...) a body referenced by NAME. They are
+    // emitted as `var <name>` cuts but have no declaration node, so without a
+    // top-level `declare` the verifier counts each use as V3 (never bound).
+    // One declare per used builtin name, deduped against existing decls.
+    char*[16]    builtin_used;
+    usz          builtin_n;
     usz          total_cns;  // # of AirCns allocated (debug)
     usz          total_cmd;  // # of AirCmd allocated (debug)
     usz          total_decl; // # of AirDecl allocated (debug)
@@ -311,7 +317,43 @@ fn void AirLower.init(AirLower* lr, AirModule* m, AirScope* sc, pfront_core::Int
     lr.fatal_message = null;
     lr.cop = 0;
     lr.hoist_count = 0;
+    lr.builtin_n = 0;
     lr.qualifier_module_final = false;
+}
+
+fn bool AirLower.same_str(AirLower* lr, char* a, char* b)
+{
+    (void)lr;
+    if (a == null || b == null) { return false; }
+    for (usz i = 0;; i++)
+    {
+        if (a[i] != b[i]) { return false; }
+        if (a[i] == 0) { return true; }
+    }
+}
+
+// record a builtin fn name that a body referenced (deduped, bounded)
+fn void AirLower.note_builtin(AirLower* lr, char* nm)
+{
+    if (nm == null || nm[0] == 0) { return; }
+    for (usz i = 0; i < lr.builtin_n; i++)
+    {
+        if (lr.builtin_used[i] != null && lr.same_str(lr.builtin_used[i], nm)) { return; }
+    }
+    if (lr.builtin_n >= 16) { return; }
+    lr.builtin_used[lr.builtin_n] = lr.dup(nm);
+    lr.builtin_n++;
+}
+
+// is `nm` already declared (or defined) at top level?
+fn bool AirLower.decl_named(AirLower* lr, char* nm)
+{
+    for (usz i = 0; i < lr.mod.decl_count; i++)
+    {
+        AirDecl* d = lr.mod.decls[i];
+        if (d != null && d.name != null && lr.same_str(d.name, nm)) { return true; }
+    }
+    return false;
 }
 
 fn void AirLower.note_oom(AirLower* lr)
@@ -953,7 +995,17 @@ fn AirPrd* AirLower.prd(AirLower* lr, Node* n)
             char* nm = node_text(n, lr.it);
             if (nm == null) nm = (char*)"_x";
             char* x = lr.scope.lookup_var(nm);
-            if (x == null) x = lr.dup(nm);
+            if (x == null)
+            {
+                // a builtin FN used by name (panic/printf/len/...) has no
+                // declaration node; remember it so module_body declares it
+                if (n.kind == Nk.N_EXPR_IDENT && n.sym != null
+                    && n.sym.kind == pfront_core::SymKind.SYM_BUILTIN_FN)
+                {
+                    lr.note_builtin(nm);
+                }
+                x = lr.dup(nm);
+            }
             lr.total_prd++;
             return air_ir::air_mk_var(lr.arena, x);
         }
@@ -5566,6 +5618,20 @@ fn void AirLower.module_body(AirLower* lr, Node* root)
         md2.ret_ty = lr.mod.t_infer;
         md2.add_param(air_ir::air_mk_binder(lr.arena, (char*)"_", lr.mod.t_infer, AMULT_UNR));
         lr.mod.add_decl(md2);
+        lr.total_decl = lr.total_decl + 1;
+    }
+    // Declare each builtin FN a body used by name (see note_builtin). Skip a
+    // name the module already declares or defines (malloc/free/write come
+    // pre-registered in AirModule.init; a program may also define its own).
+    for (usz bi = 0; bi < lr.builtin_n; bi++)
+    {
+        char* bn = lr.builtin_used[bi];
+        if (bn == null || lr.decl_named(bn)) { continue; }
+        AirDecl* bd = air_ir::air_mk_decl(lr.arena, ADECL_DECLARE, bn);
+        bd.is_extern = true;
+        bd.ret_ty = lr.mod.t_infer;
+        bd.add_param(air_ir::air_mk_binder(lr.arena, (char*)"_", lr.mod.t_infer, AMULT_UNR));
+        lr.mod.add_decl(bd);
         lr.total_decl = lr.total_decl + 1;
     }
     lr.scope.leave();

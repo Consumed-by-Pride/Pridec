@@ -520,6 +520,7 @@ const usz USED_STRIDE = 96;
 struct Ctx
 {
     int braces;
+    int nest;       /* expression-lowering recursion depth (bounded: a 700-deep `|>` chain overflowed the C stack) */
 
     pfront_core::Interner* names;
     char* src_path;
@@ -797,6 +798,46 @@ fn bool coerce(Ctx* c, Val* v, TyInfo want, Node* at)
         return false;
     }
     return true;
+}
+
+// Emit an explicit width conversion of `v` to `to` (AIR 4 `trunc`/`sext`/
+// `zext`). Returns the converted value; a literal is retagged, a same-width
+// value is returned as-is, and an unset type is given `to`. On refusal sets
+// c.err and returns `v` unchanged.
+fn Val emit_conv(Ctx* c, Val v, TyInfo to, Node* at)
+{
+    if (!to.set) { return v; }
+    if (!v.ty.set) { v.ty = to; return v; }
+    if (same(&v.ty.air[0], &to.air[0])) { v.ty = to; return v; }
+    if (v.ty.air[0] != 'i' || to.air[0] != 'i')
+    {
+        fail(c, at, (char*)"conversion between non-integer AIR 4 types");
+        return v;
+    }
+    if (v.lit)
+    {
+        v.ty = to;
+        return v;
+    }
+    char[16] cop;
+    if (to.width < v.ty.width) { copy_str(&cop[0], 16, "trunc"); }
+    else if (v.ty.sg) { copy_str(&cop[0], 16, "sext"); }
+    else { copy_str(&cop[0], 16, "zext"); }
+    char* rname = fresh(c, null);
+    if (c.err != null) { return v; }
+    char[160] vs;
+    val_str(&v, &vs[0], 160);
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, rname);
+    emit_s(c, " = ");
+    emit_s(c, &cop[0]);
+    emit_s(c, "(");
+    emit_s(c, &vs[0]);
+    emit_s(c, ") : ");
+    emit_s(c, &to.air[0]);
+    emit_s(c, ";\n");
+    return val_name(rname, to);
 }
 
 fn bool unify_vals(Ctx* c, Val* a, Val* b, TyInfo* out, Node* at)
@@ -1257,13 +1298,26 @@ fn TyInfo infer_ty(Ctx* c, Node* e)
         {
             if (e.child_count >= 1 && e.children[0].kind == Nk.N_EXPR_IDENT)
             {
-                char* nm = c.names.text(e.children[0].name_id);
+                Node* callee = e.children[0];
+                char* nm = c.names.text(callee.name_id);
                 if (nm != null)
                 {
                     for (int i = 0; i < c.fn_n; i++)
                     {
                         if (same(c.fns[i].name, nm)) { return c.fns[i].res; }
                     }
+                }
+                // A nested call to a GENERIC function (e.g. `id(id(n))`): the
+                // callee is registered under its monomorphized name, not the
+                // schema name. Instantiate now so the enclosing generic binds
+                // its type parameter to the concrete result instead of the
+                // i64 default (the outer `id`'s instantiation probes this
+                // call's type through infer_ty).
+                if (callee.resolved != null && callee.resolved.kind == Nk.N_DECL_FN &&
+                    decl_is_generic(callee.resolved))
+                {
+                    FnEnt* g = instantiate_generic(c, e, callee.resolved, 1, null);
+                    if (g != null) { return g.res; }
                 }
             }
             return ty_unset();
@@ -1581,12 +1635,20 @@ fn Val lower_binary(Ctx* c, Node* e, char* preferred, TyInfo* exp)
 
     bool ok;
     char* aop = air_arith_op(op, &ok);
+    bool is_shift = op == (int)Tk.TOKEN_LSHIFT || op == (int)Tk.TOKEN_RSHIFT;
     if (!ok)
     {
         Val l = lower_val(c, ln, null, exp);
         if (c.err != null) { return l; }
         Val r = lower_val(c, rn, null, l.ty.set ? &l.ty : exp);
         if (c.err != null) { return r; }
+        if (is_shift && l.ty.set && r.ty.set && !same(&l.ty.air[0], &r.ty.air[0]))
+        {
+            // air_low coerces a shift COUNT to the value's type; AIR 4 helpers
+            // take both operands at one width, so make the conversion explicit.
+            r = emit_conv(c, r, l.ty, e);
+            if (c.err != null) { return r; }
+        }
         TyInfo ot;
         if (!unify_vals(c, &l, &r, &ot, e)) { return l; }
         return emit_ext_binop(c, (Tk)op, l, r, preferred, ot, e);
@@ -1595,6 +1657,11 @@ fn Val lower_binary(Ctx* c, Node* e, char* preferred, TyInfo* exp)
     if (c.err != null) { return l; }
     Val r = lower_val(c, rn, null, l.ty.set ? &l.ty : exp);
     if (c.err != null) { return r; }
+    if (is_shift && l.ty.set && r.ty.set && !same(&l.ty.air[0], &r.ty.air[0]))
+    {
+        r = emit_conv(c, r, l.ty, e);
+        if (c.err != null) { return r; }
+    }
     TyInfo ot;
     if (!unify_vals(c, &l, &r, &ot, e)) { return l; }
     char* nm = fresh(c, preferred);
@@ -2951,9 +3018,10 @@ fn void emit_stmt(Ctx* c, Node* e)
     }
 }
 
-fn Val lower_val(Ctx* c, Node* e, char* preferred, TyInfo* exp)
+const int MAX_NEST = 160;
+
+fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp)
 {
-    if (c.err != null || e == null) { return val_lit(0, ty_default(), false); }
     switch (e.kind)
     {
         case Nk.N_EXPR_INT:
@@ -3196,6 +3264,22 @@ fn Val lower_val(Ctx* c, Node* e, char* preferred, TyInfo* exp)
     }
 }
 
+
+// Expression lowering recurses through the AST on the C stack: `lower_val`
+// -> `lower_binary` -> `lower_call_args` (a 4 KiB args buffer per frame) ->
+// `lower_val`. The parser's MAX_DEPTH (400) admits a 700-deep `|>` chain
+// (tests/pfront/fuzz/grammar/s02_0700.pie), which overflowed the C stack and
+// died by SIGSEGV without a diagnostic. The nesting budget turns that into a
+// located refusal, the same shape as every other AIR 4 gap.
+fn Val lower_val(Ctx* c, Node* e, char* preferred, TyInfo* exp)
+{
+    if (c.err != null || e == null) { return val_lit(0, ty_default(), false); }
+    if (c.nest >= MAX_NEST) { fail(c, e, (char*)"expression nests too deeply for AIR 4"); return val_lit(0, ty_default(), false); }
+    c.nest++;
+    Val v = lower_val_inner(c, e, preferred, exp);
+    c.nest--;
+    return v;
+}
 fn void bind_clause(Ctx* c, Node* pat)
 {
     if (c.arity == 1 && pat.kind == Nk.N_PAT_IDENT)

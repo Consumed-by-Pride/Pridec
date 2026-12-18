@@ -287,8 +287,48 @@ fn int prec_of(pfront_core::PNode* n)
         case Nk.N_EXPR_ALIGNOF:
         case Nk.N_EXPR_OFFSETOF:
         case Nk.N_EXPR_TRANSMUTE:
-        case Nk.N_EXPR_SYSCALL:      return 16;
+        case Nk.N_EXPR_SYSCALL:
+        case Nk.N_EXPR_FENCE:
+        case Nk.N_EXPR_ATOMIC:       return 16;
         default:                     return 20;
+    }
+}
+
+// spelling of an AIR atomic-op number (mirrors air_text::atomic_op_name, kept
+// local because pfront_fmt is the front end and may not import the AIR layer)
+fn char* atomic_op_spelling(int o)
+{
+    switch (o)
+    {
+        case 0: return (char*)"load";
+        case 1: return (char*)"store";
+        case 2: return (char*)"xchg";
+        case 3: return (char*)"add";
+        case 4: return (char*)"sub";
+        case 5: return (char*)"and";
+        case 6: return (char*)"or";
+        case 7: return (char*)"xor";
+        case 8: return (char*)"nand";
+        case 9: return (char*)"max";
+        case 10: return (char*)"min";
+        case 11: return (char*)"umax";
+        case 12: return (char*)"umin";
+        case 13: return (char*)"cmpxchg";
+        default: return (char*)"add";
+    }
+}
+
+// spelling of a memory order (the parser's take_order table index)
+fn char* mem_order_name(int o)
+{
+    switch (o)
+    {
+        case 0: return (char*)"relaxed";
+        case 1: return (char*)"acquire";
+        case 2: return (char*)"release";
+        case 3: return (char*)"acq_rel";
+        case 4: return (char*)"seq_cst";
+        default: return (char*)"seq_cst";
     }
 }
 
@@ -776,10 +816,18 @@ fn void wp(pfront_fmt::Fmt* f, pfront_core::PNode* n)
         }
         case Nk.N_PAT_STRUCT:
         {
-            fch(f, '{');
-            for (usz i = 0; i < n.child_count; i++)
+            // `P { x, q: a }`: children[0] is the struct name when the source
+            // spelled it (a MODULE_PATH of PATH_SEGs); bare `{ x }` has none.
+            if (n.child_count > 0 && (n.children[0].kind == Nk.N_MODULE_PATH || n.children[0].kind == Nk.N_PATH_SEG))
             {
-                if (i == 0) { fsp(f); }
+                fname(f, n.children[0]);
+                fsp(f);
+            }
+            fch(f, '{');
+            usz f0 = (n.child_count > 0 && (n.children[0].kind == Nk.N_MODULE_PATH || n.children[0].kind == Nk.N_PATH_SEG)) ? 1 : 0;
+            for (usz i = f0; i < n.child_count; i++)
+            {
+                if (i == f0) { fsp(f); }
                 else { fstr(f, ", "); }
                 pfront_core::PNode* fld = n.children[i];
                 if (fld.kind == Nk.N_PAT_REST) { fstr(f, ".."); }
@@ -791,7 +839,7 @@ fn void wp(pfront_fmt::Fmt* f, pfront_core::PNode* n)
                     else { fch(f, '_'); }
                 }
             }
-            if (n.child_count > 0) { fsp(f); }
+            if (n.child_count > f0) { fsp(f); }
             fch(f, '}');
         }
         case Nk.N_PAT_FIELD:
@@ -1204,6 +1252,39 @@ fn void w(pfront_fmt::Fmt* f, pfront_core::PNode* n)
             {
                 if (i > 0) { fstr(f, ", "); }
                 w(f, n.children[i]);
+            }
+            fch(f, ')');
+        }
+        case Nk.N_EXPR_VOLATILE:
+        {
+            fstr(f, "volatile ");
+            if (n.child_count > 0) { wsub(f, n.children[0], 15, false); }
+        }
+        case Nk.N_EXPR_FENCE:
+        {
+            // `fence()` or `fence(order)`. p.ival is the memory order
+            // (4 = seq_cst, the default, so an explicit "seq_cst" is dropped).
+            fstr(f, "fence(");
+            if (n.child_count > 0) { w(f, n.children[0]); }
+            else if (n.p.ival != 4) { fstr(f, "\""); fstr(f, mem_order_name((int)n.p.ival)); fstr(f, "\""); }
+            fch(f, ')');
+        }
+        case Nk.N_EXPR_ATOMIC:
+        {
+            // atomic_<op>(args...) with an optional trailing memory-order
+            // string; p.op is the AIR atomic-op number, p.ival the order.
+            fstr(f, "atomic_");
+            fstr(f, atomic_op_spelling((int)n.p.op));
+            fch(f, '(');
+            for (usz i = 0; i < n.child_count; i++)
+            {
+                if (i > 0) { fstr(f, ", "); }
+                w(f, n.children[i]);
+            }
+            if (n.p.ival != 4)
+            {
+                if (n.child_count > 0) { fstr(f, ", "); }
+                fstr(f, "\""); fstr(f, mem_order_name((int)n.p.ival)); fstr(f, "\"");
             }
             fch(f, ')');
         }

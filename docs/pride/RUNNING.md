@@ -95,7 +95,12 @@ bash scripts/sweep-air.sh   # the whole-repo census: every .pie emitted + verifi
 `make test-air3` is the one that decides whether a program written to these
 documents is real: `tests/air3/gate.sh` fails on any `VERIFY` or `CRASH` result,
 on any `prog/` program that does not pass, and on a drop below the recorded
-floors in `tests/air3/GATE_FLOORS`.
+floors in `tests/air3/GATE_FLOORS`. It also runs `tests/air3/fiber_abi.sh`,
+which re-emits the eight `tests/air3/prog_native/ef*.pie` effect fixtures and
+requires the exact set of `extern declare __pride_fiber_*` lines the lowering
+must emit (the four spawn/resume/yield/release symbols for the seven fiber
+fixtures, none for the tail-only `ef02_return_arm`) — that is the emitter side of
+the contract in `docs/specs/RUNTIME_ABI.md` §1a.
 
 ---
 

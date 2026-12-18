@@ -6665,14 +6665,14 @@ fn Vx Low.handle(Low* lw, Node* n, AirTyp* want)
     return res;
 }
 // ── handlers whose arm resumes in NON-TAIL position (`(resume k v) + 1`, resume inside a loop, code after the resume) ──
-// The handled computation runs on its OWN FIBER (runtime/compiler_rt.c: __pride_fiber_spawn / _resume / _yield / _release).
+// The handled computation runs on its OWN FIBER (runtime/pride_fiber.c: __pride_fiber_spawn / _resume / _yield / _release).
 // A `perform` calls the per-operation cell as before, but the cell now holds a YIELDER: it stores the arguments and the operation
 // number in the handler's frame, raises `__hreq` (= the handler id) and yields the fiber.  The handler's DRIVER function resumes the
 // fiber; when the fiber yields it runs the arm on the handler's own stack (outside the handler: deep semantics), and `resume k v`
 // inside the arm stores v, then calls the driver again (the continuation's result is the value of `resume`).  A request aimed at an
 // OUTER handler passes through the driver (it yields its own fiber and, when answered, resumes the inner fiber).  An arm that does
 // not resume ABORTS the computation: its value is the handle's value and the fiber is released.  One-shot: a second `resume` of the
-// same continuation traps.  Needs the fiber runtime: native targets that link compiler_rt (not wasm32 / freestanding).
+// same continuation traps.  Needs the fiber runtime: native targets that link runtime/pride_fiber.c (not wasm32 / freestanding).
 fn bool Low.is_ret_marker(Low* lw, Node* c)
 {
     if (c == null || c.kind != Nk.N_PAT_IDENT) { return false; }

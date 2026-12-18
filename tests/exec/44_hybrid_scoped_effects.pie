@@ -8,7 +8,7 @@ use pride.ub
 -- and Two-Part Functorial Delimited Continuations (k_in / k_out).
 
 -- The fiber body: yields 1 and 2 back to the resumer, then finishes. It is handed to the runtime as a RAW
--- C function pointer (`fiber_entry as ptr`), which is what `void* (*)(void*)` in compiler_rt expects.
+-- C function pointer (`fiber_entry as ptr`), which is what `void* (*)(void*)` of the fiber runtime expects (runtime/pride_fiber.h).
 fn fiber_entry : ptr -> ptr
     | _arg ->
         let _a : ptr = effects.fiber_yield(1);
