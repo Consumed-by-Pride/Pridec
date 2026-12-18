@@ -10,6 +10,11 @@ from pathlib import Path
 import json
 import random
 import re
+import sys
+
+# The nesting-budget case encodes a 4096-deep body; json's decoder
+# counts that depth against the interpreter recursion limit.
+sys.setrecursionlimit(50000)
 
 
 class Ebnf:
@@ -172,6 +177,7 @@ SAMPLES = {
     'global': ['@f', '@module', '@A.B', '@_0'],
     'dest': ['^k', '^entry', '^if', '^A.0'],
     'natural': ['0', '1', '10', '255', '18446744073709551616', '9' * 80],
+    'decimal': ['0.0', '1.5', '3.14159', '0.30000000000000004', '12345.6789'],
 }
 SCANNER = re.compile(r'(?P<space>[ \r\n\t]+|//[^\r\n]*)|'
                      r'(?P<name>[@%^][a-zA-Z_][a-zA-Z_0-9.]*)|'
@@ -198,6 +204,8 @@ def scan(text):
             kind = {'@': 'global', '%': 'local', '^': 'dest'}[word[0]]
         elif m.lastgroup == 'number' and re.fullmatch('0|[1-9][0-9]*', word):
             kind = 'natural'
+        elif m.lastgroup == 'number' and '.' in word:
+            kind = 'decimal'
         tokens.append(({'<': '⟨', '>': '⟩'}.get(word, word), kind))
     return tokens
 
@@ -524,7 +532,7 @@ deep_lint = document_query(deep, 13)
 assert 'LINT_DEEP_NESTING' in [f['code'] for f in deep_lint['findings']]
 # Reader nesting is an explicit resource boundary: accept exactly the
 # documented maximum, then recover with a diagnostic one body beyond it.
-for nesting, valid in ((255, True), (256, False)):
+for nesting, valid in ((4095, True), (4096, False)):
     nested = ('air 4.0;module @m{def @f(%c:i1)->i8 as ^r{' + 'if %c{' * nesting +
               '<1:i8|^r>' + '}else{<0:i8|^r>}' * nesting +
               '}def @survivor()->i8 as ^r{<0:i8|^r>}}')
@@ -540,12 +548,12 @@ for nesting, valid in ((255, True), (256, False)):
             assert '@survivor' in {d['name'] for d in names_after_limit}
         overflow = document_query(nested, 2)
         assert [d['code'] for d in overflow] == ['P053']
-        opening = len('air 4.0;module @m{def @f(%c:i1)->i8 as ^r{') + 255 * len('if %c{') + len('if %c')
+        opening = len('air 4.0;module @m{def @f(%c:i1)->i8 as ^r{') + 4095 * len('if %c{') + len('if %c')
         point = {'byte': opening, 'line': 1, 'column': opening + 1}
         assert overflow[0]['range'] == {'start': point, 'end': {**point, 'byte': opening + 1, 'column': opening + 2}}
         join_overflow = document_query(join_nested, 2)
         assert [d['code'] for d in join_overflow] == ['P053']
-        join_opening = len(join_prefix) + sum(map(len, join_heads[:255])) + len('join ^k255()')
+        join_opening = len(join_prefix) + sum(map(len, join_heads[:4095])) + len('join ^k4095()')
         join_point = {'byte': join_opening, 'line': 1, 'column': join_opening + 1}
         assert join_overflow[0]['range'] == {
             'start': join_point,
@@ -606,7 +614,6 @@ air_recovery_cases = {
     'P032': 'air 4.0;module @m{def @f()->i8 as ^r{let %x=1:i8;<0:i8|^r>}}',
     'P021': 'air 4.0;module @m{def @f(%x:i8)->i8 as ^r{let %y=add(%x:i8,1:i8);<%y|^r>}}',
     'P022': 'air 4.0;module @m{def @f()->i8 as ^r{let %y=add(add(1:i8,2:i8),3:i8);<%y|^r>}}',
-    'P023': 'air 4.0;module @m{def @f()->i8 as ^r{let %y=add(1.0:i8,2:i8);<%y|^r>}}',
     'P024': 'air 4.0;module @m{def @f()->i8 as ^r{let %y=add(true,1:i8);<%y|^r>}}',
     'P025': 'air 4.0;module @m{def @f()->i8 as ^r{jump ^k;<0:i8|^r>}}',
 }

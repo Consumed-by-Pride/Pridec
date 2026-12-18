@@ -67,8 +67,8 @@ void Parser::body(Function& f) {
     vector<Frame> stack;
     auto enter = [&]() {
         // Also bound depth for downstream consumers of the owning module.
-        if (stack.size() + enclosing_bodies >= 256)
-            error("P053", "reader nesting budget exhausted (256 AIR bodies)");
+        if (stack.size() + enclosing_bodies >= 4096)
+            error("P053", "reader nesting budget exhausted (4096 AIR bodies)");
         auto index = f.blocks.size();
         auto node = open("air.body");
         auto at = position();

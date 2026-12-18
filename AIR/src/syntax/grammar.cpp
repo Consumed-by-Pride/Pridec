@@ -53,9 +53,22 @@ void Grammar::air() {
         {R::Primitive, T::LeftParen, R::AirValue, T::Comma, R::AirValue, T::RightParen});
     add(R::AirOperation,
         {R::Conversion, T::LeftParen, R::AirValue, T::RightParen, T::Colon, T::Type});
+    add(R::AirOperation,
+        {T::Load, T::LeftParen, R::AirValue, T::RightParen, T::Colon, T::Type});
+    add(R::AirOperation,
+        {T::Stack, T::LeftParen, R::AirValue, T::RightParen, T::Colon, T::Type});
+    add(R::AirOperation,
+        {T::Fnptr, T::LeftParen, {T::Global, U::Callee}, T::RightParen, T::Colon, T::Type});
+    add(R::AirOperation,
+        {T::Calli, R::AirArguments, T::Colon, T::Type});
+    add(R::AirOperation,
+        {T::Store, T::LeftParen, R::AirValue, T::Comma, R::AirValue, T::RightParen});
+    add(R::AirOperation,
+        {T::Addr, T::LeftParen, R::AirValue, T::Comma, R::AirValue, T::RightParen});
     add(R::AirOperation, {T::Call, {T::Global, U::Callee}, R::AirArguments});
     add(R::AirValue, {{T::Local, U::Operand}});
     add(R::AirValue, {T::Integer, T::Colon, T::Type});
+    add(R::AirValue, {{T::Version, U::Decimal}, T::Colon, T::Type});
     add(R::AirArguments, {T::LeftParen, R::AirFirst, T::RightParen});
     add(R::AirFirst, {R::AirValue, R::AirMore});
     add(R::AirFirst, {});
@@ -89,9 +102,13 @@ void Grammar::lair() {
         {T::Branch, R::LairValue, T::Comma, R::Edge, T::Comma, R::Edge, T::Semicolon});
     add(R::LairOperation, {R::Primitive, R::LairValue, T::Comma, R::LairValue});
     add(R::LairOperation, {R::Conversion, R::LairValue});
+    add(R::LairOperation, {T::Load, R::LairValue});
+    add(R::LairOperation, {T::Store, R::LairValue, T::Comma, R::LairValue});
+    add(R::LairOperation, {T::Addr, R::LairValue, T::Comma, R::LairValue});
     add(R::LairOperation, {T::Call, {T::Global, U::Callee}, R::LairArguments});
     add(R::LairValue, {{T::Local, U::Operand}});
     add(R::LairValue, {T::Integer});
+    add(R::LairValue, {{T::Version, U::Decimal}});
     add(R::LairArguments, {T::LeftParen, R::LairFirst, T::RightParen});
     add(R::LairFirst, {R::LairValue, R::LairMore});
     add(R::LairFirst, {});

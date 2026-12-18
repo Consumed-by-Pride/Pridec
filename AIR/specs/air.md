@@ -11,10 +11,18 @@ body     = "{", command, "}" ;
 command  = {binding}, end ;
 binding  = "let", local, "=", operation, ";" ;
 operation = op, "(", value, ",", value, ")" | cvt, "(", value, ")", ":", type
-         | "call", global, args ;
-op       = "add" | "sub" | "mul" | "eq" | "ult" ;
-cvt      = "trunc" | "zext" | "sext" ;
-value    = local | natural, ":", type ;
+         | "load", "(", value, ")", ":", type
+         | "stack", "(", value, ")", ":", type
+         | "fnptr", "(", global, ")", ":", type
+         | "calli", args, ":", type
+         | mem, "(", value, ",", value, ")" | "call", global, args ;
+op       = "add" | "sub" | "mul" | "eq" | "ult"
+         | "fdiv" | "feq" | "flt" | "fle" ;
+cvt      = "trunc" | "zext" | "sext"
+         | "fpext" | "fptrunc" | "sitofp" | "uitofp"
+         | "fptosi" | "fptoui" | "bitcast" ;
+mem      = "store" | "addr" ;
+value    = local | (natural | decimal), ":", type ;
 args     = "(", [value, {",", value}], ")" ;
 end      = "⟨", value, "|", dest, "⟩"
          | "if", value, body, "else", body
@@ -35,6 +43,9 @@ A body has exactly one final command. No fallthrough after a cut, implicit retur
 - `jump ^k(args);` transfers control to a local join, binding all arguments simultaneously, with exact arity and types. There is no return to the jump site. `⟨v | ^k⟩` transfers one value to a unary join or to the function's return consumer. `jump` is not a second spelling for function return.
 - `trap;` ends the entire computation abnormally. It has no successor, no fabricated return value and cannot be optimized into arbitrary behavior. An infinite sequence of transfers diverges; it is not a trap.
 - A conversion binding `let %r = sext(%x) : i64;` is the only binding whose result type is written: the operand carries its own width and the annotation names the result. `trunc` requires a narrower result, `zext` and `sext` a wider one; a same-width conversion is rejected. The conversion operators and their exact meanings are defined in the [shared value model](text.md).
+- Float arithmetic reuses the operator spelling with float operands: `add`/`sub`/`mul` are IEEE-754 on `f32`/`f64`, and `fdiv` is IEEE division — total, yielding infinities and NaN instead of trapping. `feq`/`flt`/`fle` are the IEEE comparisons producing `i1` (NaN compares false); `eq` remains the bit-pattern comparison and `ult` the integer ordering. The float conversions ride the same annotated-unary binding as `trunc`/`zext`/`sext`, and `bitcast` reinterprets equal bit sizes. Exact meanings are defined in the [shared value model](text.md).
+- `fnptr` and `calli` carry function values (decision 5). `let %p = fnptr(@f) : ptr;` names a module function's code address; `let %r = calli(%fp, %env, %a) : i64;` calls through a code pointer with an explicit argument list and result type, because the callee's signature is not recoverable from the operand. Both are ordered bindings like `call`: their effects ride the state chain in binding order. The argument convention is the producer's business — AIR checks that the target is a `ptr` and that each argument is a well-typed value, not that they match any signature.
+- `load`, `store`, `addr` and `stack` are ordered bindings: like `call`, their effects ride the state chain in binding order and the optimizer may not reorder across them. `let %v = load(%p) : i64;` names the loaded type; `let %u = store(%p, %v);` returns `%v`; `let %q = addr(%p, %n);` adds a byte offset; `let %s = stack(%n) : ptr;` reserves `%n` bytes of data stack. Their exact meanings are defined in the [shared value model](text.md).
 
 ## How the calculus fits
 
