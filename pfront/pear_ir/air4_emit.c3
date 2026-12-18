@@ -344,12 +344,17 @@ fn long agg_size(Ctx* c, Node* tn)
         Node* decl = tn.resolved;
         if (decl != null && (decl.kind == Nk.N_DECL_STRUCT || decl.kind == Nk.N_DECL_UNION))
         {
+            // A struct packs its fields in sequence; a C union overlays every
+            // member at offset 0, so its size is the widest member's.
+            bool is_union = decl.kind == Nk.N_DECL_UNION;
             long total = 0;
             for (usz i = 0; i < decl.child_count; i++)
             {
                 Node* f = decl.children[i];
                 if (f == null || f.kind != Nk.N_DECL_FIELD) { continue; }
-                total = total + agg_size(c, f.type_ann);
+                long fs = agg_size(c, f.type_ann);
+                if (is_union) { if (fs > total) { total = fs; } }
+                else { total = total + fs; }
             }
             return total;
         }
@@ -398,16 +403,19 @@ fn AggInfo* agg_build_decl(Ctx* c, Node* decl)
     c.agg_map_n = c.agg_map_n + 1;
     ai.size = 0;
     ai.n = 0;
+    bool is_union = decl.kind == Nk.N_DECL_UNION;
     for (usz i = 0; i < decl.child_count && ai.n < 64; i++)
     {
         Node* f = decl.children[i];
         if (f == null || f.kind != Nk.N_DECL_FIELD) { continue; }
         AggField* af = &ai.f[ai.n];
         af.name_id = f.name_id;
-        af.off = ai.size;
+        af.off = is_union ? 0 : ai.size;
         af.ty = ty_unset();
         ty_from_node(f.type_ann, c, &af.ty);
-        ai.size = ai.size + agg_size(c, f.type_ann);
+        long fs = agg_size(c, f.type_ann);
+        if (is_union) { if (fs > ai.size) { ai.size = fs; } }
+        else { ai.size = ai.size + fs; }
         ai.n = ai.n + 1;
     }
     return ai;
@@ -2731,6 +2739,119 @@ fn Val lower_call(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
 
 // Returns true when a boolean test was emitted into *out; false for
 // unconditional patterns (wildcard / plain ident — the caller binds those).
+// Loads component `fi` out of the aggregate slot `sv` (decision 4: an
+// aggregate value IS its data-stack slot).  Shared by the struct and tuple
+// pattern lowerings, where a pattern reads a field before testing or binding.
+fn Val slot_comp_val(Ctx* c, Val sv, AggInfo* ai, int fi, Node* at)
+{
+    if (fi < 0 || fi >= ai.n)
+    {
+        fail(c, at, (char*)"pattern component is not in the aggregate layout");
+        return val_lit(0, ty_default(), false);
+    }
+    char[160] ss;
+    val_str(&sv, &ss[0], 160);
+    char[32] ob;
+    snprintf(&ob[0], 32, "%d", (int)ai.f[fi].off);
+    char* on = fresh(c, null);
+    if (c.err != null) { return val_lit(0, ty_default(), false); }
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, on);
+    emit_s(c, " = addr(");
+    emit_s(c, &ss[0]);
+    emit_s(c, ", ");
+    emit_s(c, &ob[0]);
+    emit_s(c, ":i64);\n");
+    char* vn = fresh(c, null);
+    if (c.err != null) { return val_lit(0, ty_default(), false); }
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, vn);
+    emit_s(c, " = load(%");
+    emit_s(c, on);
+    emit_s(c, ") : ");
+    emit_s(c, &ai.f[fi].ty.air[0]);
+    emit_s(c, ";\n");
+    return val_name(vn, ai.f[fi].ty);
+}
+
+// A pattern against an aggregate slot: `{ x: 0, y }` on a record, `(a, 0)` on
+// a tuple.  A plain binder or wildcard always matches, so it contributes no
+// test; anything else loads the component and tests it recursively.
+fn bool pat_test_agg(Ctx* c, Node* pat, Val sv, Val* out) @noinline
+{
+    if (!sv.ty.set || sv.ty.agg == null)
+    {
+        fail(c, pat, (char*)"pattern needs an aggregate scrutinee");
+        return false;
+    }
+    AggInfo* ai = sv.ty.agg;
+    bool have = false;
+    Val acc;
+    for (usz i = 0; i < pat.child_count; i++)
+    {
+        Node* f = pat.children[i];
+        if (f == null) { continue; }
+        int fi = -1;
+        Node* sub = null;
+        if (pat.kind == Nk.N_PAT_STRUCT)
+        {
+            if (f.kind != Nk.N_PAT_FIELD) { continue; }
+            for (int k = 0; k < ai.n; k++)
+            {
+                if (f.name_id != 0 && ai.f[k].name_id == f.name_id) { fi = k; break; }
+            }
+            if (fi < 0)
+            {
+                fail(c, f, (char*)"struct pattern names a field not in the layout");
+                return false;
+            }
+            if (f.child_count < 1) { continue; }
+            sub = f.children[0];
+        }
+        else
+        {
+            fi = (int)i;
+            if (fi >= ai.n)
+            {
+                fail(c, pat, (char*)"tuple pattern has more components than the value");
+                return false;
+            }
+            sub = f;
+        }
+        if (sub == null || sub.kind == Nk.N_PAT_IDENT || sub.kind == Nk.N_PAT_WILDCARD) { continue; }
+        Val fv = slot_comp_val(c, sv, ai, fi, sub);
+        if (c.err != null) { return false; }
+        Val t;
+        bool had = pat_test(c, sub, fv, &t);
+        if (c.err != null) { return false; }
+        if (!had) { continue; }
+        if (!have) { acc = t; have = true; }
+        else
+        {
+            char[160] as;
+            char[160] bs;
+            val_str(&acc, &as[0], 160);
+            val_str(&t, &bs[0], 160);
+            char* mn = fresh(c, null);
+            if (c.err != null) { return false; }
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, mn);
+            emit_s(c, " = mul(");
+            emit_s(c, &as[0]);
+            emit_s(c, ", ");
+            emit_s(c, &bs[0]);
+            emit_s(c, ");\n");
+            acc = val_name(mn, ty_i1());
+        }
+    }
+    if (!have) { return false; }
+    *out = acc;
+    return true;
+}
+
 fn bool pat_test(Ctx* c, Node* pat, Val sv, Val* out)
 {
     if (c.err != null) { return false; }
@@ -2896,6 +3017,21 @@ fn bool pat_test(Ctx* c, Node* pat, Val sv, Val* out)
             *out = acc;
             return true;
         }
+        case Nk.N_PAT_STRUCT:
+            if (sv.lit)
+            {
+                fail(c, pat, (char*)"struct pattern through a literal aggregate");
+                return false;
+            }
+            return pat_test_agg(c, pat, sv, out);
+        case Nk.N_PAT_TUPLE:
+            if (pat.child_count == 0) { return false; }
+            if (sv.lit)
+            {
+                fail(c, pat, (char*)"tuple pattern through a literal aggregate");
+                return false;
+            }
+            return pat_test_agg(c, pat, sv, out);
         default:
             {
                 char[200] tm;
@@ -2912,6 +3048,51 @@ fn void bind_pat_idents(Ctx* c, Node* pat, Val sv)
     {
         char* src = c.names.text(pat.name_id);
         reg_var(c, src, sv);
+        return;
+    }
+    // `{ x, y: v }` / `P { x }` record pattern and `(a, b)` tuple pattern over
+    // an aggregate slot: each plain binder names one component's value.
+    if ((pat.kind == Nk.N_PAT_STRUCT || pat.kind == Nk.N_PAT_TUPLE) &&
+        sv.ty.set && sv.ty.agg != null)
+    {
+        AggInfo* ai = sv.ty.agg;
+        for (usz i = 0; i < pat.child_count; i++)
+        {
+            Node* f = pat.children[i];
+            if (f == null) { continue; }
+            int fi = -1;
+            Node* sub = null;
+            if (pat.kind == Nk.N_PAT_STRUCT)
+            {
+                if (f.kind != Nk.N_PAT_FIELD) { continue; }
+                for (int k = 0; k < ai.n; k++)
+                {
+                    if (f.name_id != 0 && ai.f[k].name_id == f.name_id) { fi = k; break; }
+                }
+                if (fi < 0 || f.child_count < 1) { continue; }
+                sub = f.children[0];
+            }
+            else
+            {
+                fi = (int)i;
+                if (fi >= ai.n) { continue; }
+                sub = f;
+            }
+            if (sub == null) { continue; }
+            if (sub.kind == Nk.N_PAT_IDENT)
+            {
+                char* src = c.names.text(sub.name_id);
+                if (src == null) { continue; }
+                Val fv = slot_comp_val(c, sv, ai, fi, sub);
+                if (c.err != null) { return; }
+                reg_var(c, src, fv);
+            }
+            else if (sub.kind == Nk.N_PAT_STRUCT || sub.kind == Nk.N_PAT_TUPLE)
+            {
+                fail(c, sub, (char*)"nested bare patterns are not yet lowered to AIR 4");
+                return;
+            }
+        }
         return;
     }
     // Constructor pattern — the value is already the payload (newtype ctor
@@ -3707,6 +3888,7 @@ fn void emit_end(Ctx* c, Node* e, Dest d)
         case Nk.N_EXPR_INDEX:
         case Nk.N_EXPR_SIZEOF:
         case Nk.N_EXPR_ALIGNOF:
+        case Nk.N_EXPR_OFFSETOF:
         case Nk.N_EXPR_NULL:
         case Nk.N_EXPR_POISON:
         {
@@ -4112,6 +4294,7 @@ fn void emit_stmt(Ctx* c, Node* e)
                 for (usz i = 0; i < pat.child_count; i++)
                 {
                     Node* cp = pat.children[i];
+                    if (cp != null && cp.kind == Nk.N_PAT_WILDCARD) { continue; }
                     if (cp == null || cp.kind != Nk.N_PAT_IDENT)
                     {
                         fail(c, pat, (char*)"only plain binders in a tuple binding");
@@ -4981,6 +5164,46 @@ fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
             return lower_deref(c, e, preferred);
         case Nk.N_EXPR_INDEX:
             return lower_index(c, e, preferred);
+        case Nk.N_EXPR_OFFSETOF:
+        {
+            // `offset_of(T, field)`: the packed byte offset of the field in the
+            // record's slot layout — the same offset rule `base.field` reads.
+            // The result is the expected integer type (i64 in practice).
+            int off = -1;
+            if (e.type_ann != null && e.name_id != 0)
+            {
+                AggInfo* ai = null;
+                if (e.type_ann.kind == Nk.N_DECL_STRUCT || e.type_ann.kind == Nk.N_DECL_UNION)
+                {
+                    ai = agg_build_decl(c, e.type_ann);
+                }
+                else if (e.type_ann.resolved != null &&
+                         (e.type_ann.resolved.kind == Nk.N_DECL_STRUCT ||
+                          e.type_ann.resolved.kind == Nk.N_DECL_UNION))
+                {
+                    ai = agg_build_decl(c, e.type_ann.resolved);
+                }
+                else if (e.type_ann.kind == Nk.N_TY_TUPLE)
+                {
+                    ai = agg_build_tuple(c, e.type_ann);
+                }
+                if (ai != null)
+                {
+                    for (int i = 0; i < ai.n; i++)
+                    {
+                        if (ai.f[i].name_id == e.name_id) { off = (int)ai.f[i].off; break; }
+                    }
+                }
+            }
+            if (off < 0)
+            {
+                fail(c, e, (char*)"offset_of field is not in the type's layout");
+                return val_lit(0, ty_default(), false);
+            }
+            TyInfo t = ty_unset();
+            if (exp != null && exp.set) { t = *exp; }
+            return val_lit((ulong)off, t, false);
+        }
         case Nk.N_EXPR_SIZEOF:
         case Nk.N_EXPR_ALIGNOF:
         {
@@ -5076,6 +5299,14 @@ fn void bind_clause(Ctx* c, Node* pat)
                 bind_pat_idents(c, pat.children[i], *pv);
             }
         }
+        return;
+    }
+    // `{ x: v }` / `P { x }` over the single parameter's struct or union slot,
+    // and `(a, b)` over a tuple parameter.
+    if (c.arity == 1 && (pat.kind == Nk.N_PAT_STRUCT || pat.kind == Nk.N_PAT_TUPLE))
+    {
+        Val* pv = lookup_var(c, c.slot_src[0]);
+        if (pv != null) { bind_pat_idents(c, pat, *pv); }
     }
 }
 

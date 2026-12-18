@@ -1,0 +1,8 @@
+air 4.0;
+module @Pfront {
+  def @unwrap(%air4_p0: ptr) -> i32 as ^done {
+  let %air4_tmp_0 = addr(%air4_p0, 0:i64);
+  let %air4_tmp_1 = load(%air4_tmp_0) : i32;
+  ⟨ %air4_tmp_1 | ^done⟩
+  }
+}
