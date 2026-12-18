@@ -4199,6 +4199,8 @@ fn void emit_end(Ctx* c, Node* e, Dest d)
         case Nk.N_EXPR_DEREF:
         case Nk.N_EXPR_TUPLE:
         case Nk.N_EXPR_STRUCT_LIT:
+        case Nk.N_EXPR_ALLOC:
+        case Nk.N_EXPR_FREE:
         {
             // A dereference of something positively known not to be a
             // pointer is undefined behaviour (the frontend warns at the
@@ -4629,6 +4631,28 @@ fn void emit_stmt(Ctx* c, Node* e)
     if (c.err != null || e == null) { return; }
     switch (e.kind)
     {
+        case Nk.N_STMT_DEFER:
+        {
+            // v1 covers `defer free(...)`: over data-stack slots the free
+            // is a no-op, so the deferred body emits nothing. Anything else
+            // needs real scope-exit emission and refuses with its location.
+            if (e.child_count >= 1)
+            {
+                Node* b = e.children[0];
+                bool isfree = b != null && b.kind == Nk.N_EXPR_FREE;
+                if (!isfree && b != null && b.kind == Nk.N_EXPR_CALL && b.name_id != 0)
+                {
+                    char* bn = c.names.text(b.name_id);
+                    isfree = bn != null && same(bn, "free");
+                }
+                if (!isfree)
+                {
+                    fail(c, e, (char*)"only `defer free(...)` is lowered (data-stack slots)");
+                    return;
+                }
+            }
+            return;
+        }
         case Nk.N_DECL_LET:
         {
             if (e.child_count < 2 ||
@@ -5553,6 +5577,88 @@ fn Val lower_val(Ctx* c, Node* e, char* preferred, TyInfo* exp)
             int idx = open_join(c, e, psrc, true, pri);
             if (c.err != null || idx < 0) { return val_lit(0, pri, true); }
             return join_primary_val(c, idx);
+        }
+        case Nk.N_EXPR_ALLOC:
+        {
+            // `alloc T` reserves the object's bytes on the data stack
+            // (decision 2, v1): the slot lives until the function returns,
+            // so no heap call is needed. The pointee rides the pointer type
+            // so `p[i]` scales by the element.
+            Node* aty = e.type_ann;
+            if (aty == null && e.child_count >= 1) { aty = e.children[0]; }
+            if (aty == null)
+            {
+                fail(c, e, (char*)"alloc needs a type");
+                return val_lit(0, ty_default(), false);
+            }
+            TyInfo elem = ty_unset();
+            if (aty.kind == Nk.N_TY_ARRAY && aty.child_count >= 1)
+            {
+                ty_from_node(aty.children[0], c, &elem);
+            }
+            else
+            {
+                ty_from_node(aty, c, &elem);
+            }
+            Val slot;
+            if (aty.kind == Nk.N_TY_ARRAY && aty.child_count >= 2)
+            {
+                Node* ec = aty.children[0];
+                Node* cnt = aty.children[1];
+                long es = agg_size(c, ec);
+                if (cnt != null && cnt.kind == Nk.N_EXPR_INT)
+                {
+                    slot = emit_stack_slot(c, es * (long)cnt.p.ival, preferred);
+                }
+                else
+                {
+                    // A dynamic count: `stack(mul(count, elem_size))`.
+                    TyInfo ity = ty_make((char*)"i64", 64, true);
+                    Val cv = lower_val(c, cnt, null, &ity);
+                    if (c.err != null) { return cv; }
+                    if (!coerce(c, &cv, ity, cnt)) { return cv; }
+                    char[160] cs;
+                    val_str(&cv, &cs[0], 160);
+                    char* szn = fresh(c, null);
+                    if (c.err != null) { return val_lit(0, ty_default(), false); }
+                    emit_indent(c);
+                    emit_s(c, "let %");
+                    emit_s(c, szn);
+                    emit_s(c, " = mul(");
+                    emit_s(c, &cs[0]);
+                    emit_s(c, ", ");
+                    char[32] eb;
+                    snprintf(&eb[0], 32, "%d:i64", (int)es);
+                    emit_s(c, &eb[0]);
+                    emit_s(c, ");\n");
+                    char* pn = fresh(c, preferred);
+                    if (c.err != null) { return val_lit(0, ty_default(), false); }
+                    emit_indent(c);
+                    emit_s(c, "let %");
+                    emit_s(c, pn);
+                    emit_s(c, " = stack(%");
+                    emit_s(c, szn);
+                    emit_s(c, ") : ptr;\n");
+                    slot = val_name(pn, ty_ptr(c, elem));
+                    if (c.err != null) { return slot; }
+                    return slot;
+                }
+            }
+            else
+            {
+                slot = emit_stack_slot(c, agg_size(c, aty), preferred);
+            }
+            if (c.err != null) { return slot; }
+            slot.ty = ty_ptr(c, elem);
+            if (c.err != null) { return slot; }
+            return slot;
+        }
+        case Nk.N_EXPR_FREE:
+        {
+            // Data-stack slots live until the function returns (decision 2
+            // v1): `free` is a no-op. The argument is a pure value in the
+            // corpus, so nothing is emitted for it either.
+            return val_lit(0, ty_unit(), true);
         }
         case Nk.N_EXPR_DEREF:
             return lower_deref(c, e, preferred);
