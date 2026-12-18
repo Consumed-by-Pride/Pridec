@@ -1,10 +1,16 @@
 # Higher-Order & Scoped Effects (HOSE) in Pride
 
-**Status: Core algebraic effects are fully working and exec-verified (43/47
-exec tests pass). The HOSE fiber engine, prompt markers, and dynamic-winding
-are implemented in `compiler_rt.c` and callable via `stdlib/pride/effects.pie`.
-The full structured concurrency layer (`effect_async/`) exists as a stdlib
-API but is untested end-to-end.**
+**Status (2026-12-17): the pre-boundary C line it also describes — the C-target
+exec runner — was deleted at the 2026-11-27 campaign boundary
+(`docs/pride/RUNNING.md` §4), so "exec-verified (43/47)" is history. The HOSE
+runtime itself is back in the tree as first-class modules: the four
+`__pride_fiber_*` symbols in `runtime/pride_fiber.c`, and the 22 non-fiber
+`__pride_*` bindings `stdlib/pride/effects.pie` declares (handler dispatch,
+prompt markers, two-part continuations, dynamic-wind, local environment,
+evidence) in `runtime/pride_hose.{h,c}`. The 12 `stdlib/sys/mem_ops.pie`
+symbols live in `runtime/pride_memops.{h,c}`. Contracts:
+`docs/specs/RUNTIME_ABI.md`; tests: `tests/runtime/test_{fiber,hose,memops}.c`
+(`make test-runtime`).**
 
 ---
 
@@ -81,9 +87,11 @@ let r : i64 = handle inner(10)
 ### Layer 2 — HOSE: Hybrid Fiber + Prompt Engine (Runtime-only)
 
 The second layer is not surfaced as language syntax — it's accessible via the
-`stdlib/pride/effects.pie` extern bindings to `compiler_rt.c`.
+`stdlib/pride/effects.pie` extern bindings: the whole surface now lives in
+`runtime/pride_fiber.c` (fibers) and `runtime/pride_hose.c` (everything else,
+ported from the pre-boundary `runtime/compiler_rt.c` §4).
 
-**Implemented in `runtime/compiler_rt.c` (§4):**
+**All rows below are implemented in `runtime/` again:**
 
 | Component | C symbol | What it does |
 |---|---|---|
@@ -120,8 +128,11 @@ The second layer is not surfaced as language syntax — it's accessible via the
 
 **What is NOT tested end-to-end:**
 - The fiber engine (`fiber_spawn`/`fiber_resume`/`fiber_yield`) — the ucontext
-  implementation in compiler_rt.c is present and complete, but no exec test
-  exercises it through the full pipeline
+  implementation was in the deleted compiler_rt.c and is now `runtime/pride_fiber.c`,
+  with unit tests in `tests/runtime/test_fiber.c`; no end-to-end exec test
+  exercises it through the full pipeline. The prompt / dynamic-wind / local /
+  evidence / continuation engine has the same standing: `runtime/pride_hose.c`,
+  unit tests in `tests/runtime/test_hose.c`
 - The `stdlib/effect_async/` modules (nursery, timeout, bracket, fiber_pool,
   epoll_handler, uring_handler) — these compile to valid IR but require a
   running event loop to be meaningful; no integration test exists
@@ -156,7 +167,7 @@ stack depth between the perform site and the handler.  For shallow stacks
 ## The `pride.effects` Stdlib API
 
 ```pie
--- §4a Algebraic effects (extern bindings to compiler_rt.c)
+-- §4a Algebraic effects (extern bindings; implementation now in runtime/pride_hose.c)
 fn push_handler : (i64, i64, i64, ptr) -> i64
 fn pop_handler  : () -> ()
 fn complete     : () -> ()

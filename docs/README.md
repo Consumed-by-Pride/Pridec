@@ -40,10 +40,16 @@ docs/
 │   ├── MSP_STAGE5_6_DESIGN.md
 │   ├── SASI_DESIGN.md   / SASI_OPT_DESIGN.md
 │   ├── CMTT_AND_MODAL.md contextual modal type theory
-│   └── HOSE_AND_EFFECTS.md algebraic effects and handlers
+│   ├── HOSE_AND_EFFECTS.md algebraic effects and handlers
+│   ├── MEMORY_MODEL_V0.md   P1 substrate design + measured B2n2 floor
+│   └── RUNTIME_PLAN.md      what runtime/ is, its measured gaps, the phased plan
+├── runtime/            what a native backend links (src):
+│   ├── pride_rt.{h,c}      P1 data stacks + B2 page policy
+│   └── pride_fiber.{h,c}   the four __pride_fiber_* symbols the AIR lowering calls
 ├── specs/               the .air boundary contract
 │   ├── AIR.md           AIR 2.0
-│   └── AIR3.md          AIR 3.0, and the low profile pfrontc emits
+│   ├── AIR3.md          AIR 3.0, and the low profile pfrontc emits
+│   └── RUNTIME_ABI.md   what a native backend must link: fiber quartet, libc, owed
 ├── dev/                 working notes for lowering and the conformance gate
 └── reference/           stable, user-facing
     ├── v.md             the language specification

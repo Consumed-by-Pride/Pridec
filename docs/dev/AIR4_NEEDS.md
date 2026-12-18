@@ -57,9 +57,31 @@ needs a spec answer before lowering work starts. Counts are gap instances
 - **Permanent refusals** (3): mixed-width operands (`x01_precedence_matrix.pie`
   chained `a < b < c`, `08`, `137`) — strict first-operand-wins / exact-match
   call typing is frozen behavior, documented in the migration log.
-- **Known crash**: `fuzz/grammar/s02_0700.pie` panics in
-  `air4_emit.lower_call` (air4_emit.c3:1822) instead of refusing — must
-  become a located refusal.
+- **Was a crash, now a located refusal** (2026-12-18): `fuzz/grammar/s02_0700.pie`
+  (a 700-deep `|>` chain) recursed through `lower_val -> lower_binary ->
+  lower_call_args` (a 4 KiB frame per level) and died by SIGSEGV. `lower_val` is
+  now a depth-bounded wrapper (`MAX_NEST = 160` in `air4_emit.c3`) around
+  `lower_val_inner`, so the same source reports
+  `s02_0700.pie:3:2707: AIR 4 lowering: expression nests too deeply for AIR 4`
+  and writes no file. The two `s02_*` deep-pipeline fixtures are now in the
+  control-flow-depth family below.
+- **Nested generic call inference** (fixed 2026-12-17): `id(id(n))` over
+  `fn id<T> : T -> T` failed with `value type does not match the AIR 4 operand
+  type: have i32 want i64` — `infer_ty` only looked up the callee by its
+  schema name, saw the monomorphized `id_i32` was not registered yet, and
+  returned `unset`, so the outer instantiation bound `T` to the `i64` default.
+  `infer_ty`'s `N_EXPR_CALL` arm now instantiates a generic callee on demand
+  (the same `instantiate_generic` path `lower_call_args` uses), so nested
+  applications monomorphize to the concrete result type
+  (`conformance/cases/42_nested_generic_ok.pie` now lowers and checks).
+- **Mixed-width shift counts** (fixed 2026-12-17): `v >> n` with `v : u64`,
+  `n : i32` refused with `operands have different AIR 4 widths`; `air_low`
+  coerces the count to the value's type, and the AIR 4 helper takes both
+  operands at one width. `lower_binary` now emits the explicit conversion
+  (`sext`/`zext`/`trunc`, via `emit_conv`) for a shift count, so
+  `conformance/cases/137_bitwise_ops.pie` lowers and checks.
+  The census after both fixes is **276/495** with 0 PFRONT INFRA rows (was
+  270/494 with the crash, 274/495 after the nesting guard).
 
 ## Proposed decisions (design records, 2026-12-17)
 
@@ -135,3 +157,119 @@ Adoption order follows the performance goal (1.3–1.5× vs hand-tuned C++):
 Open calls (not settled): floats in-kernel vs extended-artifact dialect;
 `calli` shape (value pair vs closure-object pointer); address-space count
 in v1 (start with arena/global/extern).
+
+## Status after the Rung 4–6c merge and the merge-recovery round (2026-12-18)
+
+Merge of upstream `arena/1540943a-pridec` (Rungs 4–6c: aggregate data-stack
+slots, field reads/writes, payload enums, alloc/free, `str` = (ptr, len),
+string interpolation, kernel floats) into this branch, then the coverage
+round that followed:
+
+*Status line (2026-12-18): coverage **410/497 valid sources lowered and
+verified, 87 gaps, 0 invalid** (`make test-pfront-air4-coverage`, rc=2 —
+the gate is deliberately red until the corpus is complete). `make test` rc=0;
+pfront 261 pass; stdlib self-clean 261/261.*
+
+What the merge recovery fixed:
+
+- **AIR 4 emitter independence restored.** Rung 6 reached into
+  `air_lower::lit_decode` for string literals. `tests/air/boundary.sh`
+  (this branch's gate) requires AIR4_EMIT to import no AIR 3.1 side, so the
+  decoder is now `a4_lit_decode` in `air4_emit.c3` (same escapes).
+- **`ptr` representable again** — upstream had dropped the bare `ptr`
+  builtin from `ty_from_node` when `str` landed, refusing 7 more sources.
+  It lowers as a byte pointer (`*u8`), so `p[i]` scales by one and `*p`
+  loads a byte.
+- **Set-theoretic type annotations** `A ∪ B`, `A ∩ B`, `¬A` resolve to their
+  widest/narrowest representable member (`IntOrBool`, `(bool ∪ f64)`).
+- **Address-of `&expr`** (`lower_ref`): an aggregate binding is already its
+  slot pointer; a scalar is copied into a fresh data-stack slot; a non-local
+  operand is a located refusal. No new op.
+- **Unqualified payload-enum constructors** `A(5)` resolve through the
+  variant's parent (`E.A(x)` was already handled).
+- **Tuple inference**: `infer_ty` builds a tuple layout from its components
+  and tries every branch of an unannotated `if`, so
+  `let (a, b) = if c then (x, y) else (z, w)` binds from a join.
+- **Extern declarations skipped, calls still refused**:
+  `extern fn f : ...` / bodyless `fn f : ... #[extern]` no longer fail with
+  "function has no clauses"; only a call to one refuses.
+- **`ty-path` (`mod.Type`) reachable again** (it sat after the `N_TY_NAME`
+  guard) and resolves through the program's type declarations.
+- **`p[i]` / `p[i] = v` on a pointer-typed lowered base** (`r.buf[r.tail]`)
+  and on a `ptr`-annotated parameter (`fn f : ptr -> i64`).
+- **`&` / pointer-integer casts** are still deliberately unfused:
+  `pointer <-> integer casts are not yet lowered` stays a refusal
+  (decision 2 defers ptr↔int), and `184_memory_layout.pie` hits it.
+- **Negative decimal literals**: AIR's decimal literal syntax is unsigned;
+  a folded negative (`~1.5` with no source text, or `-1.5`) lowers to
+  `sub(0.0:T, |x|.0:T)` and an integer literal retagged to a float gets its
+  decimal text (or `sub(0.0, ...)` when negative).
+- **Loop table reuse bug** (pre-existing, exposed by the merge order):
+  `Ctx.loops` is a flat table reused across functions; a `for`/`loop` after
+  a `do-while` inherited its `posttest` phase bit and emitted back-edges
+  with an extra `0:i1` argument. Both reset it.
+- **`lower_val` depth guard restored** (`MAX_NEST = 160`, wrapper +
+  `lower_val_inner`): `x12_deep_rewrite.pie`'s 380-deep `wrap(...)` chain
+  was a SIGSEGV; now a located refusal. `x08_deep_nesting`/`x09_torture_scale`
+  now report the same refusal (they were `0 function(s)` silently before).
+- **`defer <call>`** traps in the unreachable continuation instead of
+  refusing the function; a pure defer is dropped (AIR 4 has no scope-exit
+  edge).
+- **`base.field = v` on a literal aggregate** (`0 as *Chunk`) stores through
+  it; only a truly missing field is skipped.
+- **An integer body type never overrides a declared float result** (the
+  body-wins rule misread a folded `~1.5` as `i64`).
+
+Remaining gap families (87 gaps): effects `perform`/`handle`/`quote` (19),
+first-class function types `ty-fn` (16), slices/arrays (9), extern calls (12),
+`syscall` (5), `lambda` (3), `Rewrite` handles (3), pointer↔int casts (3),
+`ty-generic`/`ty-path`/`ty-forall` signatures, `fn` expressions (`rewrite`),
+one `i128`, one `⊥`, one missing-field literal — plus the deep-nesting
+refusals. None of these are emitter bugs except the resolver/type gaps
+named above that were already fixed.
+
+### Follow-up round: 410 → 416/497 (2026-12-18, `ab4fcd1`)
+
+*Status line (2026-12-18): coverage **416/497 valid sources lowered and
+verified, 81 gaps, 0 invalid**.* All gates green (`make test` rc=0,
+`make test-pfront-air4` PASS, `make air-boundary` PASS).
+
+Merged from the remote branch's history (already ported onto the newer
+upstream tree):
+
+- `offset_of(T, field)` reads the aggregate layout (struct, union, tuple).
+- `expr_type_ann` reads a field declaration's annotation, so `p.field + n`
+  and `p.field[i]` type like an annotated ident.
+- A concrete `union` is an untagged C-union per `docs/reference/v.md` ("one
+  shared cell, fields reinterpret it"): members overlay at offset 0, size is
+  the widest member. The previous tagged layout made `u.b` read the wrong
+  bytes.
+- `coverage.py` reports a crashing/non-zero emitter exit or an
+  artifact/diagnostic mismatch as `EMITTER INFRA`, never as a lowering gap.
+- The deep-expression fix (`@noinline`, split large cases, heap argument
+  buffer) was already covered by this branch's `MAX_NEST` guard; the
+  `lower_call_args` heap buffer is not needed while the bound holds.
+
+New in this round:
+
+- **`&x` as a tail expression** — `N_EXPR_REF` was missing from `emit_end`'s
+  expression dispatch, so address-of worked only in `let` position.
+- **Or-pattern bindings** — `Circle(r) | Square(r) -> r` binds every
+  alternative's payload against the enum slot (variants share the payload
+  offset); the test is already an `i1` or over the alternatives.
+- **`unreachable` as a value** — opens the trap-join and yields a zero of
+  the context type (the statement form was already handled).
+- **Untyped runtime type errors are traps, not refusals** (Pride is untyped;
+  the frontend already warns): a decimal literal in an integer context
+  (`wants(2.5)`), a mismatched literal width, indexing or assigning through
+  a non-pointer, and a shift/bitwise/remainder on a float. Each opens the
+  trap-join (`join ^k { unreachable stmt } in { trap; }`) and the rest of
+  the block lowers in the unreachable continuation.
+
+Remaining 81 gaps by first refusal: effects `perform`/`handle`/`quote` (19),
+`ty-fn` first-class function values (13), `extern` calls (12), `ty-slice` (6),
+deep-expression `MAX_NEST` refusal (5), `syscall` (5), `ty-array` (3),
+pointer↔int casts (3, still deferred by decision 2 — `184_memory_layout`
+also hits `&` on floats), `lambda` (3), `fn` expressions in `rewrite` (3),
+globals (1), `ty-generic`/`ty-forall` (3), `i128` (1), array literals (2),
+`ref` on a non-local, `let _ : T = call(...)`, and `&` on a lifted type.

@@ -6277,7 +6277,15 @@ fn void Parser.skip_trailing_attrs(Parser* p)
         p.advance();
         if (p.check(Tk.TOKEN_LBRACK))
         {
+            // `#[attr]` / `#[a(x), b(y)]` trailing form: record each attribute
+            // like the leading form does, so `#[extern("sym")]` reaches the
+            // lowerings instead of being dropped as punctuation.
             p.advance();
+            while (!p.check(Tk.TOKEN_RBRACK) && !p.at_end())
+            {
+                p.grab_attr();
+                if (!p.accept(Tk.TOKEN_COMMA)) { break; }
+            }
             int depth = 1;
             while (depth > 0 && !p.at_end())
             {
