@@ -2205,7 +2205,7 @@ fn Val apply_binary(Ctx* c, int op, Val l, Val r, char* preferred, Node* e)
     return val_name(nm, ot);
 }
 
-fn Val lower_binary(Ctx* c, Node* e, char* preferred, TyInfo* exp)
+fn Val lower_binary(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
 {
     if (e.child_count != 2) { fail(c, e, (char*)"binary operator arity"); return val_lit(0, ty_default(), false); }
     int op = e.p.op;
@@ -2516,7 +2516,7 @@ fn Val lower_binary(Ctx* c, Node* e, char* preferred, TyInfo* exp)
     return apply_binary(c, op, l, r, preferred, e);
 }
 
-fn Val lower_unary(Ctx* c, Node* e, char* preferred, TyInfo* exp)
+fn Val lower_unary(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
 {
     if (e.child_count != 1) { fail(c, e, (char*)"unary operator arity"); return val_lit(0, ty_default(), false); }
     Tk op = (Tk)e.p.op;
@@ -2598,7 +2598,7 @@ fn void open_trap(Ctx* c, Node* at)
 // e carries the argument positions; `callee` supplies the name/resolution
 // (the callee ident for a plain call, the method node for a method/UFCS or
 // module-qualified call); `arg0` is the index of the first VALUE argument.
-fn Val lower_call_args(Ctx* c, Node* e, Node* callee, int arg0, char* preferred, TyInfo* exp)
+fn Val lower_call_args(Ctx* c, Node* e, Node* callee, int arg0, char* preferred, TyInfo* exp) @noinline
 {
     if (callee == null || e.child_count < (usz)arg0)
     {
@@ -2683,34 +2683,39 @@ fn Val lower_call_args(Ctx* c, Node* e, Node* callee, int arg0, char* preferred,
         open_trap(c, e);
         return val_lit(0, fe.res, true);
     }
-    char[4096] args;
+    // The argument buffer is heap-allocated: the emitter recurses through
+    // `lower_call_args` once per nested call, so a 4 KiB frame per level
+    // overflows the C stack on a deep `wrap(wrap(...))` source.
+    char* args = (char*)calloc(1, 4096);
+    if (args == null) { fail(c, e, (char*)"out of memory"); return val_lit(0, ty_default(), false); }
     args[0] = 0;
     for (int i = 0; i < nargs; i++)
     {
         TyInfo want = fe.param_ty[i];
         Val a = lower_val(c, e.children[i + arg0], null, want.set ? &want : null);
-        if (c.err != null) { return a; }
-        if (!coerce(c, &a, want, e.children[i + arg0])) { return a; }
+        if (c.err != null) { free(args); return a; }
+        if (!coerce(c, &a, want, e.children[i + arg0])) { free(args); return a; }
         char[160] piece;
         val_str(&a, &piece[0], 160);
-        if (i > 0) { append_str(&args[0], 4096, ", "); }
-        append_str(&args[0], 4096, &piece[0]);
+        if (i > 0) { append_str(args, 4096, ", "); }
+        append_str(args, 4096, &piece[0]);
     }
-    if (c.err != null) { return val_lit(0, ty_default(), false); }
+    if (c.err != null) { free(args); return val_lit(0, ty_default(), false); }
     char* rname = fresh(c, preferred);
-    if (c.err != null) { return val_lit(0, ty_default(), false); }
+    if (c.err != null) { free(args); return val_lit(0, ty_default(), false); }
     emit_indent(c);
     emit_s(c, "let %");
     emit_s(c, rname);
     emit_s(c, " = call @");
     emit_s(c, fe.name);
     emit_s(c, "(");
-    emit_s(c, &args[0]);
+    emit_s(c, args);
     emit_s(c, ");\n");
+    free(args);
     return val_name(rname, fe.res);
 }
 
-fn Val lower_call(Ctx* c, Node* e, char* preferred, TyInfo* exp)
+fn Val lower_call(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
 {
     if (e.child_count < 1)
     {
@@ -4307,7 +4312,353 @@ fn Val fit_to(Ctx* c, Val v, TyInfo to, char* preferred, Node* e)
     return val_name(rname, to);
 }
 
-fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp)
+fn Val lower_tuple_lit(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
+{
+    // A tuple value is its data-stack slot (decision 4): lower each
+    // component, reserve the slot, and store them at packed offsets.
+    int n = (int)e.child_count;
+    if (n < 1 || n > 16)
+    {
+        fail(c, e, (char*)"tuple literal arity not supported for a slot");
+        return val_lit(0, ty_default(), false);
+    }
+    TyInfo at = ty_unset();
+    bool have_ty = e.type_ann != null && ty_from_node(e.type_ann, c, &at) == 0 &&
+                   at.agg != null;
+    Val[16] cs;
+    long[16] offs;
+    long total = 0;
+    for (int i = 0; i < n; i++)
+    {
+        TyInfo* want = null;
+        if (have_ty && i < at.agg.n) { want = &at.agg.f[i].ty; }
+        cs[i] = lower_val(c, e.children[i], null, want);
+        if (c.err != null) { return cs[i]; }
+        offs[i] = total;
+        total = total + ty_size_of(&cs[i].ty);
+    }
+    if (!have_ty)
+    {
+        // No annotation: derive the layout from the lowered
+        // components so later field reads agree with the stores.
+        if (c.agg_n >= 512) { fail(c, e, (char*)"too many aggregate layouts"); return val_lit(0, ty_default(), false); }
+        AggInfo* ai = &c.agg_pool[c.agg_n];
+        c.agg_n = c.agg_n + 1;
+        ai.size = 0;
+        ai.n = n;
+        for (int i = 0; i < n; i++)
+        {
+            ai.f[i].name_id = 0;
+            ai.f[i].off = offs[i];
+            ai.f[i].ty = cs[i].ty;
+        }
+        ai.size = total;
+        at = ty_agg(c, ai);
+    }
+    Val slot = emit_stack_slot(c, at.agg.size, preferred);
+    if (c.err != null) { return slot; }
+    slot.ty = at;
+    char[160] ss;
+    val_str(&slot, &ss[0], 160);
+    for (int i = 0; i < n; i++)
+    {
+        if (cs[i].ty.set && cs[i].ty.agg == null && ty_size_of(&cs[i].ty) == 0) { continue; }
+        char[32] ob;
+        snprintf(&ob[0], 32, "%d", (int)offs[i]);
+        char* on = fresh(c, null);
+        if (c.err != null) { return slot; }
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, on);
+        emit_s(c, " = addr(");
+        emit_s(c, &ss[0]);
+        emit_s(c, ", ");
+        emit_s(c, &ob[0]);
+        emit_s(c, ":i64);\n");
+        char[160] vs;
+        val_str(&cs[i], &vs[0], 160);
+        char* un = fresh(c, null);
+        if (c.err != null) { return slot; }
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, un);
+        emit_s(c, " = store(%");
+        emit_s(c, on);
+        emit_s(c, ", ");
+        emit_s(c, &vs[0]);
+        emit_s(c, ");\n");
+    }
+    return slot;
+}
+
+fn Val lower_struct_lit(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
+{
+    // children[0] is the type (a full literal) or the base value (an
+    // update `c { field: v }`); the rest are field initialisers.
+    if (e.child_count < 1) { fail(c, e, (char*)"malformed struct literal"); return val_lit(0, ty_default(), false); }
+    AggInfo* ai = null;
+    bool is_update = false;
+    if (e.resolved != null &&
+        (e.resolved.kind == Nk.N_DECL_STRUCT || e.resolved.kind == Nk.N_DECL_UNION))
+    {
+        ai = agg_build_decl(c, e.resolved);
+    }
+    else
+    {
+        is_update = true;
+    }
+    Val base;
+    bool has_base = false;
+    if (is_update)
+    {
+        base = lower_val(c, e.children[0], null, null);
+        if (c.err != null) { return base; }
+        if (!base.ty.set || base.ty.agg == null)
+        {
+            fail(c, e, (char*)"struct update needs an aggregate base");
+            return val_lit(0, ty_default(), false);
+        }
+        ai = base.ty.agg;
+        has_base = true;
+    }
+    if (ai == null) { fail(c, e, (char*)"struct literal type not representable"); return val_lit(0, ty_default(), false); }
+    Val slot = emit_stack_slot(c, ai.size, preferred);
+    if (c.err != null) { return slot; }
+    slot.ty = ty_agg(c, ai);
+    char[160] ss;
+    val_str(&slot, &ss[0], 160);
+    if (has_base)
+    {
+        // Copy the base slot field by field, then apply overrides.
+        char[160] bss;
+        val_str(&base, &bss[0], 160);
+        for (int i = 0; i < ai.n; i++)
+        {
+            char[32] ob;
+            snprintf(&ob[0], 32, "%d", (int)ai.f[i].off);
+            char* so = fresh(c, null);
+            char* lo = fresh(c, null);
+            if (c.err != null) { return slot; }
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, so);
+            emit_s(c, " = addr(");
+            emit_s(c, &bss[0]);
+            emit_s(c, ", ");
+            emit_s(c, &ob[0]);
+            emit_s(c, ":i64);\n");
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, lo);
+            emit_s(c, " = addr(");
+            emit_s(c, &ss[0]);
+            emit_s(c, ", ");
+            emit_s(c, &ob[0]);
+            emit_s(c, ":i64);\n");
+            char* ln = fresh(c, null);
+            if (c.err != null) { return slot; }
+            char[32] wb;
+            snprintf(&wb[0], 32, "%d", (int)ty_size_of(&ai.f[i].ty));
+            // load the source field, store it into the destination
+            char* lv = fresh(c, null);
+            if (c.err != null) { return slot; }
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, lv);
+            emit_s(c, " = load(%");
+            emit_s(c, so);
+            emit_s(c, ") : ");
+            emit_s(c, &ai.f[i].ty.air[0]);
+            emit_s(c, ";\n");
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, ln);
+            emit_s(c, " = store(%");
+            emit_s(c, lo);
+            emit_s(c, ", %");
+            emit_s(c, lv);
+            emit_s(c, ");\n");
+        }
+    }
+    for (usz i = 1; i < e.child_count; i++)
+    {
+        Node* fi = e.children[i];
+        if (fi == null || fi.kind != Nk.N_EXPR_FIELD_INIT || fi.child_count < 1) { continue; }
+        int fidx = -1;
+        for (int k = 0; k < ai.n; k++)
+        {
+            if (fi.name_id != 0 && ai.f[k].name_id == fi.name_id) { fidx = k; break; }
+        }
+        if (fidx < 0) { fail(c, fi, (char*)"struct literal field not in layout"); return slot; }
+        TyInfo ft = ai.f[fidx].ty;
+        Val v = lower_val(c, fi.children[0], null, ft.set ? &ft : null);
+        if (c.err != null) { return slot; }
+        char[32] ob;
+        snprintf(&ob[0], 32, "%d", (int)ai.f[fidx].off);
+        char* on = fresh(c, null);
+        if (c.err != null) { return slot; }
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, on);
+        emit_s(c, " = addr(");
+        emit_s(c, &ss[0]);
+        emit_s(c, ", ");
+        emit_s(c, &ob[0]);
+        emit_s(c, ":i64);\n");
+        char[160] vs;
+        val_str(&v, &vs[0], 160);
+        char* un = fresh(c, null);
+        if (c.err != null) { return slot; }
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, un);
+        emit_s(c, " = store(%");
+        emit_s(c, on);
+        emit_s(c, ", ");
+        emit_s(c, &vs[0]);
+        emit_s(c, ");\n");
+    }
+    return slot;
+}
+
+fn Val lower_transmute_expr(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
+{
+    // `transmute(e, T)` reinterprets the bits — `bitcast` in AIR.
+    if (e.child_count < 1) { fail(c, e, (char*)"malformed transmute"); return val_lit(0, ty_default(), false); }
+    TyInfo to = ty_unset();
+    Node* tann = e.type_ann != null ? e.type_ann : (exp != null && exp.set ? null : null);
+    if (e.type_ann != null)
+    {
+        if (ty_from_node(e.type_ann, c, &to) != 0)
+        {
+            fail(c, e, (char*)"transmute target is not representable in AIR 4");
+            return val_lit(0, ty_default(), false);
+        }
+    }
+    else if (exp != null && exp.set) { to = *exp; }
+    // `| x -> transmute(x)` sits in return position: the enclosing
+    // function's result type is the target.
+    else if (c.res.set) { to = c.res; }
+    else
+    {
+        fail(c, e, (char*)"transmute needs a target type");
+        return val_lit(0, ty_default(), false);
+    }
+    (void)tann;
+    Val tv = lower_val(c, e.children[0], preferred, to.set ? &to : exp);
+    if (c.err != null) { return tv; }
+    if (!tv.ty.set) { tv.ty = to; }
+    char* rname = fresh(c, preferred);
+    if (c.err != null) { return val_lit(0, ty_default(), false); }
+    char[160] vs;
+    val_str(&tv, &vs[0], 160);
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, rname);
+    emit_s(c, " = bitcast(");
+    emit_s(c, &vs[0]);
+    emit_s(c, ") : ");
+    emit_s(c, &to.air[0]);
+    emit_s(c, ";\n");
+    return val_name(rname, to);
+}
+
+fn Val lower_cast_expr(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
+{
+    // air_low: literals take the target type directly; everything
+    // else keeps its own type. The AIR 4 kernel has no conversion
+    // operations, so only casts that do not change the AIR type
+    // (u32 -> i32, enum tags, literal retags) can lower.
+    if (e.child_count < 1) { fail(c, e, (char*)"malformed cast"); return val_lit(0, ty_default(), false); }
+    TyInfo to = ty_unset();
+    if (e.type_ann != null)
+    {
+        if (ty_from_node(e.type_ann, c, &to) != 0)
+        {
+            char[160] td;
+            char[240] tm;
+            ty_desc(e.type_ann, c.names, &td[0], 160);
+            snprintf(&tm[0], 240, "cast target is not representable in AIR 4: %s", &td[0]);
+            fail(c, e, &tm[0]);
+            return val_lit(0, ty_default(), false);
+        }
+    }
+    Node* c0 = e.children[0];
+    bool lit0 = c0.kind == Nk.N_EXPR_INT || c0.kind == Nk.N_EXPR_BOOL ||
+                c0.kind == Nk.N_EXPR_CHAR || c0.kind == Nk.N_EXPR_FLOAT;
+    if (lit0 && to.set)
+    {
+        return lower_val(c, c0, preferred, &to);
+    }
+    Val v = lower_val(c, c0, preferred, to.set ? &to : exp);
+    if (c.err != null || !to.set) { return v; }
+    if (!v.ty.set) { v.ty = to; return v; }
+    if (same(&v.ty.air[0], &to.air[0])) { v.ty = to; return v; }
+    if (v.lit)
+    {
+        // Untyped or wider-context literal: retag to the target.
+        if (!lit0) { v.ty = to; return v; }
+        return lower_val(c, c0, preferred, &to);
+    }
+    // Width change: AIR 4 has explicit conversions. The float
+    // families pick their own operations; among integers the AIR
+    // type is an iN bitvector with no signedness, so the source
+    // type picks sign vs zero extension; narrowing keeps the low
+    // bits. Equal widths retag only within one family — i64 -> f64
+    // is a numeric conversion, not the same bits.
+    if (!v.ty.set) { v.ty = to; return v; }
+    bool vfloat = v.ty.air[0] == 'f';
+    bool tfloat = to.air[0] == 'f';
+    if (v.ty.width == to.width && vfloat == tfloat) { v.ty = to; return v; }
+    // Pointer <-> integer casts are a deferred pointer feature: the
+    // kernel has no conversion for them, so they refuse instead of
+    // pretending a trunc/zext can cross the families.
+    if (!vfloat && !tfloat &&
+        (same(&v.ty.air[0], "ptr") || same(&to.air[0], "ptr")))
+    {
+        fail(c, e, (char*)"pointer <-> integer casts are not yet lowered to AIR 4");
+        return val_lit(0, ty_default(), false);
+    }
+    char[16] cop;
+    if (vfloat || tfloat)
+    {
+        if (vfloat && tfloat)
+        {
+            if (to.width > v.ty.width) { copy_str(&cop[0], 16, "fpext"); }
+            else { copy_str(&cop[0], 16, "fptrunc"); }
+        }
+        else if (vfloat)
+        {
+            if (to.sg) { copy_str(&cop[0], 16, "fptosi"); }
+            else { copy_str(&cop[0], 16, "fptoui"); }
+        }
+        else
+        {
+            if (v.ty.sg) { copy_str(&cop[0], 16, "sitofp"); }
+            else { copy_str(&cop[0], 16, "uitofp"); }
+        }
+    }
+    else if (to.width < v.ty.width) { copy_str(&cop[0], 16, "trunc"); }
+    else if (v.ty.sg) { copy_str(&cop[0], 16, "sext"); }
+    else { copy_str(&cop[0], 16, "zext"); }
+    char* rname = fresh(c, preferred);
+    if (c.err != null) { return val_lit(0, ty_default(), false); }
+    char[160] vs;
+    val_str(&v, &vs[0], 160);
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, rname);
+    emit_s(c, " = ");
+    emit_s(c, &cop[0]);
+    emit_s(c, "(");
+    emit_s(c, &vs[0]);
+    emit_s(c, ") : ");
+    emit_s(c, &to.air[0]);
+    emit_s(c, ";\n");
+    return val_name(rname, to);
+}
+
+fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
 {
     switch (e.kind)
     {
@@ -4562,347 +4913,13 @@ fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp)
             return val_lit(0, ty_default(), false);
         }
         case Nk.N_EXPR_TUPLE:
-        {
-            // A tuple value is its data-stack slot (decision 4): lower each
-            // component, reserve the slot, and store them at packed offsets.
-            int n = (int)e.child_count;
-            if (n < 1 || n > 16)
-            {
-                fail(c, e, (char*)"tuple literal arity not supported for a slot");
-                return val_lit(0, ty_default(), false);
-            }
-            TyInfo at = ty_unset();
-            bool have_ty = e.type_ann != null && ty_from_node(e.type_ann, c, &at) == 0 &&
-                           at.agg != null;
-            Val[16] cs;
-            long[16] offs;
-            long total = 0;
-            for (int i = 0; i < n; i++)
-            {
-                TyInfo* want = null;
-                if (have_ty && i < at.agg.n) { want = &at.agg.f[i].ty; }
-                cs[i] = lower_val(c, e.children[i], null, want);
-                if (c.err != null) { return cs[i]; }
-                offs[i] = total;
-                total = total + ty_size_of(&cs[i].ty);
-            }
-            if (!have_ty)
-            {
-                // No annotation: derive the layout from the lowered
-                // components so later field reads agree with the stores.
-                if (c.agg_n >= 512) { fail(c, e, (char*)"too many aggregate layouts"); return val_lit(0, ty_default(), false); }
-                AggInfo* ai = &c.agg_pool[c.agg_n];
-                c.agg_n = c.agg_n + 1;
-                ai.size = 0;
-                ai.n = n;
-                for (int i = 0; i < n; i++)
-                {
-                    ai.f[i].name_id = 0;
-                    ai.f[i].off = offs[i];
-                    ai.f[i].ty = cs[i].ty;
-                }
-                ai.size = total;
-                at = ty_agg(c, ai);
-            }
-            Val slot = emit_stack_slot(c, at.agg.size, preferred);
-            if (c.err != null) { return slot; }
-            slot.ty = at;
-            char[160] ss;
-            val_str(&slot, &ss[0], 160);
-            for (int i = 0; i < n; i++)
-            {
-                if (cs[i].ty.set && cs[i].ty.agg == null && ty_size_of(&cs[i].ty) == 0) { continue; }
-                char[32] ob;
-                snprintf(&ob[0], 32, "%d", (int)offs[i]);
-                char* on = fresh(c, null);
-                if (c.err != null) { return slot; }
-                emit_indent(c);
-                emit_s(c, "let %");
-                emit_s(c, on);
-                emit_s(c, " = addr(");
-                emit_s(c, &ss[0]);
-                emit_s(c, ", ");
-                emit_s(c, &ob[0]);
-                emit_s(c, ":i64);\n");
-                char[160] vs;
-                val_str(&cs[i], &vs[0], 160);
-                char* un = fresh(c, null);
-                if (c.err != null) { return slot; }
-                emit_indent(c);
-                emit_s(c, "let %");
-                emit_s(c, un);
-                emit_s(c, " = store(%");
-                emit_s(c, on);
-                emit_s(c, ", ");
-                emit_s(c, &vs[0]);
-                emit_s(c, ");\n");
-            }
-            return slot;
-        }
+            return lower_tuple_lit(c, e, preferred, exp);
         case Nk.N_EXPR_STRUCT_LIT:
-        {
-            // children[0] is the type (a full literal) or the base value (an
-            // update `c { field: v }`); the rest are field initialisers.
-            if (e.child_count < 1) { fail(c, e, (char*)"malformed struct literal"); return val_lit(0, ty_default(), false); }
-            AggInfo* ai = null;
-            bool is_update = false;
-            if (e.resolved != null &&
-                (e.resolved.kind == Nk.N_DECL_STRUCT || e.resolved.kind == Nk.N_DECL_UNION))
-            {
-                ai = agg_build_decl(c, e.resolved);
-            }
-            else
-            {
-                is_update = true;
-            }
-            Val base;
-            bool has_base = false;
-            if (is_update)
-            {
-                base = lower_val(c, e.children[0], null, null);
-                if (c.err != null) { return base; }
-                if (!base.ty.set || base.ty.agg == null)
-                {
-                    fail(c, e, (char*)"struct update needs an aggregate base");
-                    return val_lit(0, ty_default(), false);
-                }
-                ai = base.ty.agg;
-                has_base = true;
-            }
-            if (ai == null) { fail(c, e, (char*)"struct literal type not representable"); return val_lit(0, ty_default(), false); }
-            Val slot = emit_stack_slot(c, ai.size, preferred);
-            if (c.err != null) { return slot; }
-            slot.ty = ty_agg(c, ai);
-            char[160] ss;
-            val_str(&slot, &ss[0], 160);
-            if (has_base)
-            {
-                // Copy the base slot field by field, then apply overrides.
-                char[160] bss;
-                val_str(&base, &bss[0], 160);
-                for (int i = 0; i < ai.n; i++)
-                {
-                    char[32] ob;
-                    snprintf(&ob[0], 32, "%d", (int)ai.f[i].off);
-                    char* so = fresh(c, null);
-                    char* lo = fresh(c, null);
-                    if (c.err != null) { return slot; }
-                    emit_indent(c);
-                    emit_s(c, "let %");
-                    emit_s(c, so);
-                    emit_s(c, " = addr(");
-                    emit_s(c, &bss[0]);
-                    emit_s(c, ", ");
-                    emit_s(c, &ob[0]);
-                    emit_s(c, ":i64);\n");
-                    emit_indent(c);
-                    emit_s(c, "let %");
-                    emit_s(c, lo);
-                    emit_s(c, " = addr(");
-                    emit_s(c, &ss[0]);
-                    emit_s(c, ", ");
-                    emit_s(c, &ob[0]);
-                    emit_s(c, ":i64);\n");
-                    char* ln = fresh(c, null);
-                    if (c.err != null) { return slot; }
-                    char[32] wb;
-                    snprintf(&wb[0], 32, "%d", (int)ty_size_of(&ai.f[i].ty));
-                    // load the source field, store it into the destination
-                    char* lv = fresh(c, null);
-                    if (c.err != null) { return slot; }
-                    emit_indent(c);
-                    emit_s(c, "let %");
-                    emit_s(c, lv);
-                    emit_s(c, " = load(%");
-                    emit_s(c, so);
-                    emit_s(c, ") : ");
-                    emit_s(c, &ai.f[i].ty.air[0]);
-                    emit_s(c, ";\n");
-                    emit_indent(c);
-                    emit_s(c, "let %");
-                    emit_s(c, ln);
-                    emit_s(c, " = store(%");
-                    emit_s(c, lo);
-                    emit_s(c, ", %");
-                    emit_s(c, lv);
-                    emit_s(c, ");\n");
-                }
-            }
-            for (usz i = 1; i < e.child_count; i++)
-            {
-                Node* fi = e.children[i];
-                if (fi == null || fi.kind != Nk.N_EXPR_FIELD_INIT || fi.child_count < 1) { continue; }
-                int fidx = -1;
-                for (int k = 0; k < ai.n; k++)
-                {
-                    if (fi.name_id != 0 && ai.f[k].name_id == fi.name_id) { fidx = k; break; }
-                }
-                if (fidx < 0) { fail(c, fi, (char*)"struct literal field not in layout"); return slot; }
-                TyInfo ft = ai.f[fidx].ty;
-                Val v = lower_val(c, fi.children[0], null, ft.set ? &ft : null);
-                if (c.err != null) { return slot; }
-                char[32] ob;
-                snprintf(&ob[0], 32, "%d", (int)ai.f[fidx].off);
-                char* on = fresh(c, null);
-                if (c.err != null) { return slot; }
-                emit_indent(c);
-                emit_s(c, "let %");
-                emit_s(c, on);
-                emit_s(c, " = addr(");
-                emit_s(c, &ss[0]);
-                emit_s(c, ", ");
-                emit_s(c, &ob[0]);
-                emit_s(c, ":i64);\n");
-                char[160] vs;
-                val_str(&v, &vs[0], 160);
-                char* un = fresh(c, null);
-                if (c.err != null) { return slot; }
-                emit_indent(c);
-                emit_s(c, "let %");
-                emit_s(c, un);
-                emit_s(c, " = store(%");
-                emit_s(c, on);
-                emit_s(c, ", ");
-                emit_s(c, &vs[0]);
-                emit_s(c, ");\n");
-            }
-            return slot;
-        }
+            return lower_struct_lit(c, e, preferred, exp);
         case Nk.N_EXPR_TRANSMUTE:
-        {
-            // `transmute(e, T)` reinterprets the bits — `bitcast` in AIR.
-            if (e.child_count < 1) { fail(c, e, (char*)"malformed transmute"); return val_lit(0, ty_default(), false); }
-            TyInfo to = ty_unset();
-            Node* tann = e.type_ann != null ? e.type_ann : (exp != null && exp.set ? null : null);
-            if (e.type_ann != null)
-            {
-                if (ty_from_node(e.type_ann, c, &to) != 0)
-                {
-                    fail(c, e, (char*)"transmute target is not representable in AIR 4");
-                    return val_lit(0, ty_default(), false);
-                }
-            }
-            else if (exp != null && exp.set) { to = *exp; }
-            // `| x -> transmute(x)` sits in return position: the enclosing
-            // function's result type is the target.
-            else if (c.res.set) { to = c.res; }
-            else
-            {
-                fail(c, e, (char*)"transmute needs a target type");
-                return val_lit(0, ty_default(), false);
-            }
-            (void)tann;
-            Val tv = lower_val(c, e.children[0], preferred, to.set ? &to : exp);
-            if (c.err != null) { return tv; }
-            if (!tv.ty.set) { tv.ty = to; }
-            char* rname = fresh(c, preferred);
-            if (c.err != null) { return val_lit(0, ty_default(), false); }
-            char[160] vs;
-            val_str(&tv, &vs[0], 160);
-            emit_indent(c);
-            emit_s(c, "let %");
-            emit_s(c, rname);
-            emit_s(c, " = bitcast(");
-            emit_s(c, &vs[0]);
-            emit_s(c, ") : ");
-            emit_s(c, &to.air[0]);
-            emit_s(c, ";\n");
-            return val_name(rname, to);
-        }
+            return lower_transmute_expr(c, e, preferred, exp);
         case Nk.N_EXPR_CAST:
-        {
-            // air_low: literals take the target type directly; everything
-            // else keeps its own type. The AIR 4 kernel has no conversion
-            // operations, so only casts that do not change the AIR type
-            // (u32 -> i32, enum tags, literal retags) can lower.
-            if (e.child_count < 1) { fail(c, e, (char*)"malformed cast"); return val_lit(0, ty_default(), false); }
-            TyInfo to = ty_unset();
-            if (e.type_ann != null)
-            {
-                if (ty_from_node(e.type_ann, c, &to) != 0)
-                {
-                    char[160] td;
-                    char[240] tm;
-                    ty_desc(e.type_ann, c.names, &td[0], 160);
-                    snprintf(&tm[0], 240, "cast target is not representable in AIR 4: %s", &td[0]);
-                    fail(c, e, &tm[0]);
-                    return val_lit(0, ty_default(), false);
-                }
-            }
-            Node* c0 = e.children[0];
-            bool lit0 = c0.kind == Nk.N_EXPR_INT || c0.kind == Nk.N_EXPR_BOOL ||
-                        c0.kind == Nk.N_EXPR_CHAR || c0.kind == Nk.N_EXPR_FLOAT;
-            if (lit0 && to.set)
-            {
-                return lower_val(c, c0, preferred, &to);
-            }
-            Val v = lower_val(c, c0, preferred, to.set ? &to : exp);
-            if (c.err != null || !to.set) { return v; }
-            if (!v.ty.set) { v.ty = to; return v; }
-            if (same(&v.ty.air[0], &to.air[0])) { v.ty = to; return v; }
-            if (v.lit)
-            {
-                // Untyped or wider-context literal: retag to the target.
-                if (!lit0) { v.ty = to; return v; }
-                return lower_val(c, c0, preferred, &to);
-            }
-            // Width change: AIR 4 has explicit conversions. The float
-            // families pick their own operations; among integers the AIR
-            // type is an iN bitvector with no signedness, so the source
-            // type picks sign vs zero extension; narrowing keeps the low
-            // bits. Equal widths retag only within one family — i64 -> f64
-            // is a numeric conversion, not the same bits.
-            if (!v.ty.set) { v.ty = to; return v; }
-            bool vfloat = v.ty.air[0] == 'f';
-            bool tfloat = to.air[0] == 'f';
-            if (v.ty.width == to.width && vfloat == tfloat) { v.ty = to; return v; }
-            // Pointer <-> integer casts are a deferred pointer feature: the
-            // kernel has no conversion for them, so they refuse instead of
-            // pretending a trunc/zext can cross the families.
-            if (!vfloat && !tfloat &&
-                (same(&v.ty.air[0], "ptr") || same(&to.air[0], "ptr")))
-            {
-                fail(c, e, (char*)"pointer <-> integer casts are not yet lowered to AIR 4");
-                return val_lit(0, ty_default(), false);
-            }
-            char[16] cop;
-            if (vfloat || tfloat)
-            {
-                if (vfloat && tfloat)
-                {
-                    if (to.width > v.ty.width) { copy_str(&cop[0], 16, "fpext"); }
-                    else { copy_str(&cop[0], 16, "fptrunc"); }
-                }
-                else if (vfloat)
-                {
-                    if (to.sg) { copy_str(&cop[0], 16, "fptosi"); }
-                    else { copy_str(&cop[0], 16, "fptoui"); }
-                }
-                else
-                {
-                    if (v.ty.sg) { copy_str(&cop[0], 16, "sitofp"); }
-                    else { copy_str(&cop[0], 16, "uitofp"); }
-                }
-            }
-            else if (to.width < v.ty.width) { copy_str(&cop[0], 16, "trunc"); }
-            else if (v.ty.sg) { copy_str(&cop[0], 16, "sext"); }
-            else { copy_str(&cop[0], 16, "zext"); }
-            char* rname = fresh(c, preferred);
-            if (c.err != null) { return val_lit(0, ty_default(), false); }
-            char[160] vs;
-            val_str(&v, &vs[0], 160);
-            emit_indent(c);
-            emit_s(c, "let %");
-            emit_s(c, rname);
-            emit_s(c, " = ");
-            emit_s(c, &cop[0]);
-            emit_s(c, "(");
-            emit_s(c, &vs[0]);
-            emit_s(c, ") : ");
-            emit_s(c, &to.air[0]);
-            emit_s(c, ";\n");
-            return val_name(rname, to);
-        }
+            return lower_cast_expr(c, e, preferred, exp);
         case Nk.N_EXPR_ASSUME:
         {
             // `freeze e` (p.aux == 1) passes the operand through;
@@ -5009,7 +5026,7 @@ fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp)
 // (tests/pfront/fuzz/grammar/s02_0700.pie), which overflowed the C stack and
 // died by SIGSEGV without a diagnostic. The nesting budget turns that into a
 // located refusal, the same shape as every other AIR 4 gap.
-fn Val lower_val(Ctx* c, Node* e, char* preferred, TyInfo* exp)
+fn Val lower_val(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
 {
     if (c.err != null || e == null) { return val_lit(0, ty_default(), false); }
     if (c.nest >= MAX_NEST) { fail(c, e, (char*)"expression nests too deeply for AIR 4"); return val_lit(0, ty_default(), false); }
