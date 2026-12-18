@@ -1,10 +1,14 @@
 # Higher-Order & Scoped Effects (HOSE) in Pride
 
-**Status: Core algebraic effects are fully working and exec-verified (43/47
-exec tests pass). The HOSE fiber engine, prompt markers, and dynamic-winding
-are implemented in `compiler_rt.c` and callable via `stdlib/pride/effects.pie`.
-The full structured concurrency layer (`effect_async/`) exists as a stdlib
-API but is untested end-to-end.**
+**Status (2026-12-18): this document describes the pre-boundary C line. The
+files it names — `runtime/compiler_rt.c` and the C-target exec runner — were
+deleted at the 2026-11-27 campaign boundary (`docs/pride/RUNNING.md` §4), so
+"exec-verified (43/47)" is history. What exists in the tree today is
+`runtime/pride_fiber.c`: the four `__pride_fiber_*` symbols the AIR 3.1 low
+profile calls for non-tail handlers (contract: `docs/specs/RUNTIME_ABI.md`,
+tests: `tests/runtime/test_fiber.c`). The other 21 `__pride_*` bindings in
+`stdlib/pride/effects.pie` have no implementation until the rebuilt backend
+supplies them.**
 
 ---
 
@@ -81,9 +85,9 @@ let r : i64 = handle inner(10)
 ### Layer 2 — HOSE: Hybrid Fiber + Prompt Engine (Runtime-only)
 
 The second layer is not surfaced as language syntax — it's accessible via the
-`stdlib/pride/effects.pie` extern bindings to `compiler_rt.c`.
+`stdlib/pride/effects.pie` extern bindings (four of them now in `runtime/pride_fiber.c`).
 
-**Implemented in `runtime/compiler_rt.c` (§4):**
+**Described for the deleted `runtime/compiler_rt.c` (§4); only the fiber row is in the tree now:**
 
 | Component | C symbol | What it does |
 |---|---|---|
@@ -120,7 +124,8 @@ The second layer is not surfaced as language syntax — it's accessible via the
 
 **What is NOT tested end-to-end:**
 - The fiber engine (`fiber_spawn`/`fiber_resume`/`fiber_yield`) — the ucontext
-  implementation in compiler_rt.c is present and complete, but no exec test
+  implementation was in the deleted compiler_rt.c and is now `runtime/pride_fiber.c`,
+  with unit tests in `tests/runtime/test_fiber.c`; no end-to-end exec test
   exercises it through the full pipeline
 - The `stdlib/effect_async/` modules (nursery, timeout, bracket, fiber_pool,
   epoll_handler, uring_handler) — these compile to valid IR but require a
@@ -156,7 +161,7 @@ stack depth between the perform site and the handler.  For shallow stacks
 ## The `pride.effects` Stdlib API
 
 ```pie
--- §4a Algebraic effects (extern bindings to compiler_rt.c)
+-- §4a Algebraic effects (extern bindings; implementation deleted with compiler_rt.c)
 fn push_handler : (i64, i64, i64, ptr) -> i64
 fn pop_handler  : () -> ()
 fn complete     : () -> ()

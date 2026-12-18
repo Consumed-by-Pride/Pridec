@@ -348,6 +348,9 @@ test-runtime:
 	$(CC) -O2 -std=c11 -Wall -Wextra -Iruntime -o /tmp/pride_rt_test \
 		tests/runtime/test_data_stack.c runtime/pride_rt.c
 	/tmp/pride_rt_test
+	$(CC) -O2 -std=c11 -Wall -Wextra -Iruntime -o /tmp/pride_fiber_test \
+		tests/runtime/test_fiber.c runtime/pride_fiber.c
+	/tmp/pride_fiber_test
 
 # examples/tokei/stress.pie is generated: its value is the number of functions,
 # not their content. Regenerate and diff to prove the checked-in file is current

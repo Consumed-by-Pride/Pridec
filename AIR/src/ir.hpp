@@ -27,8 +27,38 @@ struct Binding {
     string name, op; // primitive or @callee
     vector<Value> args;
     unsigned width = 0; // primitive operand width or call result width
-    unsigned result() const { return op == "eq" || op == "ult" ? 1 : width; }
+    unsigned result() const {
+        return op == "eq" || op == "ult" || op == "feq" || op == "flt" || op == "fle"
+                   ? 1
+                   : width;
+    }
 };
+// An opaque pointer is not an iN: it gets a width of its own so equality checks
+// keep pointers and integers apart (every iN is <= 64). Reserved headroom means
+// a future address-space qualifier can ride the same field instead of a new one.
+inline constexpr unsigned kPtrWidth = 1000;
+inline constexpr unsigned kF32Width = 1001;
+inline constexpr unsigned kF64Width = 1002;
+inline bool is_ptr_width(unsigned width) { return width == kPtrWidth; }
+inline bool is_float_width(unsigned width) {
+    return width == kF32Width || width == kF64Width;
+}
+// The integer widths are 1..64; anything else in that range is not one.
+inline bool is_int_width(unsigned width) { return width >= 1 && width <= 64; }
+// Diagnostics and the printer name each width family itself.
+inline string width_name(unsigned width) {
+    if (width == kPtrWidth) return "ptr";
+    if (width == kF32Width) return "f32";
+    if (width == kF64Width) return "f64";
+    return "i" + std::to_string(width);
+}
+// Bit size for equal-size reinterpretation (`bitcast`); 0 = not bitcastable.
+inline unsigned bit_width(unsigned width) {
+    if (width == kF32Width) return 32;
+    if (width == kF64Width) return 64;
+    if (width == kPtrWidth) return 0;
+    return is_int_width(width) ? width : 0;
+}
 struct Edge { string label; vector<Value> args; };
 enum class Kind { Cut, Join, If, Jump, Trap, Branch, Return };
 struct End {

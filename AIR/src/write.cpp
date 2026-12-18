@@ -11,13 +11,13 @@ struct Writer {
         out << '(';
         for (size_t i = 0; i < p.size(); ++i) {
             if (i) out << ", ";
-            out << p[i].name << ": i" << p[i].width;
+            out << p[i].name << ": " << width_name(p[i].width);
         }
         out << ')';
     }
     void value(const Value& v) {
         out << v.text;
-        if (!low && v.width) out << ":i" << v.width;
+        if (!low && v.width) out << ":" << width_name(v.width);
     }
     void args(const vector<Value>& a, bool parens) {
         if (parens) out << '(';
@@ -37,8 +37,16 @@ struct Writer {
             out << inst.op;
             if (low && !call) out << ' ';
             args(inst.args, !low || call);
-            bool cvt = inst.op == "trunc" || inst.op == "zext" || inst.op == "sext";
-            if (low || cvt) out << " : i" << inst.width;
+            bool cvt = inst.op == "trunc" || inst.op == "zext" || inst.op == "sext" ||
+                       inst.op == "fpext" || inst.op == "fptrunc" || inst.op == "sitofp" ||
+                       inst.op == "uitofp" || inst.op == "fptosi" || inst.op == "fptoui" ||
+                       inst.op == "bitcast";
+            // AIR prints a binding annotation only where the grammar has one:
+            // every LAIR binding, a conversion, and the annotated unary
+            // bindings `load` and `stack` (their result types are not
+            // recoverable from the operand).
+            if (low || cvt || inst.op == "load" || inst.op == "stack")
+                out << " : " << width_name(inst.width);
             out << ";\n";
         }
         const auto& e = block.end;

@@ -131,7 +131,7 @@ call-carries-effect hints, multi-shot notes, `resume` outside an arm,
 `resume` escaping a closure, dead arm, arity mismatch.
 
 **The runtime half** is documented in `docs/design/HOSE_AND_EFFECTS.md`:
-`compiler_rt.c` §4 implements a hybrid **fiber + prompt engine** (26
+the (deleted) `compiler_rt.c` §4 implemented a hybrid **fiber + prompt engine** (26
 `__pride_*` exports: handler frames via getcontext/setcontext, stack
 snapshotting for delimited continuations, fiber spawn/resume/yield via
 ucontext, prompt install/unwind, split/fuse continuation halves, dynamic-wind
@@ -885,9 +885,9 @@ that is not linked into ordinary output).
    - non-tail resumption within one function → state-machine lowering
      (the arm body + remainder become explicit functions; the context struct
      is the captured continuation);
-   - genuine multi-shot / cross-function capture → the compiler_rt
-     snapshot/fiber path (already implemented; the *only* case that needs
-     it).
+   - genuine multi-shot / cross-function capture → the snapshot/fiber path
+     (the only case that needs it; `runtime/pride_fiber.c` holds the fiber
+     half, and the rest was deleted with `compiler_rt.c`).
 2. Plumb the classified facts (NF_TAIL, tree shape) from theory through AIR
    to that pass — the plumbing is the same one §11.8 needs.
 3. Keep the runtime half for what it is good at: fibers, structured

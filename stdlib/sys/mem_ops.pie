@@ -3,7 +3,9 @@ mod sys.mem_ops
 -- stdlib/sys/mem_ops.pie — Low-level memory operations: unaligned reads/writes,
 -- float bit-casting, and stride_of.
 -- Migrated from compiler/stdlib/memory.pie; given a real module path.
--- All functions forward to __pride_* symbols in runtime/compiler_rt.c.
+-- All functions forward to __pride_* symbols that runtime/ no longer supplies:
+-- they lived in compiler_rt.c (deleted at the 2026-11-27 boundary) and are
+-- the rebuilt backend's inline lowerings.
 
 fn stride_of_raw       : i64 -> i64 #extern("__pride_stride_of") #cc(c)
 

@@ -66,13 +66,25 @@ def main() -> int:
 
             emitted = run([str(PIEPARSER), "--quiet", str(staged), *include_args])
             artifact = staged.with_suffix(".air4")
-            if emitted.returncode not in (0, 1) or not artifact.is_file():
-                output = emitted.stdout.decode("utf-8", "replace").strip().splitlines()
-                air4_lines = [line for line in output if "air4:" in line]
-                detail = air4_lines[-1] if air4_lines else (output[-1] if output else f"exit {emitted.returncode}")
+            output = emitted.stdout.decode("utf-8", "replace").strip().splitlines()
+            air4_lines = [line for line in output if "air4:" in line]
+            # Exit 0 is a clean emit; exit 1 means warnings were reported on the
+            # same run. Both write the artifact. A documented refusal writes a
+            # source-located `air4:` diagnostic and no artifact at all. Anything
+            # else -- a signal, an unexpected exit, an artifact on a failed run --
+            # is a compiler defect, never filed as a lowering gap.
+            refused = (not artifact.is_file() and bool(air4_lines)
+                       and ("no AIR 4 file written" in air4_lines[-1]
+                            or "refusing to emit AIR 4" in air4_lines[-1]))
+            detail = air4_lines[-1] if air4_lines else (output[-1] if output else f"exit {emitted.returncode}")
+            if emitted.returncode in (0, 1) and air4_lines and artifact.is_file():
+                lowered += 1
+            elif emitted.returncode >= 0 and refused:
                 gaps.append(f"LOWERING GAP {source.relative_to(ROOT)}: {detail}")
                 continue
-            lowered += 1
+            else:
+                gaps.append(f"EMITTER INFRA {source.relative_to(ROOT)}: rc={emitted.returncode} {detail}")
+                continue
 
             verified_run = run([str(AIR4), "check", str(artifact)])
             if verified_run.returncode != 0:

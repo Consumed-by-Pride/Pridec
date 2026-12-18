@@ -17,6 +17,11 @@ Pride is untyped by design; the current `./pieparser FILE.pie` command narrowly 
 
 ## Representation questions from the coverage census (2026-12-17, 270/494)
 
+*Status line (2026-12-17): coverage **306/496, 190 gaps, 0 invalid** after
+conversions (`de1fbb1`), pointer v1 (decision 2), and floats (decision 3,
+this record) — the table below is the original census snapshot, not a live
+count.*
+
 At 270/494 the remaining 224 refused sources split into two groups. This
 section records the first: families whose refusal is an **AIR 4 language
 decision** (a type or operation the checked language cannot express), not an
@@ -52,9 +57,31 @@ needs a spec answer before lowering work starts. Counts are gap instances
 - **Permanent refusals** (3): mixed-width operands (`x01_precedence_matrix.pie`
   chained `a < b < c`, `08`, `137`) — strict first-operand-wins / exact-match
   call typing is frozen behavior, documented in the migration log.
-- **Known crash**: `fuzz/grammar/s02_0700.pie` panics in
-  `air4_emit.lower_call` (air4_emit.c3:1822) instead of refusing — must
-  become a located refusal.
+- **Was a crash, now a located refusal** (2026-12-18): `fuzz/grammar/s02_0700.pie`
+  (a 700-deep `|>` chain) recursed through `lower_val -> lower_binary ->
+  lower_call_args` (a 4 KiB frame per level) and died by SIGSEGV. `lower_val` is
+  now a depth-bounded wrapper (`MAX_NEST = 160` in `air4_emit.c3`) around
+  `lower_val_inner`, so the same source reports
+  `s02_0700.pie:3:2707: AIR 4 lowering: expression nests too deeply for AIR 4`
+  and writes no file. The two `s02_*` deep-pipeline fixtures are now in the
+  control-flow-depth family below.
+- **Nested generic call inference** (fixed 2026-12-17): `id(id(n))` over
+  `fn id<T> : T -> T` failed with `value type does not match the AIR 4 operand
+  type: have i32 want i64` — `infer_ty` only looked up the callee by its
+  schema name, saw the monomorphized `id_i32` was not registered yet, and
+  returned `unset`, so the outer instantiation bound `T` to the `i64` default.
+  `infer_ty`'s `N_EXPR_CALL` arm now instantiates a generic callee on demand
+  (the same `instantiate_generic` path `lower_call_args` uses), so nested
+  applications monomorphize to the concrete result type
+  (`conformance/cases/42_nested_generic_ok.pie` now lowers and checks).
+- **Mixed-width shift counts** (fixed 2026-12-17): `v >> n` with `v : u64`,
+  `n : i32` refused with `operands have different AIR 4 widths`; `air_low`
+  coerces the count to the value's type, and the AIR 4 helper takes both
+  operands at one width. `lower_binary` now emits the explicit conversion
+  (`sext`/`zext`/`trunc`, via `emit_conv`) for a shift count, so
+  `conformance/cases/137_bitwise_ops.pie` lowers and checks.
+  The census after both fixes is **276/495** with 0 PFRONT INFRA rows (was
+  270/494 with the crash, 274/495 after the nesting guard).
 
 ## Proposed decisions (design records, 2026-12-17)
 
@@ -75,10 +102,35 @@ Adoption order follows the performance goal (1.3–1.5× vs hand-tuned C++):
    only), not values. SROA/mem2reg is the pass between the memory world
    and the pure calculus — this resolves the MEMORY_MODEL_V0 interlock
    (aggregates lower to data-stack slots; SROA promotes them to `let`s).
+   **Status: v1 implemented end to end (specs → reference core → emitter →
+   fixture): `ptr` is an opaque width (ir.hpp `kPtrWidth`), `load` names its
+   result type, `store` returns its value operand, `addr` takes a byte
+   offset; the emitter scales `p + n` by the pointee (remembered on
+   `TyInfo` for unannotated `let q = p`) and lowers `*p`, `p[i]` and
+   `*p = v`. Deferred: address spaces, `alloc`/`free` (need runtime
+   externs), `ref`, pointer→int casts, field/struct writes through
+   pointers (layout facts).
 3. **Floats — in-kernel.** `f32`/`f64` types + IEEE ops: pure and total
    under the same admission rule as `add`. `feq`/`flt`/`fle` are IEEE
    (NaN → false); `eq` stays bit-pattern. Soft-float dialect rejected as
    a performance disaster for the speed goal.
+   *Landed (2026-12-17):* `type` gains `f32`/`f64`; `decimal` literals in
+   value positions (AIR `1.5:f64`, LAIR bare `1.5`); ops `fdiv`, `feq`,
+   `flt`, `fle`; conversions `fpext`, `fptrunc`, `sitofp`, `uitofp`,
+   `fptosi`, `fptoui`, `bitcast` (same-bit-size reinterpretation; also
+   `transmute`). Arithmetic reuses `add`/`sub`/`mul`; negation is
+   `sub(0.0, x)`; comparisons swap operands instead of a signedness bias;
+   the integer helpers refuse float operands. Checker: float width
+   sentinels next to `kPtrWidth`, a float branch in literal verification,
+   and integer conversions reject float/ptr operands — which turns
+   `ptr ↔ int` casts (a deferred pointer item) into honest refusals
+   (`113_cast_chain`, `113_pointer_arith` are gaps again, not invalid).
+   Flipped: `129_const_expr`, `130_newtype_wrapper`, `130_float_literal_adapts`,
+   `136_cast_chain`, `185_numeric_conversions`, `194_compression`,
+   `89_transmute` (7 → net +5 after the two ptr-cast degradations).
+   Remaining float-flavored gaps are not this rung: `38_shift_float`
+   (ill-typed by design — `<<` on `f64`), `82_xmod_arg_check` (frontend
+   arg-type warning), `61`/`122`/`102`/`209` (tuples/unions/structs).
 4. **Aggregates — no first-class value types.** Named layout types for
    load/store/addr only; values live in data-stack slots. Tuples flatten
    in signatures (jump/call already take argument lists "without

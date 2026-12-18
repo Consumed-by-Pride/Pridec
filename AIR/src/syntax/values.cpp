@@ -86,10 +86,9 @@ Value Parser::value() {
     }
     if (primitive(tag()) || at(Tag::Call))
         error("P022", "nested operation is not a value; bind its result first");
-    if (at(Tag::Version))
-        error("P023", "expected unsigned decimal literal, not a dotted number");
-    if (!at(Tag::Integer))
-        error("P024", "expected local or unsigned decimal literal");
+    // `1.5` is a decimal literal; its annotation decides the float width.
+    if (!at(Tag::Integer) && !at(Tag::Version))
+        error("P024", "expected local or numeric literal");
     Rule scope(*this, "literal");
     v.text = take_text();
     if (!low) {

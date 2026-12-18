@@ -52,7 +52,8 @@ A file is a header followed by declarations. Selected low forms from [the gramma
   (`<fn>.bodyN`, the fiber entry) and a *driver* (`<fn>.driveN`) resumes the fiber, runs the arm on the handler's
   stack when it yields (`resume k v` = store v, call the driver again), forwards requests aimed at an outer
   handler by yielding its own fiber, and releases the fiber (`__pride_fiber_release`) when the body finishes or
-  the arm does not resume. One-shot (a second resume traps); needs `runtime/compiler_rt.c` (native only);
+  the arm does not resume. One-shot (a second resume traps); needs the fiber symbols
+  `runtime/pride_fiber.c` provides (native only; contract in `docs/specs/RUNTIME_ABI.md`);
 * variadic C calls: `declare … varargs`; `syscall` is the `syscall` command (≤ 7 operands).
 
 ## Systems primitives (OS / concurrency)

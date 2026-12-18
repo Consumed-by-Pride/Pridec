@@ -63,7 +63,22 @@ enum class Tag {
     Ult,
     Trunc,
     Zext,
-    Sext
+    Sext,
+    Load,
+    Store,
+    Addr,
+    Stack,
+    Fdiv,
+    Feq,
+    Flt,
+    Fle,
+    Fpext,
+    Fptrunc,
+    Sitofp,
+    Uitofp,
+    Fptosi,
+    Fptoui,
+    Bitcast
 };
 
 struct Token {
@@ -83,7 +98,12 @@ inline constexpr Keyword keywords[] = {
     {"jump", Tag::Jump}, {"trap", Tag::Trap}, {"ret", Tag::Return},    {"br", Tag::Branch},
     {"call", Tag::Call}, {"add", Tag::Add},   {"sub", Tag::Sub},       {"mul", Tag::Mul},
     {"eq", Tag::Eq},     {"ult", Tag::Ult},    {"trunc", Tag::Trunc},    {"zext", Tag::Zext},
-    {"sext", Tag::Sext}};
+    {"sext", Tag::Sext}, {"load", Tag::Load},  {"store", Tag::Store},    {"addr", Tag::Addr},
+    {"stack", Tag::Stack},
+    {"fdiv", Tag::Fdiv}, {"feq", Tag::Feq},    {"flt", Tag::Flt},        {"fle", Tag::Fle},
+    {"fpext", Tag::Fpext}, {"fptrunc", Tag::Fptrunc}, {"sitofp", Tag::Sitofp},
+    {"uitofp", Tag::Uitofp}, {"fptosi", Tag::Fptosi}, {"fptoui", Tag::Fptoui},
+    {"bitcast", Tag::Bitcast}};
 
 inline constexpr Keyword punctuation[] = {
     {"{", Tag::LeftBrace}, {"}", Tag::RightBrace}, {"(", Tag::LeftParen}, {")", Tag::RightParen},
@@ -92,7 +112,12 @@ inline constexpr Keyword punctuation[] = {
     {"|", Tag::Bar},       {"->", Tag::Arrow}};
 
 inline constexpr std::pair<string_view, unsigned> widths[] = {
-    {"i1", 1}, {"i8", 8}, {"i16", 16}, {"i32", 32}, {"i64", 64}};
+    {"i1", 1}, {"i8", 8}, {"i16", 16}, {"i32", 32}, {"i64", 64},
+    // `ptr` and the floats ride the type table: `classify` promotes any known
+    // spelling to Tag::Type, and the values are ir.hpp's width sentinels so
+    // every width check in the IR keeps pointers and floats out of the
+    // integers.
+    {"ptr", kPtrWidth}, {"f32", kF32Width}, {"f64", kF64Width}};
 
 unsigned width_of(string_view text);
 Tag classify(string_view word);
@@ -102,6 +127,7 @@ string describe(Tag tag);
 bool trivia(Tag tag);
 bool primitive(Tag tag);
 bool conversion(Tag tag);
+bool memory(Tag tag);
 bool function_start(Tag tag);
 bool air_end(Tag tag);
 bool lair_end(Tag tag);

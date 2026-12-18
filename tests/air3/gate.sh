@@ -16,6 +16,9 @@ out=$(bash tests/air3/low_corpus.sh tests/air3/prog_x86/*.pie 2>&1 | tail -1); e
 case "$out" in *"NOLOWER=0 VERIFY=0 CRASH=0"*) ;; *) echo "FAIL: air3 x86 programs"; fail=1;; esac
 out=$(bash tests/air3/low_corpus.sh tests/air3/prog_native/*.pie 2>&1 | tail -1); echo "native: $out"
 case "$out" in *"NOLOWER=0 VERIFY=0 CRASH=0"*) ;; *) echo "FAIL: air3 native-only programs"; fail=1;; esac
+# the fiber ABI the lowering emits must match runtime/pride_fiber.c (ef01..ef08)
+out=$(bash tests/air3/fiber_abi.sh tmp/airtool 2>&1 | tail -1); echo "fiber:  $out"
+case "$out" in "fiber-abi: pass=8 fail=0"*) ;; *) echo "FAIL: fiber ABI gate"; fail=1;; esac
 out=$(bash tests/air3/low_corpus.sh tests/air3/prog_fs/*.pie tests/air3/prog_fs32/*.pie 2>&1 | tail -1); echo "freestanding: $out"
 case "$out" in *"NOLOWER=0 VERIFY=0 CRASH=0"*) ;; *) echo "FAIL: air3 freestanding programs"; fail=1;; esac
 out=$(bash tests/air3/low_corpus.sh tests/air3/prog_bare/*.pie tests/air3/prog_os/*.pie 2>&1 | tail -1); echo "kernel: $out"

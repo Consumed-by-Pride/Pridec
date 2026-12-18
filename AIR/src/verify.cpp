@@ -34,13 +34,27 @@ struct Checker {
             w = it->second;
         } else {
             w = v.width ? v.width : expected;
-            uint64_t bits;
-            auto r = std::from_chars(v.text.data(), v.text.data() + v.text.size(), bits);
-            if (r.ec != std::errc{} || (w < 64 && bits >= (uint64_t{1} << w)))
-                v.at.fail("literal out of range for i" + std::to_string(w));
+            const bool dotted = v.text.find('.') != std::string_view::npos;
+            if (dotted || is_float_width(w)) {
+                // `1.5` is an IEEE-754 value: it needs a float width. An
+                // integer in a float position is that exact value.
+                if (!is_float_width(w)) {
+                    v.at.fail("decimal literal needs a float width");
+                } else {
+                    double d;
+                    auto r = std::from_chars(v.text.data(), v.text.data() + v.text.size(), d);
+                    if (r.ec != std::errc{} || r.ptr != v.text.data() + v.text.size())
+                        v.at.fail("literal is not a decimal");
+                }
+            } else {
+                uint64_t bits;
+                auto r = std::from_chars(v.text.data(), v.text.data() + v.text.size(), bits);
+                if (r.ec != std::errc{} || (w < 64 && bits >= (uint64_t{1} << w)))
+                    v.at.fail("literal out of range for " + width_name(w));
+            }
         }
-        if (expected && w != expected) v.at.fail("expected i" + std::to_string(expected) +
-                                               ", got i" + std::to_string(w));
+        if (expected && w != expected)
+            v.at.fail("expected " + width_name(expected) + ", got " + width_name(w));
         return w;
     }
     void arguments(Location at, const vector<Value>& args, const Params& params) const {
@@ -56,17 +70,84 @@ struct Checker {
                 arguments(inst.at, inst.args, callee.params);
                 if (inst.width && inst.width != callee.result) inst.at.fail("wrong call result width");
                 inst.width = callee.result;
-            } else if (inst.op == "trunc" || inst.op == "zext" || inst.op == "sext") {
+            } else if (inst.op == "trunc" || inst.op == "zext" || inst.op == "sext" ||
+                       inst.op == "fpext" || inst.op == "fptrunc" || inst.op == "sitofp" ||
+                       inst.op == "uitofp" || inst.op == "fptosi" || inst.op == "fptoui" ||
+                       inst.op == "bitcast") {
                 if (inst.args.size() != 1) inst.at.fail("conversion takes exactly one operand");
                 if (!inst.width) inst.at.fail("conversion needs a result type");
                 unsigned in = value(inst.args[0]);
-                bool narrower = inst.op == "trunc";
-                if (narrower ? !(inst.width < in) : !(inst.width > in))
-                    inst.at.fail(inst.op + " result i" + std::to_string(inst.width) +
-                                 " does not differ from operand i" + std::to_string(in) +
-                                 (narrower ? " in the narrowing direction"
-                                           : " in the widening direction"));
+                if (inst.op == "bitcast") {
+                    unsigned from = bit_width(in);
+                    if (from == 0 || bit_width(inst.width) != from)
+                        inst.at.fail("bitcast needs two types of equal bit size");
+                } else if (inst.op == "fpext" || inst.op == "fptrunc") {
+                    bool widening = inst.op == "fpext";
+                    if (in != (widening ? kF32Width : kF64Width) ||
+                        inst.width != (widening ? kF64Width : kF32Width))
+                        inst.at.fail(widening ? "fpext goes from f32 to f64"
+                                              : "fptrunc goes from f64 to f32");
+                } else if (inst.op == "sitofp" || inst.op == "uitofp") {
+                    if (!is_int_width(in) || in == 1 || !is_float_width(inst.width))
+                        inst.at.fail("integer to float conversion needs an integer operand "
+                                     "and a float result");
+                } else if (inst.op == "fptosi" || inst.op == "fptoui") {
+                    if (!is_float_width(in) || !is_int_width(inst.width) || inst.width == 1)
+                        inst.at.fail("float to integer conversion needs a float operand "
+                                     "and an integer result");
+                } else if (!is_int_width(in) || !is_int_width(inst.width)) {
+                    inst.at.fail("integer conversion needs integer types");
+                } else {
+                    bool narrower = inst.op == "trunc";
+                    if (narrower ? !(inst.width < in) : !(inst.width > in))
+                        inst.at.fail(inst.op + " result " + width_name(inst.width) +
+                                     " does not differ from operand " + width_name(in) +
+                                     (narrower ? " in the narrowing direction"
+                                               : " in the widening direction"));
+                }
+            } else if (inst.op == "load") {
+                if (inst.args.size() != 1) inst.at.fail("load takes exactly one operand");
+                if (!inst.width) inst.at.fail("load needs a result type");
+                if (value(inst.args[0]) != kPtrWidth)
+                    inst.at.fail("load operand must be ptr");
+            } else if (inst.op == "store") {
+                if (inst.args.size() != 2)
+                    inst.at.fail("store takes a pointer and a value");
+                if (value(inst.args[0]) != kPtrWidth)
+                    inst.at.fail("store target must be ptr");
+                inst.width = value(inst.args[1], inst.width);
+            } else if (inst.op == "addr") {
+                if (inst.args.size() != 2)
+                    inst.at.fail("addr takes a pointer and an offset");
+                if (value(inst.args[0]) != kPtrWidth)
+                    inst.at.fail("addr base must be ptr");
+                if (value(inst.args[1]) == kPtrWidth)
+                    inst.at.fail("addr offset must be an integer");
+                if (inst.width && inst.width != kPtrWidth)
+                    inst.at.fail("addr result must be ptr");
+                inst.width = kPtrWidth;
+            } else if (inst.op == "stack") {
+                if (inst.args.size() != 1)
+                    inst.at.fail("stack takes exactly one operand");
+                if (value(inst.args[0]) == kPtrWidth)
+                    inst.at.fail("stack size must be an integer");
+                if (inst.width && inst.width != kPtrWidth)
+                    inst.at.fail("stack result must be ptr");
+                inst.width = kPtrWidth;
+            } else if (inst.op == "fdiv" || inst.op == "feq" || inst.op == "flt" ||
+                       inst.op == "fle") {
+                // AIR binary bindings carry no annotation; LAIR's does. The
+                // operand decides the width either way.
+                unsigned w = value(inst.args[0], inst.width);
+                if (!is_float_width(w)) {
+                    inst.at.fail("float operation needs an f32 or f64 width");
+                } else {
+                    inst.width = w;
+                    value(inst.args[1], w);
+                }
             } else {
+                if (inst.op == "ult" && is_float_width(inst.width))
+                    inst.at.fail("ult orders values of integer width, not floats");
                 inst.width = value(inst.args[0], inst.width);
                 value(inst.args[1], inst.width);
             }

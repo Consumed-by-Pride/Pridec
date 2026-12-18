@@ -25,12 +25,21 @@ class DriverTests(unittest.TestCase):
         self.assertIn("no roots means a library", result.stdout)
 
     def test_unknown_options_are_not_silently_ignored(self):
-        for option in ("-o", "--frobnicate"):
+        for option in ("--frobnicate", "--emit-c"):
             with self.subTest(option=option):
                 result = self.run_compiler("/dev/null", option, "/tmp/not-an-output")
                 self.assertEqual(2, result.returncode)
-                self.assertIn(f"unknown option '{option}'", result.stdout)
                 self.assertNotIn("errors=", result.stdout)
+                # `-o` is a real output-path option now; the other two are not
+                # and must be refused (the removed `--emit-c` says so honestly).
+                self.assertTrue(f"unknown option '{option}'" in result.stdout or
+                                f"'{option}' was removed" in result.stdout,
+                                result.stdout[:400])
+
+    def test_out_is_a_known_option_with_a_required_argument(self):
+        result = self.run_compiler("/dev/null", "-o")
+        self.assertEqual(2, result.returncode)
+        self.assertIn("requires", result.stdout)
 
     def test_option_arguments_are_validated(self):
         for args in (("-I",), ("--context",), ("--context", "nope"),
