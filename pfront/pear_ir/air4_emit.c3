@@ -1372,8 +1372,14 @@ fn bool coerce(Ctx* c, Val* v, TyInfo want, Node* at)
                 v.ty = want;
                 return true;
             }
-            fail(c, at, (char*)"literal width does not match the AIR 4 value type");
-            return false;
+            // Pride is untyped: a literal that cannot reach the context
+            // type is a runtime type error.  Open the trap-join and hand the
+            // caller a type-correct zero, the same path a mismatched
+            // non-literal operand takes below.
+            open_trap(c, at);
+            if (c.err != null) { return false; }
+            *v = val_lit(0, want, true);
+            return true;
         }
         return true;
     }
@@ -2605,7 +2611,11 @@ fn Val lower_index(Ctx* c, Node* e, char* preferred)
             Val ap = val_name(qn, ty_ptr(c, elem.set ? elem : ty_make((char*)"i8", 8, false)));
             return lower_ptr_load(c, ap, null, e, preferred);
         }
-        fail(c, e, (char*)"index is not yet lowered to AIR 4: only pointers");
+        // Pride is untyped: indexing a non-pointer is a runtime type error
+        // (the frontend warned).  Open the trap-join and hand the caller a
+        // type-correct zero in the unreachable continuation.
+        open_trap(c, e);
+        if (c.err != null) { return val_lit(0, ty_default(), false); }
         return val_lit(0, ty_default(), false);
     }
     Val a = lower_ptr_addr(c, base, e.children[1], null);
@@ -3751,6 +3761,23 @@ fn void bind_pat_idents(Ctx* c, Node* pat, Val sv)
         reg_var(c, src, sv);
         return;
     }
+    // Or-pattern `A | B`: the arm body sees one binding per name, and the
+    // source requires every alternative to bind the same names at the same
+    // payload type.  The enum slot puts every variant's payload at the same
+    // offset, so binding from each alternative in turn names the word that
+    // the test that matched selected.
+    if (pat.kind == Nk.N_PAT_OR)
+    {
+        for (usz i = 0; i < pat.child_count; i++)
+        {
+            Node* alt = pat.children[i];
+            if (alt == null) { continue; }
+            if (alt.kind == Nk.N_PAT_IDENT || alt.kind == Nk.N_PAT_WILDCARD) { continue; }
+            bind_pat_idents(c, alt, sv);
+            if (c.err != null) { return; }
+        }
+        return;
+    }
     // Constructor pattern — the value is already the payload (newtype ctor
     // lowering unwraps), so bind the payload pattern against it directly.
     if (pat.kind == Nk.N_PAT_VARIANT)
@@ -4696,6 +4723,7 @@ fn void emit_end(Ctx* c, Node* e, Dest d)
         case Nk.N_EXPR_ASSUME:
         case Nk.N_EXPR_UNCHECKED:
         case Nk.N_EXPR_UNSAFE:
+        case Nk.N_EXPR_REF:
         case Nk.N_EXPR_DEREF:
         case Nk.N_EXPR_OFFSETOF:
         case Nk.N_EXPR_TUPLE:
@@ -4999,7 +5027,10 @@ fn void emit_store_index(Ctx* c, Node* e)
         if (c.err != null) { return; }
         if (!bv.ty.set || !same(&bv.ty.air[0], "ptr"))
         {
-            fail(c, e, (char*)"index is not yet lowered to AIR 4: only pointers");
+            // Indexing a non-pointer for assignment is a runtime type error;
+            // trap and let the rest of the block lower in the unreachable
+            // continuation.
+            open_trap(c, e);
             return;
         }
         TyInfo elem = ty_ptr_elem_of(&bv.ty);
@@ -5845,12 +5876,12 @@ fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp)
             TyInfo t = ty_make(is32 ? (char*)"f32" : (char*)"f64", is32 ? 32 : 64, true);
             if (exp != null && exp.set)
             {
+                // In a float context the literal adapts to it.  In an integer
+                // context the source is a runtime type error (Pride is untyped
+                // and the frontend already warned); keep the decimal type and
+                // let coerce() open the trap-join, the same shape a mismatched
+                // non-literal operand gets.
                 if (exp.air[0] == 'f') { t = *exp; }
-                else
-                {
-                    fail(c, e, (char*)"decimal literal needs a float width");
-                    return val_lit(0, ty_default(), false);
-                }
             }
             Val fv;
             fv.lit = true;
@@ -6847,6 +6878,17 @@ fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp)
             // `null` is the zero pointer: `0 : ptr` (AIR has no null op;
             // the checker accepts an int literal at pointer width).
             return val_lit(0, ty_make((char*)"ptr", 1000, false), false);
+        }
+        case Nk.N_EXPR_UNREACHABLE:
+        {
+            // `unreachable` as a value: the path traps exactly, so the
+            // binding that consumes it is in an unreachable continuation —
+            // open the trap-join and hand the caller a zero of its type.
+            open_trap(c, e);
+            if (c.err != null) { return val_lit(0, ty_default(), false); }
+            TyInfo t = ty_unset();
+            if (exp != null && exp.set) { t = *exp; }
+            return val_lit(0, t, false);
         }
         case Nk.N_EXPR_POISON:
         {
