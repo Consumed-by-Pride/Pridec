@@ -532,6 +532,45 @@ fn AggInfo* str_agg_of(Ctx* c)
     return ai;
 }
 
+// Layout of a function value (decision 5): a {fn, env} pair on the data
+// stack — code pointer at offset 0, environment pointer at 8. Memoized
+// per ty-fn NODE through the aggregate map so the arrow signature stays
+// reachable via `agg.decl`; the null-key singleton is layout-only.
+fn AggInfo* fn_agg_of(Ctx* c, Node* tfn)
+{
+    if (c == null) { return null; }
+    if (tfn != null)
+    {
+        for (int i = 0; i < c.agg_map_n; i++)
+        {
+            if (c.agg_map_decl[i] == tfn) { return c.agg_map_ai[i]; }
+        }
+    }
+    else if (c.fn_ai != null) { return c.fn_ai; }
+    if (c.agg_n >= 512) { return null; }
+    AggInfo* ai = &c.agg_pool[c.agg_n];
+    c.agg_n = c.agg_n + 1;
+    ai.size = 16;
+    ai.n = 2;
+    ai.un = false;
+    ai.tag_w = 0;
+    ai.decl = tfn;
+    ai.f[0].name_id = (uint)c.names.intern((char*)"fn", 2);
+    ai.f[0].off = 0;
+    ai.f[0].ty = ty_ptr(c, ty_unset());
+    ai.f[1].name_id = (uint)c.names.intern((char*)"env", 3);
+    ai.f[1].off = 8;
+    ai.f[1].ty = ty_ptr(c, ty_unset());
+    if (tfn != null && c.agg_map_n < 512)
+    {
+        c.agg_map_decl[c.agg_map_n] = tfn;
+        c.agg_map_ai[c.agg_map_n] = ai;
+        c.agg_map_n = c.agg_map_n + 1;
+    }
+    else { c.fn_ai = ai; }
+    return ai;
+}
+
 fn int ty_from_node(Node* type, Ctx* c, TyInfo* out)
 {
     *out = ty_unset();
@@ -550,6 +589,14 @@ fn int ty_from_node(Node* type, Ctx* c, TyInfo* out)
         TyInfo elem = ty_unset();
         if (type.child_count >= 1) { ty_from_node(type.children[0], c, &elem); }
         *out = ty_ptr(c, elem);
+        return 0;
+    }
+    // A function type is a value of the {fn, env} closure pair (decision 5).
+    if (type.kind == Nk.N_TY_FN)
+    {
+        AggInfo* fai = fn_agg_of(c, type);
+        if (fai == null) { return 2; }
+        *out = ty_agg(c, fai);
         return 0;
     }
     // Aggregates (decision 4): a tuple or named record is not an AIR value
@@ -914,6 +961,7 @@ struct Ctx
     AggInfo*[512] agg_map_ai;
     int agg_map_n;
     AggInfo* str_ai; // memoized `str` layout: (ptr, len) (decision 7)
+    AggInfo* fn_ai; // memoized layout-only {fn, env} pair (null-key, decision 5)
     int pe_n;
     // True while emit_end lowers a tail expression: an unknown-field miss
     // may cut the path with `trap` there (the edge is never emitted).
@@ -921,6 +969,7 @@ struct Ctx
     char* src_path;
     Node* fn_decl;
     Buf out;
+    Buf gen; // generated defs (adapters, lambdas), appended after the fn loop
     Buf* cur;
     int depth;
     char* err;
@@ -941,6 +990,9 @@ struct Ctx
     // Bitmask of generated software helpers (see emit_helpers).
     ulong hlp_mask;
     int itm_mask; // interpolation helpers in use: 1=itoa, 2=scop, 4=ccop
+    int lam_n; // generated lambda counter (unique across the module)
+    char[64][128] gen_names; // adapters already generated
+    int gen_n;
 
     // per-function state
     char[MAX_USED * USED_STRIDE] used_buf;
@@ -1691,6 +1743,129 @@ fn Val emit_cmp(Ctx* c, int op, Val l, Val r, char* preferred, Node* at)
 
 // ── shallow type inference (for unannotated control-flow bindings) ──────────
 
+// Read a ty-fn node's signature: the result is the last non-effect-row
+// child and the domain is everything before it — one tuple/unit/type child
+// (the sig wrapper, unwrapped) or the flattened `fn(a, b)` list.
+fn bool fn_arrow(Ctx* c, Node* tf, TyInfo* ps, int* np, TyInfo* ret)
+{
+    if (tf == null || tf.kind != Nk.N_TY_FN) { return false; }
+    usz cc = tf.child_count;
+    if (cc > 0 && tf.children[cc - 1] != null &&
+        tf.children[cc - 1].kind == Nk.N_TY_EFFECT_ROW) { cc = cc - 1; }
+    if (cc < 2) { return false; }
+    *np = 0;
+    usz ndom = cc - 1;
+    if (ndom == 1)
+    {
+        Node* dom = tf.children[0];
+        if (dom == null) { return false; }
+        if (dom.kind == Nk.N_TY_UNIT) { }
+        else if (dom.kind == Nk.N_TY_TUPLE)
+        {
+            for (usz i = 0; i < dom.child_count; i++)
+            {
+                if (dom.children[i] != null &&
+                    dom.children[i].kind == Nk.N_TY_INFER && i + 1 == dom.child_count) { continue; }
+                if (*np >= MAX_PARAMS) { return false; }
+                if (ty_from_node(dom.children[i], c, &ps[*np]) != 0) { return false; }
+                *np = *np + 1;
+            }
+        }
+        else
+        {
+            if (ty_from_node(dom, c, &ps[0]) != 0) { return false; }
+            *np = 1;
+        }
+    }
+    else
+    {
+        for (usz i = 0; i < ndom; i++)
+        {
+            if (*np >= MAX_PARAMS) { return false; }
+            if (ty_from_node(tf.children[i], c, &ps[*np]) != 0) { return false; }
+            *np = *np + 1;
+        }
+    }
+    if (ty_from_node(tf.children[cc - 1], c, ret) != 0) { return false; }
+    return true;
+}
+
+// The signature a let-bound lambda was lowered with, read back from the
+// lambda itself for a call site that has no arrow annotation: parameter
+// annotations, then the same i64 defaulting, then the result (annotation,
+// body inference, i64). False when a parameter is called (its function
+// type would matter) or the lambda is multi-clause.
+fn bool lambda_call_sig(Ctx* c, Node* lam, TyInfo* ps, int* np, TyInfo* ret)
+{
+    if (lam == null || lam.kind != Nk.N_EXPR_LAMBDA) { return false; }
+    Node*[MAX_PARAMS] pats;
+    Node*[MAX_PARAMS] tns;
+    int npp = 0;
+    Node* clause = null;
+    Node* body = null;
+    for (usz i = 0; i < lam.child_count; i++)
+    {
+        Node* ch = lam.children[i];
+        if (ch == null) { continue; }
+        if (ch.kind == Nk.N_DECL_PARAM)
+        {
+            if (npp >= MAX_PARAMS) { return false; }
+            Node* pat = ch.child_count > 0 ? ch.children[0] : null;
+            pats[npp] = pat;
+            tns[npp] = ch.type_ann != null ? ch.type_ann : (pat != null ? pat.type_ann : null);
+            npp = npp + 1;
+        }
+        else if (ch.kind == Nk.N_CLAUSE)
+        {
+            if (clause != null) { return false; }
+            clause = ch;
+        }
+        else { body = ch; }
+    }
+    if (clause != null)
+    {
+        if (clause.child_count < 2) { return false; }
+        if (clause.child_count >= 3 && clause.children[1].kind == Nk.N_GUARD) { return false; }
+        Node* cp = clause.children[0];
+        npp = 0;
+        if (cp.kind == Nk.N_PAT_TUPLE)
+        {
+            for (usz i = 0; i < cp.child_count && npp < MAX_PARAMS; i++)
+            {
+                pats[npp] = cp.children[i];
+                tns[npp] = cp.children[i] != null ? cp.children[i].type_ann : null;
+                npp = npp + 1;
+            }
+        }
+        else if (cp.kind == Nk.N_PAT_IDENT || cp.kind == Nk.N_PAT_WILDCARD)
+        {
+            pats[0] = cp;
+            tns[0] = cp.kind == Nk.N_PAT_IDENT ? cp.type_ann : null;
+            npp = 1;
+        }
+        else { return false; }
+        body = clause.children[clause.child_count - 1];
+    }
+    if (body == null || npp > MAX_PARAMS) { return false; }
+    *np = npp;
+    for (int i = 0; i < npp; i++)
+    {
+        ps[i] = ty_unset();
+        if (tns[i] != null && ty_from_node(tns[i], c, &ps[i]) == 0 && ps[i].set) { continue; }
+        if (param_called(body, pats[i])) { return false; }
+        ps[i] = ty_default();
+    }
+    *ret = ty_unset();
+    if (lam.type_ann != null)
+    {
+        TyInfo t2 = ty_unset();
+        if (ty_from_node(lam.type_ann, c, &t2) == 0) { *ret = t2; }
+    }
+    if (!ret.set) { *ret = infer_ty(c, body); }
+    if (!ret.set) { *ret = ty_default(); }
+    return true;
+}
+
 fn TyInfo infer_ty(Ctx* c, Node* e)
 {
     if (e == null) { return ty_unset(); }
@@ -1728,6 +1903,12 @@ fn TyInfo infer_ty(Ctx* c, Node* e)
             AggInfo* sai = str_agg_of(c);
             if (sai == null) { return ty_unset(); }
             return ty_agg(c, sai);
+        }
+        case Nk.N_EXPR_LAMBDA:
+        {
+            AggInfo* fai = fn_agg_of(c, null);
+            if (fai == null) { return ty_unset(); }
+            return ty_agg(c, fai);
         }
         case Nk.N_EXPR_UNIT: return ty_unit();
         case Nk.N_EXPR_TUPLE:
@@ -2890,6 +3071,134 @@ fn Val lower_call_args(Ctx* c, Node* e, Node* callee, int arg0, char* preferred,
     }
     if (fe == null)
     {
+        // A call through a function value (decision 5): the callee's arrow
+        // type carries the signature, the closure slot carries {fn, env},
+        // and `calli` invokes it env-first.
+        Node* rs0 = callee.resolved;
+        bool extern0 = rs0 != null && rs0.kind == Nk.N_DECL_EXTERN_FN;
+        if (!extern0)
+        {
+            TyInfo ct = ty_unset();
+            Node* ctn = expr_type_ann(callee);
+            if (ctn != null && ctn.kind == Nk.N_TY_FN)
+            {
+                TyInfo t2 = ty_unset();
+                if (ty_from_node(ctn, c, &t2) == 0) { ct = t2; }
+            }
+            if (!ct.set && callee.kind == Nk.N_EXPR_IDENT)
+            {
+                char* cn2 = c.names.text(callee.name_id);
+                Val* fv2 = cn2 != null ? lookup_var(c, cn2) : null;
+                if (fv2 != null) { ct = fv2.ty; }
+            }
+            Node* arn = null;
+            if (ctn != null && ctn.kind == Nk.N_TY_FN) { arn = ctn; }
+            else if (ct.set && ct.agg != null && ct.agg.decl != null &&
+                     ct.agg.decl.kind == Nk.N_TY_FN) { arn = ct.agg.decl; }
+            bool lam_sig_ok = false;
+            TyInfo[MAX_PARAMS] lps;
+            int lnp = 0;
+            TyInfo lrt = ty_unset();
+            if (arn == null && callee.kind == Nk.N_EXPR_IDENT && rs0 != null)
+            {
+                // Identifiers resolve to their binding pattern; the LET is
+                // its parent for `let f = fn …`.
+                Node* letr = rs0;
+                if (letr.kind == Nk.N_PAT_IDENT && letr.parent != null &&
+                    letr.parent.kind == Nk.N_DECL_LET) { letr = letr.parent; }
+                if (letr.kind == Nk.N_DECL_LET && letr.child_count >= 2 &&
+                    letr.children[1] != null &&
+                    letr.children[1].kind == Nk.N_EXPR_LAMBDA)
+                {
+                    lam_sig_ok = lambda_call_sig(c, letr.children[1], &lps[0], &lnp, &lrt);
+                }
+            }
+            if (arn != null || lam_sig_ok)
+            {
+                TyInfo[MAX_PARAMS] ps;
+                int np2 = 0;
+                TyInfo rt = ty_unset();
+                bool sig_ok = false;
+                if (arn != null) { sig_ok = fn_arrow(c, arn, &ps[0], &np2, &rt); }
+                else
+                {
+                    for (int i = 0; i < lnp; i++) { ps[i] = lps[i]; }
+                    np2 = lnp;
+                    rt = lrt;
+                    sig_ok = true;
+                }
+                if (sig_ok)
+                {
+                    TyInfo cexp = ty_unset();
+                    if (arn != null) { cexp = ty_agg(c, fn_agg_of(c, arn)); }
+                    Val cv = lower_val(c, callee, null, cexp.set ? &cexp : null);
+                    if (c.err != null) { return cv; }
+                    int nargs2 = (int)e.child_count - arg0;
+                    if (!cv.ty.set || cv.lit || cv.ty.agg == null || nargs2 != np2)
+                    {
+                        // Not a callable closure (or wrong arity): a runtime
+                        // type error in the untyped model.
+                        open_trap(c, e);
+                        return val_lit(0, rt, true);
+                    }
+                    char[160] cvs;
+                    val_str(&cv, &cvs[0], 160);
+                    char* fpn = fresh(c, null);
+                    if (c.err != null) { return val_lit(0, rt, false); }
+                    emit_indent(c);
+                    emit_s(c, "let %");
+                    emit_s(c, fpn);
+                    emit_s(c, " = load(");
+                    emit_s(c, &cvs[0]);
+                    emit_s(c, ") : ptr;\n");
+                    char* ean = fresh(c, null);
+                    if (c.err != null) { return val_lit(0, rt, false); }
+                    emit_indent(c);
+                    emit_s(c, "let %");
+                    emit_s(c, ean);
+                    emit_s(c, " = addr(");
+                    emit_s(c, &cvs[0]);
+                    emit_s(c, ", 8:i64);\n");
+                    char* epn = fresh(c, null);
+                    if (c.err != null) { return val_lit(0, rt, false); }
+                    emit_indent(c);
+                    emit_s(c, "let %");
+                    emit_s(c, epn);
+                    emit_s(c, " = load(%");
+                    emit_s(c, ean);
+                    emit_s(c, ") : ptr;\n");
+                    char[4096] argz;
+                    argz[0] = 0;
+                    for (int i = 0; i < np2; i++)
+                    {
+                        TyInfo want = ps[i];
+                        Val a = lower_val(c, e.children[i + arg0], null, want.set ? &want : null);
+                        if (c.err != null) { return a; }
+                        if (!coerce(c, &a, want, e.children[i + arg0])) { return a; }
+                        char[160] piece;
+                        val_str(&a, &piece[0], 160);
+                        if (i > 0) { append_str(&argz[0], 4096, ", "); }
+                        append_str(&argz[0], 4096, &piece[0]);
+                    }
+                    if (c.err != null) { return val_lit(0, rt, false); }
+                    char* rn = fresh(c, preferred);
+                    if (c.err != null) { return val_lit(0, rt, false); }
+                    emit_indent(c);
+                    emit_s(c, "let %");
+                    emit_s(c, rn);
+                    emit_s(c, " = calli(%");
+                    emit_s(c, fpn);
+                    emit_s(c, ", %");
+                    emit_s(c, epn);
+                    if (np2 > 0) { emit_s(c, ", "); }
+                    emit_s(c, &argz[0]);
+                    emit_s(c, ") : ");
+                    emit_s(c, &rt.air[0]);
+                    emit_s(c, ";\n");
+                    return val_name(rn, rt);
+                }
+            }
+        }
         Node* rs = callee.resolved;
         if (rs != null && rs.kind == Nk.N_DECL_EXTERN_FN)
         {
@@ -4247,6 +4556,7 @@ fn void emit_end(Ctx* c, Node* e, Dest d)
         case Nk.N_EXPR_CHAR:
         case Nk.N_EXPR_STRING:
         case Nk.N_EXPR_INTERP:
+        case Nk.N_EXPR_LAMBDA:
         case Nk.N_EXPR_UNIT:
         case Nk.N_EXPR_IDENT:
         case Nk.N_EXPR_TRANSMUTE:
@@ -4282,7 +4592,8 @@ fn void emit_end(Ctx* c, Node* e, Dest d)
                 return;
             }
             TyInfo* rexp = null;
-            if ((e.kind == Nk.N_EXPR_STRING || e.kind == Nk.N_EXPR_INTERP) && c.res.set) { rexp = &c.res; }
+            if ((e.kind == Nk.N_EXPR_STRING || e.kind == Nk.N_EXPR_INTERP ||
+                 e.kind == Nk.N_EXPR_LAMBDA) && c.res.set) { rexp = &c.res; }
             Val v = lower_val(c, e, null, rexp);
             if (c.err != null) { return; }
             emit_edge(c, v, d, e);
@@ -5285,6 +5596,603 @@ fn Val lower_interp(Ctx* c, Node* e, char* preferred, TyInfo* exp)
     return slot;
 }
 
+// ── function values (decision 5) ────────────────────────────────────────────
+
+struct Cap
+{
+    Node* decl;
+    char* src;
+    Val v;
+    TyInfo ty;
+    long off;
+}
+
+fn bool decl_inside(Node* d, Node* top)
+{
+    Node* p = d;
+    while (p != null)
+    {
+        if (p == top) { return true; }
+        p = p.parent;
+    }
+    return false;
+}
+
+// Idents in the lambda body that resolve to bindings of the enclosing
+// function: those are the environment's fields.
+fn void cap_walk(Ctx* c, Node* n, Node* lam, Cap* caps, int* nc)
+{
+    if (n == null || c.err != null) { return; }
+    if (n.kind == Nk.N_EXPR_IDENT && n.resolved != null &&
+        !decl_inside(n.resolved, lam))
+    {
+        char* src = c.names.text(n.name_id);
+        Val* v = src != null ? lookup_var(c, src) : null;
+        if (v != null && v.ty.set)
+        {
+            bool have = false;
+            for (int i = 0; i < *nc; i++)
+            {
+                if (caps[i].decl == n.resolved) { have = true; break; }
+            }
+            if (!have)
+            {
+                if (*nc >= 16)
+                {
+                    fail(c, n, (char*)"more than 16 captured variables in one closure");
+                    return;
+                }
+                caps[*nc].decl = n.resolved;
+                caps[*nc].src = src;
+                caps[*nc].v = *v;
+                caps[*nc].ty = v.ty;
+                caps[*nc].off = 0;
+                *nc = *nc + 1;
+            }
+        }
+    }
+    for (usz i = 0; i < n.child_count; i++)
+    {
+        cap_walk(c, n.children[i], lam, caps, nc);
+        if (c.err != null) { return; }
+    }
+}
+
+// A parameter used in callee position needs its real function type; an
+// i64 default there would be a lie, so the lambda refuses instead.
+fn bool param_called(Node* body, Node* pat)
+{
+    if (body == null || pat == null || pat.kind != Nk.N_PAT_IDENT) { return false; }
+    if (body.kind == Nk.N_EXPR_CALL && body.child_count > 0 &&
+        body.children[0] != null && body.children[0].resolved == pat) { return true; }
+    for (usz i = 0; i < body.child_count; i++)
+    {
+        if (param_called(body.children[i], pat)) { return true; }
+    }
+    return false;
+}
+
+fn bool gen_seen(Ctx* c, char* nm)
+{
+    for (int i = 0; i < c.gen_n; i++)
+    {
+        if (same(&c.gen_names[i][0], nm)) { return true; }
+    }
+    return false;
+}
+
+fn void gen_mark(Ctx* c, char* nm)
+{
+    if (c.gen_n >= 64) { return; }
+    copy_str(&c.gen_names[c.gen_n][0], 128, nm);
+    c.gen_n = c.gen_n + 1;
+}
+
+// `@<fn>.clo(%env: ptr, %a0: T, ...) -> R`: the adapter a top-level
+// function gets when it becomes a value — it ignores the environment and
+// calls the target directly, so every closure shares the (env, args...)
+// calling convention.
+fn void emit_adapter(Ctx* c, FnEnt* fe, char* adn)
+{
+    Buf lb;
+    buf_init(&lb);
+    Buf* scur = c.cur;
+    c.cur = &lb;
+    int sd = c.depth;
+    c.depth = 0;
+    emit_s(c, "  def @");
+    emit_s(c, adn);
+    emit_s(c, "(%env: ptr");
+    for (int i = 0; i < fe.arity; i++)
+    {
+        char[32] pn;
+        snprintf(&pn[0], 32, ", %%a%d: ", i);
+        emit_s(c, &pn[0]);
+        emit_s(c, &fe.param_ty[i].air[0]);
+    }
+    emit_s(c, ") -> ");
+    emit_s(c, &fe.res.air[0]);
+    emit_s(c, " as ^done {\n");
+    c.depth = 1;
+    emit_s(c, "    let %r = call @");
+    emit_s(c, fe.name);
+    emit_s(c, "(");
+    for (int i = 0; i < fe.arity; i++)
+    {
+        char[32] pn;
+        if (i > 0) { snprintf(&pn[0], 32, ", %%a%d", i); }
+        else { snprintf(&pn[0], 32, "%%a%d", i); }
+        emit_s(c, &pn[0]);
+    }
+    emit_s(c, ");\n");
+    emit_s(c, "    \xe2\x9f\xa8 %r | ^done\xe2\x9f\xa9\n");
+    c.depth = 0;
+    emit_s(c, "  }\n");
+    c.cur = scur;
+    c.depth = sd;
+    buf_add(&c.gen, lb.data);
+    buf_free(&lb);
+}
+
+// A top-level function used as a value: its adapter plus a dummy
+// environment, packed into a {fn, env} data-stack slot.
+fn Val to_closure(Ctx* c, FnEnt* fe, char* preferred, TyInfo* exp, Node* at)
+{
+    if (fe == null)
+    {
+        fail(c, at, (char*)"function value has no target");
+        return val_lit(0, ty_default(), false);
+    }
+    char[160] adn;
+    snprintf(&adn[0], 160, "%s.clo", fe.name);
+    if (!gen_seen(c, &adn[0]))
+    {
+        gen_mark(c, &adn[0]);
+        emit_adapter(c, fe, &adn[0]);
+        if (c.err != null) { return val_lit(0, ty_default(), false); }
+    }
+    Val slot = emit_stack_slot(c, 16, preferred);
+    if (c.err != null) { return slot; }
+    if (exp != null && exp.set && exp.agg != null) { slot.ty = *exp; }
+    else
+    {
+        AggInfo* fai = fn_agg_of(c, null);
+        if (fai == null) { return slot; }
+        slot.ty = ty_agg(c, fai);
+    }
+    char[160] ss;
+    val_str(&slot, &ss[0], 160);
+    char* p0 = fresh(c, null);
+    if (c.err != null) { return slot; }
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, p0);
+    emit_s(c, " = addr(");
+    emit_s(c, &ss[0]);
+    emit_s(c, ", 0:i64);\n");
+    char* fpn = fresh(c, null);
+    if (c.err != null) { return slot; }
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, fpn);
+    emit_s(c, " = fnptr(@");
+    emit_s(c, &adn[0]);
+    emit_s(c, ") : ptr;\n");
+    char* u1 = fresh(c, null);
+    if (c.err != null) { return slot; }
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, u1);
+    emit_s(c, " = store(%");
+    emit_s(c, p0);
+    emit_s(c, ", %");
+    emit_s(c, fpn);
+    emit_s(c, ");\n");
+    char* p1 = fresh(c, null);
+    if (c.err != null) { return slot; }
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, p1);
+    emit_s(c, " = addr(");
+    emit_s(c, &ss[0]);
+    emit_s(c, ", 8:i64);\n");
+    char* env = fresh(c, null);
+    if (c.err != null) { return slot; }
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, env);
+    emit_s(c, " = stack(1:i64) : ptr;\n");
+    char* u2 = fresh(c, null);
+    if (c.err != null) { return slot; }
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, u2);
+    emit_s(c, " = store(%");
+    emit_s(c, p1);
+    emit_s(c, ", %");
+    emit_s(c, env);
+    emit_s(c, ");\n");
+    return slot;
+}
+
+// A lambda lowers to its own generated def (env-first, like the adapters)
+// plus a {fn, env} slot. Captures live in a data-stack environment when
+// the lambda does not escape its creating function; an escaping capturing
+// lambda needs a heap box and is refused until externs land.
+fn Val lower_lambda(Ctx* c, Node* e, char* preferred, TyInfo* exp)
+{
+    TyInfo rty = ty_unset();
+    {
+        AggInfo* fai = fn_agg_of(c, null);
+        if (fai != null) { rty = ty_agg(c, fai); }
+    }
+    // Signature: the expected arrow first (its agg carries the ty-fn node),
+    // then the lambda's own annotations.
+    TyInfo[MAX_PARAMS] ps;
+    int np = 0;
+    TyInfo lrt = ty_unset();
+    bool have = false;
+    if (exp != null && exp.set && exp.agg != null &&
+        exp.agg.decl != null && exp.agg.decl.kind == Nk.N_TY_FN)
+    {
+        have = fn_arrow(c, exp.agg.decl, &ps[0], &np, &lrt);
+        if (!have) { np = 0; lrt = ty_unset(); }
+    }
+    if (e.type_ann != null)
+    {
+        TyInfo rt2 = ty_unset();
+        if (ty_from_node(e.type_ann, c, &rt2) == 0) { lrt = rt2; }
+    }
+    // Structure: one clause (or DECL_PARAM list) plus the body.
+    Node*[MAX_PARAMS] pats;
+    Node*[MAX_PARAMS] tns;
+    int npp = 0;
+    Node* clause = null;
+    Node* body = null;
+    for (usz i = 0; i < e.child_count; i++)
+    {
+        Node* ch = e.children[i];
+        if (ch == null) { continue; }
+        if (ch.kind == Nk.N_DECL_PARAM)
+        {
+            if (npp >= MAX_PARAMS) { break; }
+            Node* pat = ch.child_count > 0 ? ch.children[0] : null;
+            pats[npp] = pat;
+            tns[npp] = ch.type_ann != null ? ch.type_ann : (pat != null ? pat.type_ann : null);
+            npp = npp + 1;
+        }
+        else if (ch.kind == Nk.N_CLAUSE)
+        {
+            if (clause != null)
+            {
+                fail(c, e, (char*)"multi-clause lambdas are not yet lowered to AIR 4");
+                return val_lit(0, rty, false);
+            }
+            clause = ch;
+        }
+        else { body = ch; }
+    }
+    if (clause != null)
+    {
+        if (clause.child_count < 2)
+        {
+            fail(c, e, (char*)"lambda without a body");
+            return val_lit(0, rty, false);
+        }
+        if (clause.child_count >= 3 && clause.children[1].kind == Nk.N_GUARD)
+        {
+            fail(c, e, (char*)"lambda guards are not yet lowered to AIR 4");
+            return val_lit(0, rty, false);
+        }
+        Node* cp = clause.children[0];
+        npp = 0;
+        if (cp.kind == Nk.N_PAT_TUPLE)
+        {
+            for (usz i = 0; i < cp.child_count && npp < MAX_PARAMS; i++)
+            {
+                pats[npp] = cp.children[i];
+                tns[npp] = cp.children[i] != null ? cp.children[i].type_ann : null;
+                npp = npp + 1;
+            }
+        }
+        else if (cp.kind == Nk.N_PAT_IDENT || cp.kind == Nk.N_PAT_WILDCARD)
+        {
+            pats[0] = cp;
+            tns[0] = cp.kind == Nk.N_PAT_IDENT ? cp.type_ann : null;
+            npp = 1;
+        }
+        else
+        {
+            fail(c, cp, (char*)"unsupported lambda parameter pattern");
+            return val_lit(0, rty, false);
+        }
+        body = clause.children[clause.child_count - 1];
+    }
+    if (body == null)
+    {
+        fail(c, e, (char*)"lambda without a body");
+        return val_lit(0, rty, false);
+    }
+    // Fill missing parameter types from the lambda's own annotations; an
+    // untyped parameter defaults to i64 the way Pride's numeric unification
+    // vars do — unless the body calls it, where the function type matters.
+    if (!have) { np = npp; }
+    for (int i = 0; i < np; i++)
+    {
+        if (ps[i].set) { continue; }
+        Node* tn = i < npp ? tns[i] : null;
+        if (tn != null && ty_from_node(tn, c, &ps[i]) == 0 && ps[i].set) { continue; }
+        if (i < npp && param_called(body, pats[i]))
+        {
+            fail(c, e, (char*)"lambda parameter needs a type");
+            return val_lit(0, rty, false);
+        }
+        ps[i] = ty_default();
+    }
+    if (np != npp)
+    {
+        fail(c, e, (char*)"lambda parameters do not match its function type");
+        return val_lit(0, rty, false);
+    }
+    if (!lrt.set) { lrt = infer_ty(c, body); }
+    if (!lrt.set) { lrt = ty_default(); }
+    if (exp != null && exp.set && exp.agg != null) { rty = *exp; }
+
+    // Captures: bindings of the creating function the body reads.
+    Cap[16] caps;
+    int nc = 0;
+    cap_walk(c, e, e, &caps[0], &nc);
+    if (c.err != null) { return val_lit(0, rty, false); }
+    Val envv = val_lit(0, ty_ptr(c, ty_unset()), true);
+    bool has_env = nc > 0;
+    if (has_env)
+    {
+        Node* par = e.parent;
+        bool direct = par != null && par.kind == Nk.N_EXPR_CALL;
+        bool noesc = (e.flags & pfront_core::NF_NOESCAPE) != 0;
+        if (!direct && !noesc)
+        {
+            fail(c, e, (char*)"escaping closure environment is not yet lowered to AIR 4 (heap allocation needs externs)");
+            return val_lit(0, rty, false);
+        }
+        long total = 0;
+        for (int i = 0; i < nc; i++)
+        {
+            caps[i].off = total;
+            long csz = ty_size_of(&caps[i].ty);
+            total = total + ((csz + 7) / 8) * 8;
+        }
+        if (total <= 0) { total = 8; }
+        envv = emit_stack_slot(c, total, null);
+        if (c.err != null) { return val_lit(0, rty, false); }
+        char[160] es;
+        val_str(&envv, &es[0], 160);
+        for (int i = 0; i < nc; i++)
+        {
+            char[64] ob;
+            snprintf(&ob[0], 64, "%d", (int)caps[i].off);
+            char* an = fresh(c, null);
+            if (c.err != null) { return val_lit(0, rty, false); }
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, an);
+            emit_s(c, " = addr(");
+            emit_s(c, &es[0]);
+            emit_s(c, ", ");
+            emit_s(c, &ob[0]);
+            emit_s(c, ":i64);\n");
+            char* vn = fresh(c, null);
+            if (c.err != null) { return val_lit(0, rty, false); }
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, vn);
+            emit_s(c, " = store(%");
+            emit_s(c, an);
+            emit_s(c, ", ");
+            char[160] vs;
+            val_str(&caps[i].v, &vs[0], 160);
+            emit_s(c, &vs[0]);
+            emit_s(c, ");\n");
+        }
+    }
+
+    // The generated def: its own buffer so a nested lambda appends after
+    // this one completes instead of interleaving with its body.
+    c.lam_n = c.lam_n + 1;
+    char[192] lnm;
+    {
+        char[96] fnm;
+        fnm[0] = 0;
+        if (c.fn_decl != null && c.fn_decl.name_id != 0)
+        {
+            char* t = c.names.text(c.fn_decl.name_id);
+            if (t != null) { copy_str(&fnm[0], 96, t); }
+        }
+        if (fnm[0] == 0) { copy_str(&fnm[0], 96, "fn"); }
+        snprintf(&lnm[0], 192, "%s.lam%d", &fnm[0], (int)c.lam_n);
+    }
+    Buf lb;
+    buf_init(&lb);
+    Buf* scur = c.cur;
+    c.cur = &lb;
+    int sd = c.depth;
+    c.depth = 0;
+    bool sterm = c.terminated;
+    TyInfo sres = c.res;
+    Node* sfn = c.fn_decl;
+    int sarity = c.arity;
+    int svarn = c.var_n;
+    int sscope = c.scope;
+    int sjoin = c.join_n;
+    int sloop = c.loop_n;
+    int sreg = c.region_n;
+    c.terminated = false;
+    c.res = lrt;
+    c.fn_decl = e;
+    c.arity = np;
+    emit_s(c, "  def @");
+    emit_s(c, &lnm[0]);
+    emit_s(c, "(%env: ptr");
+    for (int i = 0; i < np; i++)
+    {
+        char[32] pn;
+        snprintf(&pn[0], 32, ", %%a%d: ", i);
+        emit_s(c, &pn[0]);
+        emit_s(c, &ps[i].air[0]);
+    }
+    emit_s(c, ") -> ");
+    emit_s(c, &lrt.air[0]);
+    emit_s(c, " as ^done {\n");
+    c.depth = 1;
+    if (has_env)
+    {
+        for (int i = 0; i < nc; i++)
+        {
+            char[64] ob;
+            snprintf(&ob[0], 64, "%d", (int)caps[i].off);
+            char[32] cn;
+            snprintf(&cn[0], 32, "ec%d", i);
+            char* an = fresh(c, &cn[0]);
+            if (c.err != null) { break; }
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, an);
+            emit_s(c, " = addr(%env, ");
+            emit_s(c, &ob[0]);
+            emit_s(c, ":i64);\n");
+            char[32] vn0;
+            snprintf(&vn0[0], 32, "ev%d", i);
+            char* vn = fresh(c, &vn0[0]);
+            if (c.err != null) { break; }
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, vn);
+            emit_s(c, " = load(%");
+            emit_s(c, an);
+            emit_s(c, ") : ");
+            emit_s(c, &caps[i].ty.air[0]);
+            emit_s(c, ";\n");
+            reg_var(c, caps[i].src, val_name(vn, caps[i].ty));
+        }
+    }
+    for (int i = 0; i < np; i++)
+    {
+        char[32] pn;
+        snprintf(&pn[0], 32, "a%d", i);
+        Val pv = val_name(&pn[0], ps[i]);
+        Node* pat = i < npp ? pats[i] : null;
+        if (pat == null || pat.kind == Nk.N_PAT_WILDCARD) { continue; }
+        if (pat.kind == Nk.N_PAT_IDENT)
+        {
+            char* src = c.names.text(pat.name_id);
+            reg_var(c, src, pv);
+        }
+        else { bind_pat_idents(c, pat, pv); }
+        if (c.err != null) { break; }
+    }
+    if (c.err == null)
+    {
+        region_push(c);
+        emit_end(c, body, dest_done());
+        region_pop(c);
+    }
+    if (c.err == null)
+    {
+        c.depth = 0;
+        emit_s(c, "  }\n");
+    }
+    c.cur = scur;
+    c.depth = sd;
+    c.terminated = sterm;
+    c.res = sres;
+    c.fn_decl = sfn;
+    c.arity = sarity;
+    c.var_n = svarn;
+    c.scope = sscope;
+    c.join_n = sjoin;
+    c.loop_n = sloop;
+    c.region_n = sreg;
+    if (c.err != null) { buf_free(&lb); return val_lit(0, rty, false); }
+    buf_add(&c.gen, lb.data);
+    buf_free(&lb);
+
+    // The closure slot: {fnptr, env}.
+    Val slot = emit_stack_slot(c, 16, preferred);
+    if (c.err != null) { return slot; }
+    slot.ty = rty;
+    char[160] ss;
+    val_str(&slot, &ss[0], 160);
+    char* p0 = fresh(c, null);
+    if (c.err != null) { return slot; }
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, p0);
+    emit_s(c, " = addr(");
+    emit_s(c, &ss[0]);
+    emit_s(c, ", 0:i64);\n");
+    char* fpn = fresh(c, null);
+    if (c.err != null) { return slot; }
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, fpn);
+    emit_s(c, " = fnptr(@");
+    emit_s(c, &lnm[0]);
+    emit_s(c, ") : ptr;\n");
+    char* u1 = fresh(c, null);
+    if (c.err != null) { return slot; }
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, u1);
+    emit_s(c, " = store(%");
+    emit_s(c, p0);
+    emit_s(c, ", %");
+    emit_s(c, fpn);
+    emit_s(c, ");\n");
+    char* p1 = fresh(c, null);
+    if (c.err != null) { return slot; }
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, p1);
+    emit_s(c, " = addr(");
+    emit_s(c, &ss[0]);
+    emit_s(c, ", 8:i64);\n");
+    if (has_env)
+    {
+        char* u2 = fresh(c, null);
+        if (c.err != null) { return slot; }
+        char[160] es;
+        val_str(&envv, &es[0], 160);
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, u2);
+        emit_s(c, " = store(%");
+        emit_s(c, p1);
+        emit_s(c, ", ");
+        emit_s(c, &es[0]);
+        emit_s(c, ");\n");
+    }
+    else
+    {
+        char* env2 = fresh(c, null);
+        if (c.err != null) { return slot; }
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, env2);
+        emit_s(c, " = stack(1:i64) : ptr;\n");
+        char* u2 = fresh(c, null);
+        if (c.err != null) { return slot; }
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, u2);
+        emit_s(c, " = store(%");
+        emit_s(c, p1);
+        emit_s(c, ", %");
+        emit_s(c, env2);
+        emit_s(c, ");\n");
+    }
+    return slot;
+}
+
 fn Val lower_val(Ctx* c, Node* e, char* preferred, TyInfo* exp)
 {
     if (c.err != null || e == null) { return val_lit(0, ty_default(), false); }
@@ -5473,6 +6381,8 @@ fn Val lower_val(Ctx* c, Node* e, char* preferred, TyInfo* exp)
             slot.ty = ty_agg(c, str_agg_of(c));
             return slot;
         }
+        case Nk.N_EXPR_LAMBDA:
+            return lower_lambda(c, e, preferred, exp);
         case Nk.N_EXPR_INTERP:
             return lower_interp(c, e, preferred, exp);
         case Nk.N_EXPR_BOOL:
@@ -5561,11 +6471,7 @@ fn Val lower_val(Ctx* c, Node* e, char* preferred, TyInfo* exp)
                     emit_s(c, "();\n");
                     return val_name(rname, fe.res);
                 }
-                if (fe != null)
-                {
-                    fail(c, e, (char*)"function values are not yet lowered to AIR 4");
-                    return val_lit(0, ty_default(), false);
-                }
+                if (fe != null) { return to_closure(c, fe, preferred, exp, e); }
                 fail(c, e, (char*)"identifier is not a local binding (globals and imports are not yet lowered)");
                 return val_lit(0, ty_default(), false);
             }
@@ -7690,9 +8596,14 @@ fn int emit(Node* root, pfront_core::Interner* names, char* source_path, char* o
     c.fn_n = n;
 
     buf_init(&c.out);
+    buf_init(&c.gen);
     c.cur = &c.out;
     emit_s(c, "air 4.0;\nmodule @Pfront {\n");
     for (int i = 0; i < c.fn_n && c.err == null; i++) { emit_fn(c, &c.fns[i]); }
+    if (c.err == null && c.gen.data != null && c.gen.len > 0)
+    {
+        buf_add(&c.out, c.gen.data);
+    }
     if (c.err == null) { emit_helpers(c); emit_interp_defs(c); emit_s(c, "}\n"); }
     if (c.err != null)
     {
