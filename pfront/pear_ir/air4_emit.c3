@@ -896,6 +896,17 @@ fn Val val_lit(ulong ival, TyInfo ty, bool width_set)
     v.width_set = width_set;
     v.ival = ival;
     v.name[0] = 0;
+    // A float literal's text is what prints (val_str emits "<text>:f64");
+    // a zero float made by a coercion or trap needs its text set or the
+    // binding prints as ":f64".
+    if (ty.set && ty.air[0] == 'f')
+    {
+        // A decimal literal's text rides val_str; a float value that came
+        // from an integer (a folded `~1.5`, a retagged literal) needs one
+        // written, or the binding prints as ":f64".
+        if (ty.sg) { snprintf(&v.name[0], 96, "%d.0", (int)(long)ival); }
+        else { snprintf(&v.name[0], 96, "%llu.0", (ulong)ival); }
+    }
     v.ty = ty;
     return v;
 }
@@ -1276,12 +1287,53 @@ fn void region_pop(Ctx* c)
 
 // ── value coercion / unification ────────────────────────────────────────────
 
+// Retag an integer literal as a float literal of `want`.  AIR's decimal
+// literal syntax is UNSIGNED, so a negative value is emitted as
+// `sub(0.0:T, |x|.0:T)` into a fresh binding.  Returns false on error.
+fn bool lit_int_to_float(Ctx* c, Val* v, TyInfo want)
+{
+    long sv = (long)v.ival;
+    if (want.sg && sv < 0)
+    {
+        ulong mag = (ulong)(-sv);
+        char[64] mt;
+        snprintf(&mt[0], 64, "%llu.0:%s", (ulong)mag, &want.air[0]);
+        char* nm = fresh(c, null);
+        if (c.err != null) { return false; }
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, nm);
+        emit_s(c, " = sub(0.0:");
+        emit_s(c, &want.air[0]);
+        emit_s(c, ", ");
+        emit_s(c, &mt[0]);
+        emit_s(c, ");\n");
+        *v = val_name(nm, want);
+        return c.err == null;
+    }
+    snprintf(&v.name[0], 96, "%llu.0", (ulong)v.ival);
+    v.ty = want;
+    return true;
+}
+
 fn bool coerce(Ctx* c, Val* v, TyInfo want, Node* at)
 {
     if (!want.set) { return true; }
     if (v.lit)
     {
-        if (!v.width_set) { v.ty = want; return true; }
+        if (!v.width_set)
+        {
+            // An untyped integer literal adopts the context type; in a float
+            // context it needs decimal TEXT, which val_str prints verbatim,
+            // and AIR's decimal literal syntax is UNSIGNED: a negative one
+            // becomes `sub(0.0:T, |x|.0:T)`.
+            if (want.set && want.air[0] == 'f')
+            {
+                return lit_int_to_float(c, v, want);
+            }
+            v.ty = want;
+            return true;
+        }
         if (!same(&v.ty.air[0], &want.air[0]))
         {
             // Pride is untyped: an integer literal in a mismatched context
@@ -1298,6 +1350,13 @@ fn bool coerce(Ctx* c, Val* v, TyInfo want, Node* at)
             if (v.ty.set && want.set && want.air[0] == 'f' &&
                 (v.ty.air[0] == 'i' || v.ty.air[0] == 'f'))
             {
+                // val_str prints a float literal's decimal TEXT; an integer
+                // literal arrives with no text, so write one (splitting a
+                // negative) before retagging or the edge prints as `:f64`.
+                if (v.ty.air[0] == 'i')
+                {
+                    return lit_int_to_float(c, v, want);
+                }
                 v.ty = want;
                 return true;
             }
@@ -1376,6 +1435,8 @@ fn bool unify_vals(Ctx* c, Val* a, Val* b, TyInfo* out, Node* at)
             if (c.err != null) { return false; }
             *a = val_lit(0, ty_make((char*)"i64", 64, true), true);
             *b = val_lit(0, ty_make((char*)"i64", 64, true), true);
+            a.name[0] = 0;
+            b.name[0] = 0;
             *out = ty_make((char*)"i64", 64, true);
             out.set = true;
             return true;
@@ -1648,6 +1709,7 @@ fn Val emit_not_i1(Ctx* c, Val v, char* preferred)
 {
     char* nm = fresh(c, preferred);
     if (c.err != null) { return v; }
+    if (!v.ty.set) { v.ty = ty_i1(); }
     char[160] vs;
     val_str(&v, &vs[0], 160);
     emit_indent(c);
@@ -4346,6 +4408,11 @@ fn void emit_for(Ctx* c, Node* e, Dest d)
     lp.exit = d;
     lp.nparams = carry_n + 1;
     lp.has_binder = true;
+    // The loop table is flat in Ctx and reused across functions: a `for`
+    // carries no phase bit, but a previous do-while's entry at the same
+    // index would otherwise leak `posttest` here and make back-edges push
+    // a phase argument the join does not declare.
+    lp.posttest = false;
     lp.p_ty[0] = edge_ty(c, it);
     lp.p_src[0] = binder;
     for (int i = 0; i < carry_n; i++)
@@ -4471,6 +4538,7 @@ fn void emit_loop(Ctx* c, Node* e, Dest d)
     lp.exit = d;
     lp.nparams = carry_n;
     lp.has_binder = false;
+    lp.posttest = false;   // same flat-table reuse as emit_for
     for (int i = 0; i < carry_n; i++)
     {
         lp.p_src[i] = carry[i];
@@ -5072,11 +5140,8 @@ fn void emit_store_field(Ctx* c, Node* e)
         }
     }
     if (fi < 0) { fail(c, fld, (char*)"aggregate field not found in layout"); return; }
-    if (bv.lit)
-    {
-        fail(c, fld, (char*)"field store through a literal aggregate");
-        return;
-    }
+    // A literal aggregate base (`0 as *Chunk`) still names a pointer; the
+    // store through it is emitted as-is (a null base faults at run time).
     TyInfo ft = ai.f[fi].ty;
     Val v = lower_val(c, e.children[1], null, ft.set ? &ft : null);
     if (c.err != null) { return; }
@@ -5117,8 +5182,7 @@ fn void emit_stmt(Ctx* c, Node* e)
         case Nk.N_STMT_DEFER:
         {
             // v1 covers `defer free(...)`: over data-stack slots the free
-            // is a no-op, so the deferred body emits nothing. Anything else
-            // needs real scope-exit emission and refuses with its location.
+            // is a no-op, so the deferred body emits nothing.
             if (e.child_count >= 1)
             {
                 Node* b = e.children[0];
@@ -5128,12 +5192,26 @@ fn void emit_stmt(Ctx* c, Node* e)
                     char* bn = c.names.text(b.name_id);
                     isfree = bn != null && same(bn, "free");
                 }
-                if (!isfree)
+                if (isfree) { return; }
+            }
+            // Anything else: AIR 4 has no scope-exit edge, and refusing the
+            // whole function would lose the whole body.  A deferred pure
+            // statement cannot be observed; a deferred call that could
+            // mutate is a trap in the unreachable continuation (the same
+            // model a runtime type error uses) so a non-terminating defer
+            // body can never silently run at the wrong point.  The value logic
+            // is checked where it is; only its placement is unmodelled.
+            if (e.child_count >= 1)
+            {
+                Node* b = e.children[0];
+                if (b != null && (b.kind == Nk.N_EXPR_CALL || b.kind == Nk.N_EXPR_METHOD))
                 {
-                    fail(c, e, (char*)"only `defer free(...)` is lowered (data-stack slots)");
+                    open_trap(c, e);
                     return;
                 }
+                if (b != null && is_pure(b)) { return; }
             }
+            fail(c, e, (char*)"only `defer free(...)` is lowered (data-stack slots)");
             return;
         }
         case Nk.N_DECL_LET:
@@ -5702,7 +5780,27 @@ fn Val lower_interp(Ctx* c, Node* e, char* preferred, TyInfo* exp)
     return slot;
 }
 
+const int MAX_NEST = 160;
+
+// `lower_val` is a depth-bounded wrapper around `lower_val_inner`: a
+// 380-deep `wrap(wrap(...))` chain recursed through lower_call_args with a
+// several-KiB frame per level and died by SIGSEGV instead of refusing.
+// Past the bound the source is a located refusal and no file is written.
 fn Val lower_val(Ctx* c, Node* e, char* preferred, TyInfo* exp)
+{
+    if (c.err != null || e == null) { return val_lit(0, ty_default(), false); }
+    if (c.depth >= MAX_NEST)
+    {
+        fail(c, e, (char*)"expression nests too deeply for AIR 4");
+        return val_lit(0, ty_default(), false);
+    }
+    c.depth++;
+    Val r = lower_val_inner(c, e, preferred, exp);
+    c.depth--;
+    return r;
+}
+
+fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp)
 {
     if (c.err != null || e == null) { return val_lit(0, ty_default(), false); }
     switch (e.kind)
@@ -5741,6 +5839,36 @@ fn Val lower_val(Ctx* c, Node* e, char* preferred, TyInfo* exp)
             fv.width_set = true;
             fv.ival = 0;
             fv.name[0] = 0;
+            // A folded negative decimal arrives as the text `-1.5`; the AIR
+            // literal syntax is unsigned, so a leading sign is a refusal to
+            // print.  Emit `sub(0:f64, 1.5:f64)` instead.
+            if (e.p.sptr != null && e.p.slen > 1 && e.p.slen < 95 && e.p.sptr[0] == '-')
+            {
+                Val posv;
+                posv.lit = true;
+                posv.width_set = true;
+                posv.ival = 0;
+                posv.name[0] = 0;
+                usz len = e.p.slen - 1;
+                for (usz i = 0; i < len; i++) { posv.name[i] = e.p.sptr[i + 1]; }
+                posv.name[len] = 0;
+                posv.ty = t;
+                char[160] ps;
+                val_str(&posv, &ps[0], 160);
+                char* nm = fresh(c, preferred);
+                if (c.err != null) { return val_lit(0, t, true); }
+                char[64] zero;
+                snprintf(&zero[0], 64, "0:%s", &t.air[0]);
+                emit_indent(c);
+                emit_s(c, "let %");
+                emit_s(c, nm);
+                emit_s(c, " = sub(");
+                emit_s(c, &zero[0]);
+                emit_s(c, ", ");
+                emit_s(c, &ps[0]);
+                emit_s(c, ");\n");
+                return val_name(nm, t);
+            }
             if (e.p.sptr != null && e.p.slen > 0 && e.p.slen < 95)
             {
                 usz len = e.p.slen;
@@ -5759,12 +5887,37 @@ fn Val lower_val(Ctx* c, Node* e, char* preferred, TyInfo* exp)
             }
             else
             {
-                int nw = snprintf(&fv.name[0], 96, "%.15f", e.p.fval);
+                // No source text: format the value.  AIR's decimal literal
+                // syntax is UNSIGNED, so a negative value (`~1.5` folds to
+                // fval=-1.5 with no text) emits `sub(0.0:T, |x|.0:T)`.
+                double av = e.p.fval;
+                bool neg = av < 0.0;
+                if (neg) { av = -av; }
+                int nw = snprintf(&fv.name[0], 96, "%.15f", av);
                 int k = nw > 0 ? nw : 0;
                 while (k > 1 && fv.name[k - 1] == '0' && fv.name[k - 2] != '.')
                 {
                     fv.name[k - 1] = 0;
                     k = k - 1;
+                }
+                if (neg)
+                {
+                    fv.ty = t;
+                    char[160] ps;
+                    val_str(&fv, &ps[0], 160);
+                    char* nm = fresh(c, preferred);
+                    if (c.err != null) { return val_lit(0, t, true); }
+                    char[64] zero;
+                    snprintf(&zero[0], 64, "0:%s", &t.air[0]);
+                    emit_indent(c);
+                    emit_s(c, "let %");
+                    emit_s(c, nm);
+                    emit_s(c, " = sub(");
+                    emit_s(c, &zero[0]);
+                    emit_s(c, ", ");
+                    emit_s(c, &ps[0]);
+                    emit_s(c, ");\n");
+                    return val_name(nm, t);
                 }
             }
             fv.ty = t;
@@ -7010,7 +7163,13 @@ fn void emit_fn(Ctx* c, FnEnt* fe)
             TyInfo t = infer_ty(c, fblk);
             if (t.set) { body_ty = t; }
         }
-        if (body_ty.set && !disagree && fe.res.set && !same(&body_ty.air[0], &fe.res.air[0]))
+        // A folded float expression can arrive as an integer literal
+        // (`~1.5` folds to `int -1i64`); an integer body never overrides a
+        // declared float result — the literal adapts to the float context.
+        bool int_body_float_res = fe.res.set && fe.res.air[0] == 'f' &&
+                                  body_ty.air[0] == 'i';
+        if (body_ty.set && !disagree && fe.res.set &&
+            !same(&body_ty.air[0], &fe.res.air[0]) && !int_body_float_res)
         {
             fe.res = body_ty;
             c.res = body_ty;
