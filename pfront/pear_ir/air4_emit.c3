@@ -2500,7 +2500,7 @@ fn bool pointee_ty(Node* pty, Ctx* c, TyInfo* out)
 // `p + n` and the address inside `p[i]`: advance p by n elements. AIR's
 // `addr` takes a byte offset, so the producer scales by the pointee here —
 // the IR's `ptr` has no pointee to scale with.
-fn Val lower_ptr_addr(Ctx* c, Node* pn, Node* in, char* preferred)
+fn Val lower_ptr_addr(Ctx* c, Node* pn, Node* in, char* preferred) @noinline
 {
     TyInfo pty = ty_ptr(c, ty_unset());
     Val p = lower_val(c, pn, null, &pty);
@@ -2550,7 +2550,7 @@ fn Val lower_ptr_addr(Ctx* c, Node* pn, Node* in, char* preferred)
 }
 
 // The load half of `*p` and `p[i]`.
-fn Val lower_ptr_load(Ctx* c, Val p, Node* pty_node, Node* e, char* preferred)
+fn Val lower_ptr_load(Ctx* c, Val p, Node* pty_node, Node* e, char* preferred) @noinline
 {
     TyInfo res = ty_unset();
     if (pty_node != null && !pointee_ty(pty_node, c, &res)) { res = ty_ptr_elem_of(&p.ty); }
@@ -2589,7 +2589,7 @@ fn Val lower_ptr_load(Ctx* c, Val p, Node* pty_node, Node* e, char* preferred)
 // scalar local is copied into a fresh one-word slot (the copy is the
 // slot; the pointer never escapes the frame).  A non-local operand has no
 // slot to take, so it is a located refusal rather than a new op.
-fn Val lower_ref(Ctx* c, Node* e, char* preferred)
+fn Val lower_ref(Ctx* c, Node* e, char* preferred) @noinline
 {
     if (e.child_count < 1)
     {
@@ -2661,7 +2661,7 @@ fn Val lower_ref(Ctx* c, Node* e, char* preferred)
 // `*p` loads through the pointer; the load names the pointee the source
 // annotation carries, because the IR's `ptr` does not. Split out of
 // lower_val so the deep-expression recursion keeps one small frame per level.
-fn Val lower_deref(Ctx* c, Node* e, char* preferred)
+fn Val lower_deref(Ctx* c, Node* e, char* preferred) @noinline
 {
     if (e.child_count < 1) { fail(c, e, (char*)"malformed deref"); return val_lit(0, ty_default(), false); }
     Node* pn = e.children[0];
@@ -2698,7 +2698,7 @@ fn Val lower_deref(Ctx* c, Node* e, char* preferred)
 }
 
 // `p[i]` on a pointer is the load at the address `p + i`.
-fn Val lower_index(Ctx* c, Node* e, char* preferred)
+fn Val lower_index(Ctx* c, Node* e, char* preferred) @noinline
 {
     if (e.child_count < 2) { fail(c, e, (char*)"malformed index"); return val_lit(0, ty_default(), false); }
     Node* base = e.children[0];
@@ -2903,7 +2903,7 @@ fn Val apply_binary(Ctx* c, int op, Val l, Val r, char* preferred, Node* e)
     return val_name(nm, ot);
 }
 
-fn Val lower_binary(Ctx* c, Node* e, char* preferred, TyInfo* exp)
+fn Val lower_binary(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
 {
     if (e.child_count != 2) { fail(c, e, (char*)"binary operator arity"); return val_lit(0, ty_default(), false); }
     int op = e.p.op;
@@ -3214,7 +3214,7 @@ fn Val lower_binary(Ctx* c, Node* e, char* preferred, TyInfo* exp)
     return apply_binary(c, op, l, r, preferred, e);
 }
 
-fn Val lower_unary(Ctx* c, Node* e, char* preferred, TyInfo* exp)
+fn Val lower_unary(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
 {
     if (e.child_count != 1) { fail(c, e, (char*)"unary operator arity"); return val_lit(0, ty_default(), false); }
     Tk op = (Tk)e.p.op;
@@ -3296,7 +3296,7 @@ fn void open_trap(Ctx* c, Node* at)
 // e carries the argument positions; `callee` supplies the name/resolution
 // (the callee ident for a plain call, the method node for a method/UFCS or
 // module-qualified call); `arg0` is the index of the first VALUE argument.
-fn Val lower_call_args(Ctx* c, Node* e, Node* callee, int arg0, char* preferred, TyInfo* exp)
+fn Val lower_call_args(Ctx* c, Node* e, Node* callee, int arg0, char* preferred, TyInfo* exp) @noinline
 {
     if (callee == null || e.child_count < (usz)arg0)
     {
@@ -3614,22 +3614,23 @@ fn Val lower_call_args(Ctx* c, Node* e, Node* callee, int arg0, char* preferred,
                     emit_s(c, " = load(%");
                     emit_s(c, ean);
                     emit_s(c, ") : ptr;\n");
-                    char[4096] argz;
+                    char* argz = (char*)calloc(1, 4096);
+                    if (argz == null) { fail(c, e, (char*)"out of memory"); return val_lit(0, rt, false); }
                     argz[0] = 0;
                     for (int i = 0; i < np2; i++)
                     {
                         TyInfo want = ps[i];
                         Val a = lower_val(c, e.children[i + arg0], null, want.set ? &want : null);
-                        if (c.err != null) { return a; }
-                        if (!coerce(c, &a, want, e.children[i + arg0])) { return a; }
+                        if (c.err != null) { free(argz); return a; }
+                        if (!coerce(c, &a, want, e.children[i + arg0])) { free(argz); return a; }
                         char[160] piece;
                         val_str(&a, &piece[0], 160);
-                        if (i > 0) { append_str(&argz[0], 4096, ", "); }
-                        append_str(&argz[0], 4096, &piece[0]);
+                        if (i > 0) { append_str(argz, 4096, ", "); }
+                        append_str(argz, 4096, &piece[0]);
                     }
-                    if (c.err != null) { return val_lit(0, rt, false); }
+                    if (c.err != null) { free(argz); return val_lit(0, rt, false); }
                     char* rn = fresh(c, preferred);
-                    if (c.err != null) { return val_lit(0, rt, false); }
+                    if (c.err != null) { free(argz); return val_lit(0, rt, false); }
                     emit_indent(c);
                     emit_s(c, "let %");
                     emit_s(c, rn);
@@ -3638,10 +3639,11 @@ fn Val lower_call_args(Ctx* c, Node* e, Node* callee, int arg0, char* preferred,
                     emit_s(c, ", %");
                     emit_s(c, epn);
                     if (np2 > 0) { emit_s(c, ", "); }
-                    emit_s(c, &argz[0]);
+                    emit_s(c, argz);
                     emit_s(c, ") : ");
                     emit_s(c, &rt.air[0]);
                     emit_s(c, ";\n");
+                    free(argz);
                     return val_name(rn, rt);
                 }
             }
@@ -3672,34 +3674,39 @@ fn Val lower_call_args(Ctx* c, Node* e, Node* callee, int arg0, char* preferred,
         open_trap(c, e);
         return val_lit(0, fe.res, true);
     }
-    char[4096] args;
+    // The argument buffer is heap-allocated: a nested call recurses here
+    // once per level, and a 4 KiB stack frame per level overflowed before
+    // the MAX_NEST bound could report the refusal.
+    char* args = (char*)calloc(1, 4096);
+    if (args == null) { fail(c, e, (char*)"out of memory"); return val_lit(0, ty_default(), false); }
     args[0] = 0;
     for (int i = 0; i < nargs; i++)
     {
         TyInfo want = fe.param_ty[i];
         Val a = lower_val(c, e.children[i + arg0], null, want.set ? &want : null);
-        if (c.err != null) { return a; }
-        if (!coerce(c, &a, want, e.children[i + arg0])) { return a; }
+        if (c.err != null) { free(args); return a; }
+        if (!coerce(c, &a, want, e.children[i + arg0])) { free(args); return a; }
         char[160] piece;
         val_str(&a, &piece[0], 160);
-        if (i > 0) { append_str(&args[0], 4096, ", "); }
-        append_str(&args[0], 4096, &piece[0]);
+        if (i > 0) { append_str(args, 4096, ", "); }
+        append_str(args, 4096, &piece[0]);
     }
-    if (c.err != null) { return val_lit(0, ty_default(), false); }
+    if (c.err != null) { free(args); return val_lit(0, ty_default(), false); }
     char* rname = fresh(c, preferred);
-    if (c.err != null) { return val_lit(0, ty_default(), false); }
+    if (c.err != null) { free(args); return val_lit(0, ty_default(), false); }
     emit_indent(c);
     emit_s(c, "let %");
     emit_s(c, rname);
     emit_s(c, " = call @");
     emit_s(c, fe.name);
     emit_s(c, "(");
-    emit_s(c, &args[0]);
+    emit_s(c, args);
     emit_s(c, ");\n");
+    free(args);
     return val_name(rname, fe.res);
 }
 
-fn Val lower_call(Ctx* c, Node* e, char* preferred, TyInfo* exp)
+fn Val lower_call(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
 {
     if (e.child_count < 1)
     {
@@ -5832,7 +5839,7 @@ fn Val fit_to(Ctx* c, Val v, TyInfo to, char* preferred, Node* e)
 // context gets the NUL-terminated buffer alone. The buffer size is a v1
 // limit (the legacy lowerer bounds-guards dynamic pieces; overlong
 // dynamic output would run past the slot).
-fn Val lower_interp(Ctx* c, Node* e, char* preferred, TyInfo* exp)
+fn Val lower_interp(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
 {
     AggInfo* sai = str_agg_of(c);
     TyInfo fty = ty_unset();
@@ -6368,7 +6375,7 @@ fn Val to_closure(Ctx* c, FnEnt* fe, char* preferred, TyInfo* exp, Node* at)
 // plus a {fn, env} slot. Captures live in a data-stack environment when
 // the lambda does not escape its creating function; an escaping capturing
 // lambda needs a heap box and is refused until externs land.
-fn Val lower_lambda(Ctx* c, Node* e, char* preferred, TyInfo* exp)
+fn Val lower_lambda(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
 {
     TyInfo rty = ty_unset();
     {
@@ -6743,13 +6750,17 @@ fn Val lower_lambda(Ctx* c, Node* e, char* preferred, TyInfo* exp)
 }
 
 
+// Bounded by stack: one level is lower_val + lower_val_inner + lower_call_args
+// frames (~40 KiB after the fn-value lowering grew them), so 64 levels stay
+// well inside the default 8 MiB stack.  Past the bound the source is a
+// located refusal, never a SIGSEGV.
 const int MAX_NEST = 160;
 
 // `lower_val` is a depth-bounded wrapper around `lower_val_inner`: a
 // 380-deep `wrap(wrap(...))` chain recursed through lower_call_args with a
 // several-KiB frame per level and died by SIGSEGV instead of refusing.
 // Past the bound the source is a located refusal and no file is written.
-fn Val lower_val(Ctx* c, Node* e, char* preferred, TyInfo* exp)
+fn Val lower_val(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
 {
     if (c.err != null || e == null) { return val_lit(0, ty_default(), false); }
     if (c.depth >= MAX_NEST)
@@ -6763,7 +6774,7 @@ fn Val lower_val(Ctx* c, Node* e, char* preferred, TyInfo* exp)
     return r;
 }
 
-fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp)
+fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
 {
     if (c.err != null || e == null) { return val_lit(0, ty_default(), false); }
     switch (e.kind)
@@ -6893,11 +6904,13 @@ fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp)
             // a `str` context (or no context) gets the pair slot; a raw
             // pointer context gets the byte pointer alone.
             usz sl = e.p.sptr == null ? 0 : (usz)e.p.slen;
-            char[1024] dec;
+            char* dec = (char*)calloc(1, 1024);
+            if (dec == null) { fail(c, e, (char*)"out of memory"); return val_lit(0, ty_default(), false); }
             usz dl = 0;
-            if (sl > 0) { dl = a4_lit_decode(e.p.sptr, sl, &dec[0]); }
+            if (sl > 0) { dl = a4_lit_decode(e.p.sptr, sl, dec); }
             if (dl >= 1024)
             {
+                free(dec);
                 fail(c, e, (char*)"string literal too long for AIR 4 lowering");
                 return val_lit(0, ty_default(), false);
             }
