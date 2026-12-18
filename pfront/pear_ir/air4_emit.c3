@@ -1963,6 +1963,11 @@ fn Node* expr_type_ann(Node* e)
     if (e == null) { return null; }
     if (e.type_ann != null) { return e.type_ann; }
     if (e.kind == Nk.N_EXPR_IDENT && e.resolved != null) { return e.resolved.type_ann; }
+    // A field access resolves to the field declaration; the field's annotation
+    // is the access's type, so `p.field + n` and `p.field[i]` read it like an
+    // annotated ident does.
+    if (e.kind == Nk.N_EXPR_FIELD && e.resolved != null &&
+        e.resolved.kind == Nk.N_DECL_FIELD) { return e.resolved.type_ann; }
     return null;
 }
 
