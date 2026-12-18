@@ -1543,61 +1543,12 @@ fn bool coerce(Ctx* c, Val* v, TyInfo want, Node* at)
         }
         return true;
     }
-    // Array -> slice decay (decision 8): the slice wants a {ptr, len}
-    // pair slot, so wrap the array's data pointer and element count.
-    if (v.ty.set && v.ty.agg != null && v.ty.agg.arr &&
-        want.set && want.agg != null && is_slice_ai(c, want.agg))
+    // Array -> slice decay (decision 8) — delegated to keep coerce's
+    // frame small for deep call chains.
     {
-        AggInfo* ai = v.ty.agg;
-        Val sl = emit_stack_slot(c, 16, null);
-        if (c.err != null) { return false; }
-        sl.ty = want;
-        char[160] ss;
-        val_str(&sl, &ss[0], 160);
-        char[160] vs;
-        val_str(v, &vs[0], 160);
-        char* p0 = fresh(c, null);
-        if (c.err != null) { return false; }
-        emit_indent(c);
-        emit_s(c, "let %");
-        emit_s(c, p0);
-        emit_s(c, " = addr(");
-        emit_s(c, &ss[0]);
-        emit_s(c, ", 0:i64);\n");
-        char* u0 = fresh(c, null);
-        if (c.err != null) { return false; }
-        emit_indent(c);
-        emit_s(c, "let %");
-        emit_s(c, u0);
-        emit_s(c, " = store(%");
-        emit_s(c, p0);
-        emit_s(c, ", ");
-        emit_s(c, &vs[0]);
-        emit_s(c, ");\n");
-        char* p1 = fresh(c, null);
-        if (c.err != null) { return false; }
-        emit_indent(c);
-        emit_s(c, "let %");
-        emit_s(c, p1);
-        emit_s(c, " = addr(");
-        emit_s(c, &ss[0]);
-        emit_s(c, ", 8:i64);\n");
-        char* u1 = fresh(c, null);
-        if (c.err != null) { return false; }
-        emit_indent(c);
-        emit_s(c, "let %");
-        emit_s(c, u1);
-        emit_s(c, " = store(%");
-        emit_s(c, p1);
-        emit_s(c, ", ");
-        {
-            char[32] cb;
-            snprintf(&cb[0], 32, "%d:i64", ai.cnt);
-            emit_s(c, &cb[0]);
-        }
-        emit_s(c, ");\n");
-        *v = sl;
-        return true;
+        bool d_hnd = false;
+        bool d_ok = coerce_array_to_slice(c, v, want, at, &d_hnd);
+        if (d_hnd) { return d_ok; }
     }
     if (!v.ty.set || !same(&v.ty.air[0], &want.air[0]))
     {
@@ -8538,7 +8489,7 @@ fn Val lower_handle(Ctx* c, Node* e, char* preferred, TyInfo* exp)
 // frames (~40 KiB after the fn-value lowering grew them), so 64 levels stay
 // well inside the default 8 MiB stack.  Past the bound the source is a
 // located refusal, never a SIGSEGV.
-const int MAX_NEST = 160;
+const int MAX_NEST = 120;
 
 // `lower_val` is a depth-bounded wrapper around `lower_val_inner`: a
 // 380-deep `wrap(wrap(...))` chain recursed through lower_call_args with a
@@ -8558,11 +8509,112 @@ fn Val lower_val(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
     return r;
 }
 
+// `.len` / `.ptr` on an array value (decision 8): the count is part of
+// the type; the pointer IS the value. Returns *handled = true with the
+// result in *out when the field applies.
+fn Val field_array_access(Ctx* c, Node* e, char* preferred, TyInfo* exp, bool* handled)
+{
+    *handled = false;
+    if (e == null || e.child_count < 1) { return val_lit(0, ty_default(), false); }
+    char* fnm = e.name_id != 0 ? c.names.text(e.name_id) : null;
+    if (fnm == null || (!same(fnm, (char*)"len") && !same(fnm, (char*)"ptr")))
+    {
+        return val_lit(0, ty_default(), false);
+    }
+    TyInfo aty = ty_unset();
+    if (!agg_probe(c, e.children[0], &aty) || aty.agg == null || !aty.agg.arr)
+    {
+        return val_lit(0, ty_default(), false);
+    }
+    Val bv = lower_val(c, e.children[0], preferred, null);
+    if (c.err != null) { *handled = true; return bv; }
+    if (same(fnm, (char*)"ptr"))
+    {
+        TyInfo pt = ty_ptr(c, aty.agg.f[0].ty);
+        if (!coerce(c, &bv, pt, e.children[0])) { *handled = true; return bv; }
+        *handled = true;
+        return bv;
+    }
+    TyInfo it8 = ty_make((char*)"i64", 64, true);
+    Val lv = val_lit((ulong)aty.agg.cnt, it8, true);
+    if (exp != null && exp.set)
+    {
+        if (!coerce(c, &lv, *exp, e)) { *handled = true; return lv; }
+    }
+    *handled = true;
+    return lv;
+}
+
+// Array -> slice decay (decision 8): the slice wants a {ptr, len} pair
+// slot, so wrap the array's data pointer and element count. A separate
+// @noinline helper: coerce runs per argument in deep call chains and
+// x12's MAX_NEST budget counts coerce's frame every level.
+fn bool coerce_array_to_slice(Ctx* c, Val* v, TyInfo want, Node* e, bool* handled) @noinline
+{
+    *handled = false;
+    if (v == null || !v.ty.set || v.ty.agg == null || !v.ty.agg.arr ||
+        !want.set || want.agg == null || !is_slice_ai(c, want.agg))
+    {
+        return false;
+    }
+    *handled = true;
+
+        AggInfo* ai = v.ty.agg;
+        Val sl = emit_stack_slot(c, 16, null);
+        if (c.err != null) { return false; }
+        sl.ty = want;
+        char[160] ss;
+        val_str(&sl, &ss[0], 160);
+        char[160] vs;
+        val_str(v, &vs[0], 160);
+        char* p0 = fresh(c, null);
+        if (c.err != null) { return false; }
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, p0);
+        emit_s(c, " = addr(");
+        emit_s(c, &ss[0]);
+        emit_s(c, ", 0:i64);\n");
+        char* u0 = fresh(c, null);
+        if (c.err != null) { return false; }
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, u0);
+        emit_s(c, " = store(%");
+        emit_s(c, p0);
+        emit_s(c, ", ");
+        emit_s(c, &vs[0]);
+        emit_s(c, ");\n");
+        char* p1 = fresh(c, null);
+        if (c.err != null) { return false; }
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, p1);
+        emit_s(c, " = addr(");
+        emit_s(c, &ss[0]);
+        emit_s(c, ", 8:i64);\n");
+        char* u1 = fresh(c, null);
+        if (c.err != null) { return false; }
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, u1);
+        emit_s(c, " = store(%");
+        emit_s(c, p1);
+        emit_s(c, ", ");
+        {
+            char[32] cb;
+            snprintf(&cb[0], 32, "%d:i64", ai.cnt);
+            emit_s(c, &cb[0]);
+        }
+        emit_s(c, ");\n");
+    return true;
+}
+
 // Array literal (decision 8): a stack slot of inline elements. With an
 // array expectation the length is part of the type and a mismatch is a
 // runtime type error (trap-join); without one the element type is taken
 // from the expectation's element, the first element, or i64.
-fn Val lower_array_lit(Ctx* c, Node* e, char* preferred, TyInfo* exp)
+fn Val lower_array_lit(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
 {
     bool rep = e.p.aux == 8; // pfront_parse::ARRAY_REPEAT
     long cnt = 0;
@@ -9046,34 +9098,12 @@ fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
         }
         case Nk.N_EXPR_FIELD:
         {
-            // `.len` / `.ptr` on an array value (decision 8): the count is
-            // part of the type; the pointer IS the value.
-            if (e.child_count >= 1)
-            {
-                char* fnm = e.name_id != 0 ? c.names.text(e.name_id) : null;
-                if (fnm != null && (same(fnm, (char*)"len") || same(fnm, (char*)"ptr")))
-                {
-                    TyInfo aty = ty_unset();
-                    if (agg_probe(c, e.children[0], &aty) && aty.agg != null && aty.agg.arr)
-                    {
-                        Val bv = lower_val(c, e.children[0], preferred, null);
-                        if (c.err != null) { return bv; }
-                        if (same(fnm, (char*)"ptr"))
-                        {
-                            TyInfo pt = ty_ptr(c, aty.agg.f[0].ty);
-                            if (!coerce(c, &bv, pt, e.children[0])) { return bv; }
-                            return bv;
-                        }
-                        TyInfo it8 = ty_make((char*)"i64", 64, true);
-                        Val lv = val_lit((ulong)aty.agg.cnt, it8, true);
-                        if (exp != null && exp.set)
-                        {
-                            if (!coerce(c, &lv, *exp, e)) { return lv; }
-                        }
-                        return lv;
-                    }
-                }
-            }
+            // `.len` / `.ptr` on an array value (decision 8) — in a
+            // helper: lower_val_inner's frame feeds the MAX_NEST deep-call
+            // budget, and these locals made x12 overflow before the guard.
+            bool f_hnd = false;
+            Val f_v = field_array_access(c, e, preferred, exp, &f_hnd);
+            if (f_hnd) { return f_v; }
             // `Color.Red` (and a resolver-bound chain): a qualified variant
             // reference is the variant's integer tag.
             Node* vd = e.resolved;
