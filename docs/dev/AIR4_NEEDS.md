@@ -157,3 +157,73 @@ Adoption order follows the performance goal (1.3–1.5× vs hand-tuned C++):
 Open calls (not settled): floats in-kernel vs extended-artifact dialect;
 `calli` shape (value pair vs closure-object pointer); address-space count
 in v1 (start with arena/global/extern).
+
+## Status after the Rung 4–6c merge and the merge-recovery round (2026-12-18)
+
+Merge of upstream `arena/1540943a-pridec` (Rungs 4–6c: aggregate data-stack
+slots, field reads/writes, payload enums, alloc/free, `str` = (ptr, len),
+string interpolation, kernel floats) into this branch, then the coverage
+round that followed:
+
+*Status line (2026-12-18): coverage **410/497 valid sources lowered and
+verified, 87 gaps, 0 invalid** (`make test-pfront-air4-coverage`, rc=2 —
+the gate is deliberately red until the corpus is complete). `make test` rc=0;
+pfront 261 pass; stdlib self-clean 261/261.*
+
+What the merge recovery fixed:
+
+- **AIR 4 emitter independence restored.** Rung 6 reached into
+  `air_lower::lit_decode` for string literals. `tests/air/boundary.sh`
+  (this branch's gate) requires AIR4_EMIT to import no AIR 3.1 side, so the
+  decoder is now `a4_lit_decode` in `air4_emit.c3` (same escapes).
+- **`ptr` representable again** — upstream had dropped the bare `ptr`
+  builtin from `ty_from_node` when `str` landed, refusing 7 more sources.
+  It lowers as a byte pointer (`*u8`), so `p[i]` scales by one and `*p`
+  loads a byte.
+- **Set-theoretic type annotations** `A ∪ B`, `A ∩ B`, `¬A` resolve to their
+  widest/narrowest representable member (`IntOrBool`, `(bool ∪ f64)`).
+- **Address-of `&expr`** (`lower_ref`): an aggregate binding is already its
+  slot pointer; a scalar is copied into a fresh data-stack slot; a non-local
+  operand is a located refusal. No new op.
+- **Unqualified payload-enum constructors** `A(5)` resolve through the
+  variant's parent (`E.A(x)` was already handled).
+- **Tuple inference**: `infer_ty` builds a tuple layout from its components
+  and tries every branch of an unannotated `if`, so
+  `let (a, b) = if c then (x, y) else (z, w)` binds from a join.
+- **Extern declarations skipped, calls still refused**:
+  `extern fn f : ...` / bodyless `fn f : ... #[extern]` no longer fail with
+  "function has no clauses"; only a call to one refuses.
+- **`ty-path` (`mod.Type`) reachable again** (it sat after the `N_TY_NAME`
+  guard) and resolves through the program's type declarations.
+- **`p[i]` / `p[i] = v` on a pointer-typed lowered base** (`r.buf[r.tail]`)
+  and on a `ptr`-annotated parameter (`fn f : ptr -> i64`).
+- **`&` / pointer-integer casts** are still deliberately unfused:
+  `pointer <-> integer casts are not yet lowered` stays a refusal
+  (decision 2 defers ptr↔int), and `184_memory_layout.pie` hits it.
+- **Negative decimal literals**: AIR's decimal literal syntax is unsigned;
+  a folded negative (`~1.5` with no source text, or `-1.5`) lowers to
+  `sub(0.0:T, |x|.0:T)` and an integer literal retagged to a float gets its
+  decimal text (or `sub(0.0, ...)` when negative).
+- **Loop table reuse bug** (pre-existing, exposed by the merge order):
+  `Ctx.loops` is a flat table reused across functions; a `for`/`loop` after
+  a `do-while` inherited its `posttest` phase bit and emitted back-edges
+  with an extra `0:i1` argument. Both reset it.
+- **`lower_val` depth guard restored** (`MAX_NEST = 160`, wrapper +
+  `lower_val_inner`): `x12_deep_rewrite.pie`'s 380-deep `wrap(...)` chain
+  was a SIGSEGV; now a located refusal. `x08_deep_nesting`/`x09_torture_scale`
+  now report the same refusal (they were `0 function(s)` silently before).
+- **`defer <call>`** traps in the unreachable continuation instead of
+  refusing the function; a pure defer is dropped (AIR 4 has no scope-exit
+  edge).
+- **`base.field = v` on a literal aggregate** (`0 as *Chunk`) stores through
+  it; only a truly missing field is skipped.
+- **An integer body type never overrides a declared float result** (the
+  body-wins rule misread a folded `~1.5` as `i64`).
+
+Remaining gap families (87 gaps): effects `perform`/`handle`/`quote` (19),
+first-class function types `ty-fn` (16), slices/arrays (9), extern calls (12),
+`syscall` (5), `lambda` (3), `Rewrite` handles (3), pointer↔int casts (3),
+`ty-generic`/`ty-path`/`ty-forall` signatures, `fn` expressions (`rewrite`),
+one `i128`, one `⊥`, one missing-field literal — plus the deep-nesting
+refusals. None of these are emitter bugs except the resolver/type gaps
+named above that were already fixed.
