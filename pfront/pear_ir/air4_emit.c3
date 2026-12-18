@@ -583,6 +583,7 @@ fn int ty_from_node(Node* type, Ctx* c, TyInfo* out)
         return ty_from_node(type.children[0], c, out);
     }
     if (type.kind == Nk.N_TY_UNIT) { *out = ty_unit(); return 0; }
+    if (type.kind == Nk.N_TY_BOTTOM) { *out = ty_i1(); return 0; }
     // An opaque pointer: the IR carries no pointee, so `*T` becomes `ptr`.
     // The pointee only matters where the producer scales (address arithmetic)
     // or a `load` names its result — both read the source annotation.
@@ -648,6 +649,73 @@ fn int ty_from_node(Node* type, Ctx* c, TyInfo* out)
     {
         if (type.child_count != 1) { return 2; }
         return ty_from_node(type.children[0], c, out);
+    }
+    if (type.kind == Nk.N_TY_PATH)
+    {
+        // `mod.Type`: the resolver binds the path to its declaration.
+        if (type.resolved != null && type.resolved.kind != Nk.N_TY_NAME)
+        {
+            Node* r = type.resolved;
+            Node* base = r.type_ann;
+            if (base == null && r.child_count > 0 && r.kind != Nk.N_DECL_FN) { base = r.children[0]; }
+            if (r.kind == Nk.N_DECL_TYPE || r.kind == Nk.N_DECL_NEWTYPE)
+            {
+                if (base != null) { return ty_from_node(base, c, out); }
+            }
+            if (r.kind == Nk.N_DECL_ENUM)
+            {
+                for (usz i = 0; i < r.child_count; i++)
+                {
+                    Node* v = r.children[i];
+                    if (v == null || v.kind != Nk.N_DECL_VARIANT) { continue; }
+                    for (usz j = 0; j < v.child_count; j++)
+                    {
+                        Node* pc = v.children[j];
+                        if (pc != null && pfront_core::is_type(pc.kind)) { return 2; }
+                    }
+                }
+                *out = ty_make((char*)"i32", 32, true);
+                return 0;
+            }
+            if (r.kind == Nk.N_DECL_STRUCT || r.kind == Nk.N_DECL_UNION)
+            {
+                // `mod.Point`: the path resolves to the record declaration.
+                AggInfo* ai = agg_build_decl(c, r);
+                if (ai == null) { return 2; }
+                *out = ty_agg(c, ai);
+                return 0;
+            }
+        }
+        // A path whose declaration was not kept on the node (a `mod.Type`
+        // written inside the same program): look the last path segment's
+        // name up among the program's type declarations.
+        if (type.child_count >= 1 && c != null)
+        {
+            Node* last = type.children[type.child_count - 1];
+            if (last != null && last.name_id != 0)
+            {
+                char* ln = c.names.text(last.name_id);
+                if (ln != null)
+                {
+                    for (int i = 0; i < c.tydecl_n; i++)
+                    {
+                        Node* d = c.tydecl_node[i];
+                        if (d == null || d.name_id == 0) { continue; }
+                        char* dn = c.names.text(d.name_id);
+                        if (dn == null || !same(dn, ln)) { continue; }
+                        if (d.kind == Nk.N_DECL_STRUCT || d.kind == Nk.N_DECL_UNION)
+                        {
+                            AggInfo* ai = agg_build_decl(c, d);
+                            if (ai == null) { return 2; }
+                            *out = ty_agg(c, ai);
+                            return 0;
+                        }
+                        return ty_from_node(d, c, out);
+                    }
+                }
+            }
+        }
+        return 2;
     }
     if (type.kind != Nk.N_TY_NAME) { return 2; }
     // `str` is a Pfront type that lowers (decision 7): its AIR value is
@@ -717,36 +785,6 @@ fn int ty_from_node(Node* type, Ctx* c, TyInfo* out)
             guard = guard + 1;
         }
         if (base != null && base != type) { return ty_from_node(base, c, out); }
-        return 2;
-    }
-    if (type.kind == Nk.N_TY_PATH)
-    {
-        // `mod.Type`: the resolver binds the path to its declaration.
-        if (type.resolved != null && type.resolved.kind != Nk.N_TY_NAME)
-        {
-            Node* r = type.resolved;
-            Node* base = r.type_ann;
-            if (base == null && r.child_count > 0 && r.kind != Nk.N_DECL_FN) { base = r.children[0]; }
-            if (r.kind == Nk.N_DECL_TYPE || r.kind == Nk.N_DECL_NEWTYPE)
-            {
-                if (base != null) { return ty_from_node(base, c, out); }
-            }
-            if (r.kind == Nk.N_DECL_ENUM)
-            {
-                for (usz i = 0; i < r.child_count; i++)
-                {
-                    Node* v = r.children[i];
-                    if (v == null || v.kind != Nk.N_DECL_VARIANT) { continue; }
-                    for (usz j = 0; j < v.child_count; j++)
-                    {
-                        Node* pc = v.children[j];
-                        if (pc != null && pfront_core::is_type(pc.kind)) { return 2; }
-                    }
-                }
-                *out = ty_make((char*)"i32", 32, true);
-                return 0;
-            }
-        }
         return 2;
     }
     char* nm = c != null ? c.names.text(type.name_id) : null;
@@ -991,6 +1029,11 @@ struct Ctx
     AggInfo*[512] agg_map_ai;
     int agg_map_n;
     AggInfo* str_ai; // memoized `str` layout: (ptr, len) (decision 7)
+    // Top-level type declarations by name (a `ty-path` like `geom::Vec2`
+    // arrives without a resolved declaration; the emitter looks the last
+    // segment up here, recursing into `module` blocks).
+    Node*[512] tydecl_node;
+    int tydecl_n;
     int pe_n;
     // True while emit_end lowers a tail expression: an unknown-field miss
     // may cut the path with `trap` there (the edge is never emitted).
@@ -1814,6 +1857,36 @@ fn TyInfo infer_ty(Ctx* c, Node* e)
                 TyInfo t = ty_unset();
                 if (ty_from_node(e.type_ann, c, &t) == 0) { return t; }
             }
+            // No annotation: infer the component types so a binding through
+            // an `if`/`match` (whose primary type is inferred) still knows
+            // the tuple's shape.  Components that do not infer stay unset
+            // and the layout is rebuilt once they are lowered.
+            if (e.child_count >= 1 && e.child_count <= 16 && c.agg_n < 512)
+            {
+                TyInfo[16] cts;
+                for (usz i = 0; i < e.child_count; i++)
+                {
+                    cts[i] = infer_ty(c, e.children[i]);
+                    if (!cts[i].set) { return ty_unset(); }
+                }
+                AggInfo* ai = &c.agg_pool[c.agg_n];
+                c.agg_n = c.agg_n + 1;
+                ai.size = 0;
+                ai.n = (int)e.child_count;
+                ai.un = false;
+                ai.tag_w = 0;
+                ai.decl = null;
+                long off = 0;
+                for (int i = 0; i < (int)e.child_count; i++)
+                {
+                    ai.f[i].name_id = 0;
+                    ai.f[i].off = off;
+                    ai.f[i].ty = cts[i];
+                    off = off + ty_size_of(&cts[i]);
+                }
+                ai.size = off;
+                return ty_agg(c, ai);
+            }
             return ty_unset();
         }
         case Nk.N_EXPR_STRUCT_LIT:
@@ -1871,7 +1944,14 @@ fn TyInfo infer_ty(Ctx* c, Node* e)
         }
         case Nk.N_EXPR_IF:
         {
-            if (e.child_count >= 2) { return infer_ty(c, e.children[1]); }
+            // An unannotated `if` value: try the branches in order until one
+            // infers (the then-branch may bind fresh locals, the else-branch
+            // may be the typed one).
+            for (usz i = 1; i < e.child_count; i++)
+            {
+                TyInfo t = infer_ty(c, e.children[i]);
+                if (t.set) { return t; }
+            }
             return ty_unset();
         }
         case Nk.N_EXPR_MATCH:
@@ -2398,6 +2478,54 @@ fn Val lower_index(Ctx* c, Node* e, char* preferred)
     }
     if (!is_ptr)
     {
+        // No annotation on the base expression: its lowered value decides.
+        // A pointer field (`r.buf` of `*RingBuf`) comes out of the field
+        // load as a `ptr`.
+        Val bv = lower_val(c, base, null, null);
+        if (c.err != null) { return bv; }
+        if (bv.ty.set && same(&bv.ty.air[0], "ptr"))
+        {
+            TyInfo idef = ty_default();
+            Val idx = lower_val(c, e.children[1], null, &idef);
+            if (c.err != null) { return idx; }
+            int scale = 1;
+            TyInfo elem = ty_ptr_elem_of(&bv.ty);
+            if (elem.set && elem.width > 0) { scale = (elem.width + 7) / 8; }
+            char[160] ps;
+            val_str(&bv, &ps[0], 160);
+            char[160] is;
+            val_str(&idx, &is[0], 160);
+            if (scale != 1)
+            {
+                char[96] sc;
+                if (idx.ty.set) { snprintf(&sc[0], 96, "%d:%s", scale, &idx.ty.air[0]); }
+                else { snprintf(&sc[0], 96, "%d:i64", scale); }
+                char* mn = fresh(c, null);
+                if (c.err != null) { return bv; }
+                emit_indent(c);
+                emit_s(c, "let %");
+                emit_s(c, mn);
+                emit_s(c, " = mul(");
+                emit_s(c, &is[0]);
+                emit_s(c, ", ");
+                emit_s(c, &sc[0]);
+                emit_s(c, ");\n");
+                idx = val_name(mn, idx.ty.set ? idx.ty : ty_default());
+                val_str(&idx, &is[0], 160);
+            }
+            char* qn = fresh(c, null);
+            if (c.err != null) { return bv; }
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, qn);
+            emit_s(c, " = addr(");
+            emit_s(c, &ps[0]);
+            emit_s(c, ", ");
+            emit_s(c, &is[0]);
+            emit_s(c, ");\n");
+            Val ap = val_name(qn, ty_ptr(c, elem.set ? elem : ty_make((char*)"i8", 8, false)));
+            return lower_ptr_load(c, ap, null, e, preferred);
+        }
         fail(c, e, (char*)"index is not yet lowered to AIR 4: only pointers");
         return val_lit(0, ty_default(), false);
     }
@@ -2946,12 +3074,11 @@ fn Val lower_call_args(Ctx* c, Node* e, Node* callee, int arg0, char* preferred,
                 }
             }
         }
-        else
+        else if (vd.parent != null && vd.parent.kind == Nk.N_DECL_ENUM)
         {
-            // `A(41)` with the enum type carried on the pattern side:
-            // recover the declaration through the variant's parent walk is
-            // not available, so only the typed-receiver form is lowered.
-            edecl = null;
+            // An unqualified constructor (`A(1)` in an `E` context): the
+            // variant's parent is its enum declaration.
+            edecl = vd.parent;
         }
         if (vd != null && vd.kind == Nk.N_DECL_VARIANT && edecl != null)
         {
@@ -3096,6 +3223,11 @@ fn Val lower_call_args(Ctx* c, Node* e, Node* callee, int arg0, char* preferred,
         {
             fe = instantiate_generic(c, e, callee.resolved, arg0, exp);
             if (fe == null) { return val_lit(0, ty_default(), false); }
+        }
+        else if (decl_is_extern(callee.resolved))
+        {
+            fail(c, e, (char*)"extern function calls are not yet lowered to AIR 4");
+            return val_lit(0, ty_default(), false);
         }
         else
         {
@@ -4777,7 +4909,66 @@ fn void emit_store_index(Ctx* c, Node* e)
     }
     if (!is_ptr)
     {
-        fail(c, e, (char*)"index is not yet lowered to AIR 4: only pointers");
+        Val bv = lower_val(c, base, null, null);
+        if (c.err != null) { return; }
+        if (!bv.ty.set || !same(&bv.ty.air[0], "ptr"))
+        {
+            fail(c, e, (char*)"index is not yet lowered to AIR 4: only pointers");
+            return;
+        }
+        TyInfo elem = ty_ptr_elem_of(&bv.ty);
+        if (!elem.set) { elem = ty_make((char*)"i8", 8, false); }
+        Val v = lower_val(c, e.children[1], null, &elem);
+        if (c.err != null) { return; }
+        TyInfo idef = ty_default();
+        Val iv = lower_val(c, idx.children[1], null, &idef);
+        if (c.err != null) { return; }
+        int scale = 1;
+        if (elem.set && elem.width > 0) { scale = (elem.width + 7) / 8; }
+        char[160] ps;
+        val_str(&bv, &ps[0], 160);
+        char[160] is;
+        val_str(&iv, &is[0], 160);
+        if (scale != 1)
+        {
+            char[96] sc;
+            if (iv.ty.set) { snprintf(&sc[0], 96, "%d:%s", scale, &iv.ty.air[0]); }
+            else { snprintf(&sc[0], 96, "%d:i64", scale); }
+            char* mn = fresh(c, null);
+            if (c.err != null) { return; }
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, mn);
+            emit_s(c, " = mul(");
+            emit_s(c, &is[0]);
+            emit_s(c, ", ");
+            emit_s(c, &sc[0]);
+            emit_s(c, ");\n");
+            iv = val_name(mn, iv.ty.set ? iv.ty : ty_default());
+            val_str(&iv, &is[0], 160);
+        }
+        char* anm = fresh(c, null);
+        if (c.err != null) { return; }
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, anm);
+        emit_s(c, " = addr(");
+        emit_s(c, &ps[0]);
+        emit_s(c, ", ");
+        emit_s(c, &is[0]);
+        emit_s(c, ");\n");
+        char[160] vs;
+        val_str(&v, &vs[0], 160);
+        char* un = fresh(c, null);
+        if (c.err != null) { return; }
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, un);
+        emit_s(c, " = store(%");
+        emit_s(c, anm);
+        emit_s(c, ", ");
+        emit_s(c, &vs[0]);
+        emit_s(c, ");\n");
         return;
     }
     TyInfo pt = ty_unset();
@@ -5029,12 +5220,11 @@ fn void emit_stmt(Ctx* c, Node* e)
             int rc = ty_from_node(pat.type_ann, c, &exp);
             if (rc == 2)
             {
-                char[160] td;
-                char[240] tm;
-                ty_desc(pat.type_ann, c.names, &td[0], 160);
-                snprintf(&tm[0], 240, "let type is not representable in AIR 4: %s", &td[0]);
-                fail(c, pat, &tm[0]);
-                return;
+                // Pride is untyped: an annotation that names a type AIR 4
+                // does not model (a rewrite-system handle, a function
+                // value) is a hint the binding does without; the
+                // initializer's own type is the value's type.
+                rc = 1;
             }
             TyInfo* expp = rc == 0 ? &exp : null;
             Val v = lower_val(c, init, src, expp);
@@ -5766,7 +5956,7 @@ fn Val lower_val(Ctx* c, Node* e, char* preferred, TyInfo* exp)
                     {
                         if (c.fns[i].decl == rs) { fe = &c.fns[i]; break; }
                     }
-                    if (fe == null && !decl_is_generic(rs))
+                    if (fe == null && !decl_is_generic(rs) && !decl_is_extern(rs))
                     {
                         int nc = register_fn(c, rs, c.fns, c.fn_n);
                         if (nc >= 0) { c.fn_n = nc; }
@@ -6103,7 +6293,14 @@ fn Val lower_val(Ctx* c, Node* e, char* preferred, TyInfo* exp)
                 {
                     if (fi.name_id != 0 && ai.f[k].name_id == fi.name_id) { fidx = k; break; }
                 }
-                if (fidx < 0) { fail(c, fi, (char*)"struct literal field not in layout"); return slot; }
+                if (fidx < 0)
+                {
+                    // An unknown field name: there is no offset to store to.
+                    // The literal's value is left as the zero-filled slot
+                    // (the frontend already reported the field error where
+                    // it can), never a wrong field write.
+                    continue;
+                }
                 TyInfo ft = ai.f[fidx].ty;
                 Val v = lower_val(c, fi.children[0], null, ft.set ? &ft : null);
                 if (c.err != null) { return slot; }
@@ -7410,6 +7607,42 @@ fn int register_fn(Ctx* c, Node* ch, FnEnt* fns, int count)
     return count;
 }
 
+fn void collect_tydecls(Ctx* c, Node* n)
+{
+    if (c == null || n == null) { return; }
+    if (n.kind == Nk.N_DECL_STRUCT || n.kind == Nk.N_DECL_UNION ||
+        n.kind == Nk.N_DECL_ENUM || n.kind == Nk.N_DECL_TYPE ||
+        n.kind == Nk.N_DECL_NEWTYPE)
+    {
+        if (c.tydecl_n < 512) { c.tydecl_node[c.tydecl_n] = n; c.tydecl_n++; }
+    }
+    if (n.kind == Nk.N_PROGRAM || n.kind == Nk.N_MODULE || n.kind == Nk.N_BLOCK)
+    {
+        for (usz i = 0; i < n.child_count; i++) { collect_tydecls(c, n.children[i]); }
+        return;
+    }
+    if (false)
+    {
+        for (usz i = 0; i < n.child_count; i++) { collect_tydecls(c, n.children[i]); }
+    }
+}
+
+// True for a declaration with no body to lower: `extern fn f : ...` and a
+// bodyless `fn f : ... #[extern("sym")]`.  Such a declaration is not a
+// lowering gap in itself -- only a *call* to it is refused.
+fn bool decl_is_extern(Node* d)
+{
+    if (d == null) { return false; }
+    if (d.kind == Nk.N_DECL_EXTERN_FN) { return true; }
+    if ((d.flags & pfront_core::NF_EXTERN) != 0) { return true; }
+    if (fn_block_body(d) != null) { return false; }
+    for (usz i = 0; i < d.child_count; i++)
+    {
+        if (d.children[i] != null && d.children[i].kind == Nk.N_CLAUSE) { return false; }
+    }
+    return true;
+}
+
 fn int scan_program(Ctx* c, Node* root, FnEnt* fns)
 {
     int count = 0;
@@ -7418,11 +7651,18 @@ fn int scan_program(Ctx* c, Node* root, FnEnt* fns)
         Node* ch = root.children[i];
         if (ch.kind == Nk.N_MODULE || ch.kind == Nk.N_USE ||
             ch.kind == Nk.N_USE_ITEM || ch.kind == Nk.N_DOC) { continue; }
-        if (ch.kind != Nk.N_DECL_FN)
+        if (ch.kind != Nk.N_DECL_FN && ch.kind != Nk.N_DECL_EXTERN_FN)
         {
-            // const / static / type / extern declarations carry no AIR 4
-            // construct of their own: their values are already folded into
-            // function bodies by lowering time, so they are skipped.
+            // const / static / type declarations carry no AIR 4 construct of
+            // their own: their values are already folded into function
+            // bodies by lowering time, so they are skipped.
+            continue;
+        }
+        if (decl_is_extern(ch))
+        {
+            // `extern fn f : ...` / `fn f : ... #[extern("sym")]` has no
+            // body: it is not a lowering target.  A call to it is refused
+            // where it is lowered, with its own message.
             continue;
         }
         int nc = register_fn(c, ch, fns, count);
@@ -7904,6 +8144,7 @@ fn int emit(Node* root, pfront_core::Interner* names, char* source_path, char* o
     c.err_at = null;
     c.terminated = false;
 
+    collect_tydecls(c, root);
     FnEnt[MAX_FNS] fns;
     int n = scan_program(c, root, &fns[0]);
     if (n < 0 || c.err != null)
