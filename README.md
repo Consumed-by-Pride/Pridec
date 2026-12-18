@@ -129,7 +129,7 @@ air_write  →  AIR-4.0 text  (.air4 file; pfrontc ends here, no LLVM yet)
 * **Examples:** 21/37 are front-end error-free; the 16 preserved broken showcases are labeled in `examples/README.md` and `examples/STATUS.tsv`. AIR artifacts are diagnostic output, not proof of native execution.
 * **Theory passes:** Analyses and optimizations have varying consumer coverage; don't infer runtime support from an advisory counter or checklist.
 
-## Contributing (pls bro pls contribute even if yo fast time)
+## Contributing (pls bro pls contribute even if yo first time)
 
 Pridec is written in C3; and just idk
 
