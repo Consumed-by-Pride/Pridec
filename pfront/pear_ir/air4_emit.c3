@@ -10,6 +10,7 @@
 module air4_emit;
 import pfront_core;
 import pfront_lex;
+import pfront_constfold;
 
 extern fn void* fopen(char* path, char* mode);
 extern fn int fputs(char* text, void* stream);
@@ -554,6 +555,7 @@ struct LoopEnt
     char*[64] p_src;    // source names, in parameter order
     TyInfo[64] p_ty;    // parameter types, in parameter order
     bool has_binder;
+    bool posttest;      // do-while: the join carries a phase bit (see emit_while)
 }
 
 struct Region
@@ -961,7 +963,7 @@ fn void emit_edge(Ctx* c, Val v, Dest d, Node* at)
     if (d.loop_idx >= 0)
     {
         if (d.loop_idx >= c.loop_n) { fail(c, at, (char*)"continue outside a loop"); return; }
-        emit_head_jump(c, &c.loops[d.loop_idx], at);
+        emit_head_jump(c, &c.loops[d.loop_idx], at, c.loops[d.loop_idx].posttest ? 0 : -1);
         return;
     }
     if (d.join_idx < 0 || d.join_idx >= c.join_n) { fail(c, at, (char*)"dangling continuation"); return; }
@@ -1143,11 +1145,17 @@ fn char* air_arith_op(int op, bool* ok)
     switch ((Tk)op)
     {
         case Tk.TOKEN_PLUS:
-        case Tk.TOKEN_PLUS_PERCENT: return (char*)"add";
+        case Tk.TOKEN_PLUS_PERCENT:
+        case Tk.TOKEN_PLUSEQ: return (char*)"add";
         case Tk.TOKEN_MINUS:
-        case Tk.TOKEN_MINUS_PERCENT: return (char*)"sub";
+        case Tk.TOKEN_MINUS_PERCENT:
+        case Tk.TOKEN_MINUSEQ: return (char*)"sub";
         case Tk.TOKEN_STAR:
-        case Tk.TOKEN_STAR_PERCENT: return (char*)"mul";
+        case Tk.TOKEN_STAR_PERCENT:
+        case Tk.TOKEN_STAREQ: return (char*)"mul";
+        // `/` and `%` are deliberately absent: the kernel has no integer
+        // div/rem operation, so lower_binary routes them through the
+        // software helpers (and fdiv for floats).
         default:
             *ok = false;
             return (char*)"";
@@ -1344,6 +1352,15 @@ fn TyInfo infer_ty(Ctx* c, Node* e)
             }
             return ty_unset();
         }
+        case Nk.N_EXPR_SIZEOF:
+        case Nk.N_EXPR_ALIGNOF:
+            // Layout queries are integers; the use site adapts (u64 ...).
+            return ty_make((char*)"i64", 64, true);
+        case Nk.N_EXPR_NULL:
+            return ty_make((char*)"ptr", 1000, false);
+        case Nk.N_EXPR_POISON:
+            // Undefined until the context names its type.
+            return ty_unset();
         case Nk.N_EXPR_FLOAT:
         {
             bool is32 = e.p.width == 32;
@@ -1766,6 +1783,45 @@ fn Val lower_binary(Ctx* c, Node* e, char* preferred, TyInfo* exp)
     Node* ln = e.children[0];
     Node* rn = e.children[1];
 
+    // `x ∈ set` — membership. A range right side `[lo, hi]` is the
+    // inclusive test `lo <= x && x <= hi`; any other right side is the
+    // singleton membership `x == set` (there are no first-class set
+    // values, and `∈` sits at compare precedence).
+    if (op == (int)Tk.TOKEN_ELEMENT)
+    {
+        Val vx = lower_val(c, ln, null, null);
+        if (c.err != null) { return vx; }
+        if (rn.kind == Nk.N_EXPR_RANGE && rn.child_count >= 2)
+        {
+            Val lov = lower_val(c, rn.children[0], null, null);
+            if (c.err != null) { return lov; }
+            Val hiv = lower_val(c, rn.children[1], null, null);
+            if (c.err != null) { return hiv; }
+            Val ge = emit_cmp(c, (int)Tk.TOKEN_GTEQ, vx, lov, null, e);
+            if (c.err != null) { return ge; }
+            Val le = emit_cmp(c, (int)Tk.TOKEN_LTEQ, vx, hiv, null, e);
+            if (c.err != null) { return le; }
+            char[160] gs;
+            val_str(&ge, &gs[0], 160);
+            char[160] ls2;
+            val_str(&le, &ls2[0], 160);
+            char* mn = fresh(c, preferred);
+            if (c.err != null) { return ge; }
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, mn);
+            emit_s(c, " = mul(");
+            emit_s(c, &gs[0]);
+            emit_s(c, ", ");
+            emit_s(c, &ls2[0]);
+            emit_s(c, ");\n");
+            return val_name(mn, ty_i1());
+        }
+        Val sv = lower_val(c, rn, null, null);
+        if (c.err != null) { return sv; }
+        return emit_cmp(c, (int)Tk.TOKEN_EQEQ, vx, sv, preferred, e);
+    }
+
     // Pointer arithmetic: `p + n` advances by n elements and `n + p` is the
     // same address. Scaling to bytes happens inside lower_ptr_addr.
     Node* lty = expr_type_ann(ln);
@@ -1793,6 +1849,45 @@ fn Val lower_binary(Ctx* c, Node* e, char* preferred, TyInfo* exp)
     // Short-circuit logical operators.
     if (op == (int)Tk.TOKEN_AMPAMP || op == (int)Tk.TOKEN_PIPEPIPE)
     {
+        if (!is_pure(rn))
+        {
+            // Impure right operand: `l && r` is `if l then r else false`
+            // and `l || r` is `if l then true else r`. The join machinery
+            // delivers the value and `r` only runs when the outcome still
+            // needs it, so a call or assignment on the right stays
+            // short-circuit.
+            Node** xs = null;
+            Node* inn = null;
+            Node* fb = null;
+            xs = (Node**)calloc(3, @sizeof(xs[0]));
+            inn = (Node*)calloc(1, @sizeof(inn[0]));
+            fb = (Node*)calloc(1, @sizeof(fb[0]));
+            if (xs == null || inn == null || fb == null)
+            {
+                free(xs); free(inn); free(fb);
+                fail(c, e, (char*)"out of memory");
+                return val_lit(0, ty_default(), false);
+            }
+            inn.kind = Nk.N_EXPR_IF;
+            inn.children = xs;
+            inn.child_count = 3;
+            inn.line = e.line;
+            inn.col = e.col;
+            fb.kind = Nk.N_EXPR_BOOL;
+            fb.line = e.line;
+            fb.col = e.col;
+            if (op == (int)Tk.TOKEN_AMPAMP)
+            {
+                xs[0] = ln; xs[1] = rn; xs[2] = fb;
+                fb.p.ival = 0;
+            }
+            else
+            {
+                xs[0] = ln; xs[1] = fb; xs[2] = rn;
+                fb.p.ival = 1;
+            }
+            return lower_val(c, inn, preferred, exp);
+        }
         Val l = lower_val(c, ln, null, null);
         if (c.err != null) { return l; }
         if (l.ty.set && !same(&l.ty.air[0], "i1")) { l = emit_ne0(c, l, null); }
@@ -2175,6 +2270,7 @@ fn bool pat_test(Ctx* c, Node* pat, Val sv, Val* out)
             }
             else if (lit.kind == Nk.N_EXPR_BOOL) { lv = val_lit(lit.p.ival, ty_i1(), true); }
             else if (lit.kind == Nk.N_EXPR_CHAR) { lv = val_lit(lit.p.ival, ty_make((char*)"i32", 32, false), true); }
+            else if (lit.kind == Nk.N_EXPR_NULL) { lv = val_lit(0, ty_make((char*)"ptr", 1000, false), false); }
             else { fail(c, pat, (char*)"unsupported literal pattern"); return false; }
             *out = emit_cmp(c, (int)Tk.TOKEN_EQEQ, sv, lv, null, pat);
             return !c.err;
@@ -2492,11 +2588,11 @@ fn void emit_match_arms(Ctx* c, Node* m, int idx, Val sv, Dest d)
 // ── loops ───────────────────────────────────────────────────────────────────
 
 // Emit `jump ^head(current values of p_src...)`.
-fn void emit_head_jump(Ctx* c, LoopEnt* lp, Node* at)
+// Emit `(carry..., [phase:i1])` — the argument list of a jump to the loop
+// join. `phase < 0` omits the bit (plain while); do-while passes 1 for the
+// body and 0 for the condition.
+fn void emit_loop_args(Ctx* c, LoopEnt* lp, Node* at, int phase)
 {
-    emit_indent(c);
-    emit_s(c, "jump ^");
-    emit_s(c, &lp.head[0]);
     emit_s(c, "(");
     for (int i = 0; i < lp.nparams; i++)
     {
@@ -2509,7 +2605,20 @@ fn void emit_head_jump(Ctx* c, LoopEnt* lp, Node* at)
         val_str(&ev, &piece[0], 160);
         emit_s(c, &piece[0]);
     }
+    if (phase >= 0)
+    {
+        if (lp.nparams > 0) { emit_s(c, ", "); }
+        emit_s(c, phase != 0 ? "1:i1" : "0:i1");
+    }
     emit_s(c, ");\n");
+}
+
+fn void emit_head_jump(Ctx* c, LoopEnt* lp, Node* at, int phase)
+{
+    emit_indent(c);
+    emit_s(c, "jump ^");
+    emit_s(c, &lp.head[0]);
+    emit_loop_args(c, lp, at, phase);
 }
 
 // while / do-while. `d` is where the loop exits (break targets it too).
@@ -2540,6 +2649,13 @@ fn void emit_while(Ctx* c, Node* e, Dest d)
         pnames[i] = fresh(c, carry[i]);
         if (c.err != null) { return; }
     }
+    // do-while adds one phase bit to the join: 1 = body, 0 = condition.
+    char* phname = null;
+    if (posttest)
+    {
+        phname = fresh(c, (char*)"ph");
+        if (c.err != null) { return; }
+    }
 
     emit_indent(c);
     emit_s(c, "join ^");
@@ -2552,6 +2668,13 @@ fn void emit_while(Ctx* c, Node* e, Dest d)
         emit_s(c, pnames[i]);
         emit_s(c, ": ");
         emit_s(c, &ptys[i].air[0]);
+    }
+    if (posttest)
+    {
+        if (carry_n > 0) { emit_s(c, ", "); }
+        emit_s(c, "%");
+        emit_s(c, phname);
+        emit_s(c, ": i1");
     }
     emit_s(c, ") {\n");
     c.depth++;
@@ -2569,6 +2692,7 @@ fn void emit_while(Ctx* c, Node* e, Dest d)
     lp.exit = d;
     lp.nparams = carry_n;
     lp.has_binder = false;
+    lp.posttest = posttest;
     for (int i = 0; i < carry_n; i++)
     {
         lp.p_src[i] = carry[i];
@@ -2607,17 +2731,43 @@ fn void emit_while(Ctx* c, Node* e, Dest d)
     }
     else
     {
-        // do-while: body first, then the condition.
-        if (body.kind == Nk.N_BLOCK) { emit_block(c, body, dest_done(), false); }
-        else
+        // do-while: the join carries a phase bit — phase 1 runs the body,
+        // phase 0 runs the condition. Entry and the back-edge arrive at
+        // phase 1 (body first); `continue` arrives at phase 0, so it
+        // re-tests the condition before the next iteration.
+        emit_indent(c);
+        emit_s(c, "if ");
+        emit_s(c, "%");
+        emit_s(c, phname);
+        emit_s(c, " {\n");
+        c.depth++;
         {
-            int k = classify(body);
-            if (k == 2) { emit_end(c, body, dest_done()); }
-            else if (k == 1) { fail(c, body, (char*)"branch statements in a do-while body are not yet lowered"); }
-            else { emit_stmt(c, body); }
+            int rn_b = c.region_n;
+            region_push(c);
+            // The body's tail edge falls into the condition: phase 0.
+            if (body.kind == Nk.N_BLOCK) { emit_block(c, body, dest_loop(lidx), true); }
+            else
+            {
+                int k = classify(body);
+                if (k == 2) { emit_end(c, body, dest_done()); }
+                else if (k == 1)
+                {
+                    open_join(c, body, null, false, ty_unset());
+                    emit_unit_to(c, dest_loop(lidx), body);
+                }
+                else
+                {
+                    emit_stmt(c, body);
+                    emit_unit_to(c, dest_loop(lidx), body);
+                }
+            }
+            if (c.region_n > rn_b) { region_pop(c); }
         }
+        c.depth--;
         if (c.err != null) { c.depth--; region_pop(c); return; }
-        if (!c.terminated)
+        emit_indent(c);
+        emit_s(c, "} else {\n");
+        c.depth++;
         {
             Val cv = lower_val(c, cond, peek_prefixed(c, "air4_cond_", &c.cond_n), null);
             if (c.err != null) { c.depth--; region_pop(c); return; }
@@ -2631,7 +2781,7 @@ fn void emit_while(Ctx* c, Node* e, Dest d)
             emit_s(c, &cs[0]);
             emit_s(c, " {\n");
             c.depth++;
-            emit_head_jump(c, lp, e);
+            emit_head_jump(c, lp, e, 1);
             c.depth--;
             emit_indent(c);
             emit_s(c, "} else {\n");
@@ -2641,6 +2791,9 @@ fn void emit_while(Ctx* c, Node* e, Dest d)
             emit_indent(c);
             emit_s(c, "}\n");
         }
+        c.depth--;
+        emit_indent(c);
+        emit_s(c, "}\n");
     }
 
     region_pop(c);
@@ -2650,23 +2803,12 @@ fn void emit_while(Ctx* c, Node* e, Dest d)
     emit_indent(c);
     emit_s(c, "in {\n");
     c.depth++;
-    // Initial edge: current outer values of the carried variables.
+    // Initial edge: current outer values of the carried variables; a
+    // do-while enters at phase 1 (the body runs before the condition).
     emit_indent(c);
     emit_s(c, "jump ^");
     emit_s(c, head);
-    emit_s(c, "(");
-    for (int i = 0; i < carry_n; i++)
-    {
-        Val* cv = lookup_var(c, carry[i]);
-        if (cv == null) { fail(c, e, (char*)"loop carry left scope"); return; }
-        if (i > 0) { emit_s(c, ", "); }
-        Val ev = *cv;
-        if (!coerce(c, &ev, lp.p_ty[i], e)) { return; }
-        char[160] piece;
-        val_str(&ev, &piece[0], 160);
-        emit_s(c, &piece[0]);
-    }
-    emit_s(c, ");\n");
+    emit_loop_args(c, lp, e, posttest ? 1 : -1);
     c.depth--;
     emit_indent(c);
     emit_s(c, "}\n");
@@ -2967,8 +3109,11 @@ fn void emit_block(Ctx* c, Node* block, Dest d, bool tail)
         }
         else if (k == 1)
         {
-            if (!tail) { fail(c, child, (char*)"branch statement in a fall-through block is not yet lowered"); }
-            else { open_join(c, child, null, false, ty_unset()); }
+            // The merge join re-establishes the flow either way: with
+            // tail=true it carries the block's value, with tail=false
+            // (do-while bodies) it carries the assignments and the
+            // fall-through continues inside the join.
+            open_join(c, child, null, false, ty_unset());
         }
         else
         {
@@ -3007,7 +3152,57 @@ fn void emit_end(Ctx* c, Node* e, Dest d)
         case Nk.N_EXPR_UNCHECKED:
         case Nk.N_EXPR_UNSAFE:
         case Nk.N_EXPR_DEREF:
+        {
+            // A dereference of something positively known not to be a
+            // pointer is undefined behaviour (the frontend warns at the
+            // source location); AIR cuts the path with `trap`.
+            Node* de = e.child_count > 0 ? e.children[0] : null;
+            TyInfo dt = ty_unset();
+            if (de != null)
+            {
+                Node* dty = expr_type_ann(de);
+                if (dty != null) { ty_from_node(dty, c, &dt); }
+                else if (de.kind == Nk.N_EXPR_IDENT) { dt = infer_ty(c, de); }
+            }
+            if (e.kind == Nk.N_EXPR_DEREF && de != null && dt.set && !same(&dt.air[0], "ptr"))
+            {
+                emit_line(c, "trap;");
+                c.terminated = true;
+                return;
+            }
+            Val v = lower_val(c, e, null, null);
+            if (c.err != null) { return; }
+            emit_edge(c, v, d, e);
+            c.terminated = true;
+            return;
+        }
+        case Nk.N_EXPR_WITH:
+        {
+            // `with r = resource <body>`: bind the resource and evaluate
+            // the body with it in scope. The source spells any cleanup as
+            // its own statements, so the lowering is a plain binding.
+            if (e.child_count < 3) { fail(c, e, (char*)"malformed with"); return; }
+            Node* wpat = e.children[0];
+            Node* wres = e.children[1];
+            Node* wbody = e.children[2];
+            if (wpat.kind != Nk.N_PAT_IDENT) { fail(c, e, (char*)"unsupported with binder"); return; }
+            char* wnm = c.names.text(wpat.name_id);
+            if (wnm == null || !global_name(wnm)) { fail(c, e, (char*)"unsupported with binder"); return; }
+            TyInfo wexp;
+            TyInfo* wexpp = null;
+            if (wpat.type_ann != null && ty_from_node(wpat.type_ann, c, &wexp) == 0) { wexpp = &wexp; }
+            Val wv = lower_val(c, wres, wnm, wexpp);
+            if (c.err != null) { return; }
+            reg_var(c, wnm, wv);
+            if (c.err != null) { return; }
+            emit_end(c, wbody, d);
+            return;
+        }
         case Nk.N_EXPR_INDEX:
+        case Nk.N_EXPR_SIZEOF:
+        case Nk.N_EXPR_ALIGNOF:
+        case Nk.N_EXPR_NULL:
+        case Nk.N_EXPR_POISON:
         {
             Val v = lower_val(c, e, null, null);
             if (c.err != null) { return; }
@@ -3215,6 +3410,48 @@ fn void emit_store_deref(Ctx* c, Node* e)
     emit_s(c, ");\n");
 }
 
+// `p[i] = v` is the store at the address `p + i` (scaled like the load).
+fn void emit_store_index(Ctx* c, Node* e)
+{
+    Node* idx = e.children[0];
+    if (idx.child_count < 2)
+    {
+        fail(c, e, (char*)"malformed index assignment");
+        return;
+    }
+    Node* base = idx.children[0];
+    Node* bty = expr_type_ann(base);
+    if (bty == null || bty.kind != Nk.N_TY_PTR)
+    {
+        fail(c, e, (char*)"index is not yet lowered to AIR 4: only pointers");
+        return;
+    }
+    TyInfo pt = ty_unset();
+    if (!pointee_ty(base, c, &pt))
+    {
+        fail(c, e, (char*)"store pointee type is not inferable from the source");
+        return;
+    }
+    Val v = lower_val(c, e.children[1], null, &pt);
+    if (c.err != null) { return; }
+    Val a = lower_ptr_addr(c, base, idx.children[1], null);
+    if (c.err != null) { return; }
+    char* un = fresh(c, null);
+    if (c.err != null) { return; }
+    char[160] as;
+    val_str(&a, &as[0], 160);
+    char[160] vs;
+    val_str(&v, &vs[0], 160);
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, un);
+    emit_s(c, " = store(");
+    emit_s(c, &as[0]);
+    emit_s(c, ", ");
+    emit_s(c, &vs[0]);
+    emit_s(c, ");\n");
+}
+
 fn void emit_stmt(Ctx* c, Node* e)
 {
     if (c.err != null || e == null) { return; }
@@ -3259,6 +3496,11 @@ fn void emit_stmt(Ctx* c, Node* e)
             if (e.children[0].kind == Nk.N_EXPR_DEREF)
             {
                 emit_store_deref(c, e);
+                return;
+            }
+            if (e.children[0].kind == Nk.N_EXPR_INDEX)
+            {
+                emit_store_index(c, e);
                 return;
             }
             if (e.children[0].kind != Nk.N_EXPR_IDENT)
@@ -3664,6 +3906,7 @@ fn Val lower_val(Ctx* c, Node* e, char* preferred, TyInfo* exp)
         case Nk.N_EXPR_FOR:
         case Nk.N_EXPR_LOOP:
         case Nk.N_EXPR_ASSERT:
+        case Nk.N_EXPR_WITH:
         case Nk.N_BLOCK:
         {
             TyInfo pri = ty_unset();
@@ -3680,6 +3923,36 @@ fn Val lower_val(Ctx* c, Node* e, char* preferred, TyInfo* exp)
             return lower_deref(c, e, preferred);
         case Nk.N_EXPR_INDEX:
             return lower_index(c, e, preferred);
+        case Nk.N_EXPR_SIZEOF:
+        case Nk.N_EXPR_ALIGNOF:
+        {
+            // `sizeof(T)` / `alignof(T)`: the measured type rides in
+            // type_ann (the parser stores the operand type there) and the
+            // frontend's layout functions give the same answer any const
+            // fold would. The integer adapts to the clause context (u64).
+            long s;
+            if (e.kind == Nk.N_EXPR_SIZEOF) { s = pfront_constfold::size_of_type(e.type_ann); }
+            else { s = pfront_constfold::align_of_type(e.type_ann); }
+            TyInfo t = ty_unset();
+            if (exp != null && exp.set) { t = *exp; }
+            return val_lit((ulong)s, t, false);
+        }
+        case Nk.N_EXPR_NULL:
+        {
+            // `null` is the zero pointer: `0 : ptr` (AIR has no null op;
+            // the checker accepts an int literal at pointer width).
+            return val_lit(0, ty_make((char*)"ptr", 1000, false), false);
+        }
+        case Nk.N_EXPR_POISON:
+        {
+            // An undefined value is any value of its type (spec §14:
+            // poison is UB only when USED, and a use admits any result),
+            // so it lowers to the zero of its (context) type.
+            TyInfo t = ty_unset();
+            if (exp != null && exp.set) { t = *exp; }
+            else if (e.type_ann != null && ty_from_node(e.type_ann, c, &t) != 0) { t = ty_unset(); }
+            return val_lit(0, t, false);
+        }
         default:
             char[200] tm;
             snprintf(&tm[0], 200, "expression is not yet lowered to AIR 4: %s", pfront_core::kind_name(e.kind));
