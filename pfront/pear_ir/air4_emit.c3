@@ -648,7 +648,7 @@ fn void emit_s(Ctx* c, char* s)
         if (s[i] == '{')
         {
             c.braces = c.braces + 1;
-            if (c.braces >= 240 && c.err == null)
+            if (c.braces >= 4096 && c.err == null)
             {
                 fail(c, c.fn_decl, (char*)"control flow nests too deeply for AIR 4");
             }
@@ -2624,7 +2624,7 @@ fn void emit_head_jump(Ctx* c, LoopEnt* lp, Node* at, int phase)
 // while / do-while. `d` is where the loop exits (break targets it too).
 fn void emit_while(Ctx* c, Node* e, Dest d)
 {
-    if (c.braces >= 236) { fail(c, e, (char*)"control flow nests too deeply for AIR 4"); return; }
+    if (c.braces >= 4096) { fail(c, e, (char*)"control flow nests too deeply for AIR 4"); return; }
     if (e.child_count < 2) { fail(c, e, (char*)"malformed while"); return; }
     Node* cond = e.children[0];
     Node* body = e.children[1];
@@ -2817,7 +2817,7 @@ fn void emit_while(Ctx* c, Node* e, Dest d)
 // for i in lo..hi { body }  (..= inclusive)
 fn void emit_for(Ctx* c, Node* e, Dest d)
 {
-    if (c.braces >= 236) { fail(c, e, (char*)"control flow nests too deeply for AIR 4"); return; }
+    if (c.braces >= 4096) { fail(c, e, (char*)"control flow nests too deeply for AIR 4"); return; }
     if (e.child_count < 3) { fail(c, e, (char*)"malformed for"); return; }
     Node* pat = e.children[0];
     Node* range = e.children[1];
@@ -2962,7 +2962,7 @@ fn void emit_for(Ctx* c, Node* e, Dest d)
 // loop { body } — exits only through break.
 fn void emit_loop(Ctx* c, Node* e, Dest d)
 {
-    if (c.braces >= 236) { fail(c, e, (char*)"control flow nests too deeply for AIR 4"); return; }
+    if (c.braces >= 4096) { fail(c, e, (char*)"control flow nests too deeply for AIR 4"); return; }
     Node* body = e.child_count >= 1 ? e.children[0] : null;
     if (body == null) { fail(c, e, (char*)"malformed loop"); return; }
 
@@ -3081,7 +3081,7 @@ fn int classify(Node* n)
 fn void emit_block(Ctx* c, Node* block, Dest d, bool tail)
 {
     if (c.err != null) { return; }
-    if (c.braces >= 236) { fail(c, block, (char*)"control flow nests too deeply for AIR 4"); return; }
+    if (c.braces >= 4096) { fail(c, block, (char*)"control flow nests too deeply for AIR 4"); return; }
     region_push(c);
     if (c.err != null) { return; }
     usz n = block.child_count;
@@ -3212,7 +3212,7 @@ fn void emit_end(Ctx* c, Node* e, Dest d)
         }
         case Nk.N_EXPR_IF:
         {
-            if (c.braces >= 236) { fail(c, e, (char*)"control flow nests too deeply for AIR 4"); return; }
+            if (c.braces >= 4096) { fail(c, e, (char*)"control flow nests too deeply for AIR 4"); return; }
             if (e.child_count < 2) { fail(c, e, (char*)"malformed if"); return; }
             Node* cond = e.children[0];
             Node* then_b = e.children[1];
@@ -3275,7 +3275,7 @@ fn void emit_end(Ctx* c, Node* e, Dest d)
             return;
         case Nk.N_EXPR_ASSERT:
         {
-            if (c.braces >= 236) { fail(c, e, (char*)"control flow nests too deeply for AIR 4"); return; }
+            if (c.braces >= 4096) { fail(c, e, (char*)"control flow nests too deeply for AIR 4"); return; }
             if (e.child_count < 1) { fail(c, e, (char*)"malformed assert"); return; }
             Val cv = lower_val(c, e.children[0], peek_prefixed(c, "air4_cond_", &c.cond_n), null);
             if (c.err != null) { return; }

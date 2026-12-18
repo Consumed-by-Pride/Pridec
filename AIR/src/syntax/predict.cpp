@@ -91,7 +91,7 @@ bool Prediction::step(Tag tag, string_view word, Expectation* output, vector<Exp
                 --bodies;
             return true;
         }
-        if (top.rule == RuleId::AirBody && bodies > 256)
+        if (top.rule == RuleId::AirBody && bodies > 4096)
             return false;
         auto rhs = grammar->select(top.rule, tag);
         if (!rhs)

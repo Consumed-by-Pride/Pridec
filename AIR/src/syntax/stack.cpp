@@ -14,7 +14,7 @@ Stack::Result Stack::advance(Lexeme token, const Observer& watch) {
                 auto& entry = grammar.alphabet[token.symbol];
                 if (entry.literal && entry.name == "{") {
                     // The outermost pair belongs to the module, not a body.
-                    if (depth == 257)
+                    if (depth == 4097)
                         return Result::Depth;
                     ++depth;
                 } else if (entry.literal && entry.name == "}")
