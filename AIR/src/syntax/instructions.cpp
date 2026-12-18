@@ -88,6 +88,33 @@ void Parser::operation(Binding& inst) {
         inst.width = type();
         return;
     }
+    if (!low && at(Tag::Fnptr)) {
+        // `fnptr(@f) : ptr` names a module function's code address; the
+        // global rides the operand slot so the index can resolve it.
+        Rule fnptr(*this, "fnptr");
+        take();
+        inst.op = "fnptr";
+        auto left = need(Tag::LeftParen);
+        Value g{position(), {}};
+        g.text = name(Tag::Global, "function operand");
+        if (build_ir) inst.args.push_back(std::move(g));
+        expect_close(Tag::RightParen, left);
+        separator(Tag::Colon, "before fnptr result type");
+        inst.width = type();
+        return;
+    }
+    if (!low && at(Tag::Calli)) {
+        // `calli(%fp, args...) : T` calls through a code pointer; the
+        // annotation names the result because no signature carries it.
+        Rule calli(*this, "calli");
+        take();
+        inst.op = "calli";
+        if (build_ir) inst.args = arguments();
+        else arguments();
+        separator(Tag::Colon, "before calli result type");
+        inst.width = type();
+        return;
+    }
     // `store` and `addr` are operations too: binary operands, comma-separated
     // in both surfaces.
     if (!primitive(tag()) && !memory(tag()))

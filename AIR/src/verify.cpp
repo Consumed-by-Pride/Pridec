@@ -126,6 +126,21 @@ struct Checker {
                 if (inst.width && inst.width != kPtrWidth)
                     inst.at.fail("addr result must be ptr");
                 inst.width = kPtrWidth;
+            } else if (inst.op == "fnptr") {
+                if (inst.args.size() != 1) inst.at.fail("fnptr takes one function operand");
+                if (!inst.args[0].text.starts_with('@'))
+                    inst.at.fail("fnptr operand must be a function");
+                if (signatures.find(inst.args[0].text) == signatures.end())
+                    inst.at.fail("unknown function " + inst.args[0].text);
+                if (inst.width && inst.width != kPtrWidth)
+                    inst.at.fail("fnptr result must be ptr");
+                inst.width = kPtrWidth;
+            } else if (inst.op == "calli") {
+                if (inst.args.empty()) inst.at.fail("calli needs a code pointer operand");
+                if (value(inst.args[0]) != kPtrWidth)
+                    inst.at.fail("calli target must be ptr");
+                if (!inst.width) inst.at.fail("calli needs a result type");
+                for (size_t i = 1; i < inst.args.size(); ++i) value(inst.args[i]);
             } else if (inst.op == "stack") {
                 if (inst.args.size() != 1)
                     inst.at.fail("stack takes exactly one operand");
