@@ -4,7 +4,7 @@ Status: **contract, not a promise that a backend exists.** The AIR 3.1 low
 profile is the campaign boundary; nothing below it executes yet. This file
 records what a rebuilt backend has to link in, what is already implemented in
 `runtime/`, and — separated out — what the deleted `runtime/compiler_rt.c`
-used to supply and is still owed.
+used to supply.
 
 Every signature below is read off the producer source, not from a plan:
 `pfront/pear_ir/air_ir.c3:347-381` (`malloc`/`free`/`write`),
@@ -135,27 +135,32 @@ printer), not a runtime symbol. The corpus headers pin exit 132 (SIGILL) for
 them (`ef08`, `sl02`); whatever the backend emits (`ud2`, `__builtin_trap`,
 `raise(SIGILL)`) must give that.
 
-## 3. Owed by the rebuilt backend (not in `runtime/`)
+## 3. Library bindings in `runtime/` (formerly owed by the rebuilt backend)
 
-These are named in `stdlib/**/*.pie` with `#extern`, but no code in the tree
-provides them. They were `runtime/compiler_rt.c` (26 exports, deleted
-2026-11-27). They are not emitted by the AIR 3.1 low profile — the lowering
-emits `handle`/`perform` directly with the fiber quartet above — so a backend
-that only targets emitted `.air` does not need them; a backend that also
-implements the HOSE library bindings must supply:
+Both `#extern` symbol lists below are now implemented in `runtime/`:
 
-- `stdlib/pride/effects.pie` (25): `__pride_push_handler`, `__pride_pop_handler`,
-  `__pride_complete`, `__pride_perform`, `__pride_resume`, `__pride_get_arm_arg`,
-  `__pride_prompt_install`, `__pride_prompt_unwind`, `__pride_is_in_scope`,
-  `__pride_scoped_yield_in`, `__pride_scoped_yield_out`, `__pride_split_cont`,
-  `__pride_fuse_cont`, `__pride_dynamic_wind_{push,pop,enter,exit}`,
-  `__pride_local_bind`, `__pride_local_get`, `__pride_evidence_push`,
-  `__pride_evidence_pop`, `__pride_perform_evidence` — plus the four fiber
-  symbols already in `runtime/pride_fiber.c` (which `effects.pie` binds too).
-- `stdlib/sys/mem_ops.pie` (12): `__pride_read_unaligned_i{16,32,64}`,
-  `__pride_write_unaligned_i{16,32,64}`, `__pride_f32_{to,from}_bits`,
-  `__pride_f64_{to,from}_bits`, `__pride_f64_nan`, `__pride_stride_of`. These
-  are single-instruction inline lowerings, not runtime material.
+- `stdlib/pride/effects.pie` (25): the four fiber symbols
+  (`__pride_fiber_{spawn,resume,yield,release}`) in `runtime/pride_fiber.c`,
+  and the other 21 in `runtime/pride_hose.c` — `__pride_push_handler`,
+  `__pride_pop_handler`, `__pride_complete`, `__pride_perform`,
+  `__pride_resume`, `__pride_get_arm_arg`, `__pride_prompt_install`,
+  `__pride_prompt_unwind`, `__pride_is_in_scope`, `__pride_scoped_yield_in`,
+  `__pride_scoped_yield_out`, `__pride_split_cont`, `__pride_fuse_cont`,
+  `__pride_dynamic_wind_{push,pop,enter,exit}`, `__pride_local_bind`,
+  `__pride_local_get`, `__pride_evidence_push`, `__pride_evidence_pop`,
+  `__pride_perform_evidence` (plus `__pride_resume_evidence`, which the engine
+  exports but `effects.pie` does not bind). The snapshot engine is x86-64-only;
+  `pr_hose_effects_supported()` reports 1 there and the other ops panic.
+- `stdlib/sys/mem_ops.pie` (12) in `runtime/pride_memops.c`:
+  `__pride_read_unaligned_i{16,32,64}`, `__pride_write_unaligned_i{16,32,64}`,
+  `__pride_f32_{to,from}_bits`, `__pride_f64_{to,from}_bits`,
+  `__pride_f64_nan`, `__pride_stride_of`.
+
+These are still not emitted by the AIR 3.1 low profile — the lowering emits
+`handle`/`perform` directly with the fiber quartet above — so a backend that
+only targets emitted `.air` does not need them; a backend that also implements
+the HOSE library bindings links `runtime/pride_hose.c` and
+`runtime/pride_memops.c`.
 - 445 `#extern` libc names across `stdlib/` — libc's, unchanged.
 
 ## 4. Verification status
@@ -164,5 +169,7 @@ implements the HOSE library bindings must supply:
 |---|---|
 | `pride_rt.c` | `make test-runtime` (gcc 12, `-O2 -std=c11 -Wall -Wextra`), `tests/runtime/test_data_stack.c`: checksum, full refusal, guard SIGSEGV, huge pages (`/proc/self/smaps`), fault counts, page rounding, size-overflow refusal, alignment after a mixed push/alloc, failed-init/destroy state, guard shape from `/proc/self/maps` |
 | `pride_fiber.c` | same target, `tests/runtime/test_fiber.c`: first-resume argument, finished-fiber idempotence, yield/resume round-trip, nested fibers, 1000-fiber reuse (stack accounting), stack overflow SIGSEGV on the fiber guard, outside-fiber no-ops, the four exported symbols |
+| `pride_hose.c` | same target, `tests/runtime/test_hose.c`: prompt install/unwind/scope, dynamic-wind enter/exit order + NULL thunks, local bind/get/unwind, `split_cont`/`fuse_cont`, evidence push/perform/resume, and the snapshot engine end to end — single and repeated `perform`, abortive arm, unhandled-op / resume-outside-arm / bad-arm-arg panics (forked children assert SIGABRT) |
+| `pride_memops.c` | same target, `tests/runtime/test_memops.c`: unaligned i16/i32/i64 at every offset 1..5, little-endian byte order, f32/f64 bit round-trips against IEEE-754 patterns, canonical quiet NaN, `stride_of` |
 | the emitter's declarations | `air_low.c3:6949-6950` `rt_decl`; compiled, not yet linked into a running AIR program (no backend in the tree) |
 | `__pride_fiber_*` in emitted `.air` | **measured** with a real `pfrontc` (`make c3c && make pfrontc`): `tests/air3/fiber_abi.sh` re-emits `ef01..ef08` and checks the exact set of `extern declare __pride_fiber_*` lines — 7 fixtures declare all four, `ef02_return_arm` (tail-only) declares none. Wired into `tests/air3/gate.sh` (`fiber: fiber-abi: pass=8 fail=0`), run by `make test-air3` |

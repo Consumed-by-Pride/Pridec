@@ -1,14 +1,16 @@
 # Higher-Order & Scoped Effects (HOSE) in Pride
 
-**Status (2026-12-18): this document describes the pre-boundary C line. The
-files it names — `runtime/compiler_rt.c` and the C-target exec runner — were
-deleted at the 2026-11-27 campaign boundary (`docs/pride/RUNNING.md` §4), so
-"exec-verified (43/47)" is history. What exists in the tree today is
-`runtime/pride_fiber.c`: the four `__pride_fiber_*` symbols the AIR 3.1 low
-profile calls for non-tail handlers (contract: `docs/specs/RUNTIME_ABI.md`,
-tests: `tests/runtime/test_fiber.c`). The other 21 `__pride_*` bindings in
-`stdlib/pride/effects.pie` have no implementation until the rebuilt backend
-supplies them.**
+**Status (2026-12-17): the pre-boundary C line it also describes — the C-target
+exec runner — was deleted at the 2026-11-27 campaign boundary
+(`docs/pride/RUNNING.md` §4), so "exec-verified (43/47)" is history. The HOSE
+runtime itself is back in the tree as first-class modules: the four
+`__pride_fiber_*` symbols in `runtime/pride_fiber.c`, and the 22 non-fiber
+`__pride_*` bindings `stdlib/pride/effects.pie` declares (handler dispatch,
+prompt markers, two-part continuations, dynamic-wind, local environment,
+evidence) in `runtime/pride_hose.{h,c}`. The 12 `stdlib/sys/mem_ops.pie`
+symbols live in `runtime/pride_memops.{h,c}`. Contracts:
+`docs/specs/RUNTIME_ABI.md`; tests: `tests/runtime/test_{fiber,hose,memops}.c`
+(`make test-runtime`).**
 
 ---
 
@@ -85,9 +87,11 @@ let r : i64 = handle inner(10)
 ### Layer 2 — HOSE: Hybrid Fiber + Prompt Engine (Runtime-only)
 
 The second layer is not surfaced as language syntax — it's accessible via the
-`stdlib/pride/effects.pie` extern bindings (four of them now in `runtime/pride_fiber.c`).
+`stdlib/pride/effects.pie` extern bindings: the whole surface now lives in
+`runtime/pride_fiber.c` (fibers) and `runtime/pride_hose.c` (everything else,
+ported from the pre-boundary `runtime/compiler_rt.c` §4).
 
-**Described for the deleted `runtime/compiler_rt.c` (§4); only the fiber row is in the tree now:**
+**All rows below are implemented in `runtime/` again:**
 
 | Component | C symbol | What it does |
 |---|---|---|
@@ -126,7 +130,9 @@ The second layer is not surfaced as language syntax — it's accessible via the
 - The fiber engine (`fiber_spawn`/`fiber_resume`/`fiber_yield`) — the ucontext
   implementation was in the deleted compiler_rt.c and is now `runtime/pride_fiber.c`,
   with unit tests in `tests/runtime/test_fiber.c`; no end-to-end exec test
-  exercises it through the full pipeline
+  exercises it through the full pipeline. The prompt / dynamic-wind / local /
+  evidence / continuation engine has the same standing: `runtime/pride_hose.c`,
+  unit tests in `tests/runtime/test_hose.c`
 - The `stdlib/effect_async/` modules (nursery, timeout, bracket, fiber_pool,
   epoll_handler, uring_handler) — these compile to valid IR but require a
   running event loop to be meaningful; no integration test exists
@@ -161,7 +167,7 @@ stack depth between the perform site and the handler.  For shallow stacks
 ## The `pride.effects` Stdlib API
 
 ```pie
--- §4a Algebraic effects (extern bindings; implementation deleted with compiler_rt.c)
+-- §4a Algebraic effects (extern bindings; implementation now in runtime/pride_hose.c)
 fn push_handler : (i64, i64, i64, ptr) -> i64
 fn pop_handler  : () -> ()
 fn complete     : () -> ()

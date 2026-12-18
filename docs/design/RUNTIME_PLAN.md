@@ -59,8 +59,8 @@ returns hits **only** in `runtime/` and `tests/runtime/`. `make test-runtime` (g
 |---|---|---|---|
 | `malloc`, `free`, `write` | pre-registered in `pfront/pear_ir/air_ir.c3:347-381` (`ADECL_DECLARE` + `is_extern`), called from `alloc`/`free`/`write` lowering | 3 | libc on a native target; a program may replace them with `#export` (`tests/air3/prog_fs/fs03_own_runtime.pie`) |
 | `__pride_fiber_spawn`, `_resume`, `_yield`, `_release` | declared + called in `pfront/pear_ir/air_low.c3` (`rt_decl` 6949-6950, `call_rt` 6248 / 6859 / 6975 / 7043 / 7065 / 7101) when a handler arm resumes in non-tail position | 4 | **nothing** |
-| `stdlib/pride/effects.pie` externs | `#extern("__pride_*")` bindings, HOSE prompt / dynamic-wind / local / evidence / continuation-split engine | 25 | **nothing** (`runtime/compiler_rt.c` is deleted, see §3) |
-| `stdlib/sys/mem_ops.pie` externs | unaligned i16/i32/i64 read/write, f32/f64 bit casts, `stride_of` | 12 | **nothing** (these are backend inline lowerings, not runtime material) |
+| `stdlib/pride/effects.pie` externs | `#extern("__pride_*")` bindings, HOSE prompt / dynamic-wind / local / evidence / continuation-split engine | 25 | `runtime/pride_fiber.c` (4) + `runtime/pride_hose.c` (21) |
+| `stdlib/sys/mem_ops.pie` externs | unaligned i16/i32/i64 read/write, f32/f64 bit casts, `stride_of` | 12 | `runtime/pride_memops.c` |
 | libc externs | `#extern("…")` across `stdlib/**/*.pie` | 445 | libc |
 | `__pride_trap` | prose only: `docs/design/FRONTEND_150K.md:54`; **zero** occurrences in any `.c3`/`.pie`/`.air` | 0 | — |
 
@@ -356,8 +356,9 @@ Measured after the upgrade (this sandbox):
 
 | check | result |
 |---|---|
-| `make test-runtime` | both binaries pass: 128 ok / 0 FAIL (`runtime: all P1 checks passed`, `fiber: all effect-fiber checks passed`) |
-| `gcc -Wall -Wextra -Werror -c runtime/pride_rt.c` / `pride_fiber.c` | clean |
+| `make test-runtime` | all four binaries pass: `runtime: all P1 checks passed`, `fiber: all effect-fiber checks passed`, `memops: all memory-operation checks passed`, `hose: all HOSE checks passed` |
+| `gcc -Wall -Wextra -Werror -c runtime/pride_{rt,fiber,memops,hose}.c` | clean |
+| `stdlib` symbol coverage | `effects.pie` (25) + `mem_ops.pie` (12): every `#extern("__pride_*")` is defined by `pride_fiber.o` + `pride_hose.o` + `pride_memops.o` (`nm -g --defined-only` vs `grep #extern` diff is empty) |
 | `pr_stack_init(1000, B2)` | 0, `usable == 4096`, 2 MB-aligned |
 | `pr_alloc(SIZE_MAX)` / `(size_t)-64` | NULL / NULL, `top` unchanged |
 | `pr_push(3); pr_alloc(8)` | address % 16 == 0 |
@@ -367,10 +368,11 @@ Measured after the upgrade (this sandbox):
 | guard-gap diagnostics | child faulting at `end+1` prints `stack 'ds-test#1' at +1 bytes past end (...), used 4096 of 1048576 bytes` on fd 2; `WTERMSIG == SIGSEGV`; 64-of-65 slots named when the registry is full |
 | fiber ABI, real `pfrontc` | `tests/air3/fiber_abi.sh` → `pass=8 fail=0` (7 fixtures declare all four `__pride_fiber_*`, `ef02` none) |
 
-Not done, by design of this change: the 21 effects.pie + 12 mem_ops.pie
-symbols (rebuilt backend) and an end-to-end link of an emitted `.air` program
-against `pride_fiber.c` (no backend in the tree — the unit tests and the
-fiber-ABI gate stand in for it). TRS recycling is now coded (see the Phase-4
+Was not done by that change, and is now done: the 21 effects.pie symbols
+(`runtime/pride_hose.c`, 2026-12-17) and the 12 mem_ops.pie symbols
+(`runtime/pride_memops.c`). Still not done, by design: an end-to-end link of
+an emitted `.air` program against the runtime (no backend in the tree — the
+unit tests and the fiber-ABI gate stand in for it). TRS recycling is now coded (see the Phase-4
 list above).
 
 `pfrontc` is now built here (the `c3c` tarball from `google_drive/` was
