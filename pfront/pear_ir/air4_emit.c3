@@ -11,6 +11,7 @@ module air4_emit;
 import pfront_core;
 import pfront_lex;
 import pfront_constfold;
+import air_lower;
 
 extern fn void* fopen(char* path, char* mode);
 extern fn int fputs(char* text, void* stream);
@@ -304,6 +305,7 @@ fn long agg_prim_size(char* nm)
     if (same(nm, "i32") || same(nm, "u32") || same(nm, "f32")) { return 4; }
     if (same(nm, "i64") || same(nm, "u64") || same(nm, "f64")) { return 8; }
     if (same(nm, "bool")) { return 1; }
+    if (same(nm, "str")) { return 16; } // (ptr, len) pair
     if (same(nm, "ptr")) { return 8; }
     return -1;
 }
@@ -505,6 +507,31 @@ fn TyInfo ty_agg(Ctx* c, AggInfo* ai)
     return t;
 }
 
+// Layout of the builtin `str` type (decision 7): a (ptr, len) pair on
+// the data stack — ptr to the byte data at offset 0, byte length at 8.
+// Memoized per emit, like agg_build_decl's record map.
+fn AggInfo* str_agg_of(Ctx* c)
+{
+    if (c == null) { return null; }
+    if (c.str_ai != null) { return c.str_ai; }
+    if (c.agg_n >= 512) { return null; }
+    AggInfo* ai = &c.agg_pool[c.agg_n];
+    c.agg_n = c.agg_n + 1;
+    ai.size = 16;
+    ai.n = 2;
+    ai.un = false;
+    ai.tag_w = 0;
+    ai.decl = null;
+    ai.f[0].name_id = (uint)c.names.intern((char*)"ptr", 3);
+    ai.f[0].off = 0;
+    ai.f[0].ty = ty_ptr(c, ty_unset());
+    ai.f[1].name_id = (uint)c.names.intern((char*)"len", 3);
+    ai.f[1].off = 8;
+    ai.f[1].ty = ty_make((char*)"i64", 64, true);
+    c.str_ai = ai;
+    return ai;
+}
+
 fn int ty_from_node(Node* type, Ctx* c, TyInfo* out)
 {
     *out = ty_unset();
@@ -551,6 +578,18 @@ fn int ty_from_node(Node* type, Ctx* c, TyInfo* out)
         return 0;
     }
     if (type.kind != Nk.N_TY_NAME) { return 2; }
+    // `str` is a Pfront type that lowers (decision 7): its AIR value is
+    // the (ptr, len) pair slot, so it lays out like a two-field record.
+    {
+        char* snm = c != null ? c.names.text(type.name_id) : null;
+        if (snm != null && same(snm, "str"))
+        {
+            AggInfo* sai = str_agg_of(c);
+            if (sai == null) { return 2; }
+            *out = ty_agg(c, sai);
+            return 0;
+        }
+    }
     // A generic parameter resolves through the active instantiation.
     if (c != null && c.tp_n > 0)
     {
@@ -874,6 +913,7 @@ struct Ctx
     Node*[512] agg_map_decl;
     AggInfo*[512] agg_map_ai;
     int agg_map_n;
+    AggInfo* str_ai; // memoized `str` layout: (ptr, len) (decision 7)
     int pe_n;
     // True while emit_end lowers a tail expression: an unknown-field miss
     // may cut the path with `trap` there (the edge is never emitted).
@@ -1669,6 +1709,13 @@ fn TyInfo infer_ty(Ctx* c, Node* e)
         }
         case Nk.N_EXPR_BOOL: return ty_i1();
         case Nk.N_EXPR_CHAR: return ty_make((char*)"i32", 32, false);
+        case Nk.N_EXPR_STRING:
+        case Nk.N_EXPR_INTERP:
+        {
+            AggInfo* sai = str_agg_of(c);
+            if (sai == null) { return ty_unset(); }
+            return ty_agg(c, sai);
+        }
         case Nk.N_EXPR_UNIT: return ty_unit();
         case Nk.N_EXPR_TUPLE:
         {
@@ -4185,6 +4232,7 @@ fn void emit_end(Ctx* c, Node* e, Dest d)
         case Nk.N_EXPR_FLOAT:
         case Nk.N_EXPR_BOOL:
         case Nk.N_EXPR_CHAR:
+        case Nk.N_EXPR_STRING:
         case Nk.N_EXPR_UNIT:
         case Nk.N_EXPR_IDENT:
         case Nk.N_EXPR_TRANSMUTE:
@@ -4219,7 +4267,9 @@ fn void emit_end(Ctx* c, Node* e, Dest d)
                 c.terminated = true;
                 return;
             }
-            Val v = lower_val(c, e, null, null);
+            TyInfo* rexp = null;
+            if (e.kind == Nk.N_EXPR_STRING && c.res.set) { rexp = &c.res; }
+            Val v = lower_val(c, e, null, rexp);
             if (c.err != null) { return; }
             emit_edge(c, v, d, e);
             c.terminated = true;
@@ -4961,6 +5011,129 @@ fn Val lower_val(Ctx* c, Node* e, char* preferred, TyInfo* exp)
             fv.ty = t;
             return fv;
         }
+        case Nk.N_EXPR_STRING:
+        {
+            // Decision 7: a string lowers to its byte data on the data stack
+            // plus a (ptr, len) pair. The shape follows the expected type:
+            // a `str` context (or no context) gets the pair slot; a raw
+            // pointer context gets the byte pointer alone.
+            usz sl = e.p.sptr == null ? 0 : (usz)e.p.slen;
+            char[1024] dec;
+            usz dl = 0;
+            if (sl > 0) { dl = air_lower::lit_decode(e.p.sptr, sl, &dec[0]); }
+            if (dl >= 1024)
+            {
+                fail(c, e, (char*)"string literal too long for AIR 4 lowering");
+                return val_lit(0, ty_default(), false);
+            }
+            long blen = (long)dl;
+            if (blen < 1) { blen = 1; }
+            Val buf = emit_stack_slot(c, blen, preferred);
+            if (c.err != null) { return buf; }
+            char[160] bs;
+            val_str(&buf, &bs[0], 160);
+            long off = 0;
+            while (off < (long)dl)
+            {
+                long rem = (long)dl - off;
+                int w = 8;
+                if (rem < 8) { w = rem >= 4 ? 4 : (rem >= 2 ? 2 : 1); }
+                ulong pv = 0;
+                for (int k = 0; k < w; k++)
+                {
+                    ulong b = (ulong)(uint)(char)dec[off + k];
+                    pv = pv | ((b & 0xFFu) << (8 * k));
+                }
+                char[160] ap;
+                if (off == 0)
+                {
+                    copy_str(&ap[0], 160, &bs[0]);
+                }
+                else
+                {
+                    char[32] ob;
+                    snprintf(&ob[0], 32, "%d", (int)off);
+                    char* on = fresh(c, null);
+                    if (c.err != null) { return val_lit(0, ty_default(), false); }
+                    emit_indent(c);
+                    emit_s(c, "let %");
+                    emit_s(c, on);
+                    emit_s(c, " = addr(");
+                    emit_s(c, &bs[0]);
+                    emit_s(c, ", ");
+                    emit_s(c, &ob[0]);
+                    emit_s(c, ":i64);\n");
+                    ap[0] = '%';
+                    copy_str(&ap[1], 159, on);
+                }
+                char[64] lit;
+                snprintf(&lit[0], 64, "%llu:i%d", pv, w * 8);
+                char* sn = fresh(c, null);
+                if (c.err != null) { return val_lit(0, ty_default(), false); }
+                emit_indent(c);
+                emit_s(c, "let %");
+                emit_s(c, sn);
+                emit_s(c, " = store(");
+                emit_s(c, &ap[0]);
+                emit_s(c, ", ");
+                emit_s(c, &lit[0]);
+                emit_s(c, ");\n");
+                off = off + w;
+            }
+            bool fat = true;
+            if (exp != null && exp.set)
+            {
+                AggInfo* sai = str_agg_of(c);
+                fat = exp.agg != null && exp.agg == sai;
+            }
+            if (!fat)
+            {
+                buf.ty = ty_ptr(c, ty_make((char*)"i8", 8, false));
+                return buf;
+            }
+            Val slot = emit_stack_slot(c, 16, preferred);
+            if (c.err != null) { return slot; }
+            char[160] ss;
+            val_str(&slot, &ss[0], 160);
+            char* p1 = fresh(c, null);
+            if (c.err != null) { return val_lit(0, ty_default(), false); }
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, p1);
+            emit_s(c, " = store(");
+            emit_s(c, &ss[0]);
+            emit_s(c, ", ");
+            emit_s(c, &bs[0]);
+            emit_s(c, ");\n");
+            char* la = fresh(c, null);
+            if (c.err != null) { return val_lit(0, ty_default(), false); }
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, la);
+            emit_s(c, " = addr(");
+            emit_s(c, &ss[0]);
+            emit_s(c, ", 8:i64);\n");
+            char[64] llit;
+            snprintf(&llit[0], 64, "%llu:i64", (ulong)dl);
+            char* p2 = fresh(c, null);
+            if (c.err != null) { return val_lit(0, ty_default(), false); }
+            char[160] lap;
+            lap[0] = '%';
+            copy_str(&lap[1], 159, la);
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, p2);
+            emit_s(c, " = store(");
+            emit_s(c, &lap[0]);
+            emit_s(c, ", ");
+            emit_s(c, &llit[0]);
+            emit_s(c, ");\n");
+            slot.ty = ty_agg(c, str_agg_of(c));
+            return slot;
+        }
+        case Nk.N_EXPR_INTERP:
+            fail(c, e, (char*)"string interpolation is not yet lowered to AIR 4");
+            return val_lit(0, ty_default(), false);
         case Nk.N_EXPR_BOOL:
             return val_lit(e.p.ival, ty_i1(), true);
         case Nk.N_EXPR_CHAR:
