@@ -1203,11 +1203,15 @@ fn bool coerce(Ctx* c, Val* v, TyInfo want, Node* at)
             *v = fit_to(c, *v, want, null, at);
             return c.err == null;
         }
-        char[240] tm;
-        snprintf(&tm[0], 240, "value type does not match the AIR 4 operand type: have %s want %s",
-                 v.ty.set ? &v.ty.air[0] : (char*)"unset", &want.air[0]);
-        fail(c, at, &tm[0]);
-        return false;
+        // Pride is untyped: a value that cannot reach the operand type is
+        // a runtime type error, not a compile failure. Open the trap-join
+        // (the structure a bad call arity already gets) so the rest of the
+        // block continues well formed in the unreachable continuation, and
+        // hand the caller a type-correct zero.
+        open_trap(c, at);
+        if (c.err != null) { return false; }
+        *v = val_lit(0, want, true);
+        return true;
     }
     return true;
 }
@@ -1244,8 +1248,16 @@ fn bool unify_vals(Ctx* c, Val* a, Val* b, TyInfo* out, Node* at)
     {
         if (!same(&a.ty.air[0], &b.ty.air[0]))
         {
-            fail(c, at, (char*)"operands have different AIR 4 widths");
-            return false;
+            // Untyped: mismatched operands are a runtime type error — the
+            // trap-join owns the rest of the block and both sides become
+            // the zero of a common type for the unreachable continuation.
+            open_trap(c, at);
+            if (c.err != null) { return false; }
+            *a = val_lit(0, ty_make((char*)"i64", 64, true), true);
+            *b = val_lit(0, ty_make((char*)"i64", 64, true), true);
+            *out = ty_make((char*)"i64", 64, true);
+            out.set = true;
+            return true;
         }
         if (a.lit && !b.lit) { *out = b.ty; }
         else { *out = a.ty; }
@@ -4648,6 +4660,7 @@ fn void emit_store_field(Ctx* c, Node* e)
     TyInfo ft = ai.f[fi].ty;
     Val v = lower_val(c, e.children[1], null, ft.set ? &ft : null);
     if (c.err != null) { return; }
+    if (!ft.set && v.ty.set) { ai.f[fi].ty = v.ty; }
     char[160] bs;
     val_str(&bv, &bs[0], 160);
     char[32] ob;
@@ -4901,8 +4914,12 @@ fn Val fit_to(Ctx* c, Val v, TyInfo to, char* preferred, Node* e)
     {
         // Aggregate and pointer values are already `ptr`; nothing to fit.
         if (same(&v.ty.air[0], "ptr") && same(&to.air[0], "ptr")) { v.ty = to; return v; }
-        fail(c, e, (char*)"pointer <-> integer casts are not yet lowered to AIR 4");
-        return val_lit(0, ty_default(), false);
+        // A pointer and an integer cannot reach each other in the AIR 4
+        // kernel (decision 2 defers ptr<->int conversions): the untyped
+        // model cuts the path with a runtime trap instead of refusing.
+        open_trap(c, e);
+        if (c.err != null) { return val_lit(0, ty_default(), false); }
+        return val_lit(0, to, true);
     }
     char[16] cop;
     if (vfloat || tfloat)
@@ -5333,9 +5350,16 @@ fn Val lower_val(Ctx* c, Node* e, char* preferred, TyInfo* exp)
                         emit_s(c, " = load(%");
                         emit_s(c, on);
                         emit_s(c, ") : ");
-                        emit_s(c, &ai.f[fi].ty.air[0]);
+                        TyInfo lty = ai.f[fi].ty;
+                        if (!lty.set && exp != null && exp.set) { lty = *exp; }
+                        if (!lty.set)
+                        {
+                            fail(c, e, (char*)"field type is not inferable in AIR 4");
+                            return bv;
+                        }
+                        emit_s(c, &lty.air[0]);
                         emit_s(c, ";\n");
-                        Val rv = val_name(vn, ai.f[fi].ty);
+                        Val rv = val_name(vn, lty);
                         if (exp != null && exp.set) { rv = fit_to(c, rv, *exp, preferred, e); }
                         return rv;
                     }
@@ -5532,6 +5556,12 @@ fn Val lower_val(Ctx* c, Node* e, char* preferred, TyInfo* exp)
                 TyInfo ft = ai.f[fidx].ty;
                 Val v = lower_val(c, fi.children[0], null, ft.set ? &ft : null);
                 if (c.err != null) { return slot; }
+                if (!ft.set && v.ty.set)
+                {
+                    // Backfill: a generic field (`val : T`) has no type
+                    // until a construction supplies one.
+                    ai.f[fidx].ty = v.ty;
+                }
                 char[32] ob;
                 snprintf(&ob[0], 32, "%d", (int)ai.f[fidx].off);
                 char* on = fresh(c, null);
@@ -6911,6 +6941,13 @@ fn char* hlp_use(Ctx* c, int kind, TyInfo t, char* out, usz cap)
     // Helpers whose generated bodies call other helpers textually.
     if (kind == HLP_SDIV) { c.hlp_mask = c.hlp_mask | (1UL << (HLP_UDIV * 4 + w)); }
     if (kind == HLP_SMOD) { c.hlp_mask = c.hlp_mask | (1UL << (HLP_UMOD * 4 + w)); }
+    // `>>` halves through udiv/sdiv each step (see emit_helper_def).
+    if (kind == HLP_SHRU) { c.hlp_mask = c.hlp_mask | (1UL << (HLP_UDIV * 4 + w)); }
+    if (kind == HLP_SHRS)
+    {
+        c.hlp_mask = c.hlp_mask | (1UL << (HLP_SDIV * 4 + w));
+        c.hlp_mask = c.hlp_mask | (1UL << (HLP_UDIV * 4 + w));
+    }
     if (kind == HLP_AND || kind == HLP_OR || kind == HLP_XOR)
     {
         c.hlp_mask = c.hlp_mask | (1UL << (HLP_UMOD * 4 + w));
