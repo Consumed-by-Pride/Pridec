@@ -940,6 +940,7 @@ struct Ctx
 
     // Bitmask of generated software helpers (see emit_helpers).
     ulong hlp_mask;
+    int itm_mask; // interpolation helpers in use: 1=itoa, 2=scop, 4=ccop
 
     // per-function state
     char[MAX_USED * USED_STRIDE] used_buf;
@@ -4245,6 +4246,7 @@ fn void emit_end(Ctx* c, Node* e, Dest d)
         case Nk.N_EXPR_BOOL:
         case Nk.N_EXPR_CHAR:
         case Nk.N_EXPR_STRING:
+        case Nk.N_EXPR_INTERP:
         case Nk.N_EXPR_UNIT:
         case Nk.N_EXPR_IDENT:
         case Nk.N_EXPR_TRANSMUTE:
@@ -4280,7 +4282,7 @@ fn void emit_end(Ctx* c, Node* e, Dest d)
                 return;
             }
             TyInfo* rexp = null;
-            if (e.kind == Nk.N_EXPR_STRING && c.res.set) { rexp = &c.res; }
+            if ((e.kind == Nk.N_EXPR_STRING || e.kind == Nk.N_EXPR_INTERP) && c.res.set) { rexp = &c.res; }
             Val v = lower_val(c, e, null, rexp);
             if (c.err != null) { return; }
             emit_edge(c, v, d, e);
@@ -4960,6 +4962,329 @@ fn Val fit_to(Ctx* c, Val v, TyInfo to, char* preferred, Node* e)
     return val_name(rname, to);
 }
 
+// Interpolation (decision 7): chunks and dynamic pieces append to a
+// 4096-byte data-stack buffer through a runtime cursor. Literal chunks
+// store statically decoded bytes; integers format as decimal through
+// @air4_itoa; a `str` value byte-copies its (ptr, len) pair through
+// @air4_scop; a raw `*u8` copies to the NUL through @air4_ccop. The
+// result's shape follows the expected type like a string literal: a
+// `str` context (or none) gets the (ptr, len) pair slot, a raw pointer
+// context gets the NUL-terminated buffer alone. The buffer size is a v1
+// limit (the legacy lowerer bounds-guards dynamic pieces; overlong
+// dynamic output would run past the slot).
+fn Val lower_interp(Ctx* c, Node* e, char* preferred, TyInfo* exp)
+{
+    AggInfo* sai = str_agg_of(c);
+    TyInfo fty = ty_unset();
+    bool fat = true;
+    if (exp != null && exp.set) { fat = exp.agg != null && exp.agg == sai; }
+    if (sai != null) { fty = ty_agg(c, sai); }
+    TyInfo rty = fat ? fty : ty_ptr(c, ty_make((char*)"i8", 8, false));
+    Val buf = emit_stack_slot(c, 4096, preferred);
+    if (c.err != null) { return buf; }
+    char[160] bs;
+    val_str(&buf, &bs[0], 160);
+    Val cur = emit_stack_slot(c, 8, null);
+    if (c.err != null) { return cur; }
+    char[160] cs;
+    val_str(&cur, &cs[0], 160);
+    {
+        char* z0 = fresh(c, null);
+        if (c.err != null) { return val_lit(0, rty, true); }
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, z0);
+        emit_s(c, " = store(");
+        emit_s(c, &cs[0]);
+        emit_s(c, ", 0:i64);\n");
+    }
+    TyInfo i64t = ty_make((char*)"i64", 64, true);
+    for (usz i = 0; i < e.child_count; i++)
+    {
+        Node* ch = e.children[i];
+        if (ch == null) { continue; }
+        char* c0 = fresh(c, null);
+        if (c.err != null) { return val_lit(0, rty, true); }
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, c0);
+        emit_s(c, " = load(");
+        emit_s(c, &cs[0]);
+        emit_s(c, ") : i64;\n");
+        char[160] c0s;
+        c0s[0] = '%';
+        copy_str(&c0s[1], 159, c0);
+        if (ch.kind == Nk.N_EXPR_STRING)
+        {
+            usz sl = ch.p.sptr == null ? 0 : (usz)ch.p.slen;
+            if (sl > 0 && ch.p.sptr[sl - 1] == '"') { sl = sl - 1; }
+            char[1024] dec;
+            usz dl = 0;
+            if (sl > 0) { dl = air_lower::lit_decode(ch.p.sptr, sl, &dec[0]); }
+            if (dl >= 1024)
+            {
+                fail(c, ch, (char*)"interpolation chunk too long for AIR 4 lowering");
+                return val_lit(0, rty, false);
+            }
+            if (dl == 0) { continue; }
+            long off = 0;
+            while (off < (long)dl)
+            {
+                long rem = (long)dl - off;
+                int w = 8;
+                if (rem < 8) { w = rem >= 4 ? 4 : (rem >= 2 ? 2 : 1); }
+                ulong pv = 0;
+                for (int k = 0; k < w; k++)
+                {
+                    ulong b = (ulong)(uint)(char)dec[off + k];
+                    pv = pv | ((b & 0xFFu) << (8 * k));
+                }
+                char[160] ap;
+                if (off == 0)
+                {
+                    snprintf(&ap[0], 160, "addr(%s, %s)", &bs[0], &c0s[0]);
+                }
+                else
+                {
+                    char[32] ob;
+                    snprintf(&ob[0], 32, "%d", (int)off);
+                    char* tn = fresh(c, null);
+                    if (c.err != null) { return val_lit(0, rty, true); }
+                    emit_indent(c);
+                    emit_s(c, "let %");
+                    emit_s(c, tn);
+                    emit_s(c, " = add(");
+                    emit_s(c, &c0s[0]);
+                    emit_s(c, ", ");
+                    emit_s(c, &ob[0]);
+                    emit_s(c, ":i64);\n");
+                    snprintf(&ap[0], 160, "addr(%s, %%%s)", &bs[0], tn);
+                }
+                char[64] lit;
+                snprintf(&lit[0], 64, "%llu:i%d", pv, w * 8);
+                char* apn = fresh(c, null);
+                if (c.err != null) { return val_lit(0, rty, true); }
+                emit_indent(c);
+                emit_s(c, "let %");
+                emit_s(c, apn);
+                emit_s(c, " = ");
+                emit_s(c, &ap[0]);
+                emit_s(c, ";\n");
+                char* sn = fresh(c, null);
+                if (c.err != null) { return val_lit(0, rty, true); }
+                emit_indent(c);
+                emit_s(c, "let %");
+                emit_s(c, sn);
+                emit_s(c, " = store(%");
+                emit_s(c, apn);
+                emit_s(c, ", ");
+                emit_s(c, &lit[0]);
+                emit_s(c, ");\n");
+                off = off + w;
+            }
+            char[32] dlit;
+            snprintf(&dlit[0], 32, "%d:i64", (int)dl);
+            char* an = fresh(c, null);
+            if (c.err != null) { return val_lit(0, rty, true); }
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, an);
+            emit_s(c, " = add(");
+            emit_s(c, &c0s[0]);
+            emit_s(c, ", ");
+            emit_s(c, &dlit[0]);
+            emit_s(c, ");\n");
+            char* un = fresh(c, null);
+            if (c.err != null) { return val_lit(0, rty, true); }
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, un);
+            emit_s(c, " = store(");
+            emit_s(c, &cs[0]);
+            emit_s(c, ", %");
+            emit_s(c, an);
+            emit_s(c, ");\n");
+            continue;
+        }
+        Val v = lower_val(c, ch, null, null);
+        if (c.err != null) { return v; }
+        char[160] vs;
+        val_str(&v, &vs[0], 160);
+        char* wn = fresh(c, null);
+        if (c.err != null) { return val_lit(0, rty, true); }
+        if (v.ty.set && v.ty.agg != null && sai != null && v.ty.agg == sai)
+        {
+            // A `str` value: bytes at offset 0, length at offset 8.
+            itm_use(c, ITM_SCOP);
+            char* spn = fresh(c, null);
+            if (c.err != null) { return val_lit(0, rty, true); }
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, spn);
+            emit_s(c, " = load(");
+            emit_s(c, &vs[0]);
+            emit_s(c, ") : ptr;\n");
+            char* lpn = fresh(c, null);
+            if (c.err != null) { return val_lit(0, rty, true); }
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, lpn);
+            emit_s(c, " = addr(");
+            emit_s(c, &vs[0]);
+            emit_s(c, ", 8:i64);\n");
+            char* sln = fresh(c, null);
+            if (c.err != null) { return val_lit(0, rty, true); }
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, sln);
+            emit_s(c, " = load(%");
+            emit_s(c, lpn);
+            emit_s(c, ") : i64;\n");
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, wn);
+            emit_s(c, " = call @air4_scop(%");
+            emit_s(c, spn);
+            emit_s(c, ", %");
+            emit_s(c, sln);
+            emit_s(c, ", ");
+            emit_s(c, &bs[0]);
+            emit_s(c, ", ");
+            emit_s(c, &c0s[0]);
+            emit_s(c, ");\n");
+        }
+        else if (v.ty.set && same(&v.ty.air[0], "ptr") && v.ty.agg == null)
+        {
+            // A raw `*u8`: copy to the NUL.
+            itm_use(c, ITM_CCOP);
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, wn);
+            emit_s(c, " = call @air4_ccop(");
+            emit_s(c, &vs[0]);
+            emit_s(c, ", ");
+            emit_s(c, &bs[0]);
+            emit_s(c, ", ");
+            emit_s(c, &c0s[0]);
+            emit_s(c, ");\n");
+        }
+        else
+        {
+            // An integer (or anything the untyped model can reach i64):
+            // decimal through the itoa helper; an irreconcilable piece is
+            // a runtime type error (coerce's trap-join).
+            if (!coerce(c, &v, i64t, ch)) { return val_lit(0, rty, true); }
+            val_str(&v, &vs[0], 160);
+            itm_use(c, ITM_ITOA);
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, wn);
+            emit_s(c, " = call @air4_itoa(");
+            emit_s(c, &vs[0]);
+            emit_s(c, ", ");
+            emit_s(c, &bs[0]);
+            emit_s(c, ", ");
+            emit_s(c, &c0s[0]);
+            emit_s(c, ");\n");
+        }
+        char* an = fresh(c, null);
+        if (c.err != null) { return val_lit(0, rty, true); }
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, an);
+        emit_s(c, " = add(");
+        emit_s(c, &c0s[0]);
+        emit_s(c, ", %");
+        emit_s(c, wn);
+        emit_s(c, ");\n");
+        char* un = fresh(c, null);
+        if (c.err != null) { return val_lit(0, rty, true); }
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, un);
+        emit_s(c, " = store(");
+        emit_s(c, &cs[0]);
+        emit_s(c, ", %");
+        emit_s(c, an);
+        emit_s(c, ");\n");
+    }
+    // Final cursor: the byte length; NUL-terminate for raw consumers.
+    char* cfn = fresh(c, null);
+    if (c.err != null) { return val_lit(0, rty, true); }
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, cfn);
+    emit_s(c, " = load(");
+    emit_s(c, &cs[0]);
+    emit_s(c, ") : i64;\n");
+    char[160] cfs;
+    cfs[0] = '%';
+    copy_str(&cfs[1], 159, cfn);
+    char* npn = fresh(c, null);
+    if (c.err != null) { return val_lit(0, rty, true); }
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, npn);
+    emit_s(c, " = addr(");
+    emit_s(c, &bs[0]);
+    emit_s(c, ", ");
+    emit_s(c, &cfs[0]);
+    emit_s(c, ");\n");
+    {
+        char* un = fresh(c, null);
+        if (c.err != null) { return val_lit(0, rty, true); }
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, un);
+        emit_s(c, " = store(%");
+        emit_s(c, npn);
+        emit_s(c, ", 0:i8);\n");
+    }
+    if (!fat)
+    {
+        buf.ty = ty_ptr(c, ty_make((char*)"i8", 8, false));
+        return buf;
+    }
+    if (sai == null) { return buf; }
+    Val slot = emit_stack_slot(c, 16, preferred);
+    if (c.err != null) { return slot; }
+    char[160] ss;
+    val_str(&slot, &ss[0], 160);
+    char* p1 = fresh(c, null);
+    if (c.err != null) { return val_lit(0, rty, true); }
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, p1);
+    emit_s(c, " = store(");
+    emit_s(c, &ss[0]);
+    emit_s(c, ", ");
+    emit_s(c, &bs[0]);
+    emit_s(c, ");\n");
+    char* la = fresh(c, null);
+    if (c.err != null) { return val_lit(0, rty, true); }
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, la);
+    emit_s(c, " = addr(");
+    emit_s(c, &ss[0]);
+    emit_s(c, ", 8:i64);\n");
+    char* p2 = fresh(c, null);
+    if (c.err != null) { return val_lit(0, rty, true); }
+    char[160] lap;
+    lap[0] = '%';
+    copy_str(&lap[1], 159, la);
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, p2);
+    emit_s(c, " = store(");
+    emit_s(c, &lap[0]);
+    emit_s(c, ", ");
+    emit_s(c, &cfs[0]);
+    emit_s(c, ");\n");
+    slot.ty = ty_agg(c, sai);
+    return slot;
+}
+
 fn Val lower_val(Ctx* c, Node* e, char* preferred, TyInfo* exp)
 {
     if (c.err != null || e == null) { return val_lit(0, ty_default(), false); }
@@ -5149,8 +5474,7 @@ fn Val lower_val(Ctx* c, Node* e, char* preferred, TyInfo* exp)
             return slot;
         }
         case Nk.N_EXPR_INTERP:
-            fail(c, e, (char*)"string interpolation is not yet lowered to AIR 4");
-            return val_lit(0, ty_default(), false);
+            return lower_interp(c, e, preferred, exp);
         case Nk.N_EXPR_BOOL:
             return val_lit(e.p.ival, ty_i1(), true);
         case Nk.N_EXPR_CHAR:
@@ -6897,6 +7221,10 @@ const int HLP_SHRU = 8;
 const int HLP_SHRS = 9;
 const int HLP_KINDS = 10;
 
+const int ITM_ITOA = 0;
+const int ITM_SCOP = 1;
+const int ITM_CCOP = 2;
+
 fn int hlp_widx(TyInfo t)
 {
     if (t.width == 8) { return 0; }
@@ -6955,6 +7283,21 @@ fn char* hlp_use(Ctx* c, int kind, TyInfo t, char* out, usz cap)
     }
     hlp_name(out, cap, kind, w);
     return out;
+}
+
+// Request an interpolation helper for emission; itoa also needs the
+// integer helpers its generated body calls (shrs -> sdiv -> udiv).
+fn void itm_use(Ctx* c, int kind)
+{
+    c.itm_mask = c.itm_mask | (1 << kind);
+    if (kind == ITM_ITOA)
+    {
+        TyInfo i64t = ty_make((char*)"i64", 64, true);
+        char[96] tmp;
+        hlp_use(c, HLP_SHRS, i64t, &tmp[0], 96);
+        hlp_use(c, HLP_UMOD, i64t, &tmp[0], 96);
+        hlp_use(c, HLP_UDIV, i64t, &tmp[0], 96);
+    }
 }
 
 fn void hlps(Ctx* c, char* s)
@@ -7185,6 +7528,119 @@ fn void emit_helper_def(Ctx* c, int kind, int widx)
     }
 }
 
+fn void emit_itoa_def(Ctx* c)
+{
+    hlps(c, (char*)"");
+    hlps(c, (char*)"def @air4_itoa(%v: i64, %buf: ptr, %at: i64) -> i64 as ^done {");
+    hlps(c, (char*)"  let %sc = stack(24:i64) : ptr;");
+    hlps(c, (char*)"  let %s63 = call @air4_shrs_i64(%v, 63:i64);");
+    hlps(c, (char*)"  let %neg = eq(%s63, 18446744073709551615:i64);");
+    hlps(c, (char*)"  let %mag = sub(0:i64, %v);");
+    hlps(c, (char*)"  let %dst = addr(%buf, %at);");
+    hlps(c, (char*)"  join ^c(%j: i64, %n: i64, %ln: i64, %sg: i64) {");
+    hlps(c, (char*)"    let %de = eq(%j, %n);");
+    hlps(c, (char*)"    if %de {");
+    hlps(c, (char*)"      \xe2\x9f\xa8 %ln | ^done\xe2\x9f\xa9");
+    hlps(c, (char*)"    } else {");
+    hlps(c, (char*)"      let %nm1 = sub(%n, 1:i64);");
+    hlps(c, (char*)"      let %rv = sub(%nm1, %j);");
+    hlps(c, (char*)"      let %dp = add(%sg, %rv);");
+    hlps(c, (char*)"      let %sp = addr(%sc, %j);");
+    hlps(c, (char*)"      let %by = load(%sp) : i8;");
+    hlps(c, (char*)"      let %pp = addr(%dst, %dp);");
+    hlps(c, (char*)"      let %u1 = store(%pp, %by);");
+    hlps(c, (char*)"      let %j2 = add(%j, 1:i64);");
+    hlps(c, (char*)"      jump ^c(%j2, %n, %ln, %sg);");
+    hlps(c, (char*)"    }");
+    hlps(c, (char*)"  } in {");
+    hlps(c, (char*)"    join ^k(%m: i64, %i: i64) {");
+    hlps(c, (char*)"      let %z = eq(%m, 0:i64);");
+    hlps(c, (char*)"      if %z {");
+    hlps(c, (char*)"        let %ez = eq(%i, 0:i64);");
+    hlps(c, (char*)"        if %ez {");
+    hlps(c, (char*)"          let %zp = addr(%sc, 0:i64);");
+    hlps(c, (char*)"          let %u2 = store(%zp, 48:i8);");
+    hlps(c, (char*)"          jump ^c(1:i64, 1:i64, 1:i64, 0:i64);");
+    hlps(c, (char*)"        } else {");
+    hlps(c, (char*)"          let %ng = zext(%neg) : i64;");
+    hlps(c, (char*)"          let %ln2 = add(%i, %ng);");
+    hlps(c, (char*)"          if %neg {");
+    hlps(c, (char*)"            let %u3 = store(%dst, 45:i8);");
+    hlps(c, (char*)"            jump ^c(0:i64, %i, %ln2, %ng);");
+    hlps(c, (char*)"          } else {");
+    hlps(c, (char*)"            jump ^c(0:i64, %i, %ln2, 0:i64);");
+    hlps(c, (char*)"          }");
+    hlps(c, (char*)"        }");
+    hlps(c, (char*)"      } else {");
+    hlps(c, (char*)"        let %dv = call @air4_umod_i64(%m, 10:i64);");
+    hlps(c, (char*)"        let %ch = add(%dv, 48:i64);");
+    hlps(c, (char*)"        let %c8 = trunc(%ch) : i8;");
+    hlps(c, (char*)"        let %sp2 = addr(%sc, %i);");
+    hlps(c, (char*)"        let %u4 = store(%sp2, %c8);");
+    hlps(c, (char*)"        let %m2 = call @air4_udiv_i64(%m, 10:i64);");
+    hlps(c, (char*)"        let %i2 = add(%i, 1:i64);");
+    hlps(c, (char*)"        jump ^k(%m2, %i2);");
+    hlps(c, (char*)"      }");
+    hlps(c, (char*)"    } in {");
+    hlps(c, (char*)"      jump ^k(%mag, 0:i64);");
+    hlps(c, (char*)"    }");
+    hlps(c, (char*)"  }");
+    hlps(c, (char*)"}");
+}
+
+fn void emit_scop_def(Ctx* c)
+{
+    hlps(c, (char*)"");
+    hlps(c, (char*)"def @air4_scop(%src: ptr, %n: i64, %dst: ptr, %at: i64) -> i64 as ^done {");
+    hlps(c, (char*)"  let %d0 = addr(%dst, %at);");
+    hlps(c, (char*)"  join ^c(%j: i64) {");
+    hlps(c, (char*)"    let %de = eq(%j, %n);");
+    hlps(c, (char*)"    if %de {");
+    hlps(c, (char*)"      \xe2\x9f\xa8 %n | ^done\xe2\x9f\xa9");
+    hlps(c, (char*)"    } else {");
+    hlps(c, (char*)"      let %sp = addr(%src, %j);");
+    hlps(c, (char*)"      let %by = load(%sp) : i8;");
+    hlps(c, (char*)"      let %dp = addr(%d0, %j);");
+    hlps(c, (char*)"      let %u1 = store(%dp, %by);");
+    hlps(c, (char*)"      let %j2 = add(%j, 1:i64);");
+    hlps(c, (char*)"      jump ^c(%j2);");
+    hlps(c, (char*)"    }");
+    hlps(c, (char*)"  } in {");
+    hlps(c, (char*)"    jump ^c(0:i64);");
+    hlps(c, (char*)"  }");
+    hlps(c, (char*)"}");
+}
+
+fn void emit_ccop_def(Ctx* c)
+{
+    hlps(c, (char*)"");
+    hlps(c, (char*)"def @air4_ccop(%src: ptr, %dst: ptr, %at: i64) -> i64 as ^done {");
+    hlps(c, (char*)"  let %d0 = addr(%dst, %at);");
+    hlps(c, (char*)"  join ^c(%j: i64) {");
+    hlps(c, (char*)"    let %sp = addr(%src, %j);");
+    hlps(c, (char*)"    let %by = load(%sp) : i8;");
+    hlps(c, (char*)"    let %z = eq(%by, 0:i8);");
+    hlps(c, (char*)"    if %z {");
+    hlps(c, (char*)"      \xe2\x9f\xa8 %j | ^done\xe2\x9f\xa9");
+    hlps(c, (char*)"    } else {");
+    hlps(c, (char*)"      let %dp = addr(%d0, %j);");
+    hlps(c, (char*)"      let %u1 = store(%dp, %by);");
+    hlps(c, (char*)"      let %j2 = add(%j, 1:i64);");
+    hlps(c, (char*)"      jump ^c(%j2);");
+    hlps(c, (char*)"    }");
+    hlps(c, (char*)"  } in {");
+    hlps(c, (char*)"    jump ^c(0:i64);");
+    hlps(c, (char*)"  }");
+    hlps(c, (char*)"}");
+}
+
+fn void emit_interp_defs(Ctx* c)
+{
+    if ((c.itm_mask & 1) != 0) { emit_itoa_def(c); }
+    if ((c.itm_mask & 2) != 0) { emit_scop_def(c); }
+    if ((c.itm_mask & 4) != 0) { emit_ccop_def(c); }
+}
+
 fn void emit_helpers(Ctx* c)
 {
     for (int kind = 0; kind < HLP_KINDS; kind++)
@@ -7237,7 +7693,7 @@ fn int emit(Node* root, pfront_core::Interner* names, char* source_path, char* o
     c.cur = &c.out;
     emit_s(c, "air 4.0;\nmodule @Pfront {\n");
     for (int i = 0; i < c.fn_n && c.err == null; i++) { emit_fn(c, &c.fns[i]); }
-    if (c.err == null) { emit_helpers(c); emit_s(c, "}\n"); }
+    if (c.err == null) { emit_helpers(c); emit_interp_defs(c); emit_s(c, "}\n"); }
     if (c.err != null)
     {
         Node* at = c.err_at != null ? c.err_at : root;
