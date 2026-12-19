@@ -243,6 +243,7 @@ void verify(Module& m) {
     for (const auto& f : m.functions)
         if (!signatures.emplace(f.name, &f).second) f.at.fail("duplicate function " + f.name);
     for (auto& f : m.functions) {
+        if (f.is_extern) continue; // signature only — nothing to check
         Checker checker(signatures, f);
         if (m.low) checker.lair();
         else checker.air(0, f.params);

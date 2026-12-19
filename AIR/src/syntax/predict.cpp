@@ -6,6 +6,8 @@ string_view Expectation::literal() const {
         return "4.0";
     if (role == Role::Entry)
         return "^entry";
+    if (role == Role::Extern)
+        return "extern";
     return spelling(tag);
 }
 
@@ -15,6 +17,8 @@ bool Expectation::matches(Tag actual, string_view word) const {
     // Tokenization already checked the two equivalent cut spellings.
     if (role == Role::Entry)
         return literal() == word;
+    if (role == Role::Extern)
+        return word == "extern";
     if (tag == Tag::Version)
         // The header spelling stays exact (`4.0`); a Version in a value
         // position is a decimal literal — digits, a dot, digits. Anything
@@ -60,6 +64,8 @@ string_view Expectation::label() const {
         return "block-target";
     case Role::Decimal:
         return "decimal";
+    case Role::Extern:
+        return "extern-keyword";
     case Role::Plain:
         return category(tag);
     }

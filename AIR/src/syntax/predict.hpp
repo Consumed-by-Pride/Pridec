@@ -22,7 +22,8 @@ enum class Role {
     Receiver,
     JumpTarget,
     EdgeTarget,
-    Decimal
+    Decimal,
+    Extern
 };
 struct Expectation {
     Tag tag;

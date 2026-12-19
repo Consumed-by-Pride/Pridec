@@ -76,9 +76,15 @@ struct Writer {
         out << ";\n";
     }
     void function(const Function& f) {
+        if (f.is_extern) {
+            out << "  extern def " << f.name;
+            params(f.params);
+            out << " -> " << width_name(f.result) << ";\n";
+            return;
+        }
         out << "  " << (f.exported ? "pub " : "") << (low ? "fn " : "def ") << f.name;
         params(f.params);
-        out << " -> i" << f.result;
+        out << " -> " << width_name(f.result);
         if (!low) out << " as " << f.exit;
         out << " {\n";
         if (low) {

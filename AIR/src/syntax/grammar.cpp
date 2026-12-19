@@ -38,6 +38,13 @@ void Grammar::air() {
                           {T::Destination, U::Consumer},
                           R::AirBody,
                           R::AirFunctions});
+    // `extern def @name(params) -> type;` — signature only, no consumer and
+    // no body (mirrors the `extern` production in specs/air.md).
+    add(R::AirFunctions, {{T::Word, U::Extern},
+                          T::Def,
+                          R::Signature,
+                          T::Semicolon,
+                          R::AirFunctions});
     add(R::AirFunctions, {});
     add(R::AirBody, {T::LeftBrace, R::AirCommand, T::RightBrace});
     add(R::AirCommand,

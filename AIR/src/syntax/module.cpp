@@ -72,6 +72,13 @@ Function Parser::function() {
     {
         Rule signature(*this, "signature");
         f.exported = eat(Tag::Public);
+        // `extern def @name(params) -> type;` — an import: the signature
+        // joins the module's call table, there is no consumer and no body.
+        bool ext = false;
+        if (!low && at(Tag::Word) && word() == "extern") {
+            ext = true;
+            take();
+        }
         if (low && at(Tag::Def))
             wrong_language("def", "fn");
         if (!low && at(Tag::Fn))
@@ -81,6 +88,11 @@ Function Parser::function() {
         f.params = parameters();
         arrow();
         f.result = type();
+        if (ext) {
+            f.is_extern = true;
+            semicolon();
+            return f;
+        }
         if (!low) {
             Rule consumer(*this, "return-consumer");
             if (!at(Tag::As))

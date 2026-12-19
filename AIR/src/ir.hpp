@@ -81,6 +81,7 @@ struct Function {
     Location at;
     string name, exit;
     bool exported = false;
+    bool is_extern = false; // `extern def @f(...) -> T;` — signature only
     Params params;
     unsigned result = 0;
     vector<Block> blocks; // root/entry first

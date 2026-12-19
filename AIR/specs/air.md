@@ -5,8 +5,10 @@
 ## Surface grammar
 
 ```ebnf
-file     = "air", "4.0", ";", "module", global, "{", {function}, "}" ;
+file     = "air", "4.0", ";", "module", global, "{", {decl}, "}" ;
+decl     = function | extern ;
 function = ["pub"], "def", global, params, "->", type, "as", dest, body ;
+extern   = "extern", "def", global, params, "->", type, ";" ;
 body     = "{", command, "}" ;
 command  = {binding}, end ;
 binding  = "let", local, "=", operation, ";" ;

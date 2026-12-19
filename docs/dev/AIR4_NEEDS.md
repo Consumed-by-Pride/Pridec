@@ -357,3 +357,49 @@ MAX_NEST guard fired (SIGSEGV instead of a located refusal; with a
 `@noinline` helpers and MAX_NEST went 160 → 120 to restore headroom —
 raising remains forbidden, and the deep-nesting refusals are unchanged
 in kind.
+
+### Rung 11a: extern imports — 445 → 456/497 (2026-12-19, this branch)
+
+*Status line (2026-12-19): coverage **456/497 valid sources lowered and
+verified, 41 gaps, 0 invalid, 0 infra**.* All gates green (`test-pfront`
+261/0, `test-pfront-air4` PASS, `run.sh` PASS, `test-runtime` PASS incl.
+HOSE, `make -C AIR test` rc=0, roundtrip structure: 0 differs attributable
+to this change — the full-corpus `airtool roundtrip` STRUCTURE-differs
+files were re-verified identical-at-baseline).
+
+- **AIR surface.** `extern def @name(params) -> type;` is a declaration,
+  not a definition: signature only, no `as` consumer and no body. It is
+  added to the EBNF in `AIR/specs/air.md` (the `decl = function | extern`
+  production; `grammar.py` picks the fence up automatically) and mirrored
+  by hand in `AIR/src/syntax/grammar.cpp` (`Grammar::air`) with a new
+  `Role::Extern` terminal that matches the keyword by word — `extern` is
+  not a lexer keyword, so it stays an ordinary identifier everywhere else.
+- **Checker.** `Function.is_extern` in `ir.hpp`; `module.cpp` parses the
+  form before the `def`/`as` body; `verify()` contributes the signature
+  (so `call @x` resolves) but skips the body; `write.cpp` prints the
+  canonical form (via `width_name`, which also fixes `-> ptr` printing
+  for ordinary defs).
+- **Emitter.** `FnEnt.ext` marks an import; a call to an unregistered
+  top-level name (or to `N_DECL_EXTERN_FN`) now registers the callee
+  instead of refusing — `register_extern` queues exactly one
+  `extern def @name(%p0: T, ...) -> R;` line per import, flushed after
+  the module's defs (the checker resolves signatures module-wide, so
+  order does not matter), and `emit_fn` skips the body. The AIR global
+  is the import's **C symbol** (`#extern("sym")` via
+  `pfront_core::ext_sym_of`, defaulting to the source name) — AIR has no
+  strings, mirroring legacy `air_low` where the symbol replaces the name;
+  a second declaration of the same symbol reuses the entry. Effectful
+  imports carry the handler-stack pointer (`%ehp: ptr`) as their first
+  parameter, like effectful defs.
+- **Two latent emitter bugs surfaced by the new path.** `poison` with no
+  context or annotation now falls back to the default width (an untagged
+  `0` is not an AIR value); zero-parameter externs
+  (`extern fn read() -> i64`) count as parameter lists in `register_fn`.
+- **Result.** 11 of the 14 extern-first files clear (153, 154, 170, 77,
+  50, 120_lambda, 83, 85, 86, 92, 93); 88, 96 and 259 now refuse on
+  other families (handler-arm capture, pointer↔integer casts) and belong
+  to those rung slices. `171_extern_stdio` refuses earlier, on its
+  `let` binding form.
+
+Rung 11 continues with syscall, quote, escaping closures, effectful
+function values and the remaining singles.

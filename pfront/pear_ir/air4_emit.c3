@@ -1204,6 +1204,8 @@ struct FnEnt
     char[MAX_TPS][16] tp_name;
     TyInfo[MAX_TPS] tp_ty;
     int tp_n;
+    bool ext;         // signature-only `extern def` import
+    bool ext_line;    // its AIR declaration line has been queued
 }
 
 struct VarEnt
@@ -1303,6 +1305,7 @@ struct Ctx
     Node* fn_decl;
     Buf out;
     Buf gen; // generated defs (adapters, lambdas), appended after the fn loop
+    Buf extb; // `extern def @name = "sym";` lines, appended after the fn loop
     Buf* cur;
     int depth;
     char* err;
@@ -4159,8 +4162,20 @@ fn Val lower_call_args(Ctx* c, Node* e, Node* callee, int arg0, char* preferred,
         }
         else if (decl_is_extern(callee.resolved))
         {
-            fail(c, e, (char*)"extern function calls are not yet lowered to AIR 4");
-            return val_lit(0, ty_default(), false);
+            // An import: register the signature for the call and queue its
+            // `extern def` line (symbol from `#[extern("sym")]`).
+            int nc = register_fn(c, callee.resolved, c.fns, c.fn_n);
+            if (nc >= 0) { c.fn_n = nc; }
+            for (int i = 0; i < c.fn_n; i++)
+            {
+                if (c.fns[i].decl == callee.resolved) { fe = &c.fns[i]; break; }
+            }
+            if (fe == null)
+            {
+                fail(c, e, (char*)"extern function could not be registered");
+                return val_lit(0, ty_default(), false);
+            }
+            register_extern(c, fe);
         }
         else
         {
@@ -4309,8 +4324,20 @@ fn Val lower_call_args(Ctx* c, Node* e, Node* callee, int arg0, char* preferred,
         Node* rs = callee.resolved;
         if (rs != null && rs.kind == Nk.N_DECL_EXTERN_FN)
         {
-            fail(c, e, (char*)"extern function calls are not yet lowered to AIR 4");
-            return val_lit(0, ty_default(), false);
+            int nc = register_fn(c, rs, c.fns, c.fn_n);
+            if (nc >= 0) { c.fn_n = nc; }
+            FnEnt* fe2 = null;
+            for (int i = 0; i < c.fn_n; i++)
+            {
+                if (c.fns[i].decl == rs) { fe2 = &c.fns[i]; break; }
+            }
+            if (fe2 == null)
+            {
+                fail(c, e, (char*)"extern function could not be registered");
+                return val_lit(0, ty_default(), false);
+            }
+            register_extern(c, fe2);
+            fe = fe2;
         }
         if (rs != null && (rs.kind == Nk.N_EXPR_LAMBDA ||
                            (rs.kind == Nk.N_DECL_LET && rs.child_count >= 2 &&
@@ -9899,6 +9926,9 @@ fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
             TyInfo t = ty_unset();
             if (exp != null && exp.set) { t = *exp; }
             else if (e.type_ann != null && ty_from_node(e.type_ann, c, &t) != 0) { t = ty_unset(); }
+            // With neither context nor annotation take the default width —
+            // an untagged literal would not be an AIR value at all.
+            if (!t.set) { t = ty_default(); }
             return val_lit(0, t, false);
         }
         default:
@@ -10161,6 +10191,7 @@ fn void emit_clauses(Ctx* c, Node* fn_decl, int idx, Dest d)
 
 fn void emit_fn(Ctx* c, FnEnt* fe)
 {
+    if (fe.ext) { return; } // import: `extern def` line already queued in c.extb
     c.fn_decl = fe.decl;
     c.res = fe.res;
     c.arity = fe.arity;
@@ -10919,6 +10950,25 @@ fn int register_fn(Ctx* c, Node* ch, FnEnt* fns, int count)
             fail(c, ch, (char*)"unsupported function name");
             return -1;
         }
+        // An extern import is named by its C symbol (`#extern("sym")`): AIR
+        // has no strings, so the symbol IS the global. A second declaration
+        // of the same symbol is the same import — reuse the entry.
+        if (decl_is_extern(ch))
+        {
+            usz esl0 = 0;
+            char* esp0 = pfront_core::ext_sym_of(ch, &esl0);
+            if (esp0 != null && esl0 > 0 && esl0 < 176)
+            {
+                char[176] sb0;
+                for (usz i = 0; i < esl0; i++) { sb0[i] = esp0[i]; }
+                sb0[esl0] = 0;
+                if (san_name(&sb0[0], 176, &sb0[0])) { copy_str(&nbuf[0], 176, &sb0[0]); }
+            }
+            for (int i = 0; i < count; i++)
+            {
+                if (fns[i].ext && same(fns[i].name, &nbuf[0])) { return count; }
+            }
+        }
         // Redefinitions are legal in Pfront; give each a unique AIR name.
         for (int i = 0; i < count; i++)
         {
@@ -10956,8 +11006,11 @@ fn int register_fn(Ctx* c, Node* ch, FnEnt* fns, int count)
                     break;
                 }
             }
-            // `fn f() -> R { ... }` has no parameter children at all.
-            if (!param_list && fn_block_body(ch) != null) { param_list = true; }
+            // `fn f() -> R { ... }` has no parameter children at all; an
+            // extern (`extern fn f() -> R`) has no body either — both are
+            // parameter lists (arity zero when there are no params).
+            if (!param_list && (fn_block_body(ch) != null || decl_is_extern(ch)))
+            { param_list = true; }
             if (!param_list)
             {
                 fail(c, ch, (char*)"function needs an explicit (params) -> result signature");
@@ -10984,7 +11037,8 @@ fn int register_fn(Ctx* c, Node* ch, FnEnt* fns, int count)
                 fail(c, ch, &tm[0]);
                 return -1;
             }
-            if (fn_block_body(ch) == null) { fail(c, ch, (char*)"function has no clauses"); return -1; }
+            if (fn_block_body(ch) == null && !decl_is_extern(ch))
+            { fail(c, ch, (char*)"function has no clauses"); return -1; }
             arity = 0;
             for (usz pi = 0; pi < ch.child_count; pi++)
             {
@@ -11134,7 +11188,8 @@ fn int register_fn(Ctx* c, Node* ch, FnEnt* fns, int count)
         }
         if (!param_list)
         {
-        if (ch.child_count == 0) { fail(c, ch, (char*)"function has no clauses"); return -1; }
+        if (ch.child_count == 0 && !decl_is_extern(ch))
+        { fail(c, ch, (char*)"function has no clauses"); return -1; }
         for (usz ci = 0; ci < ch.child_count; ci++)
         {
             Node* cl = ch.children[ci];
@@ -11152,6 +11207,8 @@ fn int register_fn(Ctx* c, Node* ch, FnEnt* fns, int count)
         fns[count].res = res;
         fns[count].arity = arity;
         fns[count].eff = decl_eff(ch);
+        fns[count].ext = decl_is_extern(ch);
+        fns[count].ext_line = false;
         for (int k = 0; k < arity; k++)
         {
             fns[count].param_ty[k] = ptys[k];
@@ -11195,6 +11252,36 @@ fn bool decl_is_extern(Node* d)
         if (d.children[i] != null && d.children[i].kind == Nk.N_CLAUSE) { return false; }
     }
     return true;
+}
+
+// Queue `extern def @name(params) -> result;` for a registered import —
+// once. The AIR global is the import's C symbol (register_fn named it so);
+// the checker resolves calls against this signature.
+fn void register_extern(Ctx* c, FnEnt* fe)
+{
+    if (c == null || fe == null || c.err != null) { return; }
+    if (fe.ext_line) { return; }
+    fe.ext_line = true;
+    char[96] head;
+    snprintf(&head[0], 96, "extern def @%s(", fe.name);
+    buf_add(&c.extb, &head[0]);
+    int pk = 0;
+    if (fe.eff)
+    {
+        buf_add(&c.extb, "%ehp: ptr");
+        pk = 1;
+    }
+    for (int k = 0; k < fe.arity; k++)
+    {
+        if (k > 0 || pk > 0) { buf_add(&c.extb, ", "); }
+        char[16] pn;
+        snprintf(&pn[0], 16, "%%p%d: ", k);
+        buf_add(&c.extb, &pn[0]);
+        buf_add(&c.extb, &fe.param_ty[k].air[0]);
+    }
+    buf_add(&c.extb, ") -> ");
+    buf_add(&c.extb, &fe.res.air[0]);
+    buf_add(&c.extb, ";\n");
 }
 
 fn int scan_program(Ctx* c, Node* root, FnEnt* fns)
@@ -11716,12 +11803,17 @@ fn int emit(Node* root, pfront_core::Interner* names, char* source_path, char* o
 
     buf_init(&c.out);
     buf_init(&c.gen);
+    buf_init(&c.extb);
     c.cur = &c.out;
     emit_s(c, "air 4.0;\nmodule @Pfront {\n");
     for (int i = 0; i < c.fn_n && c.err == null; i++) { emit_fn(c, &c.fns[i]); }
     if (c.err == null && c.gen.data != null && c.gen.len > 0)
     {
         buf_add(&c.out, c.gen.data);
+    }
+    if (c.err == null && c.extb.data != null && c.extb.len > 0)
+    {
+        buf_add(&c.out, c.extb.data);
     }
     if (c.err == null) { emit_helpers(c); emit_interp_defs(c); emit_s(c, "}\n"); }
     if (c.err != null)
