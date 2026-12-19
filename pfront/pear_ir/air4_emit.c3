@@ -9016,10 +9016,15 @@ fn Val lower_handle(Ctx* c, Node* e, char* preferred, TyInfo* exp)
 }
 
 // Bounded by stack: one level is lower_val + lower_val_inner + lower_call_args
-// frames (~40 KiB after the fn-value lowering grew them), so 64 levels stay
-// well inside the default 8 MiB stack.  Past the bound the source is a
-// located refusal, never a SIGSEGV.
-const int MAX_NEST = 120;
+// frames.  Measured on x12_deep_rewrite with stack probes: ~41 KiB per level
+// (lower_val_inner ~28.7 KiB + lower_call_args ~11.1 KiB + the rest), so the
+// old 64 levels stayed inside the default 8 MiB stack -- but that leaves the
+// 700-deep chains as refusals.  At 800 levels the chain needs ~33 MiB, so
+// pfront_main raises the soft stack limit to 64 MiB at startup (clamped by
+// the hard limit) before any lowering runs; guard and stack must move
+// together, never one alone.  Past the bound the source is a located
+// refusal, never a SIGSEGV.
+const int MAX_NEST = 800;
 
 // `lower_val` is a depth-bounded wrapper around `lower_val_inner`: a
 // 380-deep `wrap(wrap(...))` chain recursed through lower_call_args with a

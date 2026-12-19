@@ -588,3 +588,47 @@ test` rc=0, fmt 649/152/0).
 Result: **8 files clear** — 96, 97_modal, 113_cast_chain,
 113_pointer_arith, 184, 259, s01_typealgebra, x10_ctx. Coverage 484 →
 **492/497**; every remaining gap is an accepted deferral.
+
+### MAX_NEST lift: stack budget measured, guard 120 → 800, soft stack raised to 64 MiB
+
+The five remaining gaps were all the emitter's `MAX_NEST` guard
+(refusal "expression nests too deeply for AIR 4"): the guard existed
+because a 700-deep `|>` chain once SIGSEGV'd, and the frames are big —
+but raising the bound alone just moves the SIGSEGV. Measured with
+temporary stack-address probes in the four per-level functions
+(`x12_deep_rewrite`, which crashed between depth 120 and 140 at the old
+bound): **~41 KiB per AST level** — `lower_val_inner` ≈ 28.7 KiB (its
+152 locals: `Val`s, `TyInfo`s, `char[160]`s — C3 does not reuse slots
+across switch arms), `lower_call_args` ≈ 11.1 KiB, plus the rest. The
+old 64-level budget (≈ 2.6 MiB) sat inside the default 8 MiB soft
+stack; 800 levels would need ≈ 33 MiB.
+
+So guard and stack moved **together**:
+
+- `pfront_main.c3` raises the soft `RLIMIT_STACK` to 64 MiB at
+  startup (clamped by the hard limit, unlimited on typical systems)
+  before any lowering runs — a 2× margin over the 33 MiB worst case.
+  If the hard limit caps lower, the clamp keeps the process legal and
+  the margin shrinks with it; the guard still refuses past 800.
+- `MAX_NEST` 120 → **800** with the frame arithmetic written into the
+  comment: the guard and the stack limit must never move alone. The
+  refusal message and the located-refusal-not-SIGSEGV contract are
+  unchanged; the parser's `MAX_DEPTH = 400`
+  (`tests/air/test_depth_limit.py`) is a separate bound and untouched.
+
+All five files now lower and pass `air4 check`:
+`s08_0257`, `s08_0700`, `x08_deep_nesting`, `x09_torture_scale`,
+`x12_deep_rewrite` (their exit codes are 0/1 — warnings only, which
+`pfront_check_case_result` accepts; none of the five is in
+`tests/pfront/run.sh`'s expected-rc table).
+
+Result: **497/497 — the corpus completion bar is met**: every valid
+Pfront + conformance source lowers and verifies (`coverage.py`: 497/497,
+0 INVALID, 0 INFRA). This is the bar `AIR4_NEEDS.md` set for "this
+path" — the lowering path — not a claim that AIR 4 replaces AIR 3.1:
+there is still no execution gate for `.air4` output, no runtime-ABI
+contract for the new backend, and the recorded semantic deltas (traps
+on ptr↔int casts, i128/u128 truncation, accessor-stub globals) stand.
+Gates at this state: pfront 261/0, conformance 262/0, fmt 649/152/0,
+air 349/0 (614/0 full), test-pfront-air4 PASS, runtime PASS incl.
+HOSE, `make -C AIR test` PASS.

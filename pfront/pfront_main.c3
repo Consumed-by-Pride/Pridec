@@ -1146,8 +1146,26 @@ fn void print_version()
     printf("front end + theory layer + AIR lowering (ends at .air; the native backends are separate programs)\n");
 }
 
+// Linux getrlimit/setrlimit: resource 3 = RLIMIT_STACK, rlim_t = ulong.
+struct RLimit { ulong rlim_cur; ulong rlim_max; }
+extern fn int getrlimit(int resource, RLimit* rlim);
+extern fn int setrlimit(int resource, RLimit* rlim);
+
 fn int main(String[] args)
 {
+    // AIR4 lowering recurses ~41 KiB per AST level (measured; see MAX_NEST
+    // in air4_emit.c3) and its guard allows 800 levels = ~33 MiB, past the
+    // default 8 MiB soft stack -- raise the soft limit (clamped by the hard
+    // limit, which is unlimited on typical systems) before any lowering runs.
+    {
+        RLimit rl;
+        if (getrlimit(3, &rl) == 0)
+        {
+            ulong want = 64u * 1024u * 1024u;
+            if (rl.rlim_max < want) { want = rl.rlim_max; }
+            if (rl.rlim_cur < want) { rl.rlim_cur = want; setrlimit(3, &rl); }
+        }
+    }
     if (args.len < 2)
     {
         print_usage();
