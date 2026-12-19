@@ -1812,18 +1812,16 @@ fn void emit_edge(Ctx* c, Val v, Dest d, Node* at)
         emit_s(c, "\xe2\x9f\xa9\n");
         return;
     }
-    emit_indent(c);
-    emit_s(c, "jump ^");
-    emit_s(c, &j.label[0]);
-    emit_s(c, "(");
-    bool first = true;
+    // Coerce every argument first: a conversion emits its `let` into the
+    // stream, and that must land BEFORE `jump ^l(`, never inside its
+    // argument list.
+    char[64][160] pieces; // JoinEnt caps nargs at64
     for (int i = 0; i < j.nargs; i++)
     {
-        char[160] piece;
         if (j.arg_pri[i])
         {
             if (!coerce(c, &v, j.arg_ty[i], at)) { return; }
-            val_str(&v, &piece[0], 160);
+            val_str(&v, &pieces[i][0], 160);
         }
         else
         {
@@ -1831,11 +1829,17 @@ fn void emit_edge(Ctx* c, Val v, Dest d, Node* at)
             if (cv == null) { fail(c, at, (char*)"carried variable left scope"); return; }
             Val tmp = *cv;
             if (!coerce(c, &tmp, j.arg_ty[i], at)) { return; }
-            val_str(&tmp, &piece[0], 160);
+            val_str(&tmp, &pieces[i][0], 160);
         }
-        if (!first) { emit_s(c, ", "); }
-        emit_s(c, &piece[0]);
-        first = false;
+    }
+    emit_indent(c);
+    emit_s(c, "jump ^");
+    emit_s(c, &j.label[0]);
+    emit_s(c, "(");
+    for (int i = 0; i < j.nargs; i++)
+    {
+        if (i > 0) { emit_s(c, ", "); }
+        emit_s(c, &pieces[i][0]);
     }
     emit_s(c, ");\n");
 }
@@ -3983,17 +3987,14 @@ fn Val lower_call_args(Ctx* c, Node* e, Node* callee, int arg0, char* preferred,
         {
             kv = lower_val(c, e.children[arg0], preferred, c.res.set ? &c.res : exp);
             if (c.err != null) { return kv; }
-            if (!coerce(c, &kv, c.res.set ? c.res : kv.ty, e.children[arg0])) { return kv; }
-            return kv;
+            return emit_resume(c, kv, c.res.set ? c.res : kv.ty, e.children[arg0]);
         }
         else
         {
             fail(c, e, (char*)"resume continuation takes exactly one argument");
             return val_lit(0, ty_default(), false);
         }
-        if (c.err != null) { return kv; }
-        if (!coerce(c, &kv, c.res.set ? c.res : kv.ty, e)) { return kv; }
-        return kv;
+        return emit_resume(c, kv, c.res.set ? c.res : kv.ty, e);
     }
     // Calling a literal (`("nope")()`) is a runtime type error — trap.
     {
@@ -7947,8 +7948,158 @@ fn void eff_join_entry(Ctx* c, char* entry)
     emit_s(c, "}\n");
 }
 
-// `perform E.op(args)` — walk the chain, call the arm, trap on empty.
-fn Val perform_core(Ctx* c, Node* e, char* effnm, char* opnm, int arg0,
+// ── The HOSE wire protocol (rung 15b, `wire_effects`) ──────────────────────
+// perform / handle / resume lower onto runtime/pride_hose.c's __pride_*
+// entry points (docs/specs/RUNTIME_ABI.md §4a). Every value that crosses
+// the boundary travels BOXED — a pointer to its storage — because AIR 4
+// has no ptr <-> integer conversion (decision 2); the arm reads its
+// arguments back with `load` at their own type. The fixed-max call form
+// pads to the extern's declared arity (scratch boxes / zero tags); the C
+// side reads only the counts.
+
+// let %<fresh> = call @<sym>(<args>); — a call's result type comes from
+// the declaration, so an AIR 4 call binding carries no annotation.
+fn char* emit_hose_call(Ctx* c, char* sym, char* args)
+{
+    char* n = fresh(c, null);
+    if (c.err != null) { return (char*)""; }
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, n);
+    emit_s(c, " = call @");
+    emit_s(c, sym);
+    emit_s(c, "(");
+    emit_s(c, args);
+    emit_s(c, ");\n");
+    return n;
+}
+
+// let %<fresh> = stack(<sz>:i64) : ptr; — the box a value travels in.
+fn char* emit_hose_box(Ctx* c, long bsz)
+{
+    char* n = fresh(c, null);
+    if (c.err != null) { return (char*)""; }
+    char[32] sb;
+    snprintf(&sb[0], 32, "%ld", bsz);
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, n);
+    emit_s(c, " = stack(");
+    emit_s(c, &sb[0]);
+    emit_s(c, ":i64) : ptr;\n");
+    return n;
+}
+
+// let %<fresh> = store(%<box>, <val>);
+fn void emit_hose_store(Ctx* c, char* box, char* vs)
+{
+    char* n = fresh(c, null);
+    if (c.err != null) { return; }
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, n);
+    emit_s(c, " = store(%");
+    emit_s(c, box);
+    emit_s(c, ", ");
+    emit_s(c, vs);
+    emit_s(c, ");\n");
+}
+
+// let %<fresh> = load(%<box>) : <ty>; — the return trip.
+fn char* emit_hose_load(Ctx* c, char* box, TyInfo t)
+{
+    char* n = fresh(c, null);
+    if (c.err != null) { return (char*)""; }
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, n);
+    emit_s(c, " = load(%");
+    emit_s(c, box);
+    emit_s(c, ") : ");
+    emit_s(c, &t.air[0]);
+    emit_s(c, ";\n");
+    return n;
+}
+
+// A box holds one AIR value; every representable type fits 8 bytes
+// (aggregates travel as their ptr).
+fn long hose_box_size(TyInfo* t)
+{
+    long bsz = ty_size_of(t);
+    if (bsz < 8) { bsz = 8; }
+    return bsz;
+}
+
+// The §4a extern shapes — one fixed declaration per symbol, registered
+// on first use. push: (fid, nops,16 op tags); perform: (op_id, nargs,
+//8 slots); arm args come back as boxes.
+fn FnEnt* hose_push_ent(Ctx* c, Node* at)
+{
+    TyInfo[18] p;
+    for (int i = 0; i < 18; i++) { p[i] = ty_default(); }
+    return import_ent(c, at, "__pride_push_handler", 18, &p[0], ty_default());
+}
+
+fn FnEnt* hose_perform_ent(Ctx* c, Node* at)
+{
+    TyInfo[10] p;
+    p[0] = ty_default();
+    p[1] = ty_default();
+    for (int i = 0; i < 8; i++) { p[2 + i] = ty_ptr(c, ty_unset()); }
+    return import_ent(c, at, "__pride_perform", 10, &p[0], ty_ptr(c, ty_unset()));
+}
+
+fn FnEnt* hose_arm_arg_ent(Ctx* c, Node* at)
+{
+    TyInfo[1] p;
+    p[0] = ty_default();
+    return import_ent(c, at, "__pride_get_arm_arg", 1, &p[0], ty_ptr(c, ty_unset()));
+}
+
+fn FnEnt* hose_resume_ent(Ctx* c, Node* at)
+{
+    TyInfo[1] p;
+    p[0] = ty_ptr(c, ty_unset());
+    return import_ent(c, at, "__pride_resume", 1, &p[0], ty_ptr(c, ty_unset()));
+}
+
+fn FnEnt* hose_void_ent(Ctx* c, Node* at, char* sym)
+{
+    // pop_handler / complete: the C side returns void; AIR needs a result
+    // type, so the declaration reads the (unused) register as ptr.
+    return import_ent(c, at, sym, 0, null, ty_ptr(c, ty_unset()));
+}
+
+// `resume v` on the wire: box the value, hand it to the engine, and
+// produce the (unreachable) result the arm's continuation would carry —
+// resume restores the suspended computation and never returns.
+fn Val emit_resume(Ctx* c, Val v, TyInfo want, Node* at)
+{
+    TyInfo wt = ty_unset();
+    if (want.set) { wt = want; }
+    else if (v.ty.set) { wt = v.ty; }
+    else { wt = ty_default(); }
+    if (!coerce(c, &v, wt, at)) { return val_lit(0, wt, false); }
+    char* bx = emit_hose_box(c, hose_box_size(&wt));
+    if (c.err != null) { return val_lit(0, wt, false); }
+    char[192] vs;
+    val_str(&v, &vs[0], 192);
+    emit_hose_store(c, bx, &vs[0]);
+    if (c.err != null) { return val_lit(0, wt, false); }
+    if (hose_resume_ent(c, at) == null) { return val_lit(0, wt, false); }
+    char[160] ra;
+    snprintf(&ra[0], 160, "%%%s", bx);
+    char* rr = emit_hose_call(c, "__pride_resume", &ra[0]);
+    if (c.err != null) { return val_lit(0, wt, false); }
+    char* vn = emit_hose_load(c, rr, wt);
+    if (c.err != null) { return val_lit(0, wt, false); }
+    return val_name(vn, wt);
+}
+
+// `perform E.op(args)` on the wire: box the arguments, call
+// __pride_perform(op_id, nargs, slots…), unbox the resumption value the
+// arm handed back.
+fn Val wire_perform(Ctx* c, Node* e, char* effnm, char* opnm, int arg0,
                     char* preferred, TyInfo* exp)
 {
     Node* op = find_effect_op(c, effnm, opnm);
@@ -7977,390 +8128,47 @@ fn Val perform_core(Ctx* c, Node* e, char* effnm, char* opnm, int arg0,
         open_trap(c, e);
         return val_lit(0, ret, true);
     }
-    char* hp = hp_var(c, e);
+    if (np > 8)
+    {
+        fail(c, e, (char*)"effect operation has more than 8 arguments");
+        return val_lit(0, ty_default(), false);
+    }
+    if (hose_perform_ent(c, e) == null) { return val_lit(0, ty_default(), false); }
+    char* pad = emit_hose_box(c, 8);
+    if (c.err != null) { return val_lit(0, ty_default(), false); }
+    char[4096] slots;
+    slots[0] = 0;
+    for (int i = 0; i < 8; i++)
+    {
+        if (i > 0) { append_str(&slots[0], 4096, ", "); }
+        if (i < np)
+        {
+            TyInfo want = ps[i];
+            Val a = lower_val(c, e.children[i + arg0], null, want.set ? &want : null);
+            if (c.err != null) { return val_lit(0, ret, false); }
+            if (!coerce(c, &a, want, e.children[i + arg0])) { return val_lit(0, ret, false); }
+            char* bx = emit_hose_box(c, hose_box_size(&want));
+            if (c.err != null) { return val_lit(0, ret, false); }
+            char[192] vs;
+            val_str(&a, &vs[0], 192);
+            emit_hose_store(c, bx, &vs[0]);
+            if (c.err != null) { return val_lit(0, ret, false); }
+            append_str(&slots[0], 4096, "%");
+            append_str(&slots[0], 4096, bx);
+        }
+        else
+        {
+            append_str(&slots[0], 4096, "%");
+            append_str(&slots[0], 4096, pad);
+        }
+    }
+    char[4352] fargs;
+    snprintf(&fargs[0], 4352, "%d:i64, %d:i64, %s", opid, nargs, &slots[0]);
+    char* res = emit_hose_call(c, "__pride_perform", &fargs[0]);
     if (c.err != null) { return val_lit(0, ret, false); }
-    char[4096] argz;
-    argz[0] = 0;
-    for (int i = 0; i < np; i++)
-    {
-        TyInfo want = ps[i];
-        Val a = lower_val(c, e.children[i + arg0], null, want.set ? &want : null);
-        if (c.err != null) { return a; }
-        if (!coerce(c, &a, want, e.children[i + arg0])) { return a; }
-        char[160] piece;
-        val_str(&a, &piece[0], 160);
-        if (i > 0) { append_str(&argz[0], 4096, ", "); }
-        append_str(&argz[0], 4096, &piece[0]);
-    }
+    char* vn = emit_hose_load(c, res, ret);
     if (c.err != null) { return val_lit(0, ret, false); }
-
-    // The value join: the continuation lands in its body; the walk is its
-    // producer (side buffer) — the same shape an if-expression's join uses.
-    if (c.join_n >= MAX_JOINS)
-    {
-        fail(c, c.fn_decl, (char*)"too many joins in function");
-        return val_lit(0, ret, false);
-    }
-    int idx = c.join_n;
-    c.join_n = c.join_n + 1;
-    JoinEnt* j = &c.joins[idx];
-    j.prod = (Buf*)malloc(256);
-    if (j.prod == null)
-    {
-        c.join_n = c.join_n - 1;
-        fail(c, c.fn_decl, (char*)"out of memory");
-        return val_lit(0, ret, false);
-    }
-    buf_init(j.prod);
-    j.has_primary = true;
-    j.has_pri_src = false;
-    j.nargs = 1;
-    j.pri_ty = ret;
-    j.pri_src[0] = 0;
-    char* lbl = fresh_prefixed(c, (char*)"air4_pd_", &c.label_n);
-    if (c.err != null) { return val_lit(0, ret, false); }
-    copy_str(&j.label[0], 96, lbl);
-    char* pn = fresh(c, preferred);
-    if (c.err != null) { return val_lit(0, ret, false); }
-    j.arg_src[0] = null;
-    j.arg_pri[0] = true;
-    j.arg_ty[0] = edge_ty(c, ret);
-    j.arg_name[0] = pn;
-
-    emit_indent(c);
-    emit_s(c, "join ^");
-    emit_s(c, &j.label[0]);
-    emit_s(c, "(%");
-    emit_s(c, pn);
-    emit_s(c, ": ");
-    emit_s(c, &ret.air[0]);
-    emit_s(c, ") {\n");
-    c.depth = c.depth + 1;
-
-    Buf* main_buf = c.cur;
-    int main_depth = c.depth;
-    bool was_term = c.terminated;
-    c.cur = j.prod;
-    c.depth = main_depth;
-    c.terminated = false;
-    region_push(c);
-
-    char[96] ptl;
-    char[96] pwl;
-    char[96] pfl;
-    char* a1 = fresh_prefixed(c, (char*)"air4_pt_", &c.label_n);
-    copy_str(&ptl[0], 96, a1);
-    char* a2 = fresh_prefixed(c, (char*)"air4_pw_", &c.label_n);
-    copy_str(&pwl[0], 96, a2);
-    char* a3 = fresh_prefixed(c, (char*)"air4_pf_", &c.label_n);
-    copy_str(&pfl[0], 96, a3);
-
-    // Every name is fresh: one function may perform more than once.
-    char* n_e0 = fresh(c, null);
-    char* n_e1 = fresh(c, null);
-    char* n_f = fresh(c, null);
-    char* n_d = fresh(c, null);
-    char* n_dz = fresh(c, null);
-    char* n_i = fresh(c, null);
-    char* n_nl = fresh(c, null);
-    char* n_nn = fresh(c, null);
-    char* n_ge = fresh(c, null);
-    char* n_pp = fresh(c, null);
-    char* n_d2 = fresh(c, null);
-    char* n_ib = fresh(c, null);
-    char* n_io = fresh(c, null);
-    char* n_ep = fresh(c, null);
-    char* n_ide = fresh(c, null);
-    char* n_hit = fresh(c, null);
-    char* n_fl8 = fresh(c, null);
-    char* n_fnv = fresh(c, null);
-    char* n_el16 = fresh(c, null);
-    char* n_envv = fresh(c, null);
-    char* n_rv0 = fresh(c, null);
-    char* n_i2 = fresh(c, null);
-    if (c.err == null)
-    {
-    // join ^pt() { trap; } in { <walk> }
-    eff_join_hdr(c, &ptl[0], (char*)"");
-    emit_indent(c);
-    emit_s(c, "trap;\n");
-    c.depth = c.depth - 1;
-    emit_indent(c);
-    emit_s(c, "} in {\n");
-    c.depth = c.depth + 1;
-
-    // walk setup: current frame and its depth counter
-    emit_indent(c);
-    emit_s(c, "let %");
-    emit_s(c, n_e0);
-    emit_s(c, " = addr(%");
-    emit_s(c, hp);
-    emit_s(c, ", 8:i64);\n");
-    emit_indent(c);
-    emit_s(c, "let %");
-    emit_s(c, n_e1);
-    emit_s(c, " = load(%");
-    emit_s(c, n_e0);
-    emit_s(c, ") : i64;\n");
-
-    // join ^pw(%f: ptr, %d: i64) { ... } in { jump ^pw(<hp>, <depth>); }
-    {
-        char[160] pwh;
-        pwh[0] = 0;
-        append_str(&pwh[0], 160, "%");
-        append_str(&pwh[0], 160, n_f);
-        append_str(&pwh[0], 160, ": ptr, %");
-        append_str(&pwh[0], 160, n_d);
-        append_str(&pwh[0], 160, ": i64");
-        eff_join_hdr(c, &pwl[0], &pwh[0]);
-    }
-    emit_indent(c);
-    emit_s(c, "let %");
-    emit_s(c, n_dz);
-    emit_s(c, " = eq(%");
-    emit_s(c, n_d);
-    emit_s(c, ", 0:i64);\n");
-    emit_indent(c);
-    emit_s(c, "if %");
-    emit_s(c, n_dz);
-    emit_s(c, " {\n");
-    c.depth = c.depth + 1;
-    {
-        char[96] jt;
-        jt[0] = 0;
-        append_str(&jt[0], 96, "jump ^");
-        append_str(&jt[0], 96, &ptl[0]);
-        append_str(&jt[0], 96, "();\n");
-        emit_indent(c);
-        emit_s(c, &jt[0]);
-    }
-    c.depth = c.depth - 1;
-    emit_indent(c);
-    emit_s(c, "} else {\n");
-    c.depth = c.depth + 1;
-
-    // join ^pf(%i: i64) { scan entries } in { jump ^pf(0:i64); }
-    {
-        char[96] pfh;
-        pfh[0] = 0;
-        append_str(&pfh[0], 96, "%");
-        append_str(&pfh[0], 96, n_i);
-        append_str(&pfh[0], 96, ": i64");
-        eff_join_hdr(c, &pfl[0], &pfh[0]);
-    }
-    emit_indent(c);
-    emit_s(c, "let %");
-    emit_s(c, n_nl);
-    emit_s(c, " = addr(%");
-    emit_s(c, n_f);
-    emit_s(c, ", 16:i64);\n");
-    emit_indent(c);
-    emit_s(c, "let %");
-    emit_s(c, n_nn);
-    emit_s(c, " = load(%");
-    emit_s(c, n_nl);
-    emit_s(c, ") : i64;\n");
-    emit_indent(c);
-    emit_s(c, "let %");
-    emit_s(c, n_ge);
-    emit_s(c, " = eq(%");
-    emit_s(c, n_i);
-    emit_s(c, ", %");
-    emit_s(c, n_nn);
-    emit_s(c, ");\n");
-    emit_indent(c);
-    emit_s(c, "if %");
-    emit_s(c, n_ge);
-    emit_s(c, " {\n");
-    c.depth = c.depth + 1;
-    emit_indent(c);
-    emit_s(c, "let %");
-    emit_s(c, n_pp);
-    emit_s(c, " = load(%");
-    emit_s(c, n_f);
-    emit_s(c, ") : ptr;\n");
-    emit_indent(c);
-    emit_s(c, "let %");
-    emit_s(c, n_d2);
-    emit_s(c, " = sub(%");
-    emit_s(c, n_d);
-    emit_s(c, ", 1:i64);\n");
-    {
-        char[160] jp;
-        jp[0] = 0;
-        append_str(&jp[0], 160, "jump ^");
-        append_str(&jp[0], 160, &pwl[0]);
-        append_str(&jp[0], 160, "(%");
-        append_str(&jp[0], 160, n_pp);
-        append_str(&jp[0], 160, ", %");
-        append_str(&jp[0], 160, n_d2);
-        append_str(&jp[0], 160, ");\n");
-        emit_indent(c);
-        emit_s(c, &jp[0]);
-    }
-    c.depth = c.depth - 1;
-    emit_indent(c);
-    emit_s(c, "} else {\n");
-    c.depth = c.depth + 1;
-    emit_indent(c);
-    emit_s(c, "let %");
-    emit_s(c, n_ib);
-    emit_s(c, " = mul(%");
-    emit_s(c, n_i);
-    emit_s(c, ", 24:i64);\n");
-    emit_indent(c);
-    emit_s(c, "let %");
-    emit_s(c, n_io);
-    emit_s(c, " = add(%");
-    emit_s(c, n_ib);
-    emit_s(c, ", 24:i64);\n");
-    emit_indent(c);
-    emit_s(c, "let %");
-    emit_s(c, n_ep);
-    emit_s(c, " = addr(%");
-    emit_s(c, n_f);
-    emit_s(c, ", %");
-    emit_s(c, n_io);
-    emit_s(c, ");\n");
-    emit_indent(c);
-    emit_s(c, "let %");
-    emit_s(c, n_ide);
-    emit_s(c, " = load(%");
-    emit_s(c, n_ep);
-    emit_s(c, ") : i64;\n");
-    {
-        char[96] heq;
-        snprintf(&heq[0], 96, "let %%hit = eq(%%ide, %d:i64);\n", opid);
-        // rebuilt below with fresh names
-        (void)heq;
-    }
-    emit_indent(c);
-    emit_s(c, "let %");
-    emit_s(c, n_hit);
-    emit_s(c, " = eq(%");
-    emit_s(c, n_ide);
-    {
-        char[32] idi;
-        snprintf(&idi[0], 32, ", %d:i64);\n", opid);
-        emit_s(c, &idi[0]);
-    }
-    emit_indent(c);
-    emit_s(c, "if %");
-    emit_s(c, n_hit);
-    emit_s(c, " {\n");
-    c.depth = c.depth + 1;
-    emit_indent(c);
-    emit_s(c, "let %");
-    emit_s(c, n_fl8);
-    emit_s(c, " = addr(%");
-    emit_s(c, n_ep);
-    emit_s(c, ", 8:i64);\n");
-    emit_indent(c);
-    emit_s(c, "let %");
-    emit_s(c, n_fnv);
-    emit_s(c, " = load(%");
-    emit_s(c, n_fl8);
-    emit_s(c, ") : ptr;\n");
-    emit_indent(c);
-    emit_s(c, "let %");
-    emit_s(c, n_el16);
-    emit_s(c, " = addr(%");
-    emit_s(c, n_ep);
-    emit_s(c, ", 16:i64);\n");
-    emit_indent(c);
-    emit_s(c, "let %");
-    emit_s(c, n_envv);
-    emit_s(c, " = load(%");
-    emit_s(c, n_el16);
-    emit_s(c, ") : ptr;\n");
-    emit_indent(c);
-    emit_s(c, "let %");
-    emit_s(c, n_rv0);
-    emit_s(c, " = calli(%");
-    emit_s(c, n_fnv);
-    emit_s(c, ", %");
-    emit_s(c, n_envv);
-    emit_s(c, ", %");
-    emit_s(c, n_f);
-    if (np > 0)
-    {
-        emit_s(c, ", ");
-        emit_s(c, &argz[0]);
-    }
-    emit_s(c, ") : ");
-    emit_s(c, &ret.air[0]);
-    emit_s(c, ";\n");
-    {
-        char[160] jf;
-        jf[0] = 0;
-        append_str(&jf[0], 160, "\xe2\x9f\xa8 %");
-        append_str(&jf[0], 160, n_rv0);
-        append_str(&jf[0], 160, " | ^");
-        append_str(&jf[0], 160, &lbl[0]);
-        append_str(&jf[0], 160, "\xe2\x9f\xa9\n");
-        emit_indent(c);
-        emit_s(c, &jf[0]);
-    }
-    c.depth = c.depth - 1;
-    emit_indent(c);
-    emit_s(c, "} else {\n");
-    c.depth = c.depth + 1;
-    emit_indent(c);
-    emit_s(c, "let %");
-    emit_s(c, n_i2);
-    emit_s(c, " = add(%");
-    emit_s(c, n_i);
-    emit_s(c, ", 1:i64);\n");
-    {
-        char[96] jfi;
-        jfi[0] = 0;
-        append_str(&jfi[0], 96, "jump ^");
-        append_str(&jfi[0], 96, &pfl[0]);
-        append_str(&jfi[0], 96, "(%");
-        append_str(&jfi[0], 96, n_i2);
-        append_str(&jfi[0], 96, ");\n");
-        emit_indent(c);
-        emit_s(c, &jfi[0]);
-    }
-    c.depth = c.depth - 1;
-    emit_indent(c);
-    emit_s(c, "}\n"); // end if/else of the scan loop
-    c.depth = c.depth - 1;
-    emit_indent(c);
-    emit_s(c, "}\n"); // end the scan loop's else branch
-    {
-        char[96] entf;
-        entf[0] = 0;
-        append_str(&entf[0], 96, "jump ^");
-        append_str(&entf[0], 96, &pfl[0]);
-        append_str(&entf[0], 96, "(0:i64);\n");
-        eff_join_entry(c, &entf[0]);
-    }
-    c.depth = c.depth - 1;
-    emit_indent(c);
-    emit_s(c, "}\n");
-    {
-        char[192] entw;
-        entw[0] = 0;
-        append_str(&entw[0], 192, "jump ^");
-        append_str(&entw[0], 192, &pwl[0]);
-        append_str(&entw[0], 192, "(%");
-        append_str(&entw[0], 192, hp);
-        append_str(&entw[0], 192, ", %");
-        append_str(&entw[0], 192, n_e1);
-        append_str(&entw[0], 192, ");\n");
-        eff_join_entry(c, &entw[0]);
-    }
-    c.depth = c.depth - 1;
-    emit_indent(c);
-    emit_s(c, "}\n"); // end ^pt in-branch
-    } // if (c.err == null)
-    region_pop(c);
-    c.cur = main_buf;
-    c.depth = main_depth;
-    c.terminated = was_term;
-    if (c.err != null) { return val_lit(0, ret, false); }
-    return val_name(pn, ret);
+    return val_name(vn, ret);
 }
 
 fn Val lower_perform(Ctx* c, Node* e, char* preferred, TyInfo* exp)
@@ -8387,7 +8195,7 @@ fn Val lower_perform(Ctx* c, Node* e, char* preferred, TyInfo* exp)
         fail(c, e, (char*)"perform of an unknown effect operation");
         return val_lit(0, ty_default(), false);
     }
-    return perform_core(c, e, &effnm[0], &opname[0], 1, preferred, exp);
+    return wire_perform(c, e, &effnm[0], &opname[0], 1, preferred, exp);
 }
 
 // `State.get()` — a method whose receiver is an effect declaration.
@@ -8401,10 +8209,12 @@ fn Val lower_perform_method(Ctx* c, Node* e, char* preferred, TyInfo* exp)
         fail(c, e, (char*)"perform of an unknown effect operation");
         return val_lit(0, ty_default(), false);
     }
-    return perform_core(c, e, effnm, opnm, 1, preferred, exp);
+    return wire_perform(c, e, effnm, opnm, 1, preferred, exp);
 }
 
-// `resume x` — the resumption value itself (tail resume: the arm returns it).
+// `resume x` — hand the value to the engine; the arm's continuation is
+// abandoned (resume restores the suspended computation and never returns),
+// so the binding it produces exists only to keep the arm well typed.
 fn Val lower_resume(Ctx* c, Node* e, char* preferred, TyInfo* exp)
 {
     if (e.child_count < 1)
@@ -8417,8 +8227,7 @@ fn Val lower_resume(Ctx* c, Node* e, char* preferred, TyInfo* exp)
     else if (c.res.set) { want = c.res; }
     Val v = lower_val(c, e.children[0], preferred, want.set ? &want : null);
     if (c.err != null) { return v; }
-    if (want.set && !coerce(c, &v, want, e.children[0])) { return v; }
-    return v;
+    return emit_resume(c, v, want, e.children[0]);
 }
 
 // Collect an arm's binder patterns (op arguments + optional continuation).
@@ -8453,138 +8262,6 @@ fn int arm_binders(Node* arm, Node** out, int cap)
         else { return -1; }
     }
     return nb;
-}
-
-// One generated arm def: (env, hp, op-args...) -> op-result. Its return is
-// the resumption value the perform site receives.
-fn void emit_arm_def(Ctx* c, Node* arm, char* armn, TyInfo* ps, int np, TyInfo ret, Cap* caps, int nc)
-{
-    Node* body = arm.child_count > 0 ? arm.children[arm.child_count - 1] : null;
-    if (body == null)
-    {
-        fail(c, arm, (char*)"handler arm without a body");
-        return;
-    }
-    Node*[MAX_PARAMS + 1] bind;
-    int nb = arm_binders(arm, &bind[0], MAX_PARAMS + 1);
-    if (nb < 0 || (nb != np && nb != np + 1))
-    {
-        fail(c, arm, (char*)"handler arm arity does not match the operation");
-        return;
-    }
-    Node* kpat = null;
-    if (nb == np + 1) { kpat = bind[np]; }
-
-    Buf lb;
-    buf_init(&lb);
-    Buf* scur = c.cur;
-    c.cur = &lb;
-    int sd = c.depth;
-    c.depth = 0;
-    bool sterm = c.terminated;
-    TyInfo sres = c.res;
-    Node* sfn = c.fn_decl;
-    int sarity = c.arity;
-    int svarn = c.var_n;
-    int sscope = c.scope;
-    int sjoin = c.join_n;
-    int sloop = c.loop_n;
-    int sreg = c.region_n;
-    Node* sk = c.k_pat;
-    c.terminated = false;
-    c.res = ret;
-    c.fn_decl = arm;
-    c.arity = np;
-    c.k_pat = kpat;
-
-    char* ehp = fresh(c, (char*)"ehp");
-
-    if (c.err == null)
-    {
-    emit_s(c, "  def @");
-    emit_s(c, armn);
-    emit_s(c, "(%env: ptr, %");
-    emit_s(c, ehp);
-    emit_s(c, ": ptr");
-    for (int i = 0; i < np; i++)
-    {
-        char[32] pn;
-        snprintf(&pn[0], 32, ", %%a%d: ", i);
-        emit_s(c, &pn[0]);
-        emit_s(c, &ps[i].air[0]);
-    }
-    emit_s(c, ") -> ");
-    emit_s(c, &ret.air[0]);
-    emit_s(c, " as ^done {\n");
-    c.depth = 1;
-    region_push(c);
-    reg_var(c, "$hp", val_name(ehp, ty_ptr(c, ty_unset())));
-    for (int i = 0; i < nc; i++)
-    {
-        char[64] ob;
-        snprintf(&ob[0], 64, "%d", (int)caps[i].off);
-        char[32] cn;
-        snprintf(&cn[0], 32, "ac%d", i);
-        char* an = fresh(c, &cn[0]);
-        if (c.err != null) { break; }
-        emit_indent(c);
-        emit_s(c, "let %");
-        emit_s(c, an);
-        emit_s(c, " = addr(%env, ");
-        emit_s(c, &ob[0]);
-        emit_s(c, ":i64);\n");
-        char[32] vn0;
-        snprintf(&vn0[0], 32, "av%d", i);
-        char* vn = fresh(c, &vn0[0]);
-        if (c.err != null) { break; }
-        emit_indent(c);
-        emit_s(c, "let %");
-        emit_s(c, vn);
-        emit_s(c, " = load(%");
-        emit_s(c, an);
-        emit_s(c, ") : ");
-        emit_s(c, &caps[i].ty.air[0]);
-        emit_s(c, ";\n");
-        reg_var(c, caps[i].src, val_name(vn, caps[i].ty));
-    }
-    for (int i = 0; i < np; i++)
-    {
-        Node* b = bind[i];
-        if (b == null || b.kind != Nk.N_PAT_IDENT) { continue; }
-        char* src = c.names.text(b.name_id);
-        char[32] an;
-        snprintf(&an[0], 32, "a%d", i);
-        reg_var(c, src, val_name(&an[0], ps[i]));
-    }
-    if (kpat != null && kpat.kind == Nk.N_PAT_IDENT)
-    {
-        char* ksrc = c.names.text(kpat.name_id);
-        reg_var(c, ksrc, val_name((char*)"$k", ty_unset()));
-    }
-    if (c.err == null) { emit_end(c, body, dest_done()); }
-    region_pop(c);
-    if (c.err == null)
-    {
-        c.depth = 0;
-        emit_s(c, "  }\n");
-    }
-    }
-
-    c.cur = scur;
-    c.depth = sd;
-    c.terminated = sterm;
-    c.res = sres;
-    c.fn_decl = sfn;
-    c.arity = sarity;
-    c.var_n = svarn;
-    c.scope = sscope;
-    c.join_n = sjoin;
-    c.loop_n = sloop;
-    c.region_n = sreg;
-    c.k_pat = sk;
-    if (c.err != null) { buf_free(&lb); return; }
-    buf_add(&c.gen, lb.data);
-    buf_free(&lb);
 }
 
 // `handle body | arms` — build the frame, rebind `$hp`, lower the body.
@@ -8633,6 +8310,11 @@ fn void ret_arm_parts(Node* arm, Node** pat, Node** body)
     }
 }
 
+// `handle body | arms` on the wire (rung 15b): push a handler frame,
+// dispatch on the engine's re-entry, run the body or an arm inline, and
+// hand the result to the value join. `| return(x) -> e` maps the finished
+// computation's value after the frame is popped (legacy Low.handle: the
+// return arm runs outside the handler).
 fn Val lower_handle(Ctx* c, Node* e, char* preferred, TyInfo* exp)
 {
     if (e.child_count < 2)
@@ -8643,9 +8325,8 @@ fn Val lower_handle(Ctx* c, Node* e, char* preferred, TyInfo* exp)
     Node* body = e.children[0];
     Node*[16] arms;
     int narr = 0;
-    Cap[16][16] arm_caps;
-    int[16] arm_nc;
     Node* retarm = null;
+    int[16] opids;
     for (usz i = 1; i < e.child_count; i++)
     {
         Node* a = e.children[i];
@@ -8666,39 +8347,31 @@ fn Val lower_handle(Ctx* c, Node* e, char* preferred, TyInfo* exp)
         }
         if (narr >= 16)
         {
-            fail(c, e, (char*)"more than 16 handler arms");
+            fail(c, e, (char*)"more than16 handler arms");
             return val_lit(0, ty_default(), false);
         }
-        arms[narr] = a;
-        narr = narr + 1;
-    }
-
-    // Pass 1: resolve every arm, refuse what v1 cannot lower, emit entries.
-    char[16 * 192] arm_names;
-    for (int i = 0; i < narr; i++)
-    {
-        Node* arm = arms[i];
-        Node* path = arm.child_count > 0 ? arm.children[0] : null;
+        // Resolve the arm now so bad arms fail before any emission.
+        Node* path = a.child_count > 0 ? a.children[0] : null;
         char[64] effnm;
         char[64] opname;
         effnm[0] = 0;
         opname[0] = 0;
         if (path != null && path.child_count >= 2)
         {
-            char* a = c.names.text(path.children[0].name_id);
-            char* b = c.names.text(path.children[1].name_id);
-            if (a != null) { copy_str(&effnm[0], 64, a); }
-            if (b != null) { copy_str(&opname[0], 64, b); }
+            char* x = c.names.text(path.children[0].name_id);
+            char* y = c.names.text(path.children[1].name_id);
+            if (x != null) { copy_str(&effnm[0], 64, x); }
+            if (y != null) { copy_str(&opname[0], 64, y); }
         }
         if (effnm[0] == 0 || opname[0] == 0)
         {
-            fail(c, arm, (char*)"handler arm is neither an effect operation nor a return arm");
+            fail(c, a, (char*)"handler arm is neither an effect operation nor a return arm");
             return val_lit(0, ty_default(), false);
         }
         Node* op = find_effect_op(c, &effnm[0], &opname[0]);
         if (op == null)
         {
-            fail(c, arm, (char*)"handler arm for an unknown effect operation");
+            fail(c, a, (char*)"handler arm for an unknown effect operation");
             return val_lit(0, ty_default(), false);
         }
         TyInfo[MAX_PARAMS] aps;
@@ -8706,14 +8379,14 @@ fn Val lower_handle(Ctx* c, Node* e, char* preferred, TyInfo* exp)
         TyInfo art = ty_unset();
         if (!eff_op_sig(c, op, &aps[0], &anp, &art))
         {
-            fail(c, arm, (char*)"effect operation signature is not representable in AIR 4");
+            fail(c, a, (char*)"effect operation signature is not representable in AIR 4");
             return val_lit(0, ty_default(), false);
         }
         Node*[MAX_PARAMS + 1] bind;
-        int nb = arm_binders(arm, &bind[0], MAX_PARAMS + 1);
+        int nb = arm_binders(a, &bind[0], MAX_PARAMS + 1);
         if (nb < 0 || (nb != anp && nb != anp + 1))
         {
-            fail(c, arm, (char*)"handler arm arity does not match the operation");
+            fail(c, a, (char*)"handler arm arity does not match the operation");
             return val_lit(0, ty_default(), false);
         }
         int opid = op_id_of(c, &effnm[0], &opname[0]);
@@ -8722,299 +8395,338 @@ fn Val lower_handle(Ctx* c, Node* e, char* preferred, TyInfo* exp)
             fail(c, e, (char*)"too many effect operations");
             return val_lit(0, ty_default(), false);
         }
-        c.arm_n = c.arm_n + 1;
-        {
-            char[96] fnm;
-            fnm[0] = 0;
-            if (c.fn_decl != null && c.fn_decl.name_id != 0)
-            {
-                char* t = c.names.text(c.fn_decl.name_id);
-                if (t != null) { copy_str(&fnm[0], 96, t); }
-            }
-            if (fnm[0] == 0) { copy_str(&fnm[0], 96, "fn"); }
-            snprintf(&arm_names[i * 192], 192, "%s.h%d", &fnm[0], (int)c.arm_n);
-        }
-        (void)opid;
+        opids[narr] = opid;
+        arms[narr] = a;
+        narr = narr + 1;
     }
 
-    // Frame slot.
-    int fsz = 24 + narr * 24;
-    Val frm = emit_stack_slot(c, fsz, null);
+    // Reserve the value join's label first: the body buffer ends with a
+    // jump to it.
+    if (c.join_n >= MAX_JOINS)
+    {
+        fail(c, c.fn_decl, (char*)"too many joins in function");
+        return val_lit(0, ty_default(), false);
+    }
+    char* lbl = fresh_prefixed(c, (char*)"air4_hj_", &c.label_n);
     if (c.err != null) { return val_lit(0, ty_default(), false); }
-    char[160] fs;
-    val_str(&frm, &fs[0], 160);
 
-    char* par = hp_var(c, e);
+    // Pre-lower the body AND everything that consumes its value into one
+    // buffer: the post-body code (coerce, complete, return arm, the jump
+    // to the value join) must sit inside the K of any join the body opens,
+    // so it is written before those joins close. (Manual state save like
+    // the old arm defs.)
+    Buf bb;
+    buf_init(&bb);
+    Buf* scur = c.cur;
+    int sd = c.depth;
+    bool sterm = c.terminated;
+    TyInfo sres = c.res;
+    Node* sfn = c.fn_decl;
+    int sarity = c.arity;
+    int svarn = c.var_n;
+    int sscope = c.scope;
+    int sjoin = c.join_n;
+    int sloop = c.loop_n;
+    int sreg = c.region_n;
+    Node* sk = c.k_pat;
+    c.cur = &bb;
+    c.depth = 0;
+    c.terminated = false;
+    c.k_pat = null;
+    region_push(c);
+    Val bv = lower_val(c, body, preferred, exp);
+
+    // The handle's value type is the body's (pfront_infer: handle
+    // evaluates to the type of its body); an expected type wins.
+    TyInfo ht = ty_unset();
+    if (c.err == null)
+    {
+        if (exp != null && exp.set) { ht = *exp; }
+        else if (bv.ty.set) { ht = bv.ty; }
+        else { ht = ty_default(); }
+        if (!coerce(c, &bv, ht, body)) { }
+    }
+    // complete pops the frame before the return arm maps the value —
+    // legacy IR_HANDLER_COMPLETE runs the arm outside the handler.
+    if (c.err == null && hose_void_ent(c, e, (char*)"__pride_complete") == null) { }
+    if (c.err == null)
+    {
+        char* cp = emit_hose_call(c, "__pride_complete", "");
+        if (c.err == null && retarm != null)
+        {
+            Node* rp = null;
+            Node* rb = null;
+            ret_arm_parts(retarm, &rp, &rb);
+            if (rb == null)
+            {
+                fail(c, retarm, (char*)"return arm without a body");
+            }
+            else
+            {
+                if (rp != null)
+                {
+                    bind_pat_idents(c, rp, bv);
+                }
+                if (c.err == null)
+                {
+                    Val rv = lower_val(c, rb, preferred, ht.set ? &ht : null);
+                    if (c.err == null)
+                    {
+                        (void)coerce(c, &rv, ht, rb);
+                        bv = rv;
+                    }
+                }
+            }
+        }
+        if (c.err == null)
+        {
+            emit_indent(c);
+            emit_s(c, "\xe2\x9f\xa8 ");
+            {
+                char[160] bvs;
+                val_str(&bv, &bvs[0], 160);
+                emit_s(c, &bvs[0]);
+            }
+            emit_s(c, " | ^");
+            emit_s(c, lbl);
+            emit_s(c, "\xe2\x9f\xa9\n");
+        }
+    }
+    region_pop(c);
+    c.cur = scur;
+    c.depth = sd;
+    c.terminated = sterm;
+    c.res = sres;
+    c.fn_decl = sfn;
+    c.arity = sarity;
+    c.var_n = svarn;
+    c.scope = sscope;
+    c.join_n = sjoin;
+    c.loop_n = sloop;
+    c.region_n = sreg;
+    c.k_pat = sk;
+    if (c.err != null) { buf_free(&bb); return val_lit(0, ty_default(), false); }
+
+    // The value join: header in the main stream, the dispatch walk in the
+    // producer — the shape an if-expression's join uses. The label itself
+    // was reserved before the body was lowered.
+    int jidx = c.join_n;
+    c.join_n = c.join_n + 1;
+    JoinEnt* j = &c.joins[jidx];
+    j.prod = (Buf*)malloc(256);
+    if (j.prod == null)
+    {
+        c.join_n = c.join_n - 1;
+        buf_free(&bb);
+        fail(c, c.fn_decl, (char*)"out of memory");
+        return val_lit(0, ty_default(), false);
+    }
+    buf_init(j.prod);
+    j.has_primary = true;
+    j.has_pri_src = false;
+    j.nargs = 1;
+    j.pri_ty = ht;
+    j.pri_src[0] = 0;
+    copy_str(&j.label[0], 96, lbl);
+    char* pn = fresh(c, preferred);
+    if (c.err != null) { buf_free(&bb); return val_lit(0, ty_default(), false); }
+    j.arg_src[0] = null;
+    j.arg_pri[0] = true;
+    j.arg_ty[0] = ht;
+    j.arg_name[0] = pn;
+    {
+        char[192] ph;
+        snprintf(&ph[0], 192, "%%%s: %s", pn, &ht.air[0]);
+        eff_join_hdr(c, &j.label[0], &ph[0]);
+    }
+
+    Buf* main_buf = c.cur;
+    int main_depth = c.depth;
+    bool was_term = c.terminated;
+    c.cur = j.prod;
+    c.depth = main_depth;
+    c.terminated = false;
+    region_push(c);
+
+    // __pride_push_handler(fid, nops, tags…) — tags are op_id+1: the
+    // engine matches a performed op against ops[k] == op_id + 1, and the
+    // re-entry returns that same value to this site (0 = run the body).
+    if (hose_push_ent(c, e) == null) { return val_lit(0, ty_default(), false); }
+    if (hose_arm_arg_ent(c, e) == null) { return val_lit(0, ty_default(), false); }
+    if (hose_void_ent(c, e, (char*)"__pride_complete") == null) { return val_lit(0, ty_default(), false); }
+    int fid = c.label_n;
+    c.label_n = c.label_n + 1;
+    char[640] pargs;
+    {
+        int off = snprintf(&pargs[0], 640, "%d:i64, %d:i64", fid, narr);
+        for (int i = 0; i < narr && off > 0 && off < 630; i++)
+        {
+            off = off + snprintf(&pargs[0] + off, (usz)(640 - off), ", %d:i64", opids[i] + 1);
+        }
+        for (int i = narr; i < 16 && off > 0 && off < 630; i++)
+        {
+            off = off + snprintf(&pargs[0] + off, (usz)(640 - off), ", 0:i64");
+        }
+    }
+    char* hp = emit_hose_call(c, "__pride_push_handler", &pargs[0]);
     if (c.err != null) { return val_lit(0, ty_default(), false); }
-    // parent — every name here is fresh: one function may contain
-    // several handle expressions and AIR 4 forbids duplicate definitions.
-    char* fh0 = fresh(c, null);
-    char* fu0 = fresh(c, null);
-    char* fh1 = fresh(c, null);
-    char* fu1 = fresh(c, null);
-    char* fu2 = fresh(c, null);
-    char* fh2 = fresh(c, null);
-    char* fu3 = fresh(c, null);
-    char* fh3 = fresh(c, null);
-    char* fu4 = fresh(c, null);
+    char* zn = fresh(c, null);
     if (c.err != null) { return val_lit(0, ty_default(), false); }
     emit_indent(c);
     emit_s(c, "let %");
-    emit_s(c, fh0);
-    emit_s(c, " = addr(");
-    emit_s(c, &fs[0]);
+    emit_s(c, zn);
+    emit_s(c, " = eq(%");
+    emit_s(c, hp);
     emit_s(c, ", 0:i64);\n");
     emit_indent(c);
-    emit_s(c, "let %");
-    emit_s(c, fu0);
-    emit_s(c, " = store(%");
-    emit_s(c, fh0);
-    emit_s(c, ", %");
-    emit_s(c, par);
-    emit_s(c, ");\n");
-    // depth = parent.depth + 1
+    emit_s(c, "if %");
+    emit_s(c, zn);
+    emit_s(c, " {\n");
+    c.depth = c.depth + 1;
+
+    // ── the body branch: the buffer already holds the computation, the
+    // frame teardown, the return arm and the jump to the value join.
+    emit_s(c, bb.data);
+    buf_free(&bb);
+    bb.data = null;
+    c.depth = c.depth - 1;
     emit_indent(c);
-    emit_s(c, "let %");
-    emit_s(c, fh1);
-    emit_s(c, " = addr(%");
-    emit_s(c, par);
-    emit_s(c, ", 8:i64);\n");
-    emit_indent(c);
-    emit_s(c, "let %");
-    emit_s(c, fu1);
-    emit_s(c, " = load(%");
-    emit_s(c, fh1);
-    emit_s(c, ") : i64;\n");
-    emit_indent(c);
-    emit_s(c, "let %");
-    emit_s(c, fu2);
-    emit_s(c, " = add(%");
-    emit_s(c, fu1);
-    emit_s(c, ", 1:i64);\n");
-    emit_indent(c);
-    emit_s(c, "let %");
-    emit_s(c, fh2);
-    emit_s(c, " = addr(");
-    emit_s(c, &fs[0]);
-    emit_s(c, ", 8:i64);\n");
-    emit_indent(c);
-    emit_s(c, "let %");
-    emit_s(c, fu3);
-    emit_s(c, " = store(%");
-    emit_s(c, fh2);
-    emit_s(c, ", %");
-    emit_s(c, fu2);
-    emit_s(c, ");\n");
-    // count
-    emit_indent(c);
-    emit_s(c, "let %");
-    emit_s(c, fh3);
-    emit_s(c, " = addr(");
-    emit_s(c, &fs[0]);
-    emit_s(c, ", 16:i64);\n");
+    emit_s(c, "} else {\n");
+    c.depth = c.depth + 1;
+
+    // ── dispatch: eq-chain over op_id+1; the last arm takes the final
+    // else unconditionally (the engine only re-enters with a listed tag).
+    if (narr == 0)
     {
-        char[32] nb;
-        snprintf(&nb[0], 32, "%d", narr);
         emit_indent(c);
-        emit_s(c, "let %");
-        emit_s(c, fu4);
-        emit_s(c, " = store(%");
-        emit_s(c, fh3);
-        emit_s(c, ", ");
-        emit_s(c, &nb[0]);
-        emit_s(c, ":i64);\n");
+        emit_s(c, "trap;\n");
     }
-    // entries
     for (int i = 0; i < narr; i++)
     {
-        Node* arm = arms[i];
-        Node* path = arm.children[0];
-        char[64] effnm;
-        char[64] opname;
-        copy_str(&effnm[0], 64, c.names.text(path.children[0].name_id));
-        copy_str(&opname[0], 64, c.names.text(path.children[1].name_id));
-        int opid = op_id_of(c, &effnm[0], &opname[0]);
-        char[64] ob;
-        snprintf(&ob[0], 64, "%d", 24 + i * 24);
-        char* en = fresh(c, null);
-        char* vn = fresh(c, null);
-        char* wn = fresh(c, null);
-        char* xn = fresh(c, null);
-        char* yn = fresh(c, null);
-        char* zn = fresh(c, null);
-        char* gn = fresh(c, null);
-        char* qn = fresh(c, null);
-        char* sn = fresh(c, null);
-        if (c.err != null) { return val_lit(0, ty_default(), false); }
-        // base
-        emit_indent(c);
-        emit_s(c, "let %");
-        emit_s(c, en);
-        emit_s(c, " = addr(");
-        emit_s(c, &fs[0]);
-        emit_s(c, ", ");
-        emit_s(c, &ob[0]);
-        emit_s(c, ":i64);\n");
-        // opid
-        emit_indent(c);
-        emit_s(c, "let %");
-        emit_s(c, vn);
-        emit_s(c, " = addr(%");
-        emit_s(c, en);
-        emit_s(c, ", 0:i64);\n");
+        if (i < narr - 1)
         {
-            char[64] idbuf;
-            snprintf(&idbuf[0], 64, "%d", opid);
+            char* cn = fresh(c, null);
+            if (c.err != null) { return val_lit(0, ty_default(), false); }
             emit_indent(c);
             emit_s(c, "let %");
-            emit_s(c, wn);
-            emit_s(c, " = store(%");
-            emit_s(c, vn);
+            emit_s(c, cn);
+            emit_s(c, " = eq(%");
+            emit_s(c, hp);
             emit_s(c, ", ");
-            emit_s(c, &idbuf[0]);
-            emit_s(c, ":i64);\n");
+            {
+                char[32] cb;
+                snprintf(&cb[0], 32, "%d:i64);\n", i + 1);
+                emit_s(c, &cb[0]);
+            }
+            emit_indent(c);
+            emit_s(c, "if %");
+            emit_s(c, cn);
+            emit_s(c, " {\n");
+            c.depth = c.depth + 1;
         }
-        // fn
-        emit_indent(c);
-        emit_s(c, "let %");
-        emit_s(c, xn);
-        emit_s(c, " = addr(%");
-        emit_s(c, en);
-        emit_s(c, ", 8:i64);\n");
-        emit_indent(c);
-        emit_s(c, "let %");
-        emit_s(c, yn);
-        emit_s(c, " = fnptr(@");
-        emit_s(c, &arm_names[i * 192]);
-        emit_s(c, ") : ptr;\n");
-        emit_indent(c);
-        emit_s(c, "let %");
-        emit_s(c, zn);
-        emit_s(c, " = store(%");
-        emit_s(c, xn);
-        emit_s(c, ", %");
-        emit_s(c, yn);
-        emit_s(c, ");\n");
-        // env — the arm's environment block: the bindings its body
-        // reads from the enclosing function (cap_walk/cap_layout agree
-        // with the loads emit_arm_def emits).
-        Cap* acaps = &arm_caps[i][0];
-        int anc = 0;
+
+        // ── one arm, inline: bind the op arguments from the frame's
+        // boxes, lower the body, tear the frame down, join the value.
+        Node* arm = arms[i];
+        region_push(c);
         {
+            Node* path = arm.child_count > 0 ? arm.children[0] : null;
+            char[64] effnm;
+            char[64] opname;
+            copy_str(&effnm[0], 64, c.names.text(path.children[0].name_id));
+            copy_str(&opname[0], 64, c.names.text(path.children[1].name_id));
+            Node* op = find_effect_op(c, &effnm[0], &opname[0]);
+            TyInfo[MAX_PARAMS] aps;
+            int anp = 0;
+            TyInfo art = ty_unset();
+            if (op == null || !eff_op_sig(c, op, &aps[0], &anp, &art))
+            {
+                fail(c, arm, (char*)"effect operation signature is not representable in AIR 4");
+                return val_lit(0, ty_default(), false);
+            }
+            Node*[MAX_PARAMS + 1] bind;
+            int nb = arm_binders(arm, &bind[0], MAX_PARAMS + 1);
+            if (nb < 0 || (nb != anp && nb != anp + 1))
+            {
+                fail(c, arm, (char*)"handler arm arity does not match the operation");
+                return val_lit(0, ty_default(), false);
+            }
+            int sarity2 = c.arity;
+            Node* sk2 = c.k_pat;
+            TyInfo sres2 = c.res;
+            c.arity = anp;
+            c.k_pat = (nb == anp + 1) ? bind[anp] : null;
+            c.res = art;
+            for (int k = 0; k < anp; k++)
+            {
+                Node* b = bind[k];
+                if (b == null || b.kind != Nk.N_PAT_IDENT) { continue; }
+                char[32] ka;
+                snprintf(&ka[0], 32, "%d:i64", k);
+                char* g = emit_hose_call(c, "__pride_get_arm_arg", &ka[0]);
+                if (c.err != null) { return val_lit(0, ty_default(), false); }
+                char* vn = emit_hose_load(c, g, aps[k]);
+                if (c.err != null) { return val_lit(0, ty_default(), false); }
+                char* srcn = c.names.text(b.name_id);
+                reg_var(c, srcn, val_name(vn, aps[k]));
+                if (c.err != null) { return val_lit(0, ty_default(), false); }
+            }
+            if (c.k_pat != null && c.k_pat.kind == Nk.N_PAT_IDENT)
+            {
+                char* ksrc = c.names.text(c.k_pat.name_id);
+                reg_var(c, ksrc, val_name((char*)"$k", ty_unset()));
+            }
             Node* abody = arm.child_count > 0 ? arm.children[arm.child_count - 1] : null;
-            if (abody != null) { cap_walk(c, abody, arm, acaps, &anc); }
-        }
-        if (c.err != null) { return val_lit(0, ty_default(), false); }
-        arm_nc[i] = anc;
-        long atotal = 0;
-        cap_layout(acaps, anc, &atotal);
-        emit_indent(c);
-        emit_s(c, "let %");
-        emit_s(c, gn);
-        emit_s(c, " = addr(%");
-        emit_s(c, en);
-        emit_s(c, ", 16:i64);\n");
-        {
-            char[32] szb;
-            snprintf(&szb[0], 32, "%ld", atotal);
-            emit_indent(c);
-            emit_s(c, "let %");
-            emit_s(c, qn);
-            emit_s(c, " = stack(");
-            emit_s(c, &szb[0]);
-            emit_s(c, ":i64) : ptr;\n");
-        }
-        emit_indent(c);
-        emit_s(c, "let %");
-        emit_s(c, sn);
-        emit_s(c, " = store(%");
-        emit_s(c, gn);
-        emit_s(c, ", %");
-        emit_s(c, qn);
-        emit_s(c, ");\n");
-        for (int k = 0; k < anc; k++)
-        {
-            char[32] ob2;
-            snprintf(&ob2[0], 32, "%ld", acaps[k].off);
-            char* an = fresh(c, null);
+            if (abody == null)
+            {
+                fail(c, arm, (char*)"handler arm without a body");
+                return val_lit(0, ty_default(), false);
+            }
+            Val av = lower_val(c, abody, null, art.set ? &art : null);
+            if (c.err != null) { return val_lit(0, ty_default(), false); }
+            // The arm's value IS the perform's result: hand it back by
+            // resuming the suspended perform site (legacy: the arm-def's
+            // return flowed into the perform's join, so the body's
+            // continuation ran with it). Resume never returns, so the trap
+            // below is this branch's unreachable terminator — the frame
+            // stays up; `complete` pops it when the computation finishes.
+            (void)emit_resume(c, av, art, abody);
             if (c.err != null) { return val_lit(0, ty_default(), false); }
             emit_indent(c);
-            emit_s(c, "let %");
-            emit_s(c, an);
-            emit_s(c, " = addr(%");
-            emit_s(c, qn);
-            emit_s(c, ", ");
-            emit_s(c, &ob2[0]);
-            emit_s(c, ":i64);\n");
-            char* cvn = fresh(c, null);
-            if (c.err != null) { return val_lit(0, ty_default(), false); }
-            char[160] vs;
-            val_str(&acaps[k].v, &vs[0], 160);
+            emit_s(c, "trap;\n");
+            c.arity = sarity2;
+            c.k_pat = sk2;
+            c.res = sres2;
+        }
+        region_pop(c);
+
+        if (i < narr - 1)
+        {
+            c.depth = c.depth - 1;
             emit_indent(c);
-            emit_s(c, "let %");
-            emit_s(c, cvn);
-            emit_s(c, " = store(%");
-            emit_s(c, an);
-            emit_s(c, ", ");
-            emit_s(c, &vs[0]);
-            emit_s(c, ");\n");
+            emit_s(c, "} else {\n");
+            c.depth = c.depth + 1;
         }
     }
-
-    // Rebind `$hp` for the body (manual var-table restore: the body's
-    // value join must stay open across the handle).
-    int svn = c.var_n;
-    reg_var(c, "$hp", frm);
-    Val bv = lower_val(c, body, preferred, exp);
-    c.var_n = svn;
-    if (c.err != null) { return val_lit(0, ty_default(), false); }
-
-    if (retarm != null)
+    // Close the eq-chain braces (one per conditional) and the push branch.
+    for (int i = 0; i < (narr > 0 ? narr - 1 : 0); i++)
     {
-        // The return arm maps the finished computation's value, outside the
-        // handler (legacy Low.handle: bind the pattern to the handled value,
-        // then evaluate the arm body as the handle's result).
-        Node* rp = null;
-        Node* rb = null;
-        ret_arm_parts(retarm, &rp, &rb);
-        if (rb == null)
-        {
-            fail(c, retarm, (char*)"return arm without a body");
-            return val_lit(0, ty_default(), false);
-        }
-        if (rp != null)
-        {
-            bind_pat_idents(c, rp, bv);
-            if (c.err != null) { return val_lit(0, ty_default(), false); }
-        }
-        Val rv = lower_val(c, rb, preferred, exp);
-        if (c.err != null) { return val_lit(0, ty_default(), false); }
-        bv = rv;
+        c.depth = c.depth - 1;
+        emit_indent(c);
+        emit_s(c, "}\n");
     }
+    c.depth = c.depth - 1;
+    emit_indent(c);
+    emit_s(c, "}\n");
 
-    // Pass 2: the arm defs.
-    for (int i = 0; i < narr; i++)
-    {
-        Node* arm = arms[i];
-        Node* path = arm.children[0];
-        char[64] effnm;
-        char[64] opname;
-        copy_str(&effnm[0], 64, c.names.text(path.children[0].name_id));
-        copy_str(&opname[0], 64, c.names.text(path.children[1].name_id));
-        Node* op = find_effect_op(c, &effnm[0], &opname[0]);
-        TyInfo[MAX_PARAMS] aps;
-        int anp = 0;
-        TyInfo art = ty_unset();
-        if (op == null || !eff_op_sig(c, op, &aps[0], &anp, &art))
-        {
-            fail(c, arm, (char*)"effect operation signature is not representable in AIR 4");
-            return val_lit(0, ty_default(), false);
-        }
-        emit_arm_def(c, arm, &arm_names[i * 192], &aps[0], anp, art, &arm_caps[i][0], arm_nc[i]);
-        if (c.err != null) { return val_lit(0, ty_default(), false); }
-    }
-    return bv;
+    region_pop(c);
+    c.cur = main_buf;
+    c.depth = main_depth;
+    c.terminated = was_term;
+    return val_name(pn, ht);
+
 }
+
 
 // Bounded by stack: one level is lower_val + lower_val_inner + lower_call_args
 // frames.  Measured on x12_deep_rewrite with stack probes: ~41 KiB per level
