@@ -443,3 +443,46 @@ its next family).
 
 Rung 11 continues with quote, escaping closures, effectful function
 values and the remaining singles.
+
+### Rung 11c: quote/splice/staging + escaping closure heaps (2026-12-19, this branch)
+
+*Status line (2026-12-19): coverage **472/497 valid sources lowered and
+verified, 25 gaps, 0 invalid, 0 infra**.* All gates green (`test-pfront`
+261/0, `test-pfront-air4` PASS, `run.sh` PASS, `test-runtime` PASS incl.
+HOSE, `make -C AIR test` rc=0, `test-conform` 262/0, `test-fmt` 0 fail).
+
+- **Quote is a lambda.** `quote e`, `~Tree/Data/Bytes e`, `box[Γ] e`,
+  `stage N e` — all `N_EXPR_QUOTE` — lower through `lower_lambda`:
+  the children line up (an optional box-environment row first, the
+  quoted body last, which is the child lower_lambda picks), matching
+  legacy `Low` ("`quote e` is the delayed computation
+  `fn () -> T { e }`"). Routed through both `lower_val` and `emit_end`
+  (tail position).
+- **Splice/eval invoke the code.** `splice e` / `eval e` lower the code
+  value and call `{fn, env}` with `calli` (env-first, zero extra
+  arguments) — the function-value-call shape. The result type comes
+  from the context, the code's arrow annotation, or `quote_ret_ty`
+  (the body's inferred type through quote/splice chains — legacy
+  `lam_sig` walks the same way). A splice of a **ground value** is a
+  cross-stage embedding (`stage 1 { splice x }` — modal beta), so it is
+  the value itself, not an error.
+- **`reify e`** lowers to the value itself (its representation for
+  ground values; the legacy backend never supported the staging
+  primitives either — they are free variables there). **`comptime e`**
+  is a compile-time marker with no runtime meaning — the value itself.
+- **Escaping closures get heap environments.** The refusal
+  "heap allocation needs externs" is now satisfiable: an escaping
+  lambda (not directly called, not `NF_NOESCAPE`) allocates its
+  capture block with `call @malloc(size)` — an extern import through
+  `import_ent`, deduplicated with any source-declared `malloc` — and
+  the reader is unchanged (the reader never cares whether the env
+  pointer came from `stack` or `malloc`). Mirrors legacy `heap_box`;
+  like legacy, the box is owned by the closure.
+
+Result: **11 files clear** — quote family 112, 124_quote, 58, 97_hered,
+s02, x07, x10_graph (7 of 8; x10_ctx now refuses on pointer↔integer
+casts) and the whole escaping-closure family 89, 90, 107, 124_higher.
+
+Rung 11 continues with the fn-expression trio (79, 80, 84), effectful
+function values (249), handler-arm capture (88, s03, x11) and the
+remaining singles (114, 171, 184, 248, 255, 258).

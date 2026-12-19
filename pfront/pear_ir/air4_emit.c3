@@ -5966,6 +5966,11 @@ fn void emit_end(Ctx* c, Node* e, Dest d)
         case Nk.N_EXPR_SYSCALL:
         case Nk.N_EXPR_FENCE:
         case Nk.N_EXPR_ATOMIC:
+        case Nk.N_EXPR_QUOTE:
+        case Nk.N_EXPR_SPLICE:
+        case Nk.N_EXPR_EVAL:
+        case Nk.N_EXPR_REIFY:
+        case Nk.N_EXPR_COMPTIME:
         case Nk.N_EXPR_POISON:
         {
             Val v = lower_val(c, e, null, null);
@@ -7372,11 +7377,6 @@ fn Val lower_lambda(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
         Node* par = e.parent;
         bool direct = par != null && par.kind == Nk.N_EXPR_CALL;
         bool noesc = (e.flags & pfront_core::NF_NOESCAPE) != 0;
-        if (!direct && !noesc)
-        {
-            fail(c, e, (char*)"escaping closure environment is not yet lowered to AIR 4 (heap allocation needs externs)");
-            return val_lit(0, rty, false);
-        }
         long total = 0;
         for (int i = 0; i < nc; i++)
         {
@@ -7385,7 +7385,32 @@ fn Val lower_lambda(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
             total = total + ((csz + 7) / 8) * 8;
         }
         if (total <= 0) { total = 8; }
-        envv = emit_stack_slot(c, total, null);
+        if (!direct && !noesc)
+        {
+            // An escaping closure owns a heap box for its environment
+            // (legacy `heap_box`: `call malloc(size)`, owned by the closure;
+            // the reader is the same either way — only the allocation site
+            // differs). malloc is an extern import, so this needs 11a.
+            TyInfo[1] mpt;
+            mpt[0] = ty_default();
+            FnEnt* mfe = import_ent(c, e, (char*)"malloc", 1, &mpt[0], ty_ptr(c, ty_unset()));
+            if (mfe == null) { return val_lit(0, rty, false); }
+            char* mn = fresh(c, null);
+            if (c.err != null) { return val_lit(0, rty, false); }
+            char[32] szb;
+            snprintf(&szb[0], 32, "%ld:i64", total);
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, mn);
+            emit_s(c, " = call @malloc(");
+            emit_s(c, &szb[0]);
+            emit_s(c, ");\n");
+            envv = val_name(mn, ty_ptr(c, ty_unset()));
+        }
+        else
+        {
+            envv = emit_stack_slot(c, total, null);
+        }
         if (c.err != null) { return val_lit(0, rty, false); }
         char[160] es;
         val_str(&envv, &es[0], 160);
@@ -8808,6 +8833,95 @@ fn Val lower_atomic(Ctx* c, Node* e, char* preferred) @noinline
     return val_name(rname, fe.res);
 }
 
+// The result type of a code value: for `splice e` / `eval e` the quoted
+// computation's return type — the body's inferred type through quote/splice
+// chains (legacy lam_sig / hint walk the same way), defaulting like every
+// untyped slot.
+fn TyInfo quote_ret_ty(Ctx* c, Node* e)
+{
+    if (e == null || e.child_count == 0) { return ty_unset(); }
+    Node* body = e.children[e.child_count - 1];
+    if (body == null) { return ty_unset(); }
+    TyInfo t = infer_ty(c, body);
+    if (t.set) { return t; }
+    if (body.kind == Nk.N_EXPR_QUOTE || body.kind == Nk.N_EXPR_SPLICE ||
+        body.kind == Nk.N_EXPR_EVAL)
+    { return quote_ret_ty(c, body); }
+    return ty_unset();
+}
+
+// `splice e` / `eval e` — code is a delayed computation, so running it calls
+// it: lower the code value and invoke {fn, env} with `calli` (env-first),
+// exactly like a call through a function value with zero arguments.
+fn Val lower_splice(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
+{
+    if (e.child_count == 0) { fail(c, e, (char*)"splice without code"); return val_lit(0, ty_default(), false); }
+    Node* code = e.children[0];
+    Val cv = lower_val(c, code, null, null);
+    if (c.err != null) { return cv; }
+    TyInfo rt = ty_unset();
+    if (exp != null && exp.set) { rt = *exp; }
+    else
+    {
+        Node* ann = expr_type_ann(code);
+        if (ann != null && ann.kind == Nk.N_TY_FN)
+        {
+            TyInfo[MAX_PARAMS] ps;
+            int np = 0;
+            TyInfo lrt = ty_unset();
+            if (fn_arrow(c, ann, &ps[0], &np, &lrt) && np == 0 && lrt.set) { rt = lrt; }
+        }
+        if (!rt.set) { rt = quote_ret_ty(c, code); }
+    }
+    if (!rt.set) { rt = ty_default(); }
+    if (!cv.ty.set || cv.lit || cv.ty.agg == null)
+    {
+        // Not code: a cross-stage embedding — `stage 1 { splice x }` injects
+        // x's current value into the fragment (modal beta), so the splice is
+        // the value itself. Only a closure is invoked.
+        return cv;
+    }
+    char[160] cvs;
+    val_str(&cv, &cvs[0], 160);
+    char* fpn = fresh(c, null);
+    if (c.err != null) { return val_lit(0, rt, false); }
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, fpn);
+    emit_s(c, " = load(");
+    emit_s(c, &cvs[0]);
+    emit_s(c, ") : ptr;\n");
+    char* ean = fresh(c, null);
+    if (c.err != null) { return val_lit(0, rt, false); }
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, ean);
+    emit_s(c, " = addr(");
+    emit_s(c, &cvs[0]);
+    emit_s(c, ", 8:i64);\n");
+    char* epn = fresh(c, null);
+    if (c.err != null) { return val_lit(0, rt, false); }
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, epn);
+    emit_s(c, " = load(%");
+    emit_s(c, ean);
+    emit_s(c, ") : ptr;\n");
+    char* rn = fresh(c, preferred);
+    if (c.err != null) { return val_lit(0, rt, false); }
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, rn);
+    emit_s(c, " = calli(%");
+    emit_s(c, fpn);
+    emit_s(c, ", %");
+    emit_s(c, epn);
+    emit_s(c, ") : ");
+    emit_s(c, &rt.air[0]);
+    emit_s(c, ";\n");
+    return val_name(rn, rt);
+}
+
 fn Val lower_val(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
 {
     if (c.err != null || e == null) { return val_lit(0, ty_default(), false); }
@@ -9302,6 +9416,28 @@ fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
             return lower_resume(c, e, preferred, exp);
         case Nk.N_EXPR_LAMBDA:
             return lower_lambda(c, e, preferred, exp);
+        case Nk.N_EXPR_QUOTE:
+            // `quote e` / `~Tree e` / `stage N e` is the delayed computation
+            // `fn () -> T { e }` (legacy: Low lowers a quote as a lambda).
+            // The children line up: any box-environment row comes first and
+            // the quoted body is last, which is the child lower_lambda picks.
+            return lower_lambda(c, e, preferred, exp);
+        case Nk.N_EXPR_SPLICE:
+        case Nk.N_EXPR_EVAL:
+            return lower_splice(c, e, preferred, exp);
+        case Nk.N_EXPR_REIFY:
+            // `reify e` turns a value into its representation; for ground
+            // values the representation is the value itself (the legacy
+            // backend never supported the staging primitives either — they
+            // are free variables there, docs/specs/AIR.md).
+            if (e.child_count == 0) { fail(c, e, (char*)"reify without a value"); return val_lit(0, ty_default(), false); }
+            return lower_val(c, e.children[0], preferred, exp);
+        case Nk.N_EXPR_COMPTIME:
+            // `comptime e` marks e for evaluation at compile time; the
+            // marker has no runtime meaning (legacy lowers it to the
+            // ACMD_COMPTIME marker), so AIR 4 lowers the value itself.
+            if (e.child_count == 0) { return val_lit(0, ty_unit(), true); }
+            return lower_val(c, e.children[0], preferred, exp);
         case Nk.N_EXPR_INTERP:
             return lower_interp(c, e, preferred, exp);
         case Nk.N_EXPR_BOOL:
