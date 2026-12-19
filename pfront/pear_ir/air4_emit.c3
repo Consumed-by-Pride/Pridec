@@ -3284,9 +3284,7 @@ fn Val agg_access(Ctx* c, Val base, Node* idxn, Node* rhs, bool do_store, char* 
             emit_s(c, &svs[0]);
             emit_s(c, ");\n");
             emit_indent(c);
-            emit_s(c, "\xe2\x9f\xa8 %");
-            emit_s(c, "0:i64");
-            emit_s(c, " | ^");
+            emit_s(c, "\xe2\x9f\xa8 0:i64 | ^");
             emit_s(c, &j.label[0]);
             emit_s(c, "\xe2\x9f\xa9\n");
         }
@@ -5965,6 +5963,9 @@ fn void emit_end(Ctx* c, Node* e, Dest d)
         case Nk.N_EXPR_SIZEOF:
         case Nk.N_EXPR_ALIGNOF:
         case Nk.N_EXPR_NULL:
+        case Nk.N_EXPR_SYSCALL:
+        case Nk.N_EXPR_FENCE:
+        case Nk.N_EXPR_ATOMIC:
         case Nk.N_EXPR_POISON:
         {
             Val v = lower_val(c, e, null, null);
@@ -8604,6 +8605,209 @@ const int MAX_NEST = 120;
 // 380-deep `wrap(wrap(...))` chain recursed through lower_call_args with a
 // several-KiB frame per level and died by SIGSEGV instead of refusing.
 // Past the bound the source is a located refusal and no file is written.
+// Find (or create) a synthetic extern import: `extern def @sym(params) ->
+// res;` is queued once, and the FnEnt carries the call's signature. Used by
+// the machine operations AIR 4 has no instruction for (syscall, fence,
+// atomics) — check-only until the runtime ABI maps the symbols.
+fn FnEnt* import_ent(Ctx* c, Node* at, char* sym, int arity, TyInfo* ptys, TyInfo res) @noinline
+{
+    FnEnt* fe = null;
+    for (int i = 0; i < c.fn_n; i++)
+    {
+        if (c.fns[i].ext && same(c.fns[i].name, sym)) { fe = &c.fns[i]; break; }
+    }
+    if (fe == null)
+    {
+        if (c.fn_n >= (int)MAX_FNS || c.fn_pool_n >= MAX_FNS)
+        { fail(c, at, (char*)"too many functions"); return null; }
+        char* nm = &c.fn_pool[c.fn_pool_n * FN_POOL_STRIDE];
+        c.fn_pool_n = c.fn_pool_n + 1;
+        copy_str(nm, FN_POOL_STRIDE, sym);
+        FnEnt* ne = &c.fns[c.fn_n];
+        ne.decl = null; // synthetic import — no source declaration
+        ne.name = nm;
+        ne.pub = false;
+        ne.eff = false;
+        ne.res = res;
+        ne.arity = arity;
+        for (int k = 0; k < MAX_PARAMS; k++)
+        {
+            ne.param_ty[k] = k < arity ? ptys[k] : ty_unset();
+            ne.param_src[k] = null;
+        }
+        ne.tp_n = 0;
+        ne.ext = true;
+        ne.ext_line = false;
+        c.fn_n = c.fn_n + 1;
+        fe = ne;
+    }
+    if (!fe.ext_line) { register_extern(c, fe); }
+    return fe;
+}
+
+// `syscall(nr, a…)` — one extern import per operand count:
+// `extern def @syscall_<n>(i64 x n) -> i64;`. AIR 4 has no syscall
+// instruction, so the call resolves against that import (check-only — the
+// runtime ABI mapping belongs to a later rung). Operands are checked as
+// i64 and the result is i64, matching legacy Low (expr with want t_i64).
+fn Val lower_syscall(Ctx* c, Node* e, char* preferred) @noinline
+{
+    int n = (int)e.child_count;
+    if (n < 1 || n > 7) { fail(c, e, (char*)"syscall needs 1 to 7 operands"); return val_lit(0, ty_default(), false); }
+    char[24] snm;
+    snprintf(&snm[0], 24, "syscall_%d", n);
+    TyInfo i64t = ty_default();
+    TyInfo[MAX_PARAMS] ptys;
+    for (int k = 0; k < MAX_PARAMS; k++) { ptys[k] = i64t; }
+    FnEnt* fe = import_ent(c, e, &snm[0], n, &ptys[0], i64t);
+    if (fe == null) { return val_lit(0, ty_default(), false); }
+    // Heap-allocated: an operand may be a nested call, and a 4 KiB frame
+    // per level overflows before MAX_NEST can report it (see x12).
+    char* args = (char*)calloc(1, 4096);
+    if (args == null) { fail(c, e, (char*)"out of memory"); return val_lit(0, ty_default(), false); }
+    args[0] = 0;
+    for (int i = 0; i < n; i++)
+    {
+        TyInfo want = fe.param_ty[i];
+        Val a = lower_val(c, e.children[i], null, want.set ? &want : null);
+        if (c.err != null) { free(args); return a; }
+        if (!coerce(c, &a, want, e.children[i])) { free(args); return a; }
+        char[160] piece;
+        val_str(&a, &piece[0], 160);
+        if (i > 0) { append_str(args, 4096, ", "); }
+        append_str(args, 4096, &piece[0]);
+    }
+    char* rname = fresh(c, preferred);
+    if (c.err != null) { free(args); return val_lit(0, ty_default(), false); }
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, rname);
+    emit_s(c, " = call @");
+    emit_s(c, fe.name);
+    emit_s(c, "(");
+    emit_s(c, args);
+    emit_s(c, ");\n");
+    free(args);
+    return val_name(rname, fe.res);
+}
+
+// `fence [order]` — a memory barrier with no AIR 4 instruction: an import
+// `extern def @fence(%p0: i64) -> i8;` carrying the order (default seq_cst,
+// the parse already filled n.p.ival), result unit. Mirrors legacy I_FENCE.
+fn Val lower_fence(Ctx* c, Node* e, char* preferred) @noinline
+{
+    long ord = (long)e.p.ival;
+    if (ord < 1 || ord > 4) { fail(c, e, (char*)"a fence needs at least acquire ordering"); return val_lit(0, ty_unit(), false); }
+    TyInfo i64t = ty_default();
+    TyInfo[MAX_PARAMS] ptys;
+    for (int k = 0; k < MAX_PARAMS; k++) { ptys[k] = i64t; }
+    FnEnt* fe = import_ent(c, e, (char*)"fence", 1, &ptys[0], ty_unit());
+    if (fe == null) { return val_lit(0, ty_unit(), false); }
+    char* args = (char*)calloc(1, 4096);
+    if (args == null) { fail(c, e, (char*)"out of memory"); return val_lit(0, ty_unit(), false); }
+    args[0] = 0;
+    char[32] ob;
+    snprintf(&ob[0], 32, "%ld:i64", ord);
+    append_str(args, 4096, &ob[0]);
+    char* rname = fresh(c, preferred);
+    if (c.err != null) { free(args); return val_lit(0, ty_unit(), false); }
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, rname);
+    emit_s(c, " = call @");
+    emit_s(c, fe.name);
+    emit_s(c, "(");
+    emit_s(c, args);
+    emit_s(c, ");\n");
+    free(args);
+    return val_name(rname, fe.res);
+}
+
+// `atomic_OP [order] (ptr, …)` — the atomic family as imports named
+// `atomic_<op>_<elem>` (e.g. `@atomic_add_i64`): load is (ptr, ord) -> el,
+// store is (ptr, val, ord) -> unit, the RMWs are (ptr, val, ord) -> el and
+// cmpxchg is (ptr, cmp, new, ord) -> el — the legacy operand and order
+// rules (Low.atomic_) apply verbatim.
+fn Val lower_atomic(Ctx* c, Node* e, char* preferred) @noinline
+{
+    int op = (int)e.p.op;
+    long ord = (long)e.p.ival;
+    int want_ops = (op == 0) ? 1 : (op == 13 ? 3 : 2);
+    if ((int)e.child_count != want_ops)
+    { fail(c, e, (char*)"wrong number of operands for an atomic operation"); return val_lit(0, ty_default(), false); }
+    if (op == 0 && (ord == 2 || ord == 3))
+    { fail(c, e, (char*)"an atomic load cannot be release or acq_rel"); return val_lit(0, ty_default(), false); }
+    if (op == 1 && (ord == 1 || ord == 3))
+    { fail(c, e, (char*)"an atomic store cannot be acquire or acq_rel"); return val_lit(0, ty_default(), false); }
+    // The pointee type: an integer of at most 64 bits (legacy rule).
+    TyInfo pty = infer_ty(c, e.children[0]);
+    TyInfo el = ty_ptr_elem_of(&pty);
+    if (!el.set || el.width < 1 || el.width > 64 || el.air[0] == 'f')
+    { fail(c, e, (char*)"an atomic operation needs a pointer to an integer of at most 64 bits"); return val_lit(0, ty_default(), false); }
+    char* opname;
+    switch (op)
+    {
+        case 0: opname = (char*)"load"; break;
+        case 1: opname = (char*)"store"; break;
+        case 2: opname = (char*)"xchg"; break;
+        case 3: opname = (char*)"add"; break;
+        case 4: opname = (char*)"sub"; break;
+        case 5: opname = (char*)"and"; break;
+        case 6: opname = (char*)"or"; break;
+        case 7: opname = (char*)"xor"; break;
+        case 8: opname = (char*)"nand"; break;
+        case 9: opname = (char*)"max"; break;
+        case 10: opname = (char*)"min"; break;
+        case 11: opname = (char*)"umax"; break;
+        case 12: opname = (char*)"umin"; break;
+        default: opname = (char*)"cmpxchg"; break;
+    }
+    char[48] sym;
+    snprintf(&sym[0], 48, "atomic_%s_%s", opname, &el.air[0]);
+    // signature: ptr + values + ord
+    int nar = 2 + (op == 0 ? 0 : (op == 13 ? 2 : 1)); // ptr, values, ord
+    TyInfo[MAX_PARAMS] ptys;
+    for (int k = 0; k < MAX_PARAMS; k++) { ptys[k] = ty_unset(); }
+    TyInfo ptrt = ty_make((char*)"ptr", 1000, false);
+    ptys[0] = ptrt;
+    for (int k = 1; k < nar - 1; k++) { ptys[k] = el; }
+    ptys[nar - 1] = ty_default(); // order
+    TyInfo res = (op == 1) ? ty_unit() : el;
+    FnEnt* fe = import_ent(c, e, &sym[0], nar, &ptys[0], res);
+    if (fe == null) { return val_lit(0, res, false); }
+    char* args = (char*)calloc(1, 4096);
+    if (args == null) { fail(c, e, (char*)"out of memory"); return val_lit(0, res, false); }
+    args[0] = 0;
+    for (int i = 0; i < (int)e.child_count; i++)
+    {
+        TyInfo want = (i == 0) ? ptrt : el;
+        Val a = lower_val(c, e.children[i], null, &want);
+        if (c.err != null) { free(args); return a; }
+        if (!coerce(c, &a, want, e.children[i])) { free(args); return a; }
+        char[160] piece;
+        val_str(&a, &piece[0], 160);
+        if (i > 0) { append_str(args, 4096, ", "); }
+        append_str(args, 4096, &piece[0]);
+    }
+    {
+        char[32] ob;
+        snprintf(&ob[0], 32, ", %ld:i64", ord);
+        append_str(args, 4096, &ob[0]);
+    }
+    char* rname = fresh(c, preferred);
+    if (c.err != null) { free(args); return val_lit(0, res, false); }
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, rname);
+    emit_s(c, " = call @");
+    emit_s(c, fe.name);
+    emit_s(c, "(");
+    emit_s(c, args);
+    emit_s(c, ");\n");
+    free(args);
+    return val_name(rname, fe.res);
+}
+
 fn Val lower_val(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
 {
     if (c.err != null || e == null) { return val_lit(0, ty_default(), false); }
@@ -9917,6 +10121,18 @@ fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
             TyInfo t = ty_unset();
             if (exp != null && exp.set) { t = *exp; }
             return val_lit(0, t, false);
+        }
+        case Nk.N_EXPR_SYSCALL:
+        {
+            return lower_syscall(c, e, preferred);
+        }
+        case Nk.N_EXPR_FENCE:
+        {
+            return lower_fence(c, e, preferred);
+        }
+        case Nk.N_EXPR_ATOMIC:
+        {
+            return lower_atomic(c, e, preferred);
         }
         case Nk.N_EXPR_POISON:
         {

@@ -403,3 +403,43 @@ files were re-verified identical-at-baseline).
 
 Rung 11 continues with syscall, quote, escaping closures, effectful
 function values and the remaining singles.
+
+### Rung 11b: machine ops — syscall, fence, atomics (2026-12-19, this branch)
+
+*Status line (2026-12-19): coverage **461/497 valid sources lowered and
+verified, 36 gaps, 0 invalid, 0 infra**.* All gates green (`test-pfront`
+261/0, `test-pfront-air4` PASS, `run.sh` PASS, `test-runtime` PASS incl.
+HOSE, `make -C AIR test` rc=0, `test-conform` 262/0, `test-fmt` 0 fail).
+
+AIR 4 has no syscall/fence/atomic instructions (the kernel is
+primitives, conversions, memory, control and calls), so the machine
+operations lower to **synthetic extern imports** built by
+`import_ent` — the same machinery as `extern def`, with no source
+declaration behind them:
+
+- **`syscall(nr, a…)`** (1–7 operands, checked i64, result i64): one
+  import per operand count, `extern def @syscall_<n>(i64 x n) -> i64;`.
+- **`fence [order]`**: `extern def @fence(%p0: i64) -> i8;` carrying the
+  order (the parse defaults it to seq_cst; the legacy 1..4 rule is
+  kept), result unit.
+- **`atomic_OP [order](ptr, …)`**: imports named
+  `atomic_<op>_<elem>` — load is `(ptr, ord) -> el`, store is
+  `(ptr, val, ord) -> unit`, the RMWs are `(ptr, val, ord) -> el`,
+  cmpxchg is `(ptr, cmp, new, ord) -> el`. The legacy operand-count,
+  pointee (integer ≤ 64 bits) and order-combination rules apply
+  verbatim (`Low.atomic_`).
+
+`register_extern` prints the canonical declaration from the FnEnt's
+signature, so all three families flow through one path; the runtime
+symbol mapping is a later rung (check-only here).
+
+Also fixed en route: the rung-9 bounds-gated index **store** cut a
+hard-coded `%0:i64` (a stray sigil before a literal) — reachable for
+the first time now that `254_slice_basics` gets past its syscall.
+
+Result: **5 files clear** — 126 (all three families), 250, 251, 253,
+254. `97_modal_fmt` now refuses on pointer↔integer casts (decision 2,
+its next family).
+
+Rung 11 continues with quote, escaping closures, effectful function
+values and the remaining singles.
