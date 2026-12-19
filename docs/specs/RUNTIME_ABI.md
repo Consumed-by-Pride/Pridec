@@ -1,0 +1,261 @@
+# Runtime ABI — AIR 4 (`.air`)
+
+Contract between AIR 4 output and the C runtime providers. This is the
+restored and rewritten `docs/specs/RUNTIME_ABI.md`: the original was written
+against the retired AIR 3.1 `air_low.c3` dialect and was swept to
+`legacy/specs/` by rung 14 (14a). Everything below is grounded in the AIR 4
+emitter `pfront/pear_ir/air4_emit.c3` and the providers under `runtime/`.
+
+Notation: `extern def @name(%p0: T0, …) -> R;` is the AIR 4 import form
+(air4 `register_extern`): fixed arity, no variadics, no symbol alias, one
+arity per name. `i64` in this document means the AIR type; C `int64_t`.
+`ptr` is `void*`. `i1`/`bool` are one-byte booleans in memory.
+
+Scope of this rung (15a): contract + C providers + the extern-resolution
+gate. **Execution of `.air` is deferred** (`defer_exec`): there is no
+execution gate this rung — `AIR/`'s bounded evaluator remains test-only.
+Effect execution (`perform`/`handle`) is specified here as a *target
+protocol*; rewiring `air4_emit` onto it is rung 15b (`wire_effects`).
+
+## 1. Symbol classification (the gate)
+
+Every `extern def @name(...)` that appears in an emitted `.air` file must
+resolve to exactly one of three classes:
+
+| class | meaning | source of truth |
+|---|---|---|
+| **provided** | defined by a `runtime/*.c` provider | `nm` over the compiled runtime objects |
+| **libc** | resolved by the system C library / pthreads at link time | `tests/abi/libc_allowlist.txt` |
+| **owed** | intentionally unprovided, with a reason and owner | `tests/abi/owed.tsv` |
+
+The gate (`tests/abi/run.sh`, target `make test-abi-gate`) emits the active
+corpus to a scratch directory, extracts every `extern def`, and fails if a
+name is in none of the three classes, or if an `owed` entry has gone stale
+(no emitted file mentions it). It runs as part of `make test`.
+
+## 2. Machine ops — `syscall_N`, `fence`, `atomic_*`
+
+Provider: `runtime/pride_abi.c` (+ `runtime/pride_abi.h`).
+**x86-64 only**, matching the HOSE engine (`pride_hose.c`): the inline
+`syscall` instruction and the `lock`-prefixed atomics below assume the
+System V AMD64 kernel ABI. Building on any other target fails at compile
+time (`#error`).
+
+### 2.1 `syscall_N` — raw Linux syscalls
+
+```text
+extern def @syscall_1(%p0: i64) -> i64;                    -- nr only (e.g. getpid)
+extern def @syscall_2(%p0: i64, %p1: i64) -> i64;          -- nr, a1
+...
+extern def @syscall_7(%p0: i64, …, %p6: i64) -> i64;       -- nr, a1..a6
+```
+
+- `syscall(nr, a…)` (air4 `lower_syscall`, operand count `n = N`, 1 ≤ n ≤ 7)
+  lowers to `call @syscall_N(nr, a…)`; **operand 0 is the syscall number**,
+  so at most 6 real arguments reach the kernel — the Linux x86-64 register
+  limit, which is why `n > 7` is a lowering refusal.
+- Register mapping (x86-64): `rax = nr`, `rdi, rsi, rdx, r10, r8, r9 =
+  a1..a6`. The provider uses the `syscall` instruction directly (`rcx` and
+  `r11` are clobbered by the instruction itself).
+- **Return convention is raw**: the kernel's `rax` is returned unchanged.
+  Errors arrive as `-errno` in the return value. This is *not* the libc
+  convention (no `-1`/`errno` translation) — callers written against
+  `libc::syscall` semantics would misread it. The legacy Low runtime used
+  the same raw convention; this is a recorded delta against `libc`, not
+  against the previous Pride runtime.
+
+### 2.2 `fence`
+
+```text
+extern def @fence(%p0: i64) -> i8;   -- order → i8 result (always 0)
+```
+
+Order encoding is the C11 `<stdatomic.h>` numbering (source
+`pfront_parse.c3`, air4 passes it through as the last `i64` argument):
+
+| value | order |
+|---|---|
+| 0 | relaxed |
+| 1 | acquire |
+| 2 | release |
+| 3 | acq_rel |
+| 4 | seq_cst (also the default when the source omits it) |
+
+air4 refuses `fence(0)` (relaxed fences are meaningless — `air4_emit`
+:9158). The provider maps 1/2/3/4 to `__atomic_thread_fence`; order 0
+cannot reach it through emitted AIR. Result is `i8` 0 (the C source
+`#extern fn fence(ord: i64) -> bool` binding reads it as a bool that is
+always true).
+
+### 2.3 `atomic_<op>_<elem>` — 14 operations
+
+air4 `lower_atomic` (:9184) emits one import per (op, element) pair:
+
+```text
+op ∈ { load, store, xchg, add, sub, and, or, xor, nand, max, min, umax, umin, cmpxchg }
+elem ∈ air pointee type name: i1, bool, i8, i16, i32, i64, u8, u16, u32, u64
+  (any integer pointee of 1..64 bits; float pointees are refused)
+```
+
+Signatures (order is always the last `i64` argument):
+
+```text
+atomic_load_<e>(%p0: ptr, %p1: i64) -> <e>              -- value
+atomic_store_<e>(%p0: ptr, %p1: <e>, %p2: i64) -> i8   -- air4: unit-as-i8 (ty_unit)
+atomic_<op>_<e>(%p0: ptr, %p1: <e>, %p2: i64) -> <e>     -- arith: previous value
+atomic_cmpxchg_<e>(%p0: ptr, %p1: <e>, %p2: <e>, %p3: i64) -> <e>  -- previous value
+```
+
+- air4 refuses invalid order/op combinations at emit time:
+  `load` with release/acq_rel, `store` with acquire/acq_rel
+  (`air4_emit` :9197/:9199); anything else in the table above can appear.
+- The provider is generated by macro over the element types and implements
+  every op with `__atomic_*` builtins (`load`/`store`/`fetch_add`/…), plus
+  `lock cmpxchg` loops for `nand`, `max`, `min`, `umax`, `umin` (no native
+  x86 instruction). Unsigned variants interpret the bits at that width.
+- `i1`/`bool` are one byte in memory; the provider uses `uint8_t` storage.
+- These symbols are **not** libc — hence the dedicated provider file.
+
+## 3. Memory and libc symbols
+
+These resolve from the system C library; they are on the gate's allowlist
+(`tests/abi/libc_allowlist.txt`), not in `runtime/`:
+
+```text
+malloc(i64) -> ptr      free(ptr) -> i8     realloc(ptr, i64) -> ptr
+memcpy, memmove, memset (ptr, …) -> ptr
+strlen(ptr) -> i64      strcmp(ptr, ptr) -> i32      sqrt(f64) -> f64
+fseek, ftell, read, write, pthread_create/join/mutex_*/cond_*
+```
+
+Notes:
+
+- `malloc` is emitted by air4 for escaping-closure heap boxes
+  (`air4_emit` :7669); `free` is a **no-op in AIR 4 emission**
+  (`air4_emit` :10646, decision 2) — it appears only through source
+  `#extern` bindings such as `std::mem::free`.
+- **Known wart**: source declares `free(%p0: ptr) -> i8` while C `free`
+  returns `void`. On SysV the caller reads whatever is in `rax`; the value
+  is meaningless. Callers must not consume it. Recorded as a delta; a
+  future emitter rung may drop the declared result.
+
+## 4a. Effect execution protocol — the HOSE engine
+
+**Target protocol** (rung 15b `wire_effects` rewrites `lower_handle`,
+`lower_perform`, `lower_resume` onto it; today those lower to pure AIR and
+`hp_var`/`perform_core` still exist — both are deleted in 15b).
+
+The engine lives in `runtime/pride_hose.c` (x86-64 `ucontext` fibers).
+Provider symbols (all present — verified by the gate):
+
+```c
+int64_t __pride_push_handler(int64_t frame_id, int64_t nops, int64_t op1, …, int64_t op16);
+void*   __pride_perform(int64_t op_id, int64_t nargs,
+                        int64_t a0, …, int64_t a7);   /* 8 value slots */
+void*   __pride_pop_handler(void);
+void*   __pride_complete(void);
+void*   __pride_resume(void *payload);
+int64_t __pride_get_arm_arg(int64_t index);
+```
+
+Mechanics the emitter must honor (all verified against `pride_hose.c`):
+
+- **`push_handler` double return** (getcontext): returns `0` on first
+  entry (run the protected body) and `op_id + 1` on re-entry (dispatch to
+  the matching arm). The emitter branches on `== 0` to enter the body and
+  on `0 < v <= nops` to jump to arm `v-1`.
+- `frame_id` is the prompt id (used for dispatch bookkeeping);
+  `nops` is the handler's operation count; `op1..op16` are the op ids in
+  declaration order. The snapshot repair uses `frame_address(0) + 16`.
+- **`perform` skips `hose_dispatched` frames** (deep prompts are
+  dissolved) and, when no arm matches, calls `hose_fatal` —
+  **"unhandled effect operation" aborts the process; it is not an AIR
+  trap.** Recorded delta (§8).
+- `nargs > 8` is a fatal error; the snapshot cap is 64 MB.
+- **`resume` is one-shot**: it frees the snapshot and marks the frame
+  used; a second resume of the same handle aborts. `88_handlers`'s
+  multi-shot lint (`N4182`) stays a lint note — at execution time
+  multi-shot resumes would abort. Recorded delta (§8).
+- The resumed value returns **to the `perform` site** (perform is the
+  suspension point).
+- `pop_handler` pops through the dispatched frame and returns to the arm
+  (aborting-arm semantics); `complete` pops the top frame only.
+- `get_arm_arg(index)` reads `arm_args[]` (zero-filled at push) — this is
+  how arm parameters are unboxed (bitcast for floats, truncation for narrow
+  integers, reinterpret for pointers; reference `legacy/pride1/codegen.c3`
+  :3249+).
+
+### Fixed-max call form (arity)
+
+AIR 4 `extern def` is fixed-arity (one arity per name), but the §4a
+functions are variadic in C. The emitter therefore always calls them at
+**fixed maximum arity**, passing zeros in the unused tail slots:
+
+```text
+push_handler: 18 args  (frame_id, nops, 16 op slots)
+perform:      10 args  (op_id, nargs, 8 value slots)
+```
+
+The C side only reads `nops`/`nargs` and stops there, so zero padding is
+invisible. Integer-only GP registers: this is well-defined on SysV AAPCS.
+It is formally a prototype mismatch against the C declarations (variadic
+definition, non-variadic call site); it is documented here as the ABI
+choice. A cleaner array-form wrapper is the fallback if a platform
+rejects it (decision pending the corpus effect-op argument-type scan and
+`MAX_PARAMS`).
+
+### Effect operations need no extern
+
+`perform @name(args)` dispatches by **op id** (string table resolved at
+handler construction, `op_id_of`), not by symbol — `.air` contains no
+`extern def @print`. Only the `__pride_*` protocol symbols above are
+link-relevant.
+
+## 5. Data stacks
+
+Provided by `runtime/pride_rt.c` (`pride_data_*`): explicit 8-byte-slot
+stacks with red-zone guards, 128 KiB cap. AIR 4's stack discipline is
+pinned by the emitter's `N_EXPR_FREE` no-op (:10646) — AIR owns stack
+slots, not the runtime; the runtime primitives exist for the legacy path
+and for consumers that opt in. See `docs/dev/AIR4_NEEDS.md` §data-stack.
+
+## 6. Fiber primitives
+
+Provided by `runtime/pride_fiber.c` (context-swap quartet). The HOSE
+engine builds on them. air4 does not yet *emit* fiber spawn/yield/resume
+calls itself — those appear in `.air` only through source `#extern`
+bindings (`__pride_fiber_*`, present in `examples/`). Emission of AIR's
+`fiber` ops is a separate pending rung; the providers are stable.
+
+## 7. Owed ledger
+
+`tests/abi/owed.tsv` — name, reason, owner. Current entries:
+
+| symbol family | reason | owner |
+|---|---|---|
+| `air4g_<name>_rd` / `_wr` | globals accessors: air4 declares them per `.global`/`.mutable` but the globals section that would define them is pending | globals rung (`AIR4_NEEDS` §globals) |
+| `emit`, `keep`, `sink`, `take` (+ per-file test externs) | source-declared stubs in lowering-only tests; never linked, execution deferred | `defer_exec` |
+
+## 8. Recorded deltas (ABI 3.1-era → AIR 4 + HOSE)
+
+1. **Unhandled effect operation aborts** (`hose_fatal`) instead of
+   lowering to an AIR trap — a semantic difference the front-end lints do
+   not express.
+2. **Resume is one-shot** at execution time; the multi-shot lint
+   (`N4182`) only reports intent. The 3.1-era spec promised no such
+   restriction.
+3. **`free` declared `-> i8`, C returns `void`** (§3 wart).
+4. **`syscall_N` is raw** (−errno, no libc translation) — unchanged from
+   the legacy runtime, but explicitly not libc-compatible.
+5. **x86-64 only**: `syscall`, atomics, and the HOSE engine all assume
+   System V AMD64. Other targets fail at compile time.
+6. **`free` is a no-op in AIR 4 emission** (decision 2 of the 3.1→4
+   conversion); heap boxes are currently not reclaimed by emitted code.
+
+## 9. Gate and tests
+
+- `make test-runtime` — C unit tests for the runtime providers, including
+  `tests/runtime/test_abi.c` (syscalls against libc reference results,
+  fence, every atomic op × widths).
+- `make test-abi-gate` — §1 classification gate over the emitted corpus.
+- Both are wired into `make test`.

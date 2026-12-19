@@ -698,9 +698,73 @@ signatures printed `name : _`; `let x : T` lost its binder annotation;
 **What remains** — the owner's three problem groups, unchanged:
 1. **Runtime ABI**: an AIR 4 consumer of `FILE.air` (the checker verifies
    text; nothing executes it) — adapt `runtime/`'s fiber/memops C code.
+   *(15a landed the contract, the missing C providers, and the
+   extern-resolution gate — see the Rung 15a section below; execution is
+   still deferred.)*
 2. **Recorded semantic deltas**: ptr↔int casts trap (decision 2),
    i128/u128 truncate to low 64 bits, globals are accessor stubs (needs
    the lowering the ledgers name), handler arms tail-resume only.
 3. **Optimizations**: the AIR 3.1 middle end (optimizer, low profile,
    fibers, airtool-LLVM) retired with `legacy/`; the AIR 4 middle end is
    `docs/ROADMAP_AIR.md`'s goal, re-aimed at AIR 4.
+
+### Rung 15a: Runtime ABI — contract, providers, gate (2026-12-19, this branch)
+
+Problem 1, scoped by the owner (ask_user): **contract + code + gate**;
+execution of `.air` stays deferred (`defer_exec`), and effect execution is
+a separate 15b project (`wire_effects`: rewire `air4_emit`'s
+perform/handle lowering onto the HOSE `__pride_*` protocol, deleting
+`hp_var`/`perform_core`).
+
+* **`docs/specs/RUNTIME_ABI.md` restored**, rewritten for AIR 4 off
+  `air4_emit.c3` — the old file described the retired `air_low.c3`
+  dialect and was swept to `legacy/specs/` by 14a, leaving dangling
+  references (e.g. `runtime/pride_fiber.h`). The new contract pins: the
+  three-class extern model (provided / libc / owed), `syscall_N` with
+  operand 0 as the nr and raw −errno returns, the C11 memory-order table
+  plus air4's emit-time refusals, the 14-op × 10-element atomic family
+  with exact signatures, the fixed-max call form for the variadic HOSE
+  §4a entry points (18- and 10-arg, zero-padded — prototype-mismatch
+  noted, array wrappers the fallback), and six recorded deltas
+  (unhandled op **aborts** rather than trapping; resume is **one-shot**;
+  `free` declared `-> i8` vs C `void`; raw syscalls; x86-64 only; `free`
+  emission is a no-op).
+* **`runtime/pride_abi.c` / `pride_abi.h`** — the providers that did not
+  exist: `syscall_1..7` (inline `syscall`; rdi, rsi, rdx, r10, r8, r9),
+  `fence` (C11 orders, clamps anything else to seq_cst, returns the i8 0
+  of the signature), and `atomic_<op>_<elem>` for the 14 emitted ops ×
+  10 element names = 140 symbols — `__atomic_*` builtins for
+  load/store/add/sub/and/or/xor/xchg, lock-cmpxchg loops for
+  nand/max/min/umax/umin (unsigned reinterpretation), cmpxchg returning
+  the previous value. `#error` off x86-64 Linux. `make test-runtime`
+  gained `tests/runtime/test_abi.c`: syscalls checked against libc
+  (getpid/open/write/lseek/read/close, mmap/munmap), raw −ENOSYS for a
+  bad nr, fence orders, atomic semantics against C references (including
+  umax/umin on −1), and a link-and-run smoke over all 140 symbols.
+* **Extern-resolution gate** — `tests/abi/gate.py`
+  (`make test-abi-gate`, wired into `make test`): emits the active
+  corpus in parallel (613 files, 195 refusals), extracts every
+  `extern def @name` (81 distinct), and proves each resolves: 226
+  runtime/ symbols via `nm`, the libc allowlist
+  (`tests/abi/libc_allowlist.txt`, 21 names), or the owed ledger
+  (`tests/abi/owed.tsv` — `prefix:air4g_` globals accessors plus the
+  four lowering-only test stubs `emit`/`keep`/`sink`/`take`). Fails on
+  an unclassified name or a stale ledger entry. Result: **PASS**.
+* **What this closes**: the check-only `syscall`/`fence`/`atomic_*`
+  externs (named above at :424-425) now have a contract *and* an
+  implementation; `malloc`/`free`/`memcpy`/`pthread_*`/… are formally
+  allowlisted; the `air4g_*` accessor gap is ledgered to the globals
+  rung instead of being invisible. **Still owed**: `.air` execution
+  (backend campaign), 15b `wire_effects`, globals accessors, emission of
+  AIR's own fiber ops.
+* **Frame-bomb fix found by the coverage gate** (C-backend bootstrap
+  builds only): `theory_absint`'s recursive `transfer` measured
+  **998,912 bytes per frame** — c3c's C backend materialises a ~192 KB
+  temporary for every by-value `AbstractState` assignment, so
+  `x08_deep_nesting` needed a 256 MB stack and died at the default 8 MB
+  (`rc=139`, misreported by the c3 runtime as "Out of bounds memory
+  access"). The ten struct copies in `transfer`/`join` now go through
+  `pfront_core::memcpy` (the file's existing idiom); the frame measured
+  **256 bytes** afterwards and x08 passes on the default stack. The
+  LLVM-built release binary never showed this — the bug is in the C
+  backend's struct-assignment lowering, not in the algorithm.

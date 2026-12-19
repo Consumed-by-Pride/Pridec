@@ -131,7 +131,7 @@ air4_emit  →  AIR 4.0 text  (FILE.air; pfrontc ends here, no LLVM yet)
 ## Status
 
 * **Front-end and AIR emission:** Checked by pfront and current conformance contracts; known unmet cases stay recorded, not hidden.
-* **Legacy PEAR 1 backend (`legacy/pear1`):** read AIR 3.1 `.air` text, which pfrontc stopped emitting at rung 14b (default output is AIR 4.0). Its fixtures (`tests/exec/pear/`, `tests/exec/`) record where the frozen backend stood; an AIR 4 consumer is the Runtime ABI work ahead (see `docs/dev/AIR4_NEEDS.md`).
+* **Legacy PEAR 1 backend (`legacy/pear1`):** read AIR 3.1 `.air` text, which pfrontc stopped emitting at rung 14b (default output is AIR 4.0). Its fixtures (`tests/exec/pear/`, `tests/exec/`) record where the frozen backend stood; an AIR 4 consumer is the Runtime ABI work ahead — the contract, C providers, and extern gate landed at rung 15a (`docs/specs/RUNTIME_ABI.md`), execution still pending (see `docs/dev/AIR4_NEEDS.md`).
 * **Examples:** 21/37 are front-end error-free; the 16 preserved broken showcases are labeled in `examples/README.md` and `examples/STATUS.tsv`. AIR artifacts are diagnostic output, not proof of native execution.
 * **Theory passes:** Analyses and optimizations have varying consumer coverage; don't infer runtime support from an advisory counter or checklist.
 

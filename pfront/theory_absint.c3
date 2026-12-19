@@ -562,7 +562,7 @@ fn Interval AbstractState.get_interval(AbstractState* s, Node* binder)
 fn void AbstractState.join(AbstractState* dst, AbstractState* src)
 {
     if (!src.reachable) { return; }
-    if (!dst.reachable) { *dst = *src; return; }
+    if (!dst.reachable) { pfront_core::memcpy((void*)dst, (void*)src, AbstractState::size); return; }
     for (usz i = 0; i < src.count; i++)
     {
         VarState* sv = &src.vars[i];
@@ -1164,11 +1164,11 @@ fn void AbstractInterpreter.transfer(AbstractInterpreter* ai, Node* s, int depth
                 if (then_state != null) { free((void*)then_state); }
                 return;
             }
-            *entry = ai.state;
+            pfront_core::memcpy((void*)entry, (void*)&ai.state, AbstractState::size);
             ai.assume(cond, true, depth + 1);
             ai.transfer(s.child(1), depth + 1);
-            *then_state = ai.state;
-            ai.state = *entry;
+            pfront_core::memcpy((void*)then_state, (void*)&ai.state, AbstractState::size);
+            pfront_core::memcpy((void*)&ai.state, (void*)entry, AbstractState::size);
             ai.assume(cond, false, depth + 1);
             if (s.child_count >= 3) { ai.transfer(s.child(2), depth + 1); }
             // A branch that returned contributes nothing to the merge, so
@@ -1207,15 +1207,15 @@ fn void AbstractInterpreter.transfer(AbstractInterpreter* ai, Node* s, int depth
             ai.brk = brk_acc;
             ai.cont = cont_acc;
             ai.quiet_decided = ai.quiet_decided + 1;
-            *head = ai.state;
+            pfront_core::memcpy((void*)head, (void*)&ai.state, AbstractState::size);
             for (int iter = 0; iter < AI_MAX_ITERS; iter++)
             {
                 ai.iterations = ai.iterations + 1;
-                *prev = *head;
-                ai.state = *head;
+                pfront_core::memcpy((void*)prev, (void*)head, AbstractState::size);
+                pfront_core::memcpy((void*)&ai.state, (void*)head, AbstractState::size);
                 ai.eval(s.child(0), depth + 1);
                 ai.assume(s.child(0), true, depth + 1);
-                if (!ai.state.reachable) { ai.state = *head; break; }   // loop never entered
+                if (!ai.state.reachable) { pfront_core::memcpy((void*)&ai.state, (void*)head, AbstractState::size); break; }   // loop never entered
                 ai.transfer(body, depth + 1);
                 // The end of the body and every `continue` flow back to the head.
                 if (cont_acc.reachable) { ai.state.join(cont_acc); cont_acc.reachable = false; }
@@ -1232,12 +1232,12 @@ fn void AbstractInterpreter.transfer(AbstractInterpreter* ai, Node* s, int depth
             // only meaningful against the invariant, never against iteration 1.
             if (ai.quiet_decided == 0)
             {
-                ai.state = *head;
+                pfront_core::memcpy((void*)&ai.state, (void*)head, AbstractState::size);
                 ai.assume(s.child(0), true, depth + 1);
                 if (ai.state.reachable) { ai.transfer(body, depth + 1); }
             }
             // Exit: the head with the guard false, joined with every `break`.
-            ai.state = *head;
+            pfront_core::memcpy((void*)&ai.state, (void*)head, AbstractState::size);
             ai.assume(s.child(0), false, depth + 1);
             if (brk_acc.reachable) { ai.state.join(brk_acc); }
             ai.brk = saved_brk;

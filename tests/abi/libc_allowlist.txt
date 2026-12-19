@@ -1,0 +1,10 @@
+# libc allowlist — tests/abi/gate.py (docs/specs/RUNTIME_ABI.md §3).
+# Symbols the emitted corpus may import that resolve from the system
+# C library / pthreads at link time. Whitespace-separated; # comments.
+# Memory (emitted by air4 for heap boxes / source #extern bindings):
+malloc free realloc memcpy memmove memset
+# Strings / math / stdio / POSIX:
+strlen strcmp sqrt fseek ftell read write
+# Threads (tests/pfront/96_session, legacy tls01):
+pthread_create pthread_join pthread_mutex_init pthread_mutex_lock
+pthread_mutex_unlock pthread_cond_init pthread_cond_signal pthread_cond_wait

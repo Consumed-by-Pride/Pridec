@@ -9105,8 +9105,9 @@ fn bool global_accessors(Ctx* c, Node* g, TyInfo* gty, char* rd, char* wr, usz c
 
 // `syscall(nr, a…)` — one extern import per operand count:
 // `extern def @syscall_<n>(i64 x n) -> i64;`. AIR 4 has no syscall
-// instruction, so the call resolves against that import (check-only — the
-// runtime ABI mapping belongs to a later rung). Operands are checked as
+// instruction, so the call resolves against that import (the runtime
+// mapping is docs/specs/RUNTIME_ABI.md §2, providers runtime/pride_abi.c).
+// Operands are checked as
 // i64 and the result is i64, matching legacy Low (expr with want t_i64).
 fn Val lower_syscall(Ctx* c, Node* e, char* preferred) @noinline
 {

@@ -88,7 +88,7 @@ PEAR_IR   := $(AIR_CORE) $(AIR4_EMIT)
 SOURCES   := $(PFRONT) $(PEAR_IR) $(THEORY)
 
 # ── Top-level targets ───────────────────────────────────────────────────
-.PHONY: all c3c lint-pride test test-pfront test-conform test-fmt test-bounty test-grown test-tokei test-harness test-experiments test-subtype test-type-store air4-checker pieparser clean
+.PHONY: all c3c lint-pride test test-pfront test-conform test-fmt test-bounty test-grown test-tokei test-harness test-experiments test-subtype test-type-store test-runtime test-abi-gate air4-checker pieparser clean
 
 all: $(BINARY)
 
@@ -127,7 +127,7 @@ c3c:
 	@$(C3C) --version >/dev/null && echo "c3c available: $(C3C)"
 
 # ── Tests ───────────────────────────────────────────────────────────────
-test: test-vision test-pfront test-conform test-fmt test-harness test-experiments test-subtype test-type-store test-bounty test-grown test-tokei test-runtime
+test: test-vision test-pfront test-conform test-fmt test-harness test-experiments test-subtype test-type-store test-bounty test-grown test-tokei test-runtime test-abi-gate
 
 # The goal sentence exists in exactly one place -- the owner's words -- and is
 # quoted in the four files a new agent is told to read. This checks it is still
@@ -240,6 +240,16 @@ test-runtime:
 	$(CC) -O2 -std=c11 -Wall -Wextra -Iruntime -o /tmp/pride_hose_test \
 		tests/runtime/test_hose.c runtime/pride_hose.c
 	/tmp/pride_hose_test
+	$(CC) -O2 -std=c11 -Wall -Wextra -Iruntime -o /tmp/pride_abi_test \
+		tests/runtime/test_abi.c runtime/pride_abi.c
+	/tmp/pride_abi_test
+
+# Extern-resolution gate: every `extern def` in emitted corpus .air must
+# resolve to runtime/, the libc allowlist, or the owed ledger
+# (docs/specs/RUNTIME_ABI.md §1). Needs pfrontc; emission runs in parallel.
+.PHONY: test-abi-gate
+test-abi-gate: $(BINARY)
+	python3 tests/abi/gate.py
 
 # examples/tokei/stress.pie is generated: its value is the number of functions,
 # not their content. Regenerate and diff to prove the checked-in file is current
