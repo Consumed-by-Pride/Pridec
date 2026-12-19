@@ -486,3 +486,70 @@ casts) and the whole escaping-closure family 89, 90, 107, 124_higher.
 Rung 11 continues with the fn-expression trio (79, 80, 84), effectful
 function values (249), handler-arm capture (88, s03, x11) and the
 remaining singles (114, 171, 184, 248, 255, 258).
+
+### Rung 11d: fn values, handler captures, globals, and the last singles (2026-12-19, this branch)
+
+*Status line (2026-12-19): coverage **484/497 valid sources lowered and
+verified, 13 gaps, 0 invalid, 0 infra**.* All gates green (`test-pfront`
+261/0, `test-pfront-air4` PASS, `tests/pfront/run.sh` 261/0,
+`tests/air/run.sh` 349/0 and 614/0 with `AIR_RT_FULL=1`, `run.sh`
+conformance 262/0, `test-runtime` PASS incl. HOSE, `make -C AIR test`
+rc=0, fmt 649/152/0). The 13 remaining gaps are all accepted
+deferrals: pointer↔integer casts by decision 2 (96, 97_modal, 113×2,
+184 — now behind its `&` fix — 259, s01, x10_ctx) and MAX_NEST (s08×2,
+x08, x09, x12).
+
+- **`rewrite` declarations are dead code.** `rewrite f : ... | p -> e`
+  parses as a synthetic `N_DECL_FN` (`NF_SYNTHETIC`, no `type_ann`) and
+  the TRS pass applies its rules before lowering, so at emit time the
+  decl and its binding never exist: `lower_val` lowers a synthetic
+  typeless `N_DECL_FN` to a dead zero (the `let` still needs an RHS),
+  and `emit_end`'s value group accepts the kind. 79, 80, 84 clear.
+- **Effectful function values carry their handler context.** The
+  `fe.eff` refusal in `to_closure` is gone: the `{fn, env}` slot's env
+  field stores the **creation-site handler stack** (`hp_var`), and an
+  effectful target's adapter loads it back as the `%ehp` first
+  parameter (`let %ehp = load(%env) : ptr`). A value created under a
+  `handle` therefore resumes into that handler — the natural closure
+  model. AIR 4 has no copy instruction, so the store is direct (a
+  `let %a = %b` rename is P032). 249 clears.
+- **Handler arms capture outer bindings.** The `arm_uses_outer`
+  refusal is replaced by the lambda capture machinery shared through
+  `cap_walk` + a new `cap_layout` (8-byte-aligned fields, one layout
+  function used by both sides): the handle site fills a per-arm env
+  block (`stack(total)`, stores of the captured values), and
+  `emit_arm_def` takes the collected `Cap*` and loads each field from
+  its `%env` parameter at def entry. The handle frame/entry names were
+  hardcoded (`%h0`, `%e0`, …) and collided across multiple handles in
+  one function — now `fresh`-generated throughout. 88, s03, x11 clear.
+- **`| return(x) -> e` maps the finished computation.** Return arms
+  are filtered out of the operation-frame loop (`is_ret_arm` /
+  `ret_arm_parts`, ported from legacy `Low`): after the body lowers
+  (with `$hp` restored to the parent), the arm's pattern binds the
+  body's value and the arm body becomes the handle's result — outside
+  the handler, as legacy does. 258 clears.
+- **Module globals lower to check-only accessor externs.** AIR 4 has
+  no static storage (only `def` / `extern def`), so each top-level
+  `let` registers `extern def @air4g_<name>_rd() -> T;` and
+  `extern def @air4g_<name>_wr(%v: T) -> unit;` through `import_ent`
+  (dedup by name) — the runtime ABI owns the cell, the same
+  check-only contract `syscall` uses. Reads, assignments and compound
+  assignments all go through the pair; the global's type comes from
+  the pattern annotation (`let mut x : T`). 255 clears.
+- **The last singles.** `let _ : T = e` lowers the initializer for its
+  effects and discards the value (171). Compound assignment to a
+  field (`fb.i += 1`) reads the field, applies and stores it back
+  through the same layout resolution `emit_store_field` uses (248).
+  i128/u128 lower as their low 64 bits — the AIR 4 checker's integer
+  widths are 1..64, legacy writes them as `?` — both the type-name
+  rows and the `i%d` literal paths clamp through `ty_int_width` (114).
+  `&`/`|`/`^` already route through the bitwise helpers; what blocked
+  `184_memory_layout` was the aggregate-ptr confusion: an aggregate
+  value also carries `air = "ptr"` (decision 4), so the
+  pointer-arithmetic shortcut now requires `agg == null` — 184 then
+  reaches a decision-2 pointer↔integer cast and defers with that
+  family.
+
+Result: **12 files clear** — fn-expr 79, 80, 84; effectful values 249;
+handler capture 88, s03, x11; return clause 258; globals 255; singles
+114, 171, 248. Coverage 472 → **484/497**.

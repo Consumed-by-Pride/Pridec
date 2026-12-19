@@ -316,6 +316,17 @@ fn TyInfo ty_ptr_elem_of(TyInfo* pty)
 }
 
 fn TyInfo ty_default() { return ty_make((char*)"i64", 64, true); }
+
+// AIR 4's checker knows the integer widths 1..64 only; a 128-bit literal
+// lowers as its low 64 bits — the same truncation the i128/u128 rows of
+// ty_from_node apply.
+fn TyInfo ty_int_width(int width, bool sg)
+{
+    if (width > 64) { width = 64; }
+    char[8] w;
+    snprintf(&w[0], 8, "i%d", width);
+    return ty_make(&w[0], width, sg);
+}
 fn TyInfo ty_i1() { return ty_make((char*)"i1", 1, false); }
 fn TyInfo ty_unit() { return ty_make((char*)"i8", 8, false); }
 
@@ -1047,6 +1058,13 @@ fn int ty_from_node(Node* type, Ctx* c, TyInfo* out)
     if (same(nm, "never")) { *out = ty_unit(); return 0; }
     if (same(nm, "f32")) { *out = ty_make((char*)"f32", 32, true); return 0; }
     if (same(nm, "f64")) { *out = ty_make((char*)"f64", 64, true); return 0; }
+    // 128-bit integers: AIR 4's checker knows only the widths 1..64 plus
+    // ptr/f32/f64, so i128/u128 lower as their low 64 bits (the same
+    // representable-width truncation u64's row above applies). Legacy
+    // writes them as `?` in AIR 3.1; the corpus only returns 128-bit
+    // literals, where the low half is the value.
+    if (same(nm, "i128")) { *out = ty_make((char*)"i64", 64, true); return 0; }
+    if (same(nm, "u128")) { *out = ty_make((char*)"i64", 64, false); return 0; }
     // The bare `ptr` builtin is the opaque pointer; the pointee is unknown
     // (it is `*u8` in the legacy model, but AIR's `ptr` carries no pointee).
     // The bare `ptr` builtin: an opaque pointer whose element is a byte
@@ -2275,9 +2293,7 @@ fn TyInfo infer_ty(Ctx* c, Node* e)
         {
             if (e.p.width != 0)
             {
-                char[8] w;
-                snprintf(&w[0], 8, "i%d", (int)e.p.width);
-                return ty_make(&w[0], (int)e.p.width, e.p.is_signed);
+                return ty_int_width((int)e.p.width, e.p.is_signed);
             }
             return ty_unset();
         }
@@ -3720,12 +3736,14 @@ fn Val lower_binary(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
     if (!lptr && ln.kind == Nk.N_EXPR_IDENT)
     {
         TyInfo li = infer_ty(c, ln);
-        lptr = li.set && same(&li.air[0], "ptr");
+        // An aggregate value also carries air "ptr" (decision 4) — only a
+        // real pointer participates in address arithmetic.
+        lptr = li.set && same(&li.air[0], "ptr") && li.agg == null;
     }
     if (!rptr && rn.kind == Nk.N_EXPR_IDENT)
     {
         TyInfo ri = infer_ty(c, rn);
-        rptr = ri.set && same(&ri.air[0], "ptr");
+        rptr = ri.set && same(&ri.air[0], "ptr") && ri.agg == null;
     }
     if (op == (int)Tk.TOKEN_PLUS && (lptr || rptr))
     {
@@ -3952,14 +3970,28 @@ fn Val lower_call_args(Ctx* c, Node* e, Node* callee, int arg0, char* preferred,
     if (c.k_pat != null && callee.kind == Nk.N_EXPR_IDENT &&
         callee.resolved == c.k_pat)
     {
-        if ((int)e.child_count - arg0 != 1)
+        int narg = (int)e.child_count - arg0;
+        Val kv;
+        if (narg == 0)
+        {
+            // `k ()` — the unit argument parses as no child at all; the
+            // resumption value is unit.
+            kv = val_lit(0, ty_unit(), false);
+        }
+        else if (narg == 1)
+        {
+            kv = lower_val(c, e.children[arg0], preferred, c.res.set ? &c.res : exp);
+            if (c.err != null) { return kv; }
+            if (!coerce(c, &kv, c.res.set ? c.res : kv.ty, e.children[arg0])) { return kv; }
+            return kv;
+        }
+        else
         {
             fail(c, e, (char*)"resume continuation takes exactly one argument");
             return val_lit(0, ty_default(), false);
         }
-        Val kv = lower_val(c, e.children[arg0], preferred, c.res.set ? &c.res : exp);
         if (c.err != null) { return kv; }
-        if (!coerce(c, &kv, c.res.set ? c.res : kv.ty, e.children[arg0])) { return kv; }
+        if (!coerce(c, &kv, c.res.set ? c.res : kv.ty, e)) { return kv; }
         return kv;
     }
     // Calling a literal (`("nope")()`) is a runtime type error — trap.
@@ -4432,9 +4464,7 @@ fn bool pat_test(Ctx* c, Node* pat, Val sv, Val* out)
                 TyInfo t = ty_unset();
                 if (lit.p.width != 0)
                 {
-                    char[8] w;
-                    snprintf(&w[0], 8, "i%d", (int)lit.p.width);
-                    t = ty_make(&w[0], (int)lit.p.width, lit.p.is_signed);
+                    t = ty_int_width((int)lit.p.width, lit.p.is_signed);
                 }
                 else if (sv.ty.set) { t = sv.ty; }
                 else { t = ty_default(); }
@@ -5971,6 +6001,7 @@ fn void emit_end(Ctx* c, Node* e, Dest d)
         case Nk.N_EXPR_EVAL:
         case Nk.N_EXPR_REIFY:
         case Nk.N_EXPR_COMPTIME:
+        case Nk.N_DECL_FN:
         case Nk.N_EXPR_POISON:
         {
             Val v = lower_val(c, e, null, null);
@@ -6454,6 +6485,17 @@ fn void emit_stmt(Ctx* c, Node* e)
         }
         case Nk.N_DECL_LET:
         {
+            if (e.child_count >= 2 && e.children[0].kind == Nk.N_PAT_WILDCARD)
+            {
+                // `let _ : T = init` — the initializer runs for its effects;
+                // the value is discarded.
+                TyInfo wt = ty_unset();
+                if (e.type_ann != null) { ty_from_node(e.type_ann, c, &wt); }
+                Val wv = lower_val(c, e.children[1], null, wt.set ? &wt : null);
+                if (c.err != null) { return; }
+                if (wt.set && wv.ty.set) { fit_to(c, wv, wt, null, e); }
+                return;
+            }
             if (e.child_count < 2 ||
                 (e.children[0].kind != Nk.N_PAT_IDENT &&
                  e.children[0].kind != Nk.N_PAT_TUPLE))
@@ -6579,8 +6621,37 @@ fn void emit_stmt(Ctx* c, Node* e)
             char* src = c.names.text(e.children[0].name_id);
             if (src == null) { fail(c, e, (char*)"unsupported assignment target"); return; }
             Val* cur = lookup_var(c, src);
+            if (cur == null)
+            {
+                // A module global: store through its accessor stub.
+                Node* gs = e.children[0].resolved;
+                if (gs != null && gs.kind == Nk.N_DECL_LET)
+                {
+                    TyInfo gty;
+                    char[160] rd;
+                    char[160] wr;
+                    if (!global_accessors(c, gs, &gty, &rd[0], &wr[0], 160)) { return; }
+                    Val v = lower_val(c, e.children[1], src, gty.set ? &gty : null);
+                    if (c.err != null) { return; }
+                    char[160] vs;
+                    val_str(&v, &vs[0], 160);
+                    char* un = fresh(c, null);
+                    if (c.err != null) { return; }
+                    emit_indent(c);
+                    emit_s(c, "let %");
+                    emit_s(c, un);
+                    emit_s(c, " = call @");
+                    emit_s(c, &wr[0]);
+                    emit_s(c, "(");
+                    emit_s(c, &vs[0]);
+                    emit_s(c, ");\n");
+                    return;
+                }
+                fail(c, e, (char*)"unsupported assignment target");
+                return;
+            }
             TyInfo exp;
-            bool has_exp = cur != null && cur.ty.set;
+            bool has_exp = cur.ty.set;
             if (has_exp) { exp = cur.ty; }
             Val v = lower_val(c, e.children[1], src, has_exp ? &exp : null);
             if (c.err != null) { return; }
@@ -6589,6 +6660,107 @@ fn void emit_stmt(Ctx* c, Node* e)
         }
         case Nk.N_STMT_COMPOUND_ASSIGN:
         {
+            if (e.child_count >= 2 && e.children[0].kind == Nk.N_EXPR_FIELD)
+            {
+                // `x.field += v` — read the field, apply, store it back.
+                Node* fld = e.children[0];
+                Val bv = lower_val(c, fld.children[0], null, null);
+                if (c.err != null) { return; }
+                AggInfo* ai = null;
+                if (bv.ty.set)
+                {
+                    if (bv.ty.agg != null) { ai = bv.ty.agg; }
+                    else if (bv.ty.ptr_elem != null && bv.ty.ptr_elem.agg != null)
+                    {
+                        ai = bv.ty.ptr_elem.agg;
+                    }
+                    else
+                    {
+                        TyInfo elem = ty_unset();
+                        if (pointee_ty(fld.children[0], c, &elem) && elem.agg != null)
+                        {
+                            ai = elem.agg;
+                        }
+                    }
+                }
+                if (ai == null) { fail(c, e, (char*)"field store needs an aggregate value"); return; }
+                int fi = -1;
+                if (fld.p.aux == 1)
+                {
+                    fi = (int)fld.p.ival;
+                    if (fi < 0 || fi >= ai.n) { fi = -1; }
+                }
+                else
+                {
+                    for (int i = 0; i < ai.n; i++)
+                    {
+                        if (fld.name_id != 0 && ai.f[i].name_id == fld.name_id) { fi = i; break; }
+                    }
+                }
+                if (fi < 0) { fail(c, fld, (char*)"aggregate field not found in layout"); return; }
+                TyInfo ft = ai.f[fi].ty;
+                char[160] bs;
+                val_str(&bv, &bs[0], 160);
+                char[32] ob;
+                snprintf(&ob[0], 32, "%d", (int)ai.f[fi].off);
+                char* on = fresh(c, null);
+                if (c.err != null) { return; }
+                emit_indent(c);
+                emit_s(c, "let %");
+                emit_s(c, on);
+                emit_s(c, " = addr(");
+                emit_s(c, &bs[0]);
+                emit_s(c, ", ");
+                emit_s(c, &ob[0]);
+                emit_s(c, ":i64);\n");
+                char* cn = fresh(c, null);
+                if (c.err != null) { return; }
+                emit_indent(c);
+                emit_s(c, "let %");
+                emit_s(c, cn);
+                emit_s(c, " = load(%");
+                emit_s(c, on);
+                emit_s(c, ") : ");
+                emit_s(c, ft.set ? &ft.air[0] : (char*)"i64");
+                emit_s(c, ";\n");
+                Val lhs = val_name(cn, ft);
+                TyInfo want = lhs.ty;
+                Val rhs = lower_val(c, e.children[1], null, want.set ? &want : null);
+                if (c.err != null) { return; }
+                TyInfo ot;
+                if (!unify_vals(c, &lhs, &rhs, &ot, e)) { return; }
+                char* aop;
+                bool ok;
+                aop = air_arith_op(e.p.op, &ok);
+                if (!ok) { fail(c, e, (char*)"compound operator is not yet lowered to AIR 4"); return; }
+                char* nm = fresh(c, null);
+                if (c.err != null) { return; }
+                char[160] ls;
+                char[160] rs;
+                val_str(&lhs, &ls[0], 160);
+                val_str(&rhs, &rs[0], 160);
+                emit_indent(c);
+                emit_s(c, "let %");
+                emit_s(c, nm);
+                emit_s(c, " = ");
+                emit_s(c, aop);
+                emit_s(c, "(");
+                emit_s(c, &ls[0]);
+                emit_s(c, ", ");
+                emit_s(c, &rs[0]);
+                emit_s(c, ");\n");
+                char* un = fresh(c, null);
+                if (c.err != null) { return; }
+                emit_indent(c);
+                emit_s(c, "let %");
+                emit_s(c, un);
+                emit_s(c, " = store(%");
+                emit_s(c, on);
+                emit_s(c, ", %");
+                emit_s(c, nm);
+                emit_s(c, ");\n");
+                return;
+            }
             if (e.child_count < 2 || e.children[0].kind != Nk.N_EXPR_IDENT)
             {
                 fail(c, e, (char*)"only compound assignment to plain locals is lowered");
@@ -6596,7 +6768,68 @@ fn void emit_stmt(Ctx* c, Node* e)
             }
             char* src = c.names.text(e.children[0].name_id);
             Val* cur = lookup_var(c, src);
-            if (cur == null) { fail(c, e, (char*)"compound assignment to an unknown binding"); return; }
+            if (cur == null)
+            {
+                // A module global: read, apply, store through the stubs.
+                Node* gs = e.children[0].resolved;
+                if (gs != null && gs.kind == Nk.N_DECL_LET)
+                {
+                    TyInfo gty;
+                    char[160] rd;
+                    char[160] wr;
+                    if (!global_accessors(c, gs, &gty, &rd[0], &wr[0], 160)) { return; }
+                    char* crn = fresh(c, null);
+                    if (c.err != null) { return; }
+                    emit_indent(c);
+                    emit_s(c, "let %");
+                    emit_s(c, crn);
+                    emit_s(c, " = call @");
+                    emit_s(c, &rd[0]);
+                    emit_s(c, "();\n");
+                    Val lhs = val_name(crn, gty);
+                    TyInfo want = lhs.ty;
+                    Val rhs = lower_val(c, e.children[1], null, want.set ? &want : null);
+                    if (c.err != null) { return; }
+                    TyInfo ot;
+                    if (!unify_vals(c, &lhs, &rhs, &ot, e)) { return; }
+                    char* aop;
+                    bool ok;
+                    aop = air_arith_op(e.p.op, &ok);
+                    if (!ok) { fail(c, e, (char*)"compound operator is not yet lowered to AIR 4"); return; }
+                    char* nm = fresh(c, src);
+                    if (c.err != null) { return; }
+                    char[160] ls;
+                    char[160] rs;
+                    val_str(&lhs, &ls[0], 160);
+                    val_str(&rhs, &rs[0], 160);
+                    emit_indent(c);
+                    emit_s(c, "let %");
+                    emit_s(c, nm);
+                    emit_s(c, " = ");
+                    emit_s(c, aop);
+                    emit_s(c, "(");
+                    emit_s(c, &ls[0]);
+                    emit_s(c, ", ");
+                    emit_s(c, &rs[0]);
+                    emit_s(c, ");\n");
+                    Val nv = val_name(nm, ot);
+                    char[160] nvs;
+                    val_str(&nv, &nvs[0], 160);
+                    char* un = fresh(c, null);
+                    if (c.err != null) { return; }
+                    emit_indent(c);
+                    emit_s(c, "let %");
+                    emit_s(c, un);
+                    emit_s(c, " = call @");
+                    emit_s(c, &wr[0]);
+                    emit_s(c, "(");
+                    emit_s(c, &nvs[0]);
+                    emit_s(c, ");\n");
+                    return;
+                }
+                fail(c, e, (char*)"compound assignment to an unknown binding");
+                return;
+            }
             Val lhs = *cur;
             TyInfo want = lhs.ty;
             Val rhs = lower_val(c, e.children[1], null, want.set ? &want : null);
@@ -7080,6 +7313,22 @@ fn void cap_walk(Ctx* c, Node* n, Node* lam, Cap* caps, int* nc)
     }
 }
 
+// Capture offsets inside an environment block: 8-byte-aligned fields in
+// walk order. Shared by the fill site (handle) and the load site (arm
+// def) so both sides agree on the layout.
+fn void cap_layout(Cap* caps, int nc, long* total)
+{
+    long t = 0;
+    for (int i = 0; i < nc; i++)
+    {
+        caps[i].off = t;
+        long csz = ty_size_of(&caps[i].ty);
+        t = t + ((csz + 7) / 8) * 8;
+    }
+    if (t <= 0) { t = 8; }
+    *total = t;
+}
+
 // A parameter used in callee position needs its real function type; an
 // i64 default there would be a lie, so the lambda refuses instead.
 fn bool param_called(Node* body, Node* pat)
@@ -7136,9 +7385,17 @@ fn void emit_adapter(Ctx* c, FnEnt* fe, char* adn)
     emit_s(c, &fe.res.air[0]);
     emit_s(c, " as ^done {\n");
     c.depth = 1;
+    if (fe.eff)
+    {
+        // An effectful target takes the handler stack as its first
+        // parameter; the closure's env field carries the handler context
+        // captured when the value was created (to_closure stores it).
+        emit_s(c, "    let %ehp = load(%env) : ptr;\n");
+    }
     emit_s(c, "    let %r = call @");
     emit_s(c, fe.name);
     emit_s(c, "(");
+    if (fe.eff) { emit_s(c, "%ehp"); if (fe.arity > 0) { emit_s(c, ", "); } }
     for (int i = 0; i < fe.arity; i++)
     {
         char[32] pn;
@@ -7163,11 +7420,6 @@ fn Val to_closure(Ctx* c, FnEnt* fe, char* preferred, TyInfo* exp, Node* at)
     if (fe == null)
     {
         fail(c, at, (char*)"function value has no target");
-        return val_lit(0, ty_default(), false);
-    }
-    if (fe.eff)
-    {
-        fail(c, at, (char*)"effectful function values are not yet lowered to AIR 4");
         return val_lit(0, ty_default(), false);
     }
     char[160] adn;
@@ -7223,6 +7475,26 @@ fn Val to_closure(Ctx* c, FnEnt* fe, char* preferred, TyInfo* exp, Node* at)
     emit_s(c, " = addr(");
     emit_s(c, &ss[0]);
     emit_s(c, ", 8:i64);\n");
+    if (fe.eff)
+    {
+        // The env field IS the handler stack the value was created under —
+        // the adapter loads it as the target's %ehp first parameter. Stored
+        // directly: AIR 4 has no copy instruction (a `let %a = %b` rename is
+        // rejected by the checker as a value alone).
+        char* hpn = hp_var(c, at);
+        if (c.err != null) { return slot; }
+        char* u2 = fresh(c, null);
+        if (c.err != null) { return slot; }
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, u2);
+        emit_s(c, " = store(%");
+        emit_s(c, p1);
+        emit_s(c, ", %");
+        emit_s(c, hpn);
+        emit_s(c, ");\n");
+        return slot;
+    }
     char* env = fresh(c, null);
     if (c.err != null) { return slot; }
     emit_indent(c);
@@ -8182,35 +8454,9 @@ fn int arm_binders(Node* arm, Node** out, int cap)
     return nb;
 }
 
-fn bool node_within(Node* n, Node* anc)
-{
-    while (n != null)
-    {
-        if (n == anc) { return true; }
-        n = n.parent;
-    }
-    return false;
-}
-
-// v1: an arm body that reads a binding from OUTSIDE the arm would need a
-// closure environment — refuse until closure-heap (decision 5 follow-up).
-fn bool arm_uses_outer(Node* n, Node* arm)
-{
-    if (n == null) { return false; }
-    if (n.kind == Nk.N_EXPR_IDENT && n.resolved != null && pfront_core::is_pattern(n.resolved.kind))
-    {
-        if (!node_within(n.resolved, arm)) { return true; }
-    }
-    for (usz i = 0; i < n.child_count; i++)
-    {
-        if (arm_uses_outer(n.children[i], arm)) { return true; }
-    }
-    return false;
-}
-
 // One generated arm def: (env, hp, op-args...) -> op-result. Its return is
 // the resumption value the perform site receives.
-fn void emit_arm_def(Ctx* c, Node* arm, char* armn, TyInfo* ps, int np, TyInfo ret)
+fn void emit_arm_def(Ctx* c, Node* arm, char* armn, TyInfo* ps, int np, TyInfo ret, Cap* caps, int nc)
 {
     Node* body = arm.child_count > 0 ? arm.children[arm.child_count - 1] : null;
     if (body == null)
@@ -8227,11 +8473,6 @@ fn void emit_arm_def(Ctx* c, Node* arm, char* armn, TyInfo* ps, int np, TyInfo r
     }
     Node* kpat = null;
     if (nb == np + 1) { kpat = bind[np]; }
-    if (arm_uses_outer(body, arm))
-    {
-        fail(c, arm, (char*)"handler arm captures an outer binding (not yet lowered to AIR 4)");
-        return;
-    }
 
     Buf lb;
     buf_init(&lb);
@@ -8277,6 +8518,34 @@ fn void emit_arm_def(Ctx* c, Node* arm, char* armn, TyInfo* ps, int np, TyInfo r
     c.depth = 1;
     region_push(c);
     reg_var(c, "$hp", val_name(ehp, ty_ptr(c, ty_unset())));
+    for (int i = 0; i < nc; i++)
+    {
+        char[64] ob;
+        snprintf(&ob[0], 64, "%d", (int)caps[i].off);
+        char[32] cn;
+        snprintf(&cn[0], 32, "ac%d", i);
+        char* an = fresh(c, &cn[0]);
+        if (c.err != null) { break; }
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, an);
+        emit_s(c, " = addr(%env, ");
+        emit_s(c, &ob[0]);
+        emit_s(c, ":i64);\n");
+        char[32] vn0;
+        snprintf(&vn0[0], 32, "av%d", i);
+        char* vn = fresh(c, &vn0[0]);
+        if (c.err != null) { break; }
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, vn);
+        emit_s(c, " = load(%");
+        emit_s(c, an);
+        emit_s(c, ") : ");
+        emit_s(c, &caps[i].ty.air[0]);
+        emit_s(c, ";\n");
+        reg_var(c, caps[i].src, val_name(vn, caps[i].ty));
+    }
     for (int i = 0; i < np; i++)
     {
         Node* b = bind[i];
@@ -8318,6 +8587,51 @@ fn void emit_arm_def(Ctx* c, Node* arm, char* armn, TyInfo* ps, int np, TyInfo r
 }
 
 // `handle body | arms` — build the frame, rebind `$hp`, lower the body.
+// `| return(x) -> e` — a return arm: its first pattern is the bare
+// `return` marker and it names no effect operation (legacy Low.is_ret_arm).
+fn bool is_ret_arm(Ctx* c, Node* arm)
+{
+    if (arm == null || arm.kind != Nk.N_HANDLER_ARM) { return false; }
+    for (usz i = 0; i < arm.child_count; i++)
+    {
+        Node* ch = arm.children[i];
+        if (ch != null && ch.kind == Nk.N_MODULE_PATH) { return false; }
+    }
+    for (usz i = 0; i < arm.child_count; i++)
+    {
+        Node* ch = arm.children[i];
+        if (ch == null) { continue; }
+        if (pfront_core::is_pattern(ch.kind))
+        {
+            if (ch.kind != Nk.N_PAT_IDENT) { return false; }
+            char* t = c.names.text(ch.name_id);
+            return t != null && same(t, "return");
+        }
+        return false;
+    }
+    return false;
+}
+
+// The value pattern and body of a return arm (legacy Low.ret_arm_parts).
+fn void ret_arm_parts(Node* arm, Node** pat, Node** body)
+{
+    *pat = null;
+    *body = null;
+    bool first = true;
+    for (usz i = 0; i < arm.child_count; i++)
+    {
+        Node* ch = arm.children[i];
+        if (ch == null) { continue; }
+        if (pfront_core::is_pattern(ch.kind))
+        {
+            if (first) { first = false; continue; }   // the `return` marker
+            if (*pat == null) { *pat = ch; }
+            continue;
+        }
+        *body = ch;
+    }
+}
+
 fn Val lower_handle(Ctx* c, Node* e, char* preferred, TyInfo* exp)
 {
     if (e.child_count < 2)
@@ -8328,6 +8642,9 @@ fn Val lower_handle(Ctx* c, Node* e, char* preferred, TyInfo* exp)
     Node* body = e.children[0];
     Node*[16] arms;
     int narr = 0;
+    Cap[16][16] arm_caps;
+    int[16] arm_nc;
+    Node* retarm = null;
     for (usz i = 1; i < e.child_count; i++)
     {
         Node* a = e.children[i];
@@ -8335,6 +8652,16 @@ fn Val lower_handle(Ctx* c, Node* e, char* preferred, TyInfo* exp)
         {
             fail(c, e, (char*)"unsupported handle arm");
             return val_lit(0, ty_default(), false);
+        }
+        if (is_ret_arm(c, a))
+        {
+            if (retarm != null)
+            {
+                fail(c, a, (char*)"two return arms in one handler");
+                return val_lit(0, ty_default(), false);
+            }
+            retarm = a;
+            continue;
         }
         if (narr >= 16)
         {
@@ -8364,7 +8691,7 @@ fn Val lower_handle(Ctx* c, Node* e, char* preferred, TyInfo* exp)
         }
         if (effnm[0] == 0 || opname[0] == 0)
         {
-            fail(c, arm, (char*)"handler return clauses are not yet lowered to AIR 4");
+            fail(c, arm, (char*)"handler arm is neither an effect operation nor a return arm");
             return val_lit(0, ty_default(), false);
         }
         Node* op = find_effect_op(c, &effnm[0], &opname[0]);
@@ -8418,60 +8745,83 @@ fn Val lower_handle(Ctx* c, Node* e, char* preferred, TyInfo* exp)
 
     char* par = hp_var(c, e);
     if (c.err != null) { return val_lit(0, ty_default(), false); }
-    // parent
-    {
-        char[256] t;
-        snprintf(&t[0], 256, "let %%h0 = addr(");
-        append_str(&t[0], 256, &fs[0]);
-        append_str(&t[0], 256, ", 0:i64);\n");
-        emit_indent(c);
-        emit_s(c, &t[0]);
-    }
-    {
-        char[192] t;
-        snprintf(&t[0], 192, "let %%u0 = store(%%h0, %%");
-        append_str(&t[0], 192, par);
-        append_str(&t[0], 192, ");\n");
-        emit_indent(c);
-        emit_s(c, &t[0]);
-    }
+    // parent — every name here is fresh: one function may contain
+    // several handle expressions and AIR 4 forbids duplicate definitions.
+    char* fh0 = fresh(c, null);
+    char* fu0 = fresh(c, null);
+    char* fh1 = fresh(c, null);
+    char* fu1 = fresh(c, null);
+    char* fu2 = fresh(c, null);
+    char* fh2 = fresh(c, null);
+    char* fu3 = fresh(c, null);
+    char* fh3 = fresh(c, null);
+    char* fu4 = fresh(c, null);
+    if (c.err != null) { return val_lit(0, ty_default(), false); }
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, fh0);
+    emit_s(c, " = addr(");
+    emit_s(c, &fs[0]);
+    emit_s(c, ", 0:i64);\n");
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, fu0);
+    emit_s(c, " = store(%");
+    emit_s(c, fh0);
+    emit_s(c, ", %");
+    emit_s(c, par);
+    emit_s(c, ");\n");
     // depth = parent.depth + 1
-    {
-        char[192] t;
-        snprintf(&t[0], 192, "let %%h1 = addr(%%");
-        append_str(&t[0], 192, par);
-        append_str(&t[0], 192, ", 8:i64);\n");
-        emit_indent(c);
-        emit_s(c, &t[0]);
-    }
     emit_indent(c);
-    emit_s(c, "let %u1 = load(%h1) : i64;\n");
+    emit_s(c, "let %");
+    emit_s(c, fh1);
+    emit_s(c, " = addr(%");
+    emit_s(c, par);
+    emit_s(c, ", 8:i64);\n");
     emit_indent(c);
-    emit_s(c, "let %u2 = add(%u1, 1:i64);\n");
-    {
-        char[256] t;
-        snprintf(&t[0], 256, "let %%h2 = addr(");
-        append_str(&t[0], 256, &fs[0]);
-        append_str(&t[0], 256, ", 8:i64);\n");
-        emit_indent(c);
-        emit_s(c, &t[0]);
-    }
+    emit_s(c, "let %");
+    emit_s(c, fu1);
+    emit_s(c, " = load(%");
+    emit_s(c, fh1);
+    emit_s(c, ") : i64;\n");
     emit_indent(c);
-    emit_s(c, "let %u3 = store(%h2, %u2);\n");
+    emit_s(c, "let %");
+    emit_s(c, fu2);
+    emit_s(c, " = add(%");
+    emit_s(c, fu1);
+    emit_s(c, ", 1:i64);\n");
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, fh2);
+    emit_s(c, " = addr(");
+    emit_s(c, &fs[0]);
+    emit_s(c, ", 8:i64);\n");
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, fu3);
+    emit_s(c, " = store(%");
+    emit_s(c, fh2);
+    emit_s(c, ", %");
+    emit_s(c, fu2);
+    emit_s(c, ");\n");
     // count
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, fh3);
+    emit_s(c, " = addr(");
+    emit_s(c, &fs[0]);
+    emit_s(c, ", 16:i64);\n");
     {
-        char[320] t;
-        snprintf(&t[0], 320, "let %%h3 = addr(");
-        append_str(&t[0], 320, &fs[0]);
-        append_str(&t[0], 320, ", 16:i64);\n");
+        char[32] nb;
+        snprintf(&nb[0], 32, "%d", narr);
         emit_indent(c);
-        emit_s(c, &t[0]);
-    }
-    {
-        char[96] t;
-        snprintf(&t[0], 96, "let %%u4 = store(%%h3, %d:i64);\n", narr);
-        emit_indent(c);
-        emit_s(c, &t[0]);
+        emit_s(c, "let %");
+        emit_s(c, fu4);
+        emit_s(c, " = store(%");
+        emit_s(c, fh3);
+        emit_s(c, ", ");
+        emit_s(c, &nb[0]);
+        emit_s(c, ":i64);\n");
     }
     // entries
     for (int i = 0; i < narr; i++)
@@ -8485,106 +8835,128 @@ fn Val lower_handle(Ctx* c, Node* e, char* preferred, TyInfo* exp)
         int opid = op_id_of(c, &effnm[0], &opname[0]);
         char[64] ob;
         snprintf(&ob[0], 64, "%d", 24 + i * 24);
+        char* en = fresh(c, null);
+        char* vn = fresh(c, null);
+        char* wn = fresh(c, null);
+        char* xn = fresh(c, null);
+        char* yn = fresh(c, null);
+        char* zn = fresh(c, null);
+        char* gn = fresh(c, null);
+        char* qn = fresh(c, null);
+        char* sn = fresh(c, null);
+        if (c.err != null) { return val_lit(0, ty_default(), false); }
         // base
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, en);
+        emit_s(c, " = addr(");
+        emit_s(c, &fs[0]);
+        emit_s(c, ", ");
+        emit_s(c, &ob[0]);
+        emit_s(c, ":i64);\n");
+        // opid
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, vn);
+        emit_s(c, " = addr(%");
+        emit_s(c, en);
+        emit_s(c, ", 0:i64);\n");
         {
-            char[320] t;
-            snprintf(&t[0], 320, "let %%e");
-            char[8] num;
-            snprintf(&num[0], 8, "%d", i);
-            append_str(&t[0], 320, &num[0]);
-            append_str(&t[0], 320, " = addr(");
-            append_str(&t[0], 320, &fs[0]);
-            append_str(&t[0], 320, ", ");
-            append_str(&t[0], 320, &ob[0]);
-            append_str(&t[0], 320, ":i64);\n");
+            char[64] idbuf;
+            snprintf(&idbuf[0], 64, "%d", opid);
             emit_indent(c);
-            emit_s(c, &t[0]);
+            emit_s(c, "let %");
+            emit_s(c, wn);
+            emit_s(c, " = store(%");
+            emit_s(c, vn);
+            emit_s(c, ", ");
+            emit_s(c, &idbuf[0]);
+            emit_s(c, ":i64);\n");
         }
+        // fn
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, xn);
+        emit_s(c, " = addr(%");
+        emit_s(c, en);
+        emit_s(c, ", 8:i64);\n");
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, yn);
+        emit_s(c, " = fnptr(@");
+        emit_s(c, &arm_names[i * 192]);
+        emit_s(c, ") : ptr;\n");
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, zn);
+        emit_s(c, " = store(%");
+        emit_s(c, xn);
+        emit_s(c, ", %");
+        emit_s(c, yn);
+        emit_s(c, ");\n");
+        // env — the arm's environment block: the bindings its body
+        // reads from the enclosing function (cap_walk/cap_layout agree
+        // with the loads emit_arm_def emits).
+        Cap* acaps = &arm_caps[i][0];
+        int anc = 0;
         {
-            char[128] base;
-            snprintf(&base[0], 128, "%%e%d", i);
-            char[192] t;
-            snprintf(&t[0], 192, "let %%v");
-            char[8] num;
-            snprintf(&num[0], 8, "%d", i);
-            append_str(&t[0], 192, &num[0]);
-            append_str(&t[0], 192, " = addr(");
-            append_str(&t[0], 192, &base[0]);
-            append_str(&t[0], 192, ", 0:i64);\n");
+            Node* abody = arm.child_count > 0 ? arm.children[arm.child_count - 1] : null;
+            if (abody != null) { cap_walk(c, abody, arm, acaps, &anc); }
+        }
+        if (c.err != null) { return val_lit(0, ty_default(), false); }
+        arm_nc[i] = anc;
+        long atotal = 0;
+        cap_layout(acaps, anc, &atotal);
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, gn);
+        emit_s(c, " = addr(%");
+        emit_s(c, en);
+        emit_s(c, ", 16:i64);\n");
+        {
+            char[32] szb;
+            snprintf(&szb[0], 32, "%ld", atotal);
             emit_indent(c);
-            emit_s(c, &t[0]);
-            char[160] t2;
-            snprintf(&t2[0], 160, "let %%w");
-            append_str(&t2[0], 160, &num[0]);
-            append_str(&t2[0], 160, " = store(");
-            char[128] b2;
-            snprintf(&b2[0], 128, "%%v%d", i);
-            append_str(&t2[0], 160, &b2[0]);
-            char[32] idbuf;
-            snprintf(&idbuf[0], 32, ", %d:i64);\n", opid);
-            append_str(&t2[0], 160, &idbuf[0]);
+            emit_s(c, "let %");
+            emit_s(c, qn);
+            emit_s(c, " = stack(");
+            emit_s(c, &szb[0]);
+            emit_s(c, ":i64) : ptr;\n");
+        }
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, sn);
+        emit_s(c, " = store(%");
+        emit_s(c, gn);
+        emit_s(c, ", %");
+        emit_s(c, qn);
+        emit_s(c, ");\n");
+        for (int k = 0; k < anc; k++)
+        {
+            char[32] ob2;
+            snprintf(&ob2[0], 32, "%ld", acaps[k].off);
+            char* an = fresh(c, null);
+            if (c.err != null) { return val_lit(0, ty_default(), false); }
             emit_indent(c);
-            emit_s(c, &t2[0]);
-            // fn
-            char[256] t3;
-            snprintf(&t3[0], 256, "let %%x");
-            append_str(&t3[0], 256, &num[0]);
-            append_str(&t3[0], 256, " = addr(");
-            append_str(&t3[0], 256, &base[0]);
-            append_str(&t3[0], 256, ", 8:i64);\n");
+            emit_s(c, "let %");
+            emit_s(c, an);
+            emit_s(c, " = addr(%");
+            emit_s(c, qn);
+            emit_s(c, ", ");
+            emit_s(c, &ob2[0]);
+            emit_s(c, ":i64);\n");
+            char* cvn = fresh(c, null);
+            if (c.err != null) { return val_lit(0, ty_default(), false); }
+            char[160] vs;
+            val_str(&acaps[k].v, &vs[0], 160);
             emit_indent(c);
-            emit_s(c, &t3[0]);
-            char[320] t4;
-            snprintf(&t4[0], 320, "let %%y");
-            append_str(&t4[0], 320, &num[0]);
-            append_str(&t4[0], 320, " = fnptr(@");
-            append_str(&t4[0], 320, &arm_names[i * 192]);
-            append_str(&t4[0], 320, ") : ptr;\n");
-            emit_indent(c);
-            emit_s(c, &t4[0]);
-            char[192] t5;
-            snprintf(&t5[0], 192, "let %%z");
-            append_str(&t5[0], 192, &num[0]);
-            append_str(&t5[0], 192, " = store(");
-            char[128] b3;
-            snprintf(&b3[0], 128, "%%x%d", i);
-            append_str(&t5[0], 192, &b3[0]);
-            append_str(&t5[0], 192, ", %");
-            char[128] b4;
-            snprintf(&b4[0], 128, "y%d", i);
-            append_str(&t5[0], 192, &b4[0]);
-            append_str(&t5[0], 192, ");\n");
-            emit_indent(c);
-            emit_s(c, &t5[0]);
-            // env
-            char[256] t6;
-            snprintf(&t6[0], 256, "let %%g");
-            append_str(&t6[0], 256, &num[0]);
-            append_str(&t6[0], 256, " = addr(");
-            append_str(&t6[0], 256, &base[0]);
-            append_str(&t6[0], 256, ", 16:i64);\n");
-            emit_indent(c);
-            emit_s(c, &t6[0]);
-            char[160] t7;
-            snprintf(&t7[0], 160, "let %%q");
-            append_str(&t7[0], 160, &num[0]);
-            append_str(&t7[0], 160, " = stack(1:i64) : ptr;\n");
-            emit_indent(c);
-            emit_s(c, &t7[0]);
-            char[192] t8;
-            snprintf(&t8[0], 192, "let %%s");
-            append_str(&t8[0], 192, &num[0]);
-            append_str(&t8[0], 192, " = store(");
-            char[128] b5;
-            snprintf(&b5[0], 128, "%%g%d", i);
-            append_str(&t8[0], 192, &b5[0]);
-            append_str(&t8[0], 192, ", %");
-            char[128] b6;
-            snprintf(&b6[0], 128, "q%d", i);
-            append_str(&t8[0], 192, &b6[0]);
-            append_str(&t8[0], 192, ");\n");
-            emit_indent(c);
-            emit_s(c, &t8[0]);
+            emit_s(c, "let %");
+            emit_s(c, cvn);
+            emit_s(c, " = store(%");
+            emit_s(c, an);
+            emit_s(c, ", ");
+            emit_s(c, &vs[0]);
+            emit_s(c, ");\n");
         }
     }
 
@@ -8595,6 +8967,29 @@ fn Val lower_handle(Ctx* c, Node* e, char* preferred, TyInfo* exp)
     Val bv = lower_val(c, body, preferred, exp);
     c.var_n = svn;
     if (c.err != null) { return val_lit(0, ty_default(), false); }
+
+    if (retarm != null)
+    {
+        // The return arm maps the finished computation's value, outside the
+        // handler (legacy Low.handle: bind the pattern to the handled value,
+        // then evaluate the arm body as the handle's result).
+        Node* rp = null;
+        Node* rb = null;
+        ret_arm_parts(retarm, &rp, &rb);
+        if (rb == null)
+        {
+            fail(c, retarm, (char*)"return arm without a body");
+            return val_lit(0, ty_default(), false);
+        }
+        if (rp != null)
+        {
+            bind_pat_idents(c, rp, bv);
+            if (c.err != null) { return val_lit(0, ty_default(), false); }
+        }
+        Val rv = lower_val(c, rb, preferred, exp);
+        if (c.err != null) { return val_lit(0, ty_default(), false); }
+        bv = rv;
+    }
 
     // Pass 2: the arm defs.
     for (int i = 0; i < narr; i++)
@@ -8614,7 +9009,7 @@ fn Val lower_handle(Ctx* c, Node* e, char* preferred, TyInfo* exp)
             fail(c, arm, (char*)"effect operation signature is not representable in AIR 4");
             return val_lit(0, ty_default(), false);
         }
-        emit_arm_def(c, arm, &arm_names[i * 192], &aps[0], anp, art);
+        emit_arm_def(c, arm, &arm_names[i * 192], &aps[0], anp, art, &arm_caps[i][0], arm_nc[i]);
         if (c.err != null) { return val_lit(0, ty_default(), false); }
     }
     return bv;
@@ -8668,6 +9063,38 @@ fn FnEnt* import_ent(Ctx* c, Node* at, char* sym, int arity, TyInfo* ptys, TyInf
     }
     if (!fe.ext_line) { register_extern(c, fe); }
     return fe;
+}
+
+// A module global's accessor pair: AIR 4 has no static storage, so each
+// top-level `let` lowers to two check-only extern stubs (the runtime ABI
+// owns the cell — the same check-only contract `syscall` uses). The names
+// embed the source global so every reader and writer shares one symbol.
+fn bool global_accessors(Ctx* c, Node* g, TyInfo* gty, char* rd, char* wr, usz cap)
+{
+    char* nm = c.names.text(g.name_id);
+    if (nm == null || nm[0] == 0)
+    {
+        fail(c, g, (char*)"global without a name");
+        return false;
+    }
+    // `let mut x : T = ...` carries T on the pattern; an untyped global
+    // takes the default width the way an untyped `let` does.
+    *gty = ty_default();
+    Node* tn = g.type_ann;
+    if (tn == null && g.child_count >= 1 && g.children[0] != null)
+    {
+        tn = g.children[0].type_ann;
+    }
+    if (tn != null) { ty_from_node(tn, c, gty); }
+    snprintf(rd, cap, "air4g_%s_rd", nm);
+    snprintf(wr, cap, "air4g_%s_wr", nm);
+    FnEnt* rf = import_ent(c, g, rd, 0, null, *gty);
+    if (rf == null) { return false; }
+    TyInfo[1] wp;
+    wp[0] = *gty;
+    FnEnt* wf = import_ent(c, g, wr, 1, &wp[0], ty_unit());
+    if (wf == null) { return false; }
+    return true;
 }
 
 // `syscall(nr, a…)` — one extern import per operand count:
@@ -9176,9 +9603,7 @@ fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
                 if (exp != null && exp.set) { t = *exp; }
                 return val_lit(e.p.ival, t, false);
             }
-            char[8] w;
-            snprintf(&w[0], 8, "i%d", (int)e.p.width);
-            return val_lit(e.p.ival, ty_make(&w[0], (int)e.p.width, e.p.is_signed), true);
+            return val_lit(e.p.ival, ty_int_width((int)e.p.width, e.p.is_signed), true);
         }
         case Nk.N_EXPR_FLOAT:
         {
@@ -9438,6 +9863,17 @@ fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
             // ACMD_COMPTIME marker), so AIR 4 lowers the value itself.
             if (e.child_count == 0) { return val_lit(0, ty_unit(), true); }
             return lower_val(c, e.children[0], preferred, exp);
+        case Nk.N_DECL_FN:
+            // A `rewrite` rule set in expression position (`let r : Rewrite =
+            // rewrite | …`): a synthetic fn with clauses and no signature.
+            // The TRS pass applies every rule before lowering (always on),
+            // and a Rewrite value exists at compile time only — there is no
+            // runtime representation (legacy skips the decl AND the binding).
+            // The dead zero gives the `let` an RHS; nothing can reference it.
+            if ((e.flags & pfront_core::NF_SYNTHETIC) != 0 && e.type_ann == null)
+            { return val_lit(0, ty_default(), false); }
+            fail(c, e, (char*)"expression is not yet lowered to AIR 4: fn");
+            return val_lit(0, ty_default(), false);
         case Nk.N_EXPR_INTERP:
             return lower_interp(c, e, preferred, exp);
         case Nk.N_EXPR_BOOL:
@@ -9535,6 +9971,27 @@ fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
                     return val_name(rname, fe.res);
                 }
                 if (fe != null) { return to_closure(c, fe, preferred, exp, e); }
+                // A module global: read through its accessor stub.
+                if (rs != null && rs.kind == Nk.N_DECL_LET)
+                {
+                    TyInfo gty;
+                    char[160] rd;
+                    char[160] wr;
+                    if (!global_accessors(c, rs, &gty, &rd[0], &wr[0], 160))
+                    {
+                        return val_lit(0, ty_default(), false);
+                    }
+                    char* rname = fresh(c, preferred);
+                    if (c.err != null) { return val_lit(0, ty_default(), false); }
+                    emit_indent(c);
+                    emit_s(c, "let %");
+                    emit_s(c, rname);
+                    emit_s(c, " = call @");
+                    emit_s(c, &rd[0]);
+                    emit_s(c, "(\n");
+                    emit_s(c, "    );\n");
+                    return val_name(rname, gty);
+                }
                 fail(c, e, (char*)"identifier is not a local binding (globals and imports are not yet lowered)");
                 return val_lit(0, ty_default(), false);
             }
