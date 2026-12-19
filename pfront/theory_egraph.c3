@@ -945,12 +945,12 @@ fn Node* Saturator.optimise_with(Saturator* s, Node* term, theory_trs::RuleSet* 
 {
     if (!s.enabled || term == null || rules == null || rules.count == 0) { return term; }
     theory_trs::RuleSet* saved = s.rules;
+    defer s.rules = saved;
     s.eg.init(s.arena, s.diags, s.file);
     s.rules = rules;
-    Node* out = s.optimise(term);
-    s.rules = saved;
-    return out;
+    return s.optimise(term);
 }
+
 
 fn void Saturator.report(Saturator* s)
 {
