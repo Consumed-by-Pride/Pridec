@@ -1983,6 +1983,15 @@ fn Token lex_punct(Lexer* self) @private
             return make_token(TokenType.TOKEN_DOLLAR, start, 1, start_line, start_col);
 
         case '|':
+            // `|->` is the ASCII alias for ↦ (U+21A6) — typing the
+            // Unicode arrow on a QWERTY keyboard is awkward. The `|`
+            // itself is already consumed (the switch is preceded by one
+            // advance); two more cover `-` and `>`, for a 3-byte span.
+            if (peek(self) == '-' && peek_at(self, 1) == '>')
+            {
+                advance(self); advance(self);
+                return make_token(TokenType.TOKEN_MAPSTO, start, 3, start_line, start_col);
+            }
             return make_token(TokenType.TOKEN_PIPE, start, 1, start_line, start_col);
 
         case '&':
