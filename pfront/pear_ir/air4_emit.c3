@@ -10445,14 +10445,22 @@ fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
             bool vfloat = v.ty.air[0] == 'f';
             bool tfloat = to.air[0] == 'f';
             if (v.ty.width == to.width && vfloat == tfloat) { v.ty = to; return v; }
-            // Pointer <-> integer casts are a deferred pointer feature: the
-            // kernel has no conversion for them, so they refuse instead of
-            // pretending a trunc/zext can cross the families.
+            // Pointer <-> integer casts: the kernel has no conversion
+            // for them (decision 2). The untyped model cuts the path with
+            // a runtime trap instead of refusing — the same shape fit_to
+            // uses — and a pointer-to-pointer cast (including aggregates,
+            // which are also `ptr`) is a plain retag.
             if (!vfloat && !tfloat &&
                 (same(&v.ty.air[0], "ptr") || same(&to.air[0], "ptr")))
             {
-                fail(c, e, (char*)"pointer <-> integer casts are not yet lowered to AIR 4");
-                return val_lit(0, ty_default(), false);
+                if (same(&v.ty.air[0], "ptr") && same(&to.air[0], "ptr"))
+                {
+                    v.ty = to;
+                    return v;
+                }
+                open_trap(c, e);
+                if (c.err != null) { return val_lit(0, ty_default(), false); }
+                return val_lit(0, to, true);
             }
             char[16] cop;
             if (vfloat || tfloat)

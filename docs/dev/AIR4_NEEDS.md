@@ -553,3 +553,38 @@ x08, x09, x12).
 Result: **12 files clear** — fn-expr 79, 80, 84; effectful values 249;
 handler capture 88, s03, x11; return clause 258; globals 255; singles
 114, 171, 248. Coverage 472 → **484/497**.
+
+### Rung 12: pointer ↔ integer casts lower (decision 2 model) (2026-12-19, this branch)
+
+*Status line (2026-12-19): coverage **492/497 valid sources lowered and
+verified, 5 gaps, 0 invalid, 0 infra** — the five remaining gaps are
+exactly the accepted MAX_NEST files (s08×2, x08, x09, x12).* All gates
+green (`test-pfront` 261/0, `test-pfront-air4` PASS, `test-conform`
+262/0, `tests/pfront/run.sh` 261/0, `tests/air/run.sh` 349/0 and 614/0
+with `AIR_RT_FULL=1`, `test-runtime` PASS incl. HOSE, `make -C AIR
+test` rc=0, fmt 649/152/0).
+
+- **One refusal, eight files.** `N_EXPR_CAST` refused any cast crossing
+  the pointer/integer families ("pointer <-> integer casts are not yet
+  lowered"). Decision 2 already fixed the *model* — `fit_to` cuts the
+  path with a runtime trap instead of refusing — the cast site just
+  never adopted it. It now does: pointer → pointer (including
+  aggregate values, which are also `ptr` under decision 4) is a plain
+  retag; pointer ↔ integer emits the untyped model's trap-join and
+  yields the zero of the target type in the unreachable continuation,
+  exactly like `fit_to`. The AIR 4 kernel still has no ptr↔int
+  conversion instruction; a real conversion belongs to the runtime-ABI
+  rung, and until then an executed cast traps rather than silently
+  reinterpreting bits.
+- **Lexer alias (same branch, separate commit).** `|->` is now an
+  ASCII alias for `↦` (U+21A6): the `'|'` branch of `lex_punct` peeks
+  for `-` then `>` before falling back to a single `|`, advancing two
+  more bytes (the switch already consumed one) for a 3-byte
+  `TOKEN_MAPSTO` — the same token the Unicode sequence produces, and
+  the spelling `token_type_name` already used. QWERTY users can write
+  rewrite rules without the Unicode arrow; `|`, `|>` and `| … ->` arms
+  are untouched.
+
+Result: **8 files clear** — 96, 97_modal, 113_cast_chain,
+113_pointer_arith, 184, 259, s01_typealgebra, x10_ctx. Coverage 484 →
+**492/497**; every remaining gap is an accepted deferral.
