@@ -68,45 +68,15 @@ PFRONT    := $(wildcard pfront/*.c3)
 # ── the AIR boundary ────────────────────────────────────────────────────────
 # The AIR layer is cut in two, and the two halves may not import each other:
 #
-#   AIR_EMIT  what PRODUCES an AirModule: the front end's lowerings, the pass
-#             driver, and the printer. `pfrontc` links exactly this half plus
-#             PFRONT/THEORY, so the compiler never contains a backend.
-#   AIR_USE   what READS an AirModule: the text reader, the verifier, the facts
-#             table, the LLVM text printer, the linter. (The `airtool` consumer
-#             that linked this half retired to legacy/tools/air/.)
-#   AIR_CORE  the shared floor: IR types, text helpers, utilities. Both sides.
-#   AIR_MID   reads a module, rewrites it, writes it back. Only the retired
-#             tools linked it.
-#
-# Files used to be swept in with a wildcard, which is how `pfrontc` came to
-# contain air_ll (a 68 KB LLVM IR printer it can never call) and how a new file
-# silently landed on whichever side happened to build it. Every file is now
-# named on exactly one side. (The checker that enforced this,
-# tests/air/boundary.sh, retired to legacy/tests/air/ with the AIR 3.1 toolchain.)
+# The AIR 3.1 producer/consumer split retired to legacy/ in rung 14b. What
+# stays here is the shared floor the front end itself uses (air_ir types,
+# air_text helpers, air_util stats -- pfront_check/resolve/theory_opt import
+# them) plus the AIR 4 emitter, which is the only writer left.
 AIR_CORE  := pfront/pear_ir/air_ir.c3 pfront/pear_ir/air_text.c3 pfront/pear_ir/air_util.c3
-AIR_EMIT  := pfront/pear_ir/air_low.c3 pfront/pear_ir/air_lower.c3 pfront/pear_ir/air_emit.c3 \
-             pfront/pear_ir/air_scope.c3 pfront/pear_ir/air_types.c3 pfront/pear_ir/air_audit.c3 \
-             pfront/pear_ir/air_fold.c3 pfront/pear_ir/air_write.c3 pfront/pear_ir/air.c3
-AIR_USE   := pfront/pear_ir/air_read.c3 pfront/pear_ir/air_verify.c3 \
-             pfront/pear_ir/air_lint.c3 pfront/pear_ir/air_vlow.c3
-# Independent, opt-in AIR 4.0 text emitter. It does not import the AIR 3.1 IR.
+# The AIR 4 text emitter: THE writer (FILE.air). It imports only front-end
+# modules, never the 3.1 IR.
 AIR4_EMIT := pfront/pear_ir/air4_emit.c3
-# MID is neither side: it reads a module, rewrites it, and writes it back, so it
-# needs both. It splits into three kinds, and the difference matters:
-#
-#   air_facts    analysis that WRITES facts into the module (memory_readonly,
-#                no_capture); every emitter reads them, so `pfrontc` links it.
-#   air_pass     the pass driver: reads AIR, rewrites AIR. Tools only today.
-#   air_roundtrip the write/read fidelity check. It lowers a program before it has
-#                anything to round-trip, so it needed the emitter AND the reader --
-#                which is why it left `pfrontc` entirely. `--air-roundtrip` and the
-#                `airtool` driver retired to legacy/ with the AIR 3.1 toolchain.
-#
-# Adding a pass to the compiler (`pfrontc --opt=`) means putting air_pass in
-# PFRONT_SRC deliberately. That is the point of the list being explicit.
-AIR_MID   := pfront/pear_ir/air_pass.c3 pfront/pear_ir/air_facts.c3 \
-             pfront/pear_ir/air_roundtrip.c3
-PEAR_IR   := $(AIR_CORE) $(AIR_EMIT) $(AIR_MID) $(AIR_USE) $(AIR4_EMIT)
+PEAR_IR   := $(AIR_CORE) $(AIR4_EMIT)
 # The theory layer is core: its modules (theory_*.c3) live directly in pfront/
 # and are picked up by PFRONT's wildcard. There is no separate theory source
 # list any more -- TheoryPipeline is wired in pfront_main.c3 like any other
@@ -128,7 +98,7 @@ all: $(BINARY)
 # The compiler proper: front end + theory + the AIR it EMITS. No verifier, no
 # LLVM text printer: pfrontc ends at the .air emission, so nothing below the
 # .air boundary exists in the compiler binary.
-PFRONT_SRC := $(PFRONT) $(THEORY) $(AIR_CORE) $(AIR_EMIT) $(AIR4_EMIT) pfront/pear_ir/air_facts.c3
+PFRONT_SRC := $(PFRONT) $(THEORY) $(AIR_CORE) $(AIR4_EMIT)
 $(BINARY): $(PFRONT_SRC) | c3c
 	$(C3_RUNTIME_ENV) $(C3C) compile --stdlib $(C3C_LIB) $(PFRONT_SRC) --max-stack-object-size 262144 -o $(BINARY)
 

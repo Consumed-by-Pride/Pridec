@@ -65,7 +65,7 @@ def main() -> int:
             valid += 1
 
             emitted = run([str(PIEPARSER), "--quiet", str(staged), *include_args])
-            artifact = staged.with_suffix(".air4")
+            artifact = staged.with_suffix(".air")
             output = emitted.stdout.decode("utf-8", "replace").strip().splitlines()
             air4_lines = [line for line in output if "air4:" in line]
             # Exit 0 is a clean emit; exit 1 means warnings were reported on the

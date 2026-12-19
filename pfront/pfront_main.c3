@@ -45,29 +45,9 @@ import pfront_check;
 import pfront_dump;
 import pfront_constfold;
 import pfront_sccp;
-import air;
-import air_audit;
-import air_low;
-import air_ir;
 import air4_emit;
 
-// --emit-air-pretty selects the legacy human-oriented AIR dump (diagnostic only).
-bool g_air_pretty = false;
-// --air-roundtrip: test-only differential check of the .air text format (see air.c3).
-bool g_air_roundtrip = false;
-bool g_air_low = false;
-// --emit-c: read the .low.air just written and transpile it to C (air_c).
-// The C target is a consumer of the facts, so it reads AIR, not the AST.
-bool g_low_failed = false;       // --emit-air-low: the typed AIR 3.0 low-profile lowering (air_low.c3)
 bool g_air_failed = false;       // AIR allocation/lowering failed; no usable .air was published
-// Lowering errors are counted by the lowerer, not by the DiagBag: `lw.err` prints a
-// line and bumps `lw.errors`. Without this the summary reported "errors: 0" for a
-// file the lowerer had just refused, because `rr.errors` only ever read the
-// DiagBag -- a failed lowering looked like a clean compile in the summary, and a
-// harness that reads the summary (rather than the exit code) would call it a pass.
-int g_low_errors = 0;
-bool g_air_audit = false;      // --air-audit: report source constructs the lowering never consumed
-
 extern fn void* malloc(usz size);
 extern fn void  free(void* ptr);
 extern fn int   printf(char* fmt, ...);
@@ -383,7 +363,7 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
                          bool report_dead, bool strict_vis, bool run_theory,
                          bool lint, bool optimize, int opt_level,
                          bool emit_ast, bool emit_sexp, bool time_passes,
-                         bool dump_cfg, bool emit_air, bool emit_air4, bool emit_cps, bool emit_dtree,
+                         bool dump_cfg, bool emit_air4, bool emit_cps, bool emit_dtree,
                          bool fmt_out, bool print_src, char* out_path,
                          bool deny_leaks)
 {
@@ -816,18 +796,6 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
             tg_promoted = true;
         }
 
-        if (emit_air && g_air_pretty)
-        {
-            // `--emit-air-pretty`: the old human-oriented, lossy dump of the entry
-            // module. A diagnostic, not a contract, so it stays unconditional.
-            int pretty_err = air::emit_air(entry.ast, it, path);
-            if (pretty_err != 0)
-            {
-                printf("air: lowering/allocation failed (%d) -- no usable .air emitted\n", pretty_err);
-                g_air_failed = true;
-            }
-        }
-        // Artifacts that are meant to be run or linked are written only when the
         // program actually compiled. Reporting errors and still leaving an
         // executable behind makes "it built, so it must be fine" wrong — and the
         // stale binary then gets run by whatever called the compiler. Air/AST
@@ -838,8 +806,8 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
         {
             if (emit_ok)
             {
-                // AIR 4 is deliberately a distinct artifact and opt-in while
-                // the checked fragment grows. Never overwrite the frozen .air.
+                // AIR 4 text is THE .air artifact: one writer, one extension,
+                // no frozen predecessor to protect.
                 char[4096] air4p;
                 usz pl = 0; usz dot = 0; bool has_dot = false;
                 while (path[pl] != 0 && pl < 4000)
@@ -850,150 +818,29 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
                 }
                 if (pl == 4000 && path[pl] != 0)
                 {
-                    if (remove_stale_artifact(path, (char*)".air4"))
-                        { printf("air4: removed the stale .air4 left by an earlier run\n"); }
-                    printf("air4: source path is too long to form a .air4 path\n");
+                    if (remove_stale_artifact(path, (char*)".air"))
+                        { printf("air4: removed the stale .air left by an earlier run\n"); }
+                    printf("air4: source path is too long to form a .air path\n");
                     g_air_failed = true;
                 }
                 else
                 {
                     usz stem = has_dot ? dot : pl;
                     for (usz i = 0; i < stem; i++) { air4p[i] = path[i]; }
-                    char* suf4 = ".air4";
-                    for (usz i = 0; i < 6; i++) { air4p[stem + i] = suf4[i]; }
+                    char* suf4 = ".air";
+                    for (usz i = 0; i < 5; i++) { air4p[stem + i] = suf4[i]; }
                     int a4errs = air4_emit::emit(entry.ast, it, path, &air4p[0]);
                     if (a4errs != 0) { g_air_failed = true; }
                 }
             }
             else
             {
-                if (remove_stale_artifact(path, (char*)".air4"))
-                    { printf("air4: removed the stale .air4 left by an earlier run\n"); }
-                printf("air4: %d error(s) -- refusing to emit AIR 4; no .air4 written\n", (int)diags.error_count);
+                if (remove_stale_artifact(path, (char*)".air"))
+                    { printf("air4: removed the stale .air left by an earlier run\n"); }
+                printf("air4: %d error(s) -- refusing to emit AIR 4; no .air written\n", (int)diags.error_count);
                 g_air_failed = true;
             }
         }
-        if (emit_air && !g_air_pretty)
-        {
-            // The canonical `.air` is a contract artifact like an executable: it
-            // is written only for a program that compiled, and it covers the WHOLE
-            // program (every loaded module, load order) so a backend sees exactly
-            // what the native path used to compile.
-            if (emit_ok)
-            {
-                pfront_core::PNode*[256] air_roots;
-                usz an = 0;
-                usz amc = ld.module_total();
-                for (usz i = 0; i < amc && an < 256; i++)
-                {
-                    pfront_core::PNode* aa = ld.module_ast_at(i);
-                    if (aa != null) { air_audit::set_path(an, ld.module_path_at(i)); air_roots[an] = aa; an = an + 1; }
-                }
-                if (an == 0) { air_roots[0] = entry.ast; an = 1; }
-                int werrs = air::emit_air_program(&air_roots[0], an, it, path);
-                if (werrs != 0)
-                {
-                    if (werrs == -3) { printf("air: allocation/lowering failed -- no usable .air emitted\n"); }
-                    else { printf("air: %d writer/setup error(s) -- the .air is unusable\n", werrs); }
-                    g_air_failed = true;
-                }
-            }
-            else
-            {
-                /*
-                 Refusing to emit must also mean the OLD artifact does not
-                 survive. Before this, a failed compile left whatever .air was
-                 lying there from a previous good run -- measured: 551 KB, same
-                 size, same path, nothing to distinguish it from a fresh one. A
-                 backend or test that opens FILE.air then reads a program that
-                 does not match the source it just failed to compile.
-
-                 This is the same rule the removed --emit-exe flag follows: fail
-                 loudly, so a stale script cannot believe it built something.
-                */
-                if (remove_stale_artifact(path, (char*)".air"))
-                {
-                    printf("air: removed the stale .air left by an earlier run\n");
-                }
-                // Say WHY. A bare count leaves the reader with "2 error(s)" and no
-                // way to find them: the diagnostic lines were printed above only
-                // in verbose mode, so --quiet produced a refusal with no cause.
-                printf("air: %d error(s) -- refusing to emit a .air; first error:\n", (int)diags.error_count);
-                for (usz di = 0; di < diags.count; di++)
-                {
-                    if (diags.items[di].sev != pfront_core::Severity.SEV_ERROR) { continue; }
-                    printf("  %s:%d:%d: %s\n", path, diags.items[di].line, diags.items[di].col, diags.items[di].msg != null ? diags.items[di].msg : "(no message)");
-                    break;
-                }
-            }
-        }
-        if (g_air_low)
-        {
-            if (emit_ok)
-            {
-                pfront_core::PNode*[256] low_roots;
-                usz ln = 0;
-                usz lmc = ld.module_total();
-                for (usz i = 0; i < lmc && ln < 256; i++)
-                {
-                    pfront_core::PNode* la = ld.module_ast_at(i);
-                    if (la != null) { low_roots[ln] = la; ln = ln + 1; }
-                }
-                if (ln == 0) { low_roots[0] = entry.ast; ln = 1; }
-                // FILE.pie -> FILE.low.air
-                char[4096] lowp;
-                usz pl = 0; usz dot = 0; bool has_dot = false;
-                while (path[pl] != 0 && pl < 4000) { if (path[pl] == '.') { dot = pl; has_dot = true; } if (path[pl] == '/') { has_dot = false; } pl++; }
-                usz stem = has_dot ? dot : pl;
-                for (usz i = 0; i < stem; i++) { lowp[i] = path[i]; }
-                char* suf = ".low.air";
-                for (usz i = 0; i < 9; i++) { lowp[stem + i] = suf[i]; }
-                int lerrs = air_low::emit_low_program(&low_roots[0], ln, entry.ast, it, path, &lowp[0]);
-                if (lerrs != 0)
-                {
-                    g_low_failed = true; g_low_errors = g_low_errors + (lerrs > 0 ? lerrs : 0);
-                    // The lowering refused, so whatever FILE.low.air is on disk
-                    // is from an earlier run. Remove it for the same reason as
-                    // the 2.2 path: a stale artifact reads as current.
-                    if (remove_stale_artifact(path, (char*)".low.air"))
-                    {
-                        printf("air-low: removed the stale .low.air left by an earlier run\n");
-                    }
-                }
-            }
-            else
-            {
-                // Same rule as the 2.2 path above: refusing to emit must not
-                // leave a stale FILE.low.air behind for a consumer to read as if
-                // it described the current source.
-                if (remove_stale_artifact(path, (char*)".low.air"))
-                {
-                    printf("air-low: removed the stale .low.air left by an earlier run\n");
-                }
-                printf("air-low: %d error(s) -- refusing to emit a .air; first error:\n", (int)diags.error_count);
-                for (usz di = 0; di < diags.count; di++)
-                {
-                    if (diags.items[di].sev != pfront_core::Severity.SEV_ERROR) { continue; }
-                    printf("  %s:%d:%d: %s\n", path, diags.items[di].line, diags.items[di].col, diags.items[di].msg != null ? diags.items[di].msg : "(no message)");
-                    break;
-                }
-                g_low_failed = true;
-            }
-        }
-        if (g_air_roundtrip && emit_ok)
-        {
-            pfront_core::PNode*[256] rt_roots;
-            usz rtn = 0;
-            usz rtm = ld.module_total();
-            for (usz i = 0; i < rtm && rtn < 256; i++)
-            {
-                pfront_core::PNode* ra = ld.module_ast_at(i);
-                if (ra != null) { rt_roots[rtn] = ra; rtn = rtn + 1; }
-            }
-            if (rtn == 0) { rt_roots[0] = entry.ast; rtn = 1; }
-            printf("--air-roundtrip moved to `airtool roundtrip` (it needs the AIR reader, and the\n  compiler does not link one)\n");
-        }
-
         pfront_ext::Stats st;
         st.init();
         st.walk(entry.ast, 0);
@@ -1054,15 +901,10 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
         tg.report(tgv);
     }
 
-    // A lowering failure is an error even though no Diag was created for it: the
-    // lowerer reports by printing and counting. Folding its count in here keeps the
-    // summary honest -- `ok`, `errors` and the exit status now agree with each other
-    // and with the lines already on stderr.
-    usz low_errs = g_low_errors > 0 ? (usz)g_low_errors : (usz)0;
-    rr.errors = diags.error_count + low_errs;
+    rr.errors = diags.error_count;
     rr.warnings = diags.warning_count;
     rr.modules = ld.module_count;
-    rr.ok = (diags.error_count + low_errs) == (usz)0;
+    rr.ok = diags.error_count == 0;
 
     if (!quiet && diags.count > 0)
     {
@@ -1103,18 +945,14 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
 // --subtype-selftest and friends were missing).
 fn void print_usage()
 {
-    printf("pfront — Pride front end (parse + resolve + module load + PEAR backend)\n");
+    printf("pfront — Pride front end (parse + resolve + module load + AIR 4 emission)\n");
     printf("usage: pfront <file.pie> [-I dir] [options]\n");
     printf("  input must be a file; directory module roots are supplied with -I <dir>\n");
     printf("  -I <dir>          add a module search root (repeatable; defaults are . and stdlib)\n");
     printf("  modules resolve by file name: use mm searches for mm.pie or mm/mm.pie\n");
     printf("  -O0 | -O1 | -O2 | -O3   optimisation level for the middle end (default -O2)\n");
     printf("  --no-opt          disable the optimiser (same as -O0 for the middle end)\n");
-    printf("  --emit-air        write the whole program as AIR 2.0 text next to the source (FILE.air)\n");
-    printf("  --emit-air-low    write the AIR 3.0 LOW-profile lowering (typed, reachable from main) as FILE.low.air; diagnostics instead of a file when a construct is not lowered yet\n");
-    printf("  --emit-air4       opt-in AIR 4.0 subset as FILE.air4; unsupported constructs are refused, legacy AIR output is unchanged\n");
-    printf("  --air-audit       with --emit-air: list source constructs the AIR lowering never consumed\n");
-    printf("  --emit-air-pretty print the entry module in the old human-oriented, lossy AIR notation\n");
+    printf("  --emit-air4       accepted alias: AIR 4 text is written to FILE.air by default; unsupported constructs are refused\n");
     printf("  --emit-ast        print the annotated AST with pass flags (pure, readonly, reduction, indep, ...)\n");
     printf("  --print-src       re-emit the tree as .pie SOURCE (-o FILE writes it)\n");
     printf("  --emit-sexp       print the AST as s-expressions\n");
@@ -1204,8 +1042,7 @@ fn int main(String[] args)
     bool emit_sexp = false;
     bool print_src = false;
     char* out_path = null;
-    bool emit_air = false;
-    bool emit_air4 = false;
+    bool emit_air4 = true;   // FILE.air (AIR 4) is written by default
     bool fmt_out = false;
     bool time_passes = false;
     bool subtype_selftest = false;
@@ -1263,13 +1100,16 @@ fn int main(String[] args)
             if (i + 1 < args.len) { out_path = (char*)args[i + 1].ptr; i = i + 1; }
             else { printf("error: -o requires a path\n"); return 2; }
         }
-        else if (streq(a, "--emit-air"))     { emit_air = true; }
         else if (streq(a, "--emit-air4"))    { emit_air4 = true; }
         else if (streq(a, "--fmt"))          { fmt_out = true; quiet = true; }
-        else if (streq(a, "--emit-air-low")) { g_air_low = true; }
-        else if (streq(a, "--air-roundtrip")) { g_air_roundtrip = true; }
-        else if (streq(a, "--air-audit")) { g_air_audit = true; air_audit::enable(true); }
-        else if (streq(a, "--emit-air-pretty")) { emit_air = true; g_air_pretty = true; }
+        else if (streq(a, "--emit-air") || streq(a, "--emit-air-low") || streq(a, "--emit-air-pretty") || streq(a, "--air-audit") || streq(a, "--air-roundtrip"))
+        {
+            // The 2.0/3.1 writers retired to legacy/; AIR 4 writes FILE.air by
+            // default, so a stale script asking for the old flag gets a loud
+            // answer instead of silence it might mistake for success.
+            printf("error: '%s' was removed: AIR 4 text is written to FILE.air by default (the 2.0/3.1 writers retired to legacy/).\n", a);
+            return 2;
+        }
         else if (streq(a, "--emit-bc") || streq(a, "--emit-exe"))
         {
             // The hard split: this binary ends at `.air` and links no LLVM. The
@@ -1362,7 +1202,7 @@ fn int main(String[] args)
     RunResult rr = compile_one(input, roots[..], root_count, exe_dir,
                                dump_ast, dump_mods, verify, quiet,
                                rich, context_lines, strict_types, report_dead, strict_vis, run_theory,
-                               lint, optimize, opt_level, emit_ast, emit_sexp, time_passes, dump_cfg, emit_air, emit_air4, emit_cps, emit_dtree, fmt_out, print_src, out_path,
+                               lint, optimize, opt_level, emit_ast, emit_sexp, time_passes, dump_cfg, emit_air4, emit_cps, emit_dtree, fmt_out, print_src, out_path,
                                deny_leaks);
 
     if (!fmt_out)
@@ -1382,7 +1222,7 @@ fn int main(String[] args)
     }
 
     if (rr.errors > 0) { return 2; }
-    if (g_low_failed || g_air_failed) { return 3; }
+    if (g_air_failed) { return 3; }
     if (rr.warnings > 0) { return 1; }
     return 0;
 }

@@ -86,9 +86,9 @@ class DriverTests(unittest.TestCase):
             source.write_text(f"fn main(_) -> i64 {{ syscall({args}); return 0; }}\n")
             artifact = source.with_suffix(".air")
             artifact.unlink(missing_ok=True)
-            result = self.run_compiler(source, "--emit-air", "--quiet")
+            result = self.run_compiler(source, "--quiet")
             self.assertEqual(3, result.returncode, result.stdout + result.stderr)
-            self.assertIn("too many syscall/atomic operands", result.stdout)
+            self.assertIn("syscall needs 1 to 7 operands", result.stdout)
             self.assertFalse(artifact.exists(), "must not publish truncated AIR")
 
     def test_modules_resolve_by_filename_with_directory_root(self):

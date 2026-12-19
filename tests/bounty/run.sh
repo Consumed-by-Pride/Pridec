@@ -18,7 +18,7 @@ pass=0; refused=0; crashes=0
 check_one() {  # <src>
     local src=$1 name rc
     name=$(basename "$src" .pie)
-    timeout 60 "$PF" "$src" --emit-air --quiet > "$TMP/$name.log" 2>&1
+    timeout 60 "$PF" "$src" --quiet > "$TMP/$name.log" 2>&1
     rc=$?
     if [ "$rc" -ge 124 ]; then
         crashes=$((crashes+1)); printf "  FAIL %-20s hang/signal rc=%s\n" "$name" "$rc"

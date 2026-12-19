@@ -1211,8 +1211,13 @@ fn void w(pfront_fmt::Fmt* f, pfront_core::PNode* n)
         }
         case Nk.N_EXPR_ALLOC:
         {
+            // `alloc [T]` stores the type in type_ann; `alloc T` stores it as
+            // child 0 (parse_unary). Printing only type_ann rendered the
+            // bracketless form as `alloc _`, which reparse cannot lower.
             fstr(f, "alloc ");
-            wt(f, n.type_ann);
+            if (n.type_ann != null) { wt(f, n.type_ann); }
+            else if (n.child_count > 0) { wt(f, n.children[0]); }
+            else { fstr(f, "_"); }
         }
         case Nk.N_EXPR_FREE:
         {
@@ -1327,12 +1332,12 @@ fn void w(pfront_fmt::Fmt* f, pfront_core::PNode* n)
         }
         case Nk.N_EXPR_RESUME:
         {
-            // `resume()`, `resume ()` and a bare unit child all parse to
-            // NO child; the canonical spelling is the paren form (bare
-            // `resume` alone lexes as an unresolved identifier).
-            bool has_val = n.child_count > 0 && n.children[0].kind != Nk.N_EXPR_UNIT;
+            // The paren form is canonical (bare `resume` alone lexes as an
+            // unresolved identifier). A written `resume(())` keeps its unit
+            // child, and AIR 4 distinguishes it from `resume()`: erasing the
+            // unit made the reparse refuse with "resume without a value".
             fstr(f, "resume(");
-            if (has_val) { w(f, n.children[0]); }
+            if (n.child_count > 0) { w(f, n.children[0]); }
             fch(f, ')');
         }
         case Nk.N_EXPR_ASSERT:
@@ -2077,7 +2082,18 @@ fn void stmt_inline(pfront_fmt::Fmt* f, pfront_core::PNode* n)
             fstr(f, "let ");
             if ((n.flags & pfront_core::NF_MUT) != 0) { fstr(f, "mut "); }
             if (n.child_count > 0) { wp_or_w(f, n.children[0]); }
-            if (n.type_ann != null) { fstr(f, " : "); wt(f, n.type_ann); }
+            // `let x : T = ...`: parse_pattern_atom's annotated binder takes
+            // the `: T`, so it lands on the PATTERN (pat.type_ann) and the
+            // let node's own type_ann stays null. Printing only n.type_ann
+            // dropped every binder annotation -- reparse then lost types the
+            // AIR 4 lowering needs (e.g. `let w : *World = alloc World`
+            // printed as `let w = alloc _`).
+            pfront_core::PNode* lann = n.type_ann;
+            if (lann == null && n.child_count > 0 && n.children[0].kind == Nk.N_PAT_IDENT)
+            {
+                lann = n.children[0].type_ann;
+            }
+            if (lann != null) { fstr(f, " : "); wt(f, lann); }
             if (n.child_count > 1) { fstr(f, " = "); w(f, n.children[1]); }
         }
         default:
@@ -2490,8 +2506,25 @@ fn void decl(pfront_fmt::Fmt* f, pfront_core::PNode* n)
                 if (op.kind != Nk.N_DECL_EFFECT_OP) { continue; }
                 find(f);
                 fname(f, op);
+                // The parser stores the op signature as CHILDREN, not in
+                // type_ann: child 0 is the argument type, child 1 (when an
+                // arrow was written) is N_TY_CONSTRAINT wrapping the result.
+                // Reading type_ann here printed `name : _` for every op, which
+                // reparsed as an unknown signature AIR 4 cannot lower -- fmt
+                // must round-trip the real signature.
+                if (op.child_count == 0)
+                {
+                    fnl(f);
+                    continue;
+                }
                 fstr(f, " : ");
-                wt(f, op.type_ann);
+                wt(f, op.children[0]);
+                if (op.child_count >= 2 && op.children[1].kind == Nk.N_TY_CONSTRAINT
+                    && op.children[1].child_count >= 1)
+                {
+                    fstr(f, " -> ");
+                    wt(f, op.children[1].children[0]);
+                }
                 fnl(f);
             }
             f.ind = 0;

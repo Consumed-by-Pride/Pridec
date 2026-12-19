@@ -8,9 +8,9 @@ usage() {
   cat <<'USAGE'
 usage: pieparser [Pfront options] FILE.pie
 
-Parse and resolve FILE.pie with Pfront, then write FILE.air4 when the source
-falls within the currently supported AIR 4 subset. Unsupported constructs are
-reported and refused; AIR 3 output remains available through pfrontc.
+Parse and resolve FILE.pie with Pfront, then write FILE.air (AIR 4 text) when
+the source falls within the currently supported subset. Unsupported constructs
+are reported and refused.
 
 Options such as -I, --quiet, --no-theory and --dump-ast are passed to Pfront.
 USAGE

@@ -21,7 +21,7 @@ fmt_one() {  # <src> -> prints "OK <src>" / "SKIP <src>" / "FAIL <src> <reason>"
     base="$W/$id"
     # The gate is about FORMATTING, not semantics: files that do not compile
     # clean at all (the negative/fuzz corpus) are skipped wholesale.
-    "$PF" "$src" --emit-air --quiet > /dev/null 2>&1
+    "$PF" "$src" --quiet > /dev/null 2>&1
     rc=$?
     if [ "$rc" -ge 2 ]; then echo "SKIP $src unparsable"; return; fi
     # 1. format
@@ -36,7 +36,7 @@ fmt_one() {  # <src> -> prints "OK <src>" / "SKIP <src>" / "FAIL <src> <reason>"
     local srcdir fbase
     srcdir=$(dirname "$src"); fbase=$(basename "$src" .pie)
     cp "$base.1.pie" "$srcdir/$fbase.fmt.pie"
-    "$PF" "$srcdir/$fbase.fmt.pie" --emit-air --quiet > /dev/null 2>&1
+    "$PF" "$srcdir/$fbase.fmt.pie" --quiet > /dev/null 2>&1
     rc=$?
     rm -f "$srcdir/$fbase.fmt.pie" "$srcdir/$fbase.fmt.air"
     if [ "$rc" -ge 2 ]; then

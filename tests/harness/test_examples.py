@@ -21,13 +21,28 @@ class ExampleContracts(unittest.TestCase):
             with self.subTest(example=row["file"]):
                 env = {**os.environ, "LD_LIBRARY_PATH": str(Path.home() / ".cache/llvm23")
                        + ":/usr/lib/x86_64-linux-gnu"}
-                run = subprocess.run([str(BIN), "examples/" + row["file"], "--emit-air", "--quiet"],
+                run = subprocess.run([str(BIN), "examples/" + row["file"], "--quiet"],
                                      cwd=ROOT, env=env, capture_output=True, text=True, timeout=30)
-                self.assertIn(run.returncode, (0, 1, 2), run.stderr)
+                # AIR 4 is the only emitter now, so a source it cannot lower
+                # exits 3 with a loud refusal. That is allowed only for rows
+                # that record the gap in the STATUS.tsv `air4` column; every
+                # other example must still compile to 0/1/2. An example whose
+                # marker can be cleared must be cleared.
+                air4 = (row.get("air4") or "").strip()
+                if run.returncode == 3:
+                    self.assertTrue(
+                        air4.startswith("refused"),
+                        f"unexpected AIR 4 refusal for {row['file']}: {run.stderr[-500:]}")
+                else:
+                    self.assertIn(run.returncode, (0, 1, 2), run.stderr)
+                    self.assertEqual(
+                        air4, "",
+                        f"{row['file']} compiles again -- clear its air4 marker in examples/STATUS.tsv")
                 summary = re.search(r"errors=(\d+) warnings=(\d+) modules=(\d+)", run.stdout)
                 self.assertIsNotNone(summary, run.stdout[-500:] + run.stderr[-500:])
                 errors, warnings = int(summary[1]), int(summary[2])
-                self.assertEqual(run.returncode, 2 if errors else (1 if warnings else 0))
+                if run.returncode != 3:
+                    self.assertEqual(run.returncode, 2 if errors else (1 if warnings else 0))
                 self.assertLessEqual(errors, int(row["errors"]),
                                      f"new compiler errors in {row['file']}: {run.stdout[-500:]}")
                 if errors < int(row["errors"]):

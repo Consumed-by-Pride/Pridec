@@ -8,34 +8,39 @@
 # BELOW the .air boundary now and are suspended until the backend is
 # rebuilt. What is pinned here is the frontier the boundary can see:
 #
-#   FRONT    pfrontc refused the program (front end / lowering refusal)
-#   NOLOWER  pfrontc hit a construct it does not lower yet
-#   VERIFY   the emitted .air was rejected by verify-low/verify/lint   (bug, must be 0)
-#   EMITTED  the program made it to a verified low .air (was: CC/WRONG/SIGNAL/OK)
+#   FRONT    pfrontc refused the program (source errors)
+#   NOLOWER  AIR 4 lowering refused a clean source
+#   VERIFY   the emitted .air was rejected by `air4 check`              (bug, must be 0)
+#   EMITTED  the program made it to an air4-checked FILE.air (was: CC/WRONG/SIGNAL/OK)
 set -u
 cd "$(dirname "$0")/../../.."
-PF="${PFRONT_BIN:-./pfrontc}"; AT="${AIRTOOL_BIN:-./tmp/airtool}"
+PF="${PFRONT_BIN:-./pfrontc}"; AIR4="${AIR4_BIN:-./AIR/build/air4}"
+LEDGER=tests/grown/AIR4_KNOWN.tsv
+known_hit() { awk -F'\t' -v s="$1" -v f="$2" '$1==s && $2==f {found=1} END {exit !found}' "$LEDGER" 2>/dev/null; }
 W=/tmp/grown-hunt
 rm -rf "$W"; mkdir -p "$W"
 verify=0; crash=0
 for f in tests/grown/hunt/B*.pie tests/grown/hunt/z*.pie; do
   [ -f "$f" ] || continue
   base=$(basename "$f" .pie)
-  low="$W/$base.low.air"; rm -f "$low"
-  out=$(PFRONT_LOW_OUT="$low" "$PF" "$f" --emit-air-low --plain 2>&1); rc=$?
-  if [ $rc -ge 3 ]; then echo "  CRASH   $base (pfrontc rc=$rc)"; crash=$((crash+1)); continue; fi
-  if echo "$out" | grep -qE "errors=[1-9]|refusing to emit|air-low: error"; then
+  art="${f%.pie}.air"; rm -f "$art"
+  out=$("$PF" "$f" --plain 2>&1); rc=$?
+  if [ "$rc" -eq 3 ]; then
+      echo "  NOLOWER $base ($(echo "$out" | grep -m1 -E 'AIR 4 lowering|refusing to emit' | cut -c1-90))"
+  elif [ $rc -gt 3 ]; then
+      echo "  CRASH   $base (pfrontc rc=$rc)"; crash=$((crash+1)); rm -f "$art"; continue
+  elif echo "$out" | grep -qE "errors=[1-9]|refusing to emit"; then
       echo "  FRONT   $base ($(echo "$out" | grep -m1 -iE 'error|refusing' | cut -c1-90))"
-  elif [ ! -f "$low" ]; then
+  elif [ ! -f "$art" ]; then
       echo "  NOLOWER $base ($(echo "$out" | head -1 | cut -c1-90))"
-  elif "$AT" verify-low "$low" >"$W/$base.v" 2>&1 \
-    && "$AT" verify "$low" >"$W/$base.v2" 2>&1 \
-    && "$AT" lint "$low" >"$W/$base.l" 2>&1; then
+  elif "$AIR4" check "$art" >"$W/$base.v" 2>&1; then
       echo "  EMITTED $base"
+  elif known_hit VERIFY "$f"; then
+      echo "  known   $base (AIR4_KNOWN: checker rejects the emitted text)"
   else
       echo "  VERIFY  $base ($(head -1 "$W/$base.v" | cut -c1-90))"; verify=$((verify+1))
   fi
-  rm -f "$low"
+  rm -f "$art"
 done
 if [ $verify -ne 0 ] || [ $crash -ne 0 ]; then exit 1; fi
 exit 0

@@ -16,7 +16,12 @@ STDLIB_ABS=$(cd stdlib && pwd)
 out=$(cd examples && "$BIN_ABS" tokei/main.pie -I . -I "$STDLIB_ABS" --plain --quiet 2>&1)
 rc=$?
 printf '%s\n' "$out"
-if [ "$rc" -gt 1 ]; then
+# AIR 4 emission is on by default (rung 14b): a source whose globals are not
+# yet lowered exits 3 with a loud, named refusal. This workload's contract is
+# the FRONT END ("without requiring a backend"), so an AIR 4 refusal is
+# accepted here only as that -- a named lowering gap, not a crash or a source
+# error. errors=0 below still pins the front-end half.
+if [ "$rc" -gt 1 ] && { [ "$rc" -ne 3 ] || ! printf '%s\n' "$out" | grep -q 'AIR 4 lowering:'; }; then
     echo "Tokei-Pride failed front-end compilation (rc=$rc)" >&2
     exit 1
 fi

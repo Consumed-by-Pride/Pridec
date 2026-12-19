@@ -24,45 +24,25 @@ big="$W/many.pie"
 : > "$big"
 for i in $(seq 1 200); do printf 'fn f%s : i64 -> i64\n  | x -> x + %s\n' "$i" "$i" >> "$big"; done
 
-# ── 1. Arena exhaustion is a diagnostic, not a crash ──────────────────────────
-# The arena is 256 slabs of 1 MiB and every allocator returns null once it is
-# exhausted. Call sites write into the result immediately, so the compiler used
-# to segfault (exit 139) instead of reporting anything.
-for n in 1 2; do
-    rm -f "$W/many.low.air"
-    out=$(AIR_TEST_SLABS=$n timeout 120 "$BIN" "$big" --emit-air-low --quiet 2>&1); rc=$?
-    if [ "$rc" -ge 128 ]; then
-        bad "arena exhaustion at ${n} slab(s) crashed the compiler (rc=$rc)"
-    elif [ "$rc" -eq 0 ]; then
-        bad "arena exhaustion at ${n} slab(s) reported success"
-    elif [ -f "$W/many.low.air" ]; then
-        bad "arena exhaustion at ${n} slab(s) still wrote a .air from a truncated tree"
-    elif ! printf '%s' "$out" | grep -q "exhausted"; then
-        bad "arena exhaustion at ${n} slab(s) gave no explanation: $out"
-    else
-        ok "arena exhaustion at ${n} slab(s) is diagnosed and writes nothing"
-    fi
-done
-
-# The same input with a normal ceiling must still compile: the test above only
-# means something if the program is otherwise valid.
-rm -f "$W/many.low.air"
-if timeout 120 "$BIN" "$big" --emit-air-low --quiet >/dev/null 2>&1 && [ -f "$W/many.low.air" ]; then
-    ok "the same input lowers cleanly with the normal arena ceiling"
+# ── 1. A healthy input lowers and publishes FILE.air ─────────────────────────
+# (The old arena-exhaustion probe drove AIR_TEST_SLABS in air_ir's slab
+# allocator. AIR 4 emission does not allocate from that arena -- it never
+# imports air_ir -- so the probe retired to legacy/ with the 3.1 writer. The
+# control below is what remains meaningful: the same input must lower.)
+rm -f "$W/many.air"
+if timeout 120 "$BIN" "$big" --quiet >/dev/null 2>&1 && [ -f "$W/many.air" ]; then
+    ok "the input lowers cleanly and publishes FILE.air"
 else
-    bad "the input used for the exhaustion test does not lower at all"
+    bad "the input does not lower at all"
 fi
 
-# ── 2. A lowering failure is reported as an error, not a warning ──────────────
-# The lowerer counts its own errors (`lw.errors`) and prints them; the summary
-# line used to be derived only from the DiagBag, which never saw them, so a
-# refused file summarized as "errors: 0". A harness reading the summary called
-# that a pass.
-# The 300-arm dispatch this check used as its refuse-trigger LOWERS now, by
-# design: the wide-dispatch work made arms growable (past 64, past 512 -- the
-# one construct the low profile still refuses loudly is a function type with
-# more than 64 parameters), and a wide refusal must keep surfacing as
-# errors>=1 in the summary, never as a prefix of itself.
+# ── 2. An AIR 4 lowering refusal is loud, not a silent success ────────────────
+# A function type with more than 64 parameters is outside the AIR 4 subset:
+# air4_emit refuses it ("too many parameters"), pfrontc exits 3 (the lowering
+# refusal code, distinct from source errors' 2), and NO .air is published --
+# a stale artifact from an earlier run is removed instead. The summary keeps
+# errors=0 by design (no source diagnostic exists); loudness is the message,
+# the exit code and the absent file.
 arms="$W/arms.pie"
 { printf 'fn pick : ('
   for i in $(seq 1 70); do printf 'i64'; [ "$i" -lt 70 ] && printf ', '; done
@@ -71,13 +51,16 @@ arms="$W/arms.pie"
   printf ') -> p0\n\nfn main : () -> i64\n  | () -> pick('
   for i in $(seq 0 69); do printf '%di64' "$i"; [ "$i" -lt 69 ] && printf ', '; done
   printf ')\n'; } > "$arms"
-out=$("$BIN" "$arms" --emit-air-low --quiet 2>&1); rc=$?
-if [ "$rc" -eq 0 ]; then
-    bad "a file the lowerer refused exited 0"
-elif ! printf '%s' "$out" | grep -qE "errors=[1-9]"; then
-    bad "a refused file summarized as zero errors: $(printf '%s' "$out" | tail -1)"
+printf 'stale artifact\n' > "$W/arms.air"
+out=$("$BIN" "$arms" --quiet 2>&1); rc=$?
+if [ "$rc" -ne 3 ]; then
+    bad "a refused lowering exited $rc (want 3): $(printf '%s' "$out" | tail -1)"
+elif ! printf '%s' "$out" | grep -q "too many parameters"; then
+    bad "a refused lowering gave no explanation: $(printf '%s' "$out" | tail -1)"
+elif [ -e "$W/arms.air" ]; then
+    bad "a refused lowering left the stale .air behind"
 else
-    ok "a refused lowering shows a non-zero error count in the summary"
+    ok "a refused lowering exits 3, explains itself, and publishes nothing"
 fi
 
 # ── 3. Compiler failures are not silently counted as clean ───────────────────
