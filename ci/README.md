@@ -37,7 +37,7 @@ ci/README.md                    # this file
 ```
 push to main / PR
   └─ ci.yml: build pfrontc + air4, run gates
-       gates: test-pfront-air4, test-pfront (hardening+audit), AIR make test,
+       gates: test-pfront-air4, test-pfront (hardening + parser depth guard), AIR make test,
               roundtrip, test-runtime; coverage reported, never blocking
        green + push to main
          └─ ci/nightly.sh tags the next x.x.x (first run: 0.1.0)

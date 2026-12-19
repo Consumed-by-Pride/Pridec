@@ -15,7 +15,7 @@ set -uo pipefail
 
 BIN=${PFRONT_BIN:-./pfrontc}
 FLOOR_FILE=tests/pfront/roundtrip.floor
-CORPUS_DIRS="tests/pfront tests/exec tests/lowering tests/grown examples stdlib"
+CORPUS_DIRS="tests/pfront tests/exec legacy/tests/lowering tests/grown examples stdlib"
 
 [ -x "$BIN" ] || { echo "roundtrip: no pfrontc at $BIN" >&2; exit 2; }
 

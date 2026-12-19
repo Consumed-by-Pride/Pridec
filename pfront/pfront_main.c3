@@ -1275,7 +1275,7 @@ fn int main(String[] args)
             // The hard split: this binary ends at `.air` and links no LLVM. The
             // old flags fail loudly instead of being ignored, so a stale script
             // cannot believe it built something.
-            printf("error: '%s' was removed: pfrontc stops at .air (see docs/specs/AIR.md).\n", a);
+            printf("error: '%s' was removed: pfrontc stops at .air (see legacy/specs/AIR.md).\n", a);
             printf("       native code: scripts/pie-exe.sh FILE.pie [-O2]   or   pear1c FILE.air --emit-exe\n");
             return 2;
         }

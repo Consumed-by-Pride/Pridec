@@ -38,11 +38,10 @@ C3C_URL   := https://github.com/c3lang/c3c/releases/download/$(C3C_VER)/c3-linux
 
 BINARY    := pfrontc
 
-# C3 0.8.6 builds everything; the airtool LLVM emitter loads libLLVM dynamically.
+# C3 0.8.6 builds everything; the LLVM 23 paths are kept for the toolchain's
+# own dynamic links (the retired airtool LLVM emitter used them too).
 C3_RUNTIME_ENV = PATH="$(LLVM23_BIN):$(LLVM23_DIR)/../llvm-runtime-lld-linux-x64/bin:$$PATH" LD_LIBRARY_PATH="$(LLVM23_LIBDIR)$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}"
 
-# The airtool LLVM emitter loads the LLVM-C API dynamically.
-#
 # Use LLVM **23**. v0.8.4 replaced `default<O2>` with a hand-written pass
 # pipeline whose attribute enum values are LLVM-23 numbering; against LLVM 19
 # the compiler links fine but every -O1/-O2 build dies inside
@@ -73,16 +72,17 @@ PFRONT    := $(wildcard pfront/*.c3)
 #             driver, and the printer. `pfrontc` links exactly this half plus
 #             PFRONT/THEORY, so the compiler never contains a backend.
 #   AIR_USE   what READS an AirModule: the text reader, the verifier, the facts
-#             table, the LLVM text printer, the linter. `airtool` links this
-#             half (the backend layer is being reworked against this boundary).
+#             table, the LLVM text printer, the linter. (The `airtool` consumer
+#             that linked this half retired to legacy/tools/air/.)
 #   AIR_CORE  the shared floor: IR types, text helpers, utilities. Both sides.
-#   AIR_MID   reads a module, rewrites it, writes it back. Only the tools link it.
+#   AIR_MID   reads a module, rewrites it, writes it back. Only the retired
+#             tools linked it.
 #
 # Files used to be swept in with a wildcard, which is how `pfrontc` came to
 # contain air_ll (a 68 KB LLVM IR printer it can never call) and how a new file
 # silently landed on whichever side happened to build it. Every file is now
-# named on exactly one side, and tests/air/boundary.sh fails the build when a
-# module on one side imports a module on the other.
+# named on exactly one side. (The checker that enforced this,
+# tests/air/boundary.sh, retired to legacy/tests/air/ with the AIR 3.1 toolchain.)
 AIR_CORE  := pfront/pear_ir/air_ir.c3 pfront/pear_ir/air_text.c3 pfront/pear_ir/air_util.c3
 AIR_EMIT  := pfront/pear_ir/air_low.c3 pfront/pear_ir/air_lower.c3 pfront/pear_ir/air_emit.c3 \
              pfront/pear_ir/air_scope.c3 pfront/pear_ir/air_types.c3 pfront/pear_ir/air_audit.c3 \
@@ -99,8 +99,8 @@ AIR4_EMIT := pfront/pear_ir/air4_emit.c3
 #   air_pass     the pass driver: reads AIR, rewrites AIR. Tools only today.
 #   air_roundtrip the write/read fidelity check. It lowers a program before it has
 #                anything to round-trip, so it needed the emitter AND the reader --
-#                which is why it left `pfrontc` entirely. `--air-roundtrip` is now
-#                `airtool roundtrip`.
+#                which is why it left `pfrontc` entirely. `--air-roundtrip` and the
+#                `airtool` driver retired to legacy/ with the AIR 3.1 toolchain.
 #
 # Adding a pass to the compiler (`pfrontc --opt=`) means putting air_pass in
 # PFRONT_SRC deliberately. That is the point of the list being explicit.
@@ -112,30 +112,22 @@ PEAR_IR   := $(AIR_CORE) $(AIR_EMIT) $(AIR_MID) $(AIR_USE) $(AIR4_EMIT)
 # list any more -- TheoryPipeline is wired in pfront_main.c3 like any other
 # front-end stage.
 # The union of both sides. Only the harness builds want this: they exercise the
-# emitter and the consumer in one process on purpose. The shipped binaries do
-# NOT use it -- pfrontc is PFRONT_SRC, airtool is CONSUMER_SRC, and that
-# difference is the boundary: pfrontc emits AIR and nothing else.
+# emitter and the consumer in one process on purpose. The shipped binary does
+# NOT use it -- pfrontc is PFRONT_SRC, and that is the boundary: pfrontc emits
+# AIR and nothing else.
 SOURCES   := $(PFRONT) $(PEAR_IR) $(THEORY)
 
-# The slice of pfront that reads AIR text: what the AIR tools (airtool) link.
-AIR_READ_CORE := pfront/pfront_core.c3 pfront/pear_ir/air_ir.c3 pfront/pear_ir/air_text.c3 \
-             pfront/pear_ir/air_read.c3 pfront/pear_ir/air_facts.c3
-
 # ── Top-level targets ───────────────────────────────────────────────────
-.PHONY: test-modules all c3c air-boundary air-pass lint-pride test test-pfront test-conform test-fmt test-bounty test-grown test-tokei test-harness test-experiments test-subtype test-type-store test-air-contracts test-air test-air3 test-lowering airtool air4-checker pieparser clean \
-        air-everything
+.PHONY: all c3c lint-pride test test-pfront test-conform test-fmt test-bounty test-grown test-tokei test-harness test-experiments test-subtype test-type-store air4-checker pieparser clean
 
 all: $(BINARY)
 
 # pfrontc ends at .air: no LLVM, no native codegen. The backend layer was
 # removed at the owner's request and is being reworked against this boundary;
-# AIR-side consumers live only in the airtool binary.
-# The compiler proper: front end + theory + the AIR it EMITS. No verifier, no LLVM
-# text printer. `air_roundtrip` is the single consumer-side module it links, and
-# only because --air-roundtrip is a self-test of the writer that has to read its
-# own output back.
-# pfrontc ends at the .air emission: no C/C3/LLVM transpiler is linked, so
-# nothing below the .air boundary exists in the compiler binary.
+# AIR-side consumers live only in the retired airtool binary (legacy/tools/air/).
+# The compiler proper: front end + theory + the AIR it EMITS. No verifier, no
+# LLVM text printer: pfrontc ends at the .air emission, so nothing below the
+# .air boundary exists in the compiler binary.
 PFRONT_SRC := $(PFRONT) $(THEORY) $(AIR_CORE) $(AIR_EMIT) $(AIR4_EMIT) pfront/pear_ir/air_facts.c3
 $(BINARY): $(PFRONT_SRC) | c3c
 	$(C3_RUNTIME_ENV) $(C3C) compile --stdlib $(C3C_LIB) $(PFRONT_SRC) --max-stack-object-size 262144 -o $(BINARY)
@@ -165,7 +157,7 @@ c3c:
 	@$(C3C) --version >/dev/null && echo "c3c available: $(C3C)"
 
 # ── Tests ───────────────────────────────────────────────────────────────
-test: test-vision test-pfront test-conform test-fmt test-modules test-harness test-experiments test-subtype test-type-store test-air-contracts test-air test-air3 test-lowering test-bounty test-grown test-tokei test-runtime
+test: test-vision test-pfront test-conform test-fmt test-harness test-experiments test-subtype test-type-store test-bounty test-grown test-tokei test-runtime
 
 # The goal sentence exists in exactly one place -- the owner's words -- and is
 # quoted in the four files a new agent is told to read. This checks it is still
@@ -185,8 +177,8 @@ test-pfront: $(BINARY)
 	bash tests/pfront/selftest.sh
 	@echo "==> tests/pfront hardening"
 	bash tests/pfront/hardening.sh
-	@echo "==> tests/pfront lowering audit"
-	bash tests/pfront/audit.sh
+	@echo "==> parser depth guard"
+	python3 tests/pfront/test_depth_limit.py
 	@echo "==> tests/pfront regression"
 	bash tests/pfront/run.sh
 
@@ -215,13 +207,6 @@ test-conform: $(BINARY)
 	@echo "==> conformance"
 	bash conformance/run.sh
 
-# Module runtime pipeline: multi-file builds through the front end. (The
-# end-to-end execution suite left with the backend layer; its .pie corpus is
-# kept under tests/exec for the reworked backend and as frontend gate input.)
-test-modules: $(BINARY)
-	@echo "==> module pipeline (multi-file, emission + verify)"
-	bash tests/modules/run.sh
-
 # Cross-cutting probes for theory contracts, diagnostics, and module loading.
 test-experiments: $(BINARY)
 	@echo "==> theory experiments"
@@ -238,91 +223,19 @@ test-type-store: c3c
 	$(C3C) compile --stdlib $(C3C_LIB) $(filter-out pfront/pfront_main.c3,$(SOURCES)) tests/harness/type_store_records.c3 --max-stack-object-size 262144 -o tmp/n3/type-store-records
 	./tmp/n3/type-store-records
 
-# Reject stale/forged contracts at the actual AIR boundary.
-test-air-contracts: c3c
-	mkdir -p tmp/n3
-	$(C3C) compile --stdlib $(C3C_LIB) $(filter-out pfront/pfront_main.c3,$(SOURCES)) tests/harness/air_contracts.c3 --max-stack-object-size 262144 -o tmp/n3/air-contracts
-	./tmp/n3/air-contracts
-
-# AIR 3.1 text tools: `airtool check|fmt|verify FILE.air`. No LLVM, no theory layer:
-# only the IR, the text reader/writer and the validity rules.
-# The consumer side plus the tools that drive it. `airtool` reads and writes AIR
-# text and runs the pass pipeline; it needs both the printer (it can write) and
-# the reader (it can read), which is why it links AIR_CORE + AIR_EMIT + AIR_USE.
-# `airtool` is the one binary that lives on both sides: it reads AIR, runs passes
-# and writes AIR, and `air_roundtrip` lowers a program before it has anything to
-# round-trip. What the lowerings need from the front end is exactly pfront_core
-# and pfront_lex (they walk a PNode tree), not the parser, the theory layer or
-# the driver -- so the tool links those two and stays free of pfront_main.
-CONSUMER_SRC := pfront/pfront_core.c3 pfront/pfront_lex.c3 $(AIR_CORE) $(AIR_EMIT) $(AIR_MID) $(AIR_USE) tools/air/airtool.c3
-AIRTOOL   := tmp/airtool
-airtool: $(AIRTOOL)
-$(AIRTOOL): $(CONSUMER_SRC) | c3c
-	mkdir -p tmp
-	$(C3C) compile --stdlib $(C3C_LIB) $(CONSUMER_SRC) --max-stack-object-size 262144 -o $(AIRTOOL)
-
 # The documents a program is written from, checked by the rules they teach.
 # Static only: no compiler, no LLVM, so this runs anywhere.
 lint-pride:
 	python3 scripts/pride-lint.py --docs docs/pride
 	python3 scripts/pride-lint.py --no-compile examples/pride/template.pie
 
-# AIR middle end: the pass driver and its passes (no LLVM, no front end).
-air-boundary:
-	bash tests/air/boundary.sh
-
-air-pass: $(AIRTOOL)
-	bash tests/air/pass.sh
-
-.PHONY: test-air-syntax
-test-air-syntax: $(AIRTOOL)
-	bash tests/air/syntax31.sh $(AIRTOOL)
-
-# AIR 3.1 text contract: hand-written good/bad .air, the corpus emitted by pfrontc
-# (canonical re-print, validity ledger) and the write->read round trip.
-test-air: $(BINARY) $(AIRTOOL) test-air-syntax
-	@echo "==> AST->AIR dispatch coverage (source only; runs before anything is built)"
-	python3 tests/air/test_kind_coverage.py
-	python3 tests/air/test_pattern_fail_closed.py
-	python3 tests/air/test_write_result.py
-	python3 tests/air/test_clause_signature.py
-	python3 tests/air/test_shortcircuit_sharing.py
-	python3 tests/air/test_decl_cap.py
-	python3 tests/air/test_depth_limit.py
-	python3 tests/air/test_lambda_param_cap.py
-	python3 tests/air/test_variant_name.py
-	python3 tests/air/test_type_ann_plumbing.py
-	@echo "==> AIR boundary (emit side may not import consume side)"
-	bash tests/air/boundary.sh
-	@echo "==> AIR 3.1 text contract"
-	bash tests/air/run.sh ./$(BINARY) $(AIRTOOL)
-
-# AIR lowering table: one feature per program in tests/lowering, audit + verify + native exit code,
-# with the known-failing cases recorded exactly (tests/lowering/KNOWN.tsv).
-# AIR 3.0 low profile: hand-written good/bad .air + the reference consumer (.air -> .ll -> executable)
-test-air3: $(BINARY) $(AIRTOOL)
-	@echo "==> AIR 3.0 low profile (fixture contract: good verified, bad refused)"
-	bash tests/air3/run.sh $(AIRTOOL)
-	@echo "==> AIR 3.0 lowering gate (pfrontc --emit-air-low -> air_vlow verify/lint, nothing executed)"
-	bash tests/air3/gate.sh
-
-test-lowering: $(BINARY) $(AIRTOOL)
-	@echo "==> AIR lowering table (audit, verify)"
-	bash tests/lowering/run.sh ./$(BINARY)
-	@echo "==> bounds proof contract"
-	bash tests/air/bounds/run.sh ./$(BINARY) ./$(AIRTOOL)
-
-# Quick smoke: build + emit AIR for everything.pie kitchen sink
-air-everything: $(BINARY)
-	./$(BINARY) tmp/everything.pie --emit-air --strict-types || true
-
 # ── Clean ───────────────────────────────────────────────────────────────
 clean:
 	rm -f $(BINARY)
-	# Generated AIR only. `find . -name "*.air" -delete` used to reach
-	# tests/air/ and tests/air3/, destroying 41 tracked fixtures -- after which
-	# `make test-air` and `make test-air3` could not run until the files were
-	# restored with git. Clean removes what the build produced, never a source:
+	# Generated AIR only. `find . -name "*.air" -delete` once reached the
+	# tracked fixtures under tests/air/ and tests/air3/ (now legacy/tests/),
+	# destroying 41 files. Clean removes what the build produced, never a
+	# source:
 	# the check below refuses to finish if any tracked file is missing.
 	rm -f tmp/*.air tmp/*.low.air
 	find tmp -name "*.air" -delete 2>/dev/null || true

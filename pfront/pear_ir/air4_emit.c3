@@ -117,7 +117,8 @@ fn bool san_name(char* dst, usz cap, char* src)
 
 // A string / byte-string token is the raw lexeme (`"a\n"` including the
 // quotes and the backslash escapes).  The AIR 4 emitter is its own side of
-// the AIR boundary (tests/air/boundary.sh): it may not import the AIR 3.1
+// the AIR boundary (checker retired to legacy/tests/air/boundary.sh): it may
+// not import the AIR 3.1
 // lowering, so the lexeme decoding lives here.  Same rules: optional `b`
 // prefix, surrounding quotes, and the escapes \\ \" \' \n \t \r \0 \xHH.
 fn usz a4_lit_decode(char* s, usz len, char* buf)
@@ -9859,7 +9860,7 @@ fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
             // `reify e` turns a value into its representation; for ground
             // values the representation is the value itself (the legacy
             // backend never supported the staging primitives either — they
-            // are free variables there, docs/specs/AIR.md).
+            // are free variables there, legacy/specs/AIR.md).
             if (e.child_count == 0) { fail(c, e, (char*)"reify without a value"); return val_lit(0, ty_default(), false); }
             return lower_val(c, e.children[0], preferred, exp);
         case Nk.N_EXPR_COMPTIME:

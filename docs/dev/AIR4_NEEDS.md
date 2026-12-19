@@ -614,7 +614,8 @@ So guard and stack moved **together**:
   comment: the guard and the stack limit must never move alone. The
   refusal message and the located-refusal-not-SIGSEGV contract are
   unchanged; the parser's `MAX_DEPTH = 400`
-  (`tests/air/test_depth_limit.py`) is a separate bound and untouched.
+  (`tests/pfront/test_depth_limit.py`, moved there with the AIR 3.1 retirement)
+is a separate bound and untouched.
 
 All five files now lower and pass `air4 check`:
 `s08_0257`, `s08_0700`, `x08_deep_nesting`, `x09_torture_scale`,

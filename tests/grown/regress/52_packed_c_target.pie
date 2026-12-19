@@ -3,7 +3,7 @@
 -- `__attribute__((packed)) typedef struct H {...}` reads as an attribute on
 -- the typedef DECLARATION, GCC ignores it, and sizeof(H) came out as the
 -- unpacked 24. After the tag is the placement both GCC and Clang honour.
--- This is tests/air3/prog/at02_decl_attrs.pie's core, pinned through the C
+-- This is legacy/tests/air3/prog/at02_decl_attrs.pie's core, pinned through the C
 -- target: 2 + 3 + 10 (packed u8/i64/u8) + 4 = 19.
 #packed
 struct H

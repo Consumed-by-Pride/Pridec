@@ -789,7 +789,7 @@ fi
   # read back from the 2.0 .air artifact the frontend itself emits).
   # All-value calls/tuples/arrays/records are UNBOUNDED since the operand
   # growth fix; a call mixing compound arguments caps at 16, and wider is
-  # an HONEST refusal (tests/lowering/wide_refut.pie pins the diagnostic).
+  # an HONEST refusal (legacy/tests/lowering/wide_refut.pie pins the diagnostic).
   wc_status=skip
   ./pfrontc -I stdlib tests/pfront/syntax/x13_wide_constructs.pie --emit-air --quiet >/dev/null 2>&1
   wc_rc=$?

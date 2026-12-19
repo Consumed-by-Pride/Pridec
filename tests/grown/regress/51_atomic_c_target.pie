@@ -6,7 +6,7 @@
 -- cmpxchg emits __atomic_compare_exchange_n through a caller-owned expected
 -- slot (the slot IS the old value either way); max/min/umax/umin synthesise
 -- one CAS-loop helper per element type (C has no fetch-max family). This
--- program is tests/air3/prog/at01_atomics.pie verbatim, pinned through the
+-- program is legacy/tests/air3/prog/at01_atomics.pie verbatim, pinned through the
 -- C target, whose EXIT header is the LLVM path's recorded 196.
 fn main : () -> i64
   | () ->
