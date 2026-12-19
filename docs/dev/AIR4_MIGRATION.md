@@ -2,6 +2,17 @@
 
 **Owner direction (2026-12-15):** gradually replace the AIR 3.0/3.1 Pfront output paths with the upgraded AIR 4.0. This is a migration plan, not a claim that AIR 4.0 is frozen or that the migration is complete.
 
+> **Update, same day, rung 14 (`e1e6000` + `d8ba11b`):** the owner closed
+> the migration's open question — *AIR 4 is the AIR*. Stages 5 and 6 are
+> executed: `pfrontc` writes AIR 4.0 to `FILE.air` by default, and the
+> 3.0/3.1 paths moved to `legacy/` with their gates (owner-approved
+> retirement, git history keeps the rollback). The invariants about keeping
+> 3.1 as a live baseline and about a separately-named opt-in output are
+> therefore historical; the refusal, validation, and milestone-separation
+> invariants still bind. What is NOT done is the substance this migration
+> never claimed: Runtime ABI, the recorded semantic deltas, and the
+> optimizer (see `AIR4_NEEDS.md`, rung 14 section).
+
 ## Invariants
 
 - Keep the current AIR 3.1 and 3.0 paths working as the comparison and rollback baseline while AIR 4 support grows.
@@ -21,8 +32,18 @@
 6. **Retirement.** Remove the AIR 3.0/3.1 paths only after the owner approves the support matrix and all required consumers have migrated.
 7. **Later work.** Add AIR optimization/DCE after the direct Pfront → AIR 4 route is good. Implement AIR 4 → LAIR separately after that; it is not part of this migration's emitter.
 
-## Current checkpoint
+## Current checkpoint (rung 14b, 2026-12-15)
 
-The source branch `arena/ed258308-pridec` was fast-forward merged into `arena/db27cafd-pridec` at `d8c21b0`. The updated Pfront compiler rebuilt with C3 0.8.7 and `make test-pfront` passed (261 cases, zero failures). The lowering audit covered 231 files / 21,033 constructs and reported 368 constructs never lowered, so the current emitter's accepted subset must not be mistaken for full source coverage. AIR 4 remains a draft; its repository README and roadmap do not declare a freeze gate complete.
+Promotion is done and every AIR 4-era gate is green: `make test` rc=0
+(pfront 260/0, conformance 262/0, fmt 558/243/0, runtime + fiber + HOSE),
+depth-limit 4/4, `test-pfront-air4` PASS, coverage **497/497** clean
+Pfront + conformance sources lowered and `air4 check`-verified (0 INVALID,
+0 INFRA), `make -C AIR test` PASS. `pfrontc FILE.pie` → `FILE.air` (AIR 4)
+with no flag; `--emit-air4` is a no-op alias; the retired flags exit 2.
+The honest gaps are ledgered, not hidden: `tests/grown/AIR4_KNOWN.tsv`
+(11 NOLOWER + 2 VERIFY), `examples/STATUS.tsv`'s `air4` column
+(`integration.pie`, operator `@`), the x13 lambda-pipe tuple/array gap, and
+tokei's globals refusal. AIR 4 remains a draft (no freeze gate); the
+Runtime ABI, semantic deltas, and optimizer are the open work.
 
 Pride remains untyped by design; Pfront's AST is not a typed AST, and its type-related analysis is gradual/advisory under the default policy. The current opt-in command is `./pieparser FILE.pie` (equivalent to `pfrontc --emit-air4 FILE.pie`): it uses Pfront's real lexer, parser, resolver, and diagnostics, then routes the resulting AST through the dedicated AIR 4 emitter. Functions with explicit `u32`/`i32` input/output annotations and a recognized body using `+%`, `-%`, `*%`, `==`, or `<` are accepted and lowered to a distinct `.air4` file. The emitter uses these annotations plus AST shape/resolution checks as a narrow gate; this is not evidence that arbitrary Pride expressions have static types. Operations map to AIR 4 `add`, `sub`, `mul`, `eq`, and `ult`; `u32` less-than maps directly to `ult`, while `i32` less-than uses the modulo-bias transform. It supports a bounded `if` expression with comparison condition and single-value branches, and direct calls between functions in the same source module after collecting all signatures. Tests run each output through `air4 check`, including signed less-than lowered through a sign-bias transform, and verify the legacy `.air` path still emits. A separate `make test-pfront-air4-coverage` gate discovers clean Pfront and conformance sources, requires AIR 4 emission plus independent checking, and currently fails on uncovered valid inputs. This remains far from complete: the latest corpus run lowered and verified only 9 of 494 clean Pfront/conformance sources (485 gaps). Valid-source refusals are tracked as lowering gaps, not accepted end state; do not promote or describe this path as complete until the coverage gate reaches 494/494.

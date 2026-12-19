@@ -61,8 +61,10 @@ export LD_LIBRARY_PATH="\$HOME/.cache/llvm23:/usr/lib/x86_64-linux-gnu"
 ### Run
 
 ```bash
-./pfrontc path/to/file.pie --emit-air     # dumps file.air next to your source and stops there
-scripts/pie-exe.sh path/to/file.pie -O2   # full chain: pfrontc -> file.air -> legacy pear1c -> native binary (run `make legacy-pear` first)
+./pfrontc path/to/file.pie               # dumps file.air (AIR 4.0) next to your source and stops there
+# scripts/pie-exe.sh (HISTORICAL): pfrontc -> pear1c -> native binary. pear1c
+# reads AIR 3.1 text, which pfrontc no longer emits (rung 14b); the chain is
+# retired until a backend consumes AIR 4.0.
 ./pfrontc path/to/file.pie --dump-ast     # prints the resolved, post-theory AST
 ./pfrontc path/to/file.pie --strict-types # turns sort/type hints into hard errors
 ./pfrontc --help                          # shows the rest of the flags
@@ -119,19 +121,17 @@ theory pipeline  (~40 passes — see pfront/theory_check.c3, theory_*.c3)
    7. handler linearity → tree verifier
    │
    ▼  post-theory PNode tree
-air_lower  →  AirModule (λ̄μμ̃ IR in slab arena)
+air4_emit  →  AIR 4.0 text  (FILE.air; pfrontc ends here, no LLVM yet)
    │
-   ▼
-air_write  →  AIR-4.0 text  (.air4 file; pfrontc ends here, no LLVM yet)
-   │
-   ├─ legacy/pear1 (pear1c)  →  LLVM 23 bitcode / native ELF   (frozen reference + gate)
-   └─ (the rebuild)          →  built against docs/specs/AIR3.md; does not exist yet
+   ├─ AIR/build/air4         the independent AIR 4 checker (make -C AIR test)
+   └─ legacy/pear1 (pear1c)  HISTORICAL: consumed AIR 3.1 text; retired with
+                             the 3.1 writers (rung 14b), see legacy/README.md
 ```
 
 ## Status
 
 * **Front-end and AIR emission:** Checked by pfront and current conformance contracts; known unmet cases stay recorded, not hidden.
-* **Legacy PEAR 1 backend (`legacy/pear1`, reads `.air`):** Exercised by `tests/exec/pear/` and `tests/exec/`. Scalar fixtures pass, while broader runtime coverage is still incomplete (see `tests/exec/XFAIL.tsv`).
+* **Legacy PEAR 1 backend (`legacy/pear1`):** read AIR 3.1 `.air` text, which pfrontc stopped emitting at rung 14b (default output is AIR 4.0). Its fixtures (`tests/exec/pear/`, `tests/exec/`) record where the frozen backend stood; an AIR 4 consumer is the Runtime ABI work ahead (see `docs/dev/AIR4_NEEDS.md`).
 * **Examples:** 21/37 are front-end error-free; the 16 preserved broken showcases are labeled in `examples/README.md` and `examples/STATUS.tsv`. AIR artifacts are diagnostic output, not proof of native execution.
 * **Theory passes:** Analyses and optimizations have varying consumer coverage; don't infer runtime support from an advisory counter or checklist.
 

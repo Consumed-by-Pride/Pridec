@@ -109,20 +109,23 @@ air_lower.c3        AirLower walks the tree and builds AirModule in AirArena:
                       N_USE→import, N_MODULE→module_decl, clause-syntax params
   │
   ▼
-air_write.c3        THE `.air` printer (AIR 3.1, docs/specs/AIR.md): whole program,
-                    canonical, lossless; air_text.c3 holds the shared vocabulary.
-                    air_read.c3 is its strict parser (used by airtool, by
-                    `--air-roundtrip`, and by every backend); air_verify.c3
-                    checks the validity rules V1-V4. air_emit.c3 is the old
-                    lossy pretty-printer kept as `--emit-air-pretty` (diagnostic).
+air4_emit.c3        THE `.air` printer (AIR 4.0, AIR/specs/air.md): whole program,
+                    canonical, lossless enough for the checker; air4_emit is the
+                    only writer linked into pfrontc since rung 14b. The AIR 3.1
+                    printer/reader stack (air_write, air_read, air_verify,
+                    air_emit, air_low, air_roundtrip, airtool) retired to
+                    legacy/ with its gates; air_text.c3/air_util.c3 remain at
+                    the frontend floor for shared vocabulary.
   │
   ▼
-  file.air  (AIR 3.1 text; THE interface; pfrontc ends here and links no LLVM)
+  file.air  (AIR 4.0 text; THE interface; pfrontc ends here and links no LLVM)
   │
   ▼  a backend starts from the file and nowhere else
-  ├─ legacy/pear1/pear1c   PEAR 1: .air → LLVM 23 → bitcode / native ELF (frozen;
-  │                         the regression gate for the front end)
-  └─ (the rebuild)          a new backend, built against docs/specs/AIR3.md;
+  ├─ AIR/build/air4      the independent AIR 4 checker (make -C AIR test) --
+  │                       the current gate for every emitted file
+  └─ (the backend)       Runtime ABI work: an AIR 4 consumer does not exist
+                          yet; legacy/pear1 consumed the retired AIR 3.1 text
+                          (docs/dev/AIR4_NEEDS.md, rung 14)
                             nothing below this line exists yet
 ```
 
@@ -186,8 +189,8 @@ Roughly where to hook in:
      form. Use `bind_x_then`/right-to-left μ̃ wrapping, not `lr.nop()`.
   3. If it introduces a binder, push/pop the scope and ret-stack as
      appropriate (see `decl_fn`/`lambda_prd`/`decl_letconst` for models).
-  4. Add the printer case in `air_write.c3`, the parser case in `air_read.c3` (the round-trip test
-     `pfrontc --air-roundtrip` fails until both carry every field), a row in `docs/specs/AIR.md`.
+  4. Add the printer case in `air4_emit.c3` and prove it with `make test-pfront-air4-coverage`
+     (emit + `AIR/build/air4 check`); the AIR 3.1 read/write round-trip gate retired with legacy/.
 * **New analysis pass** → drop a new file under `pfront/` (pattern-match
   the NodeKind you care about; use `walk(n.children[i])` to recurse) and
   call it from `pfront_main.c3::compile_one` in the right spot, or, if it

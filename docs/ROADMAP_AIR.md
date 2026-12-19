@@ -7,6 +7,12 @@ Today that middle end does not exist: `pfront` ends at a typed `.air` module and
 the only surviving consumer is `airtool verify-low`. This is the ordered path to
 it.
 
+> **Rung 14 note (2026-12-15):** this roadmap was written for the AIR 3.1
+> low profile and `airtool`, both retired to `legacy/` — `pfrontc` no longer
+> emits `.low.air` and the `--emit-air-low` gates are gone. The goal sentence
+> above still stands; the optimizer work it describes now targets AIR 4.0 and
+> is tracked in `docs/dev/AIR4_NEEDS.md`.
+
 > **Rewritten starting point (round 16).** Earlier revisions of this roadmap
 > planned to *move* an optimiser out of a backend (`pear2_opt`) and to reuse
 > `tests/pear2/` fixtures. Both are gone — the whole `pear2` tree was deleted at

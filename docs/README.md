@@ -61,19 +61,19 @@ docs/
 ## One front end, one boundary
 
 `pfront/` is the compiler. It parses and resolves Pride's untyped PNode AST,
-runs its advisory analyses, and retains the AIR 3.0 low-profile path as the
-legacy baseline. The separate `./pieparser FILE.pie` command uses that same
-Pfront lexer/parser/resolver and opts into the experimental Pfront → AIR 4.0
-subset, writing a distinct `.air4` file. It is not a second or full-language
-parser: unsupported source is refused, and AIR 3 remains available during
-migration.
+runs its advisory analyses, and lowers to AIR 4.0: since rung 14b `pfrontc
+FILE.pie` writes `FILE.air` in AIR 4 format by default, and nothing else is
+linked in. The AIR 3.0/3.1 low-profile writers, `airtool`, and their gates
+retired to `legacy/` (see `legacy/README.md`); the owner's direction is that
+Runtime ABI, the recorded semantic deltas, and optimizations are the
+remaining work, all against AIR 4.
 
-`pfrontc --emit-air-low` selects the AIR 3.0 low profile; `./pieparser`
-selects the checked AIR 4.0 source-to-IR path. The independent AIR 4 grammar,
-specification, and verifier sources are checked in under `AIR/`; build the
-checker manually with `make -C AIR build/air4`, or let `make test-pfront-air4`
-build it automatically. `airtool` is the AIR 3 reference consumer:
-`verify-low`, `verify`, `lint`.
+`./pieparser FILE.pie` is the test wrapper over the same front end (it still
+passes the accepted no-op `--emit-air4` alias). The independent AIR 4
+grammar, specification, and verifier sources are checked in under `AIR/`;
+build the checker manually with `make -C AIR build/air4`, or let
+`make test-pfront-air4` build it automatically — `make test-pfront-air4-coverage`
+lowers and checks every clean source in the Pfront + conformance corpus.
 
 ---
 

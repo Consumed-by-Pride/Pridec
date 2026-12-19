@@ -60,7 +60,9 @@ needs a spec answer before lowering work starts. Counts are gap instances
 - **Was a crash, now a located refusal** (2026-12-18): `fuzz/grammar/s02_0700.pie`
   (a 700-deep `|>` chain) recursed through `lower_val -> lower_binary ->
   lower_call_args` (a 4 KiB frame per level) and died by SIGSEGV. `lower_val` is
-  now a depth-bounded wrapper (`MAX_NEST = 160` in `air4_emit.c3`) around
+  now a depth-bounded wrapper (`MAX_NEST = 800` in `air4_emit.c3` since
+  rung 13 — raised together with the 64 MiB soft stack limit; it was 160
+  when this entry was written) around
   `lower_val_inner`, so the same source reports
   `s02_0700.pie:3:2707: AIR 4 lowering: expression nests too deeply for AIR 4`
   and writes no file. The two `s02_*` deep-pipeline fixtures are now in the
@@ -211,8 +213,8 @@ What the merge recovery fixed:
   `Ctx.loops` is a flat table reused across functions; a `for`/`loop` after
   a `do-while` inherited its `posttest` phase bit and emitted back-edges
   with an extra `0:i1` argument. Both reset it.
-- **`lower_val` depth guard restored** (`MAX_NEST = 160`, wrapper +
-  `lower_val_inner`): `x12_deep_rewrite.pie`'s 380-deep `wrap(...)` chain
+- **`lower_val` depth guard restored** (wrapper + `lower_val_inner`;
+  `MAX_NEST` was 160 here, later 120, now 800 with the rung-13 stack raise): `x12_deep_rewrite.pie`'s 380-deep `wrap(...)` chain
   was a SIGSEGV; now a located refusal. `x08_deep_nesting`/`x09_torture_scale`
   now report the same refusal (they were `0 function(s)` silently before).
 - **`defer <call>`** traps in the unreachable continuation instead of
@@ -354,9 +356,10 @@ block, the field early-check, lower_array_lit) so that
 `x12_deep_rewrite` exhausted the default 8 MiB stack before the
 MAX_NEST guard fired (SIGSEGV instead of a located refusal; with a
 64 MiB stack it refused cleanly). The three blocks moved into
-`@noinline` helpers and MAX_NEST went 160 → 120 to restore headroom —
-raising remains forbidden, and the deep-nesting refusals are unchanged
-in kind.
+`@noinline` helpers and MAX_NEST went 160 → 120 to restore headroom.
+Rung 13 later raised the guard and the soft stack limit together
+(MAX_NEST 120 → 800 with RLIMIT 64 MiB — never one alone); the
+deep-nesting refusals are unchanged in kind.
 
 ### Rung 11a: extern imports — 445 → 456/497 (2026-12-19, this branch)
 
@@ -633,3 +636,71 @@ on ptr↔int casts, i128/u128 truncation, accessor-stub globals) stand.
 Gates at this state: pfront 261/0, conformance 262/0, fmt 649/152/0,
 air 349/0 (614/0 full), test-pfront-air4 PASS, runtime PASS incl.
 HOSE, `make -C AIR test` PASS.
+
+
+### Rung 14: AIR 4 is the AIR (2026-12-15, this branch)
+
+The migration's promotion step (AIR4_MIGRATION.md step 5) is done, on the
+owner's direction: *move the AIR 3.1 path to `legacy/`, make AIR 4 the base,
+and call the files `.air` only — Runtime ABI, the recorded semantic deltas,
+and optimizations are the only problems left.*
+
+**14a (`e1e6000`)** retired the 3.1 gates and moved the path wholesale:
+tests/tools/specs/scripts → `legacy/`, `make test` carries only AIR 4-era
+gates, and `tests/pfront/test_depth_limit.py` (parser `MAX_DEPTH` pin) was
+kept as the frontend test it always was.
+
+**14b (`d8ba11b`)** flipped the code: `pfrontc FILE.pie` writes `FILE.air`
+in AIR 4 format by default, `--emit-air4` is an accepted no-op alias, and
+`--emit-air`/`--emit-air-low`/`--emit-air-pretty`/`--air-audit`/
+`--air-roundtrip` exit 2 with a removal message. The low/pretty/roundtrip
+paths are not linked; the 16 3.1 producer sources moved to
+`legacy/pear_ir/`; `.air4` filenames are gone (every artifact is `.air`).
+
+**Gates after the flip** (all green at the 14b commit): `make test`
+(pfront 260/0, conformance 262/0, fmt 558/243/0, subtype 47/47, type-store
+10/10, bounty 31/15, grown, tokei, runtime + fiber + HOSE), depth 4/4,
+`test-pfront-air4` PASS, `test-pfront-air4-coverage` 497/497 (0 INVALID,
+0 INFRA), `make -C AIR test` PASS. The pfront baseline moved 261 → 260 with
+the `audit_instrument` case, which retired with `--air-audit`.
+
+**The honest gap ledgers** (the flip's new honesty surface — every hit is
+named, nothing is silently skipped):
+
+* `tests/grown/AIR4_KNOWN.tsv` — 13 rows read by both grown scripts:
+  11 NOLOWER (clause patterns ≠ param list, aggregate field access,
+  globals/imports, atomics, address-of global fn refs, enum casts) and
+  2 VERIFY disagreements that are real producer/checker bugs for a future
+  rung: `18_slice_views` (P054, slice-view region text) and
+  `B07c_global_enum` (P015, enum-typed global accessor externs emitted with
+  empty types: `extern def @air4g_base_rd() -> ;`).
+* `examples/STATUS.tsv` gained an `air4` column. Exactly one example
+  refuses: `integration.pie` (operator `@`, tensor matmul — air3's
+  `air_lower` never had it either). `test_examples` accepts rc=3 only for
+  rows that record the gap and demands the marker clear once it compiles.
+* `tests/pfront/run.sh` x13: the width properties assert against the AIR 4
+  text (call 20, nested re-entrant, record 20, 80 arms). **Known gap
+  found by the flip:** `tuple |> fn | t -> ...` and `[...] |> fn | a -> ...`
+  — a pipe whose RHS is a LAMBDA — lower to a join/trap stub returning
+  `0:ptr` with the wrong def return type. Minimal repro:
+  `fn f : () -> i64 | () -> (1i64, 2i64) |> fn | t -> 0i64` emits
+  `def @f() -> ptr` and passes `air4 check` while diverging from the
+  source. Named-function pipes (`5i64 |> h`) are correct.
+* `tests/tokei/run.sh` keeps its front-end contract and accepts a named
+  AIR 4 refusal (globals not yet lowered — the accessor-stub decision
+  stands, implementation is rung material).
+
+**The fmt gate became a semantic-fidelity gate** (formatted output must
+still lower) and found four real formatter bugs, fixed in 14b: effect-op
+signatures printed `name : _`; `let x : T` lost its binder annotation;
+`alloc T` printed `alloc _`; `resume(())` erased its unit child.
+
+**What remains** — the owner's three problem groups, unchanged:
+1. **Runtime ABI**: an AIR 4 consumer of `FILE.air` (the checker verifies
+   text; nothing executes it) — adapt `runtime/`'s fiber/memops C code.
+2. **Recorded semantic deltas**: ptr↔int casts trap (decision 2),
+   i128/u128 truncate to low 64 bits, globals are accessor stubs (needs
+   the lowering the ledgers name), handler arms tail-resume only.
+3. **Optimizations**: the AIR 3.1 middle end (optimizer, low profile,
+   fibers, airtool-LLVM) retired with `legacy/`; the AIR 4 middle end is
+   `docs/ROADMAP_AIR.md`'s goal, re-aimed at AIR 4.

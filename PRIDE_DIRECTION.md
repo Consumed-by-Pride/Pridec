@@ -138,6 +138,13 @@ Look past library names:
 
 ### 4.4 AIR, analyses and the limits of the gates
 
+> **Rung 14 status (2026-12-15):** the emission flags in this table are
+> retired. `pfrontc` writes AIR 4.0 to `FILE.air` by default through
+> `air4_emit.c3`; `--emit-air`, `--emit-air-low`, `--emit-air-pretty`,
+> `--air-audit` and `--air-roundtrip` now exit 2 with a removal message, and
+> the 3.1 writer/reader stack plus `airtool` live under `legacy/`. The table
+> stays as the record of what those paths proved while they existed.
+
 | Path | What to inspect | What not to infer |
 |---|---|---|
 | `--emit-air` | [`air.c3`](pfront/pear_ir/air.c3) `emit_air_program`, whole-program lowering, fact screening, canonical writer | That the low-profile path ran. |
@@ -147,7 +154,7 @@ Look past library names:
 | `airtool roundtrip` | [`airtool.c3`](tools/air/airtool.c3), read/write/read and structural digests | That source meaning was preserved, or that every mismatch necessarily comes from the printer. |
 | `airtool opt` | [`air_pass.c3`](pfront/pear_ir/air_pass.c3), `pass_index` and `run_one` dispatch `nop` and `fold` | That users can register new Pride passes, or that Pfront has only two analyses. |
 
-The writer identifies AIR 3.1 and AIR 3.1 low. Treat CLI help and older format discussions as clues, not authority over what was actually emitted. Neither profile is being selected here as the exclusive future external interface.
+The writer identified AIR 3.1 and AIR 3.1 low. Treat CLI help and older format discussions as clues, not authority over what was actually emitted. The open question in that sentence is now settled by the owner: AIR 4.0 (`air4_emit.c3`, `FILE.air`) is the exclusive external interface; the 3.1 profiles are legacy.
 
 D's bounds work illustrates a good pattern. [`bounds_proven_valid`](https://github.com/Consumed-by-Pride/Pridec/blob/fd54b7743f384b3e78cbd78b98c40671650fc4e7/pfront/pear_ir/air_util.c3) checks a narrow literal index claim on the individual array GEP. Both validators check it. The [bounds suite](https://github.com/Consumed-by-Pride/Pridec/blob/fd54b7743f384b3e78cbd78b98c40671650fc4e7/tests/air/bounds/run.sh) distinguishes checked, proven, nested, loop and explicitly unchecked cases. It passed in the D compatibility build. This is not a general dynamic range proof. Conversely, D's `attr posttest N` records a count per definition, not loop identity. Its zero-count negative fixture failed `verify` but passed `verify-low` in the same build. Report which checker was run.
 
@@ -182,6 +189,11 @@ In a separate **diagnostic-only D build**, additionally calling `air_facts::vali
 This is a **source-level policy question**, not a demonstrated false positive. What distinguishes an overwrite from an ordinary leak under Pride's semantics? What is certain on each path? Ask for the rule and a counterexample before calling it undefined behavior. Exercise a remaining alias, a last handle, a conditional free and an intentional leak. Do not silently change stable diagnostics or remove existing analyses in the name of freedom.
 
 ## 6. Reproduce the findings
+
+> These probes date from the AIR 3.1 era and use flags retired at rung 14b
+> (`--emit-air`, `--emit-air-low`, `airtool`). They are kept as the record of
+> how each finding was obtained. Re-running them verbatim now exits 2 at the
+> flag; the live equivalents are default emission plus `AIR/build/air4 check`.
 
 **Evidence limits.** The supported C3 0.8.x binary was unavailable here. These observations used disposable copies, not a supported-toolchain release run. I used npm `@c3-lang/c3c-linux-x64` 0.6.2 and the repository's [`scripts/c3c-062-shim.py`](scripts/c3c-062-shim.py) on each copy. Additional compatibility edits in those copies: pointer `*::size` → `*.sizeof` and `(sz)` → `(usz)` in `pear_ir`, and removal of the three statements after the exhaustive switch at D's shimmed `pfront_obligation.c3:983–985`, which 0.6.2 rejected as unreachable. `pfrontc` was built from the shimmed front-end sources; the separate tool used those sources excluding `pfront_main.c3` plus `tools/air/airtool.c3`. No compatibility edits belong in the production tree. Recheck on the project's normal toolchain before accepting fixes.
 
