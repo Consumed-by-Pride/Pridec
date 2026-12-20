@@ -4,7 +4,6 @@
 # Every entry must be emitted by some corpus file or the gate fails stale.
 #
 # key	reason	owner
-prefix:air4g_	globals accessors: air4 declares one _rd/_wr pair per .global/.mutable but the globals section that defines them is pending	globals rung (AIR4_NEEDS §globals)
 emit	lowering-only test stub: source-declared extern, never linked (execution deferred)	defer_exec
 keep	lowering-only test stub: source-declared extern, never linked (execution deferred)	defer_exec
 sink	lowering-only test stub: source-declared extern, never linked (execution deferred)	defer_exec

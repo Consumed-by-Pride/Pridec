@@ -1348,6 +1348,9 @@ struct Ctx
     int lam_n; // generated lambda counter (unique across the module)
     char[64][128] gen_names; // adapters already generated
     int gen_n;
+    char[96][96] gdef_names; // globals whose air4g_* defs were emitted
+    int gdef_n;
+    int gcell_n;             // next runtime cell id
 
     // per-function state
     char[MAX_USED * USED_STRIDE] used_buf;
@@ -2926,6 +2929,30 @@ fn Val lower_ref(Ctx* c, Node* e, char* preferred) @noinline
         Val* v = src != null ? lookup_var(c, src) : null;
         if (v == null)
         {
+            // A module global's address is its runtime cell.
+            Node* rg = inner.resolved;
+            if (rg != null && (rg.kind == Nk.N_DECL_LET ||
+                               rg.kind == Nk.N_DECL_CONST ||
+                               rg.kind == Nk.N_DECL_STATIC))
+            {
+                TyInfo gty;
+                char[160] rd;
+                char[160] wr;
+                char[160] ad;
+                if (!global_accessors(c, rg, &gty, &rd[0], &wr[0], &ad[0], 160))
+                {
+                    return val_lit(0, ty_default(), false);
+                }
+                char* rname = fresh(c, preferred);
+                if (c.err != null) { return val_lit(0, ty_default(), false); }
+                emit_indent(c);
+                emit_s(c, "let %");
+                emit_s(c, rname);
+                emit_s(c, " = call @");
+                emit_s(c, &ad[0]);
+                emit_s(c, "(\n    );\n");
+                return val_name(rname, ty_ptr(c, ty_unset()));
+            }
             fail(c, e, (char*)"address-of needs a local binding in AIR 4");
             return val_lit(0, ty_default(), false);
         }
@@ -5985,8 +6012,7 @@ fn void emit_block(Ctx* c, Node* block, Dest d, bool tail)
         return;
     }
     for (usz i = 0; i < n; i++)
-    {
-        if (c.err != null || c.terminated) { break; }
+    {        if (c.err != null || c.terminated) { break; }
         Node* child = block.children[i];
         bool last = (i + 1 == n);
         int k = classify(child);
@@ -6754,14 +6780,21 @@ fn void emit_stmt(Ctx* c, Node* e)
             Val* cur = lookup_var(c, src);
             if (cur == null)
             {
-                // A module global: store through its accessor stub.
+                // A module global: store through its accessor def.
                 Node* gs = e.children[0].resolved;
-                if (gs != null && gs.kind == Nk.N_DECL_LET)
+                if (gs != null && (gs.kind == Nk.N_DECL_LET ||
+                                   gs.kind == Nk.N_DECL_STATIC))
                 {
                     TyInfo gty;
                     char[160] rd;
                     char[160] wr;
-                    if (!global_accessors(c, gs, &gty, &rd[0], &wr[0], 160)) { return; }
+                    char[160] ad;
+                    if (!global_accessors(c, gs, &gty, &rd[0], &wr[0], &ad[0], 160)) { return; }
+                    if (gty.agg != null)
+                    {
+                        fail(c, e, (char*)"aggregate global write is not lowered to AIR 4");
+                        return;
+                    }
                     Val v = lower_val(c, e.children[1], src, gty.set ? &gty : null);
                     if (c.err != null) { return; }
                     char[160] vs;
@@ -6901,14 +6934,16 @@ fn void emit_stmt(Ctx* c, Node* e)
             Val* cur = lookup_var(c, src);
             if (cur == null)
             {
-                // A module global: read, apply, store through the stubs.
+                // A module global: read, apply, store through the defs.
                 Node* gs = e.children[0].resolved;
-                if (gs != null && gs.kind == Nk.N_DECL_LET)
+                if (gs != null && (gs.kind == Nk.N_DECL_LET ||
+                                   gs.kind == Nk.N_DECL_STATIC))
                 {
                     TyInfo gty;
                     char[160] rd;
                     char[160] wr;
-                    if (!global_accessors(c, gs, &gty, &rd[0], &wr[0], 160)) { return; }
+                    char[160] ad;
+                    if (!global_accessors(c, gs, &gty, &rd[0], &wr[0], &ad[0], 160)) { return; }
                     char* crn = fresh(c, null);
                     if (c.err != null) { return; }
                     emit_indent(c);
@@ -7488,6 +7523,22 @@ fn void gen_mark(Ctx* c, char* nm)
     if (c.gen_n >= 64) { return; }
     copy_str(&c.gen_names[c.gen_n][0], 128, nm);
     c.gen_n = c.gen_n + 1;
+}
+
+fn bool gdef_seen(Ctx* c, char* nm)
+{
+    for (int i = 0; i < c.gdef_n; i++)
+    {
+        if (same(&c.gdef_names[i][0], nm)) { return true; }
+    }
+    return false;
+}
+
+fn void gdef_mark(Ctx* c, char* nm)
+{
+    if (c.gdef_n >= 96) { return; }
+    copy_str(&c.gdef_names[c.gdef_n][0], 96, nm);
+    c.gdef_n = c.gdef_n + 1;
 }
 
 // `@<fn>.clo(%env: ptr, %a0: T, ...) -> R`: the adapter a top-level
@@ -8912,11 +8963,210 @@ fn FnEnt* import_ent(Ctx* c, Node* at, char* sym, int arity, TyInfo* ptys, TyInf
     return fe;
 }
 
-// A module global's accessor pair: AIR 4 has no static storage, so each
-// top-level `let` lowers to two check-only extern stubs (the runtime ABI
-// owns the cell — the same check-only contract `syscall` uses). The names
-// embed the source global so every reader and writer shares one symbol.
-fn bool global_accessors(Ctx* c, Node* g, TyInfo* gty, char* rd, char* wr, usz cap)
+// Emit (once) the three accessor defs for a module global. AIR 4's kernel
+// has no storage declaration, so the cell lives in the runtime: every def
+// calls `pride_gcell_init(id, src, sz)`, which copies the initializer into
+// a freshly allocated cell on first use and returns it (later calls ignore
+// `src`). rd loads a scalar — or returns the cell itself for an aggregate,
+// because an aggregate value IS its slot pointer. wr stores a scalar; addr
+// returns the cell. The names embed the source global so every reader,
+// writer and address-of shares one symbol family.
+fn bool emit_global_defs(Ctx* c, Node* g, TyInfo gty, char* rd, char* wr, char* ad)
+{
+    if (gdef_seen(c, rd)) { return true; }
+    char* nm = c.names.text(g.name_id);
+    if (nm == null || nm[0] == 0) { fail(c, g, (char*)"global without a name"); return false; }
+    // The initializer is the last expression child: `let x : T = e` is
+    // [pat, e] while `const C : T = e` / `static S : T = e` carry [e].
+    Node* init = null;
+    for (usz i = g.child_count; i > 0; i--)
+    {
+        Node* ch = g.children[i - 1];
+        if (ch != null && pfront_core::is_expr(ch.kind)) { init = ch; break; }
+    }
+    if (init == null) { fail(c, g, (char*)"global without an initializer"); return false; }
+    long csz = ty_size_of(&gty);
+    if (csz < 1) { csz = 8; }
+    bool is_agg = gty.agg != null;
+
+    // The initializer, lowered once into a fragment embedded in each def.
+    Buf frag;
+    buf_init(&frag);
+    char[160] src;
+    src[0] = 0;
+    region_push(c);
+    c.cur = &frag;
+    c.depth = 1;
+    Val iv = lower_val(c, init, (char*)"ginit", gty.set ? &gty : null);
+    if (c.err == null)
+    {
+        if (iv.ty.set && iv.ty.agg != null)
+        {
+            // An aggregate's value already is its slot — use it as the copy
+            // source directly; no scalar round-trip through a fresh slot.
+            val_str(&iv, &src[0], 160);
+        }
+        else
+        {
+            Val slot = emit_stack_slot(c, csz, (char*)"ginit");
+            if (c.err == null)
+            {
+                char[160] ss;
+                val_str(&slot, &ss[0], 160);
+                char[160] vs;
+                val_str(&iv, &vs[0], 160);
+                char* sn = fresh(c, null);
+                if (c.err == null)
+                {
+                    emit_indent(c);
+                    emit_s(c, "let %");
+                    emit_s(c, sn);
+                    emit_s(c, " = store(");
+                    emit_s(c, &ss[0]);
+                    emit_s(c, ", ");
+                    emit_s(c, &vs[0]);
+                    emit_s(c, ");\n");
+                    copy_str(&src[0], 160, &ss[0]);
+                }
+            }
+        }
+    }
+    bool frag_ok = c.err == null;
+    region_pop(c);
+    if (!frag_ok || c.err != null) { buf_free(&frag); return false; }
+
+    int gid = c.gcell_n;
+    c.gcell_n = c.gcell_n + 1;
+
+    // The runtime helper every def shares.
+    TyInfo[3] pt;
+    pt[0] = ty_default();
+    pt[1] = ty_ptr(c, ty_unset());
+    pt[2] = ty_default();
+    if (import_ent(c, g, (char*)"pride_gcell_init", 3, &pt[0], ty_ptr(c, ty_unset())) == null)
+    {
+        buf_free(&frag);
+        return false;
+    }
+
+    gdef_mark(c, rd);
+
+    Buf lb;
+    buf_init(&lb);
+    Buf* scur = c.cur;
+    int sdep = c.depth;
+    TyInfo sres = c.res;
+    c.cur = &lb;
+    c.depth = 1;
+    char[64] ids;
+    snprintf(&ids[0], 64, "%d:i64", gid);
+
+    // ── rd ──
+    c.res = gty;
+    emit_s(c, "def @");
+    emit_s(c, rd);
+    emit_s(c, "() -> ");
+    emit_s(c, &gty.air[0]);
+    emit_s(c, " as ^done {\n");
+    if (frag.data != null) { emit_s(c, frag.data); }
+    char* cell1 = fresh(c, (char*)"gcell");
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, cell1);
+    emit_s(c, " = call @pride_gcell_init(");
+    emit_s(c, &ids[0]);
+    emit_s(c, ", ");
+    emit_s(c, &src[0]);
+    emit_s(c, ", ");
+    char[32] szs;
+    snprintf(&szs[0], 32, "%ld:i64", csz);
+    emit_s(c, &szs[0]);
+    emit_s(c, ");\n");
+    if (is_agg)
+    {
+        emit_edge(c, val_name(cell1, gty), dest_done(), g);
+    }
+    else
+    {
+        char* v1 = fresh(c, (char*)"gval");
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, v1);
+        emit_s(c, " = load(%");
+        emit_s(c, cell1);
+        emit_s(c, ") : ");
+        emit_s(c, &gty.air[0]);
+        emit_s(c, ";\n");
+        emit_edge(c, val_name(v1, gty), dest_done(), g);
+    }
+    emit_s(c, "}\n");
+
+    // ── wr (scalars only; an aggregate write would need a byte copy AIR 4
+    // has no op for — the write site refuses those) ──
+    if (!is_agg)
+    {
+        c.res = ty_make((char*)"i8", 8, false);
+        emit_s(c, "def @");
+        emit_s(c, wr);
+        emit_s(c, "(%p0: ");
+        emit_s(c, &gty.air[0]);
+        emit_s(c, ") -> i8 as ^done {\n");
+        if (frag.data != null) { emit_s(c, frag.data); }
+        char* cell2 = fresh(c, (char*)"gcell");
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, cell2);
+        emit_s(c, " = call @pride_gcell_init(");
+        emit_s(c, &ids[0]);
+        emit_s(c, ", ");
+        emit_s(c, &src[0]);
+        emit_s(c, ", ");
+        emit_s(c, &szs[0]);
+        emit_s(c, ");\n");
+        char* s1 = fresh(c, (char*)"gstor");
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, s1);
+        emit_s(c, " = store(%");
+        emit_s(c, cell2);
+        emit_s(c, ", %p0);\n");
+        emit_edge(c, val_lit(0, ty_make((char*)"i8", 8, false), false), dest_done(), g);
+        emit_s(c, "}\n");
+    }
+
+    // ── addr ──
+    c.res = ty_ptr(c, ty_unset());
+    emit_s(c, "def @");
+    emit_s(c, ad);
+    emit_s(c, "() -> ptr as ^done {\n");
+    if (frag.data != null) { emit_s(c, frag.data); }
+    char* cell3 = fresh(c, (char*)"gcell");
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, cell3);
+    emit_s(c, " = call @pride_gcell_init(");
+    emit_s(c, &ids[0]);
+    emit_s(c, ", ");
+    emit_s(c, &src[0]);
+    emit_s(c, ", ");
+    emit_s(c, &szs[0]);
+    emit_s(c, ");\n");
+    emit_edge(c, val_name(cell3, ty_ptr(c, ty_unset())), dest_done(), g);
+    emit_s(c, "}\n");
+
+    c.cur = scur;
+    c.depth = sdep;
+    c.res = sres;
+    buf_add(&c.gen, lb.data);
+    buf_free(&lb);
+    buf_free(&frag);
+    return c.err == null;
+}
+
+// A module global's accessor family (rd / wr / addr): the names embed the
+// source global so every reader, writer and address-of shares one symbol
+// family, and the defs themselves are emitted once on first use.
+fn bool global_accessors(Ctx* c, Node* g, TyInfo* gty, char* rd, char* wr, char* ad, usz cap)
 {
     char* nm = c.names.text(g.name_id);
     if (nm == null || nm[0] == 0)
@@ -8940,13 +9190,8 @@ fn bool global_accessors(Ctx* c, Node* g, TyInfo* gty, char* rd, char* wr, usz c
     }
     snprintf(rd, cap, "air4g_%s_rd", nm);
     snprintf(wr, cap, "air4g_%s_wr", nm);
-    FnEnt* rf = import_ent(c, g, rd, 0, null, *gty);
-    if (rf == null) { return false; }
-    TyInfo[1] wp;
-    wp[0] = *gty;
-    FnEnt* wf = import_ent(c, g, wr, 1, &wp[0], ty_unit());
-    if (wf == null) { return false; }
-    return true;
+    snprintf(ad, cap, "air4g_%s_addr", nm);
+    return emit_global_defs(c, g, *gty, rd, wr, ad);
 }
 
 // `syscall(nr, a…)` — one extern import per operand count:
@@ -9824,13 +10069,16 @@ fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
                     return val_name(rname, fe.res);
                 }
                 if (fe != null) { return to_closure(c, fe, preferred, exp, e); }
-                // A module global: read through its accessor stub.
-                if (rs != null && rs.kind == Nk.N_DECL_LET)
+                // A module global: read through its accessor def.
+                if (rs != null && (rs.kind == Nk.N_DECL_LET ||
+                                   rs.kind == Nk.N_DECL_CONST ||
+                                   rs.kind == Nk.N_DECL_STATIC))
                 {
                     TyInfo gty;
                     char[160] rd;
                     char[160] wr;
-                    if (!global_accessors(c, rs, &gty, &rd[0], &wr[0], 160))
+                    char[160] ad;
+                    if (!global_accessors(c, rs, &gty, &rd[0], &wr[0], &ad[0], 160))
                     {
                         return val_lit(0, ty_default(), false);
                     }
@@ -10796,6 +11044,15 @@ fn void emit_clauses(Ctx* c, Node* fn_decl, int idx, Dest d)
         test = acc;
     }
 
+    // Bind the clause's pattern binders BEFORE the guard: a guard reads the
+    // pattern's payload binders (`| Num(v) if v > ...`), which only exist
+    // once the pattern is bound. Binding early is safe — the payload
+    // projection reads the enum slot's bits (discarded when the tag test
+    // fails), later clauses re-bind their own names, and the clause's
+    // region reverts everything.
+    bind_clause(c, pat);
+    if (c.err != null) { region_pop(c); return; }
+
     Val gval;
     bool has_guard = false;
     if (guard != null)
@@ -10830,7 +11087,6 @@ fn void emit_clauses(Ctx* c, Node* fn_decl, int idx, Dest d)
 
     if (!has_test && !has_guard)
     {
-        bind_clause(c, pat);
         emit_end(c, body, d);
         region_pop(c);
         return;
@@ -10847,7 +11103,6 @@ fn void emit_clauses(Ctx* c, Node* fn_decl, int idx, Dest d)
     {
     int rn_c = c.region_n;
     region_push(c);
-    bind_clause(c, pat);
     emit_end(c, body, d);
     if (c.region_n > rn_c) { region_pop(c); }
     }

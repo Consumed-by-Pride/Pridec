@@ -189,3 +189,27 @@ ABI_ATOMIC(uint8_t,  uint8_t,  u8)
 ABI_ATOMIC(uint16_t, uint16_t, u16)
 ABI_ATOMIC(uint32_t, uint32_t, u32)
 ABI_ATOMIC(uint64_t, uint64_t, u64)
+
+/* AIR 4 globals: the kernel has no storage declaration, so each module
+ * global's cell lives here. First call copies `sz` bytes from `src` into a
+ * freshly allocated cell; later calls ignore `src` and return the cell. */
+#include <stdlib.h>
+#include <string.h>
+#define PRIDE_GCELL_MAX 4096
+static void* pride_gcells[PRIDE_GCELL_MAX];
+static unsigned char pride_gcell_used[PRIDE_GCELL_MAX];
+void* pride_gcell_init(long id, void* src, long sz)
+{
+    if (id < 0 || id >= PRIDE_GCELL_MAX) { return NULL; }
+    if (!pride_gcell_used[id])
+    {
+        if (sz < 1) { sz = 1; }
+        pride_gcells[id] = calloc(1, (size_t)sz);
+        if (pride_gcells[id] != NULL && src != NULL)
+        {
+            memcpy(pride_gcells[id], src, (size_t)sz);
+        }
+        pride_gcell_used[id] = 1;
+    }
+    return pride_gcells[id];
+}

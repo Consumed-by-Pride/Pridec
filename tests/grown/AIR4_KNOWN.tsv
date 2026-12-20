@@ -1,10 +1,5 @@
 NOLOWER	tests/grown/regress/15_match_tuple.pie	clause pattern does not match the parameter list (tuple patterns)
 NOLOWER	tests/grown/regress/21_array_of_structs.pie	field access on aggregates not yet elaborated
-NOLOWER	tests/grown/regress/31_globals.pie	globals not yet lowered (identifier is not a local binding)
-NOLOWER	tests/grown/regress/33_heap_bytes.pie	globals/imports not yet lowered
 NOLOWER	tests/grown/regress/37_clauses_multi.pie	clause pattern does not match the parameter list
 NOLOWER	tests/grown/regress/51_atomic_c_target.pie	assignment only to plain locals (atomics)
-NOLOWER	tests/grown/regress/53_fnref_globals.pie	address-of needs a local binding (global fn refs)
 NOLOWER	tests/grown/regress/m03_method_refusals_and_shapes.pie	cast target not representable in AIR 4 (enum Area)
-NOLOWER	tests/grown/hunt/B15_dead_loop_tail.pie	globals not yet lowered
-NOLOWER	tests/grown/hunt/z03_guardpayload.pie	globals not yet lowered

@@ -57,4 +57,8 @@ PRIDE_ABI_ATOMIC_PROTOS(uint64_t, u64);
 
 #undef PRIDE_ABI_ATOMIC_PROTOS
 
+
+/* AIR 4 global cells (see pride_abi.c). */
+void* pride_gcell_init(long id, void* src, long sz);
+
 #endif /* PRIDE_ABI_H */

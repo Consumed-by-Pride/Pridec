@@ -1260,6 +1260,23 @@ fn bool CrdtAnalysis.red_static_bound(CrdtAnalysis* c, Node* n, long* out)
 
 // The node inside a cloned declaration that idents of this variable resolve
 // to — the same kind the ORIGINAL resolver anchored (decl or pattern ident).
+// Rename a cloned `let`'s pattern binder to match the decl's new name —
+// the emitter registers the binding under pat.name_id.
+fn void crdt_rename_pattern(Node* decl, uint nid)
+{
+    if (decl == null) { return; }
+    for (usz i = 0; i < decl.child_count; i++)
+    {
+        Node* ch = decl.children[i];
+        if (ch != null && ch.kind == Nk.N_PAT_IDENT)
+        {
+            ch.name_id = nid;
+            ch.sym = null;
+            return;
+        }
+    }
+}
+
 fn Node* CrdtAnalysis.red_anchor(CrdtAnalysis* c, Node* declclone, NodeKind kind)
 {
     if (declclone.kind == kind) { return declclone; }
@@ -1415,6 +1432,11 @@ fn void CrdtAnalysis.try_reduction_split(CrdtAnalysis* c, Node* loop)
     i2d.name_id = i2_id;
     i2d.flags = i2d.flags | pfront_core::NF_SYNTHETIC;
     Node* i2_anchor = c.red_anchor(i2d, iv.resolved.kind);
+    // The AIR emitter keys a `let` binding by its PATTERN's name_id, not the
+    // decl node's — rename the pattern too or the twin binds under the
+    // original name while its uses read the fresh one (reduction-split
+    // refusals like `i_u2_0 is not a local binding`).
+    crdt_rename_pattern(i2d, i2_id);
     Node* i2_init = theory_term::clone_term(c.arena, step_rhs, 0);   // `i + 1`, reads the original i
     if (i2_init == null) { return; }
     i2_init.flags = i2_init.flags | pfront_core::NF_SYNTHETIC;
@@ -1438,6 +1460,7 @@ fn void CrdtAnalysis.try_reduction_split(CrdtAnalysis* c, Node* loop)
         if (d2 == null) { return; }
         d2.name_id = nid;
         d2.flags = d2.flags | pfront_core::NF_SYNTHETIC;
+        crdt_rename_pattern(d2, nid);
         bool patched = false;
         for (usz i = d2.child_count; i > 0; i--)
         {

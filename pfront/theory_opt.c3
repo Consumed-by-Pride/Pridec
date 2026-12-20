@@ -1520,6 +1520,20 @@ fn void Optimizer.cse_scan(Optimizer* o, Node* n, int depth)
 // Splicing a nested block into its parent is only sound when the inner block
 // declares nothing -- a `let` inside it would otherwise leak into the outer
 // scope and change what later names resolve to.
+// A block flatten may splice. Empty blocks are EXCLUDED: the back-to-front
+// compaction below relies on off[i] >= i, which holds only when every
+// earlier child contributes at least one output slot. An empty block (the
+// residue of a folded `while false`) contributes ZERO, off[] lags behind the
+// index, and the write for a later child clobbers an input the loop has not
+// read yet — the B15 damage (let dropped, tail duplicated) reintroduced by
+// the B16 rewrite of this loop. Empty blocks stay put; drop_empty, which
+// runs immediately after, removes them.
+fn bool splicable_block(Node* c)
+{
+    return c != null && c.kind == Nk.N_BLOCK && c.child_count > 0 &&
+           block_declares_nothing(c);
+}
+
 fn bool Optimizer.flatten_blocks(Optimizer* o, Node* b, int depth)
 {
     if (b == null || depth > OPT_MAX_DEPTH) { return false; }
@@ -1537,7 +1551,7 @@ fn bool Optimizer.flatten_blocks(Optimizer* o, Node* b, int depth)
     for (usz i = 0; i < b.child_count; i++)
     {
         Node* c = b.children[i];
-        if (c != null && c.kind == Nk.N_BLOCK && block_declares_nothing(c))
+        if (splicable_block(c))
         {
             needed = needed + c.child_count;
             has_splice = true;
@@ -1591,7 +1605,7 @@ fn bool Optimizer.flatten_blocks(Optimizer* o, Node* b, int depth)
         {
             off[i] = run0;
             Node* c = b.children[i];
-            if (c != null && c.kind == Nk.N_BLOCK && block_declares_nothing(c)) { run0 = run0 + c.child_count; }
+            if (splicable_block(c)) { run0 = run0 + c.child_count; }
             else { run0 = run0 + 1; }
         }
     }
@@ -1599,7 +1613,7 @@ fn bool Optimizer.flatten_blocks(Optimizer* o, Node* b, int depth)
     {
         usz read = rd2 - 1;
         Node* c = b.children[read];
-        if (c != null && c.kind == Nk.N_BLOCK && block_declares_nothing(c))
+        if (splicable_block(c))
         {
             usz w = off[read] + c.child_count;
             for (usz k = c.child_count; k > 0; k--)
@@ -1818,6 +1832,8 @@ fn bool Optimizer.insert_before(Optimizer* o, Node* parent, usz idx, Node** adds
     parent.child_cap = ncap;
     return true;
 }
+
+
 
 fn Node* Optimizer.run(Optimizer* o, Node* root)
 {
