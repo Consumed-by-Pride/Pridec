@@ -268,6 +268,7 @@ examples/fib.pie	71	57
 examples/generics_demo.pie	6	6
 examples/hose_async_showcase.pie	445	422
 examples/hybrid_scoped_effects_showcase.pie	40	32
+examples/integration.pie	60	59
 examples/irdl_showcase.pie	6	6
 examples/json.pie	65	65
 examples/member_demo.pie	18	17
@@ -302,8 +303,8 @@ legacy/tests/air3/prog/at02_decl_attrs.pie	32	30
 legacy/tests/air3/prog/cc01_fn_value.pie	34	34
 legacy/tests/air3/prog/cl01_escaping_closure.pie	207	202
 legacy/tests/air3/prog/dy01_static_vtable.pie	200	198
-legacy/tests/air3/prog/fe01_for_each.pie	81	31
-legacy/tests/air3/prog/fe02_air_validity_pin.pie	115	88
+legacy/tests/air3/prog/fe01_for_each.pie	81	33
+legacy/tests/air3/prog/fe02_air_validity_pin.pie	115	90
 legacy/tests/air3/prog/fe03_offsetof.pie	0	0
 legacy/tests/air3/prog/fe04_join_binders.pie	22	15
 legacy/tests/air3/prog/fx02_abort_deep.pie	25	25
@@ -420,7 +421,7 @@ tests/pfront/125_assume_freeze_typed.pie	4	3
 tests/pfront/126_machine_ops_typed.pie	8	8
 tests/pfront/127_destructure_typed.pie	20	20
 tests/pfront/128_match_binds_typed.pie	30	30
-tests/pfront/129_for_binder_typed.pie	32	32
+tests/pfront/129_for_binder_typed.pie	32	30
 tests/pfront/130_float_literal_adapts.pie	1	1
 tests/pfront/131_method_typed.pie	2	2
 tests/pfront/132_struct_lit_fields.pie	24	24
@@ -432,7 +433,7 @@ tests/pfront/137_slice_type.pie	59	44
 tests/pfront/138_non_callable.pie	22	22
 tests/pfront/139_index_base.pie	53	49
 tests/pfront/13_typemismatch.pie	1	1
-tests/pfront/140_for_iterable.pie	40	34
+tests/pfront/140_for_iterable.pie	41	35
 tests/pfront/141_unary_operands.pie	17	11
 tests/pfront/14_arity.pie	1	1
 tests/pfront/16_cast_trunc.pie	0	0

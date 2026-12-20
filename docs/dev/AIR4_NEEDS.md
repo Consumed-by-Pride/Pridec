@@ -957,3 +957,46 @@ grown 53/5/0, abi-gate PASS, `make -C AIR test` PASS (385 programs,
   ledger row (5 NOLOWER, 4 owed, 1 STATUS refusal, §8 deltas, plus the
   items found here) as must-fix / decide / accept for the semantics
   freeze.
+
+### Rung 20
+
+Clearing the freeze audit's must-fix ledger
+(`docs/specs/LOWERING_FREEZE_AUDIT.md`, §5 records each fix):
+
+- **Catch-all clause patterns**: `| _ ->` over a spread parameter list
+  (arity ≥ 2) and over a parameterless signature now emit with no test —
+  the clause emitter only accepted `pat-tuple` patterns, which is what
+  refused `15_match_tuple` and `37_clauses_multi`.
+- **`for` element binders**: the loop index took the source binder's
+  spelling whenever it was free (`fresh(c, binder)`), shadowing the
+  element's `reg_var` — `p.x` over an array-of-structs element refused
+  (row `21`), and passing tests silently pushed the index where the
+  element belonged (`jump ^loop(%x, %x)`; `s = x` accumulated the
+  index). The index now falls back to `binder_1`; four
+  `tests/opt/BASELINE.tsv` rows rose by 1–2 bindings (element load +
+  `zext`) and were regenerated (631 rows, movement 2750).
+- **Trap-joins before `jump ^head(`**: `emit_loop_args` and the `for`
+  entry edge coerce every argument to a string *before* emitting the
+  jump — a decision-2 mismatched carry used to open its trap-join
+  inside the argument list (`join … {` mid-line, unparseable AIR). The
+  rule `emit_edge` already states for join jumps now holds for loop
+  jumps.
+- **Unit-parameter arity**: `() -> T` stores its unit input as one
+  `TY_FN` parameter, so zero-argument calls advisory-ed N3102 "too few
+  arguments" (the showcase's silent `arity errors : 2`).
+  `infer_call` counts a lone unit parameter as zero parameters —
+  `arity errors : 0`, `--lint` clean.
+- **Tensor `@`**: `lower_binary` routes `TOKEN_AT` to
+  `lower_tensor_at` — an unrolled contraction over the operands'
+  compile-time shapes read from the `AggInfo` chain (`Tensor<T; d…>`
+  desugars to nested fixed arrays): dot, matrix·vector, matrix·matrix
+  with scalar elements; honest refusals elsewhere.
+  `examples/integration.pie` now lowers (STATUS `air4` marker cleared).
+- **Exit contract identified**: `pfront_main.c3` returns `2` errors /
+  `3` AIR refusal / `1` warnings / `0` clean — the rung-19
+  "exit1 with `errors: 0`" repros were the warnings exit.
+- **Toolchain**: the re-clone lost `google_drive/c3-binaries.tar.gz`
+  and the release-asset host is outside the sandbox allowlist; c3c
+  v0.8.7 was rebuilt from source (`github.com/c3lang/c3c`, tag v0.8.7,
+  `-DC3_WITH_LLVM=OFF`, `-Werror` stripped for GCC) into
+  `~/.cache/c3tool/c3c087` with the stdlib at `~/c3lib087/std`.

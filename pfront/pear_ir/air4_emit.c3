@@ -3635,10 +3635,257 @@ fn Val apply_binary(Ctx* c, int op, Val l, Val r, char* preferred, Node* e)
     return val_name(nm, ot);
 }
 
+// `a @ b` — tensor contraction over compile-time shapes. The parser
+// desugars `Tensor<T; d...>` into nested fixed arrays, so each operand
+// carries its shape in the AggInfo and the three shapes the language
+// checks lower here: vector·vector (scalar), matrix·vector, and
+// matrix·matrix. The contraction is unrolled straight-line (shapes are
+// constants); anything with other ranks, non-scalar elements, mismatched
+// inner dimensions, or too many products refuses honestly.
+fn Val lower_tensor_at(Ctx* c, Node* e, char* preferred, TyInfo* exp)
+{
+    Node* ln = e.children[0];
+    Node* rn = e.children[1];
+    Val lv = lower_val(c, ln, null, null);
+    if (c.err != null) { return lv; }
+    Val rv = lower_val(c, rn, null, null);
+    if (c.err != null) { return rv; }
+    if (!lv.ty.set || lv.ty.agg == null || !rv.ty.set || rv.ty.agg == null)
+    {
+        fail(c, e, (char*)"tensor @ expects array-shaped operands");
+        return val_lit(0, ty_default(), false);
+    }
+    AggInfo* la = lv.ty.agg;
+    AggInfo* ra = rv.ty.agg;
+    if (!la.arr || !ra.arr)
+    {
+        fail(c, e, (char*)"tensor @ expects array-shaped operands");
+        return val_lit(0, ty_default(), false);
+    }
+    // Leaf element of an array layout: f[0] is the element (scalar, or a
+    // nested array layout for rank >= 2).
+    TyInfo elem = la.f[0].ty;
+    while (elem.set && elem.agg != null && elem.agg.arr)
+    {
+        elem = elem.agg.f[0].ty;
+    }
+    if (!elem.set || elem.agg != null || elem.width <= 0 || (elem.width & 7) != 0)
+    {
+        fail(c, e, (char*)"tensor @ element type is not representable in AIR 4");
+        return val_lit(0, ty_default(), false);
+    }
+    int esz = (elem.width + 7) / 8;
+    // Ranks (a must be rank 1 or 2; b must be rank 1 or 2).
+    bool a2 = la.f[0].ty.set && la.f[0].ty.agg != null && la.f[0].ty.agg.arr;
+    bool b2 = ra.f[0].ty.set && ra.f[0].ty.agg != null && ra.f[0].ty.agg.arr;
+    long rows = a2 ? la.cnt : 0;
+    long inner = a2 ? la.f[0].ty.agg.cnt : la.cnt;
+    long rinner = b2 ? ra.f[0].ty.agg.cnt : ra.cnt;
+    long cols = b2 ? ra.cnt : 0;
+    if (inner <= 0 || rinner != inner)
+    {
+        fail(c, e, (char*)"tensor @ shape mismatch");
+        return val_lit(0, ty_default(), false);
+    }
+    long ops;
+    bool dot = !a2 && !b2;
+    bool matvec = a2 && !b2;
+    bool matmul = a2 && b2;
+    if (dot) { ops = inner; }
+    else if (matvec) { ops = rows * inner; }
+    else if (matmul) { ops = rows * inner * cols; }
+    else
+    {
+        fail(c, e, (char*)"tensor @ shape is not representable in AIR 4");
+        return val_lit(0, ty_default(), false);
+    }
+    if (ops <= 0 || ops > 4096)
+    {
+        fail(c, e, (char*)"tensor @ is too large to unroll in AIR 4");
+        return val_lit(0, ty_default(), false);
+    }
+
+    char[160] ls;
+    char[160] rs;
+    val_str(&lv, &ls[0], 160);
+    val_str(&rv, &rs[0], 160);
+
+    // Result layout: scalar (dot), vector (matvec), matrix (matmul).
+    TyInfo rty;
+    if (dot)
+    {
+        rty = elem;
+    }
+    else if (matvec)
+    {
+        AggInfo* ra1 = agg_array_of(c, elem, rows);
+        if (ra1 == null) { fail(c, e, (char*)"tensor @ result layout failed"); return val_lit(0, ty_default(), false); }
+        rty = ty_agg(c, ra1);
+    }
+    else
+    {
+        AggInfo* rin = agg_array_of(c, elem, cols);
+        AggInfo* rout = rin != null ? agg_array_of(c, ty_agg(c, rin), rows) : null;
+        if (rout == null) { fail(c, e, (char*)"tensor @ result layout failed"); return val_lit(0, ty_default(), false); }
+        rty = ty_agg(c, rout);
+    }
+
+    char* slot = null;
+    if (!dot)
+    {
+        slot = fresh(c, preferred);
+        if (c.err != null) { return val_lit(0, ty_default(), false); }
+        char[48] sb;
+        snprintf(&sb[0], 48, "%d:i64", (int)(rty.agg.size));
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, slot);
+        emit_s(c, " = stack(");
+        emit_s(c, &sb[0]);
+        emit_s(c, ") : ptr;\n");
+    }
+
+    // One address helper per load: `let %t = addr(%base, off:i64);`.
+    // Returns null (and sets c.err) only on a fresh() failure.
+    // Unrolled contraction: for each output element, one accumulator
+    // fed by inner products.
+    for (long oi = 0; oi < (dot ? 1 : rows); oi++)
+    {
+        long ocount = dot ? 1 : (matvec ? 1 : cols);
+        for (long oj = 0; oj < ocount; oj++)
+        {
+            char* acc = null;
+            for (long k = 0; k < inner; k++)
+            {
+                long aoff;
+                long boff;
+                if (dot)
+                {
+                    aoff = k * esz;
+                    boff = k * esz;
+                }
+                else if (matvec)
+                {
+                    aoff = (oi * inner + k) * esz;
+                    boff = k * esz;
+                }
+                else
+                {
+                    aoff = (oi * inner + k) * esz;
+                    boff = (k * cols + oj) * esz;
+                }
+                char[32] o1;
+                char[32] o2;
+                snprintf(&o1[0], 32, "%d:i64", (int)aoff);
+                snprintf(&o2[0], 32, "%d:i64", (int)boff);
+                char* ap = fresh(c, null);
+                if (c.err != null) { return val_lit(0, ty_default(), false); }
+                emit_indent(c);
+                emit_s(c, "let %");
+                emit_s(c, ap);
+                emit_s(c, " = addr(");
+                emit_s(c, &ls[0]);
+                emit_s(c, ", ");
+                emit_s(c, &o1[0]);
+                emit_s(c, ");\n");
+                char* bp = fresh(c, null);
+                if (c.err != null) { return val_lit(0, ty_default(), false); }
+                emit_indent(c);
+                emit_s(c, "let %");
+                emit_s(c, bp);
+                emit_s(c, " = addr(");
+                emit_s(c, &rs[0]);
+                emit_s(c, ", ");
+                emit_s(c, &o2[0]);
+                emit_s(c, ");\n");
+                char* av = fresh(c, null);
+                if (c.err != null) { return val_lit(0, ty_default(), false); }
+                emit_indent(c);
+                emit_s(c, "let %");
+                emit_s(c, av);
+                emit_s(c, " = load(%");
+                emit_s(c, ap);
+                emit_s(c, ") : ");
+                emit_s(c, &elem.air[0]);
+                emit_s(c, ";\n");
+                char* bv = fresh(c, null);
+                if (c.err != null) { return val_lit(0, ty_default(), false); }
+                emit_indent(c);
+                emit_s(c, "let %");
+                emit_s(c, bv);
+                emit_s(c, " = load(%");
+                emit_s(c, bp);
+                emit_s(c, ") : ");
+                emit_s(c, &elem.air[0]);
+                emit_s(c, ";\n");
+                char* pr = fresh(c, null);
+                if (c.err != null) { return val_lit(0, ty_default(), false); }
+                emit_indent(c);
+                emit_s(c, "let %");
+                emit_s(c, pr);
+                emit_s(c, " = mul(%");
+                emit_s(c, av);
+                emit_s(c, ", %");
+                emit_s(c, bv);
+                emit_s(c, ");\n");
+                if (acc == null)
+                {
+                    acc = pr;
+                }
+                else
+                {
+                    char* sum = fresh(c, null);
+                    if (c.err != null) { return val_lit(0, ty_default(), false); }
+                    emit_indent(c);
+                    emit_s(c, "let %");
+                    emit_s(c, sum);
+                    emit_s(c, " = add(%");
+                    emit_s(c, acc);
+                    emit_s(c, ", %");
+                    emit_s(c, pr);
+                    emit_s(c, ");\n");
+                    acc = sum;
+                }
+            }
+            if (dot)
+            {
+                return val_name(acc, elem);
+            }
+            long ooff = matvec ? oi * esz : (oi * cols + oj) * esz;
+            char[32] oo;
+            snprintf(&oo[0], 32, "%d:i64", (int)ooff);
+            char* op_ = fresh(c, null);
+            if (c.err != null) { return val_lit(0, ty_default(), false); }
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, op_);
+            emit_s(c, " = addr(%");
+            emit_s(c, slot);
+            emit_s(c, ", ");
+            emit_s(c, &oo[0]);
+            emit_s(c, ");\n");
+            char* st = fresh(c, null);
+            if (c.err != null) { return val_lit(0, ty_default(), false); }
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, st);
+            emit_s(c, " = store(%");
+            emit_s(c, op_);
+            emit_s(c, ", %");
+            emit_s(c, acc);
+            emit_s(c, ");\n");
+        }
+    }
+    Val out = val_name(slot, rty);
+    if (exp != null && exp.set) { out = fit_to(c, out, *exp, preferred, e); }
+    return out;
+}
+
 fn Val lower_binary(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
 {
     if (e.child_count != 2) { fail(c, e, (char*)"binary operator arity"); return val_lit(0, ty_default(), false); }
     int op = e.p.op;
+    if (op == (int)Tk.TOKEN_AT) { return lower_tensor_at(c, e, preferred, exp); }
     if (op == (int)Tk.TOKEN_KW_AND) { op = (int)Tk.TOKEN_AMPAMP; }
     else if (op == (int)Tk.TOKEN_KW_OR) { op = (int)Tk.TOKEN_PIPEPIPE; }
     Node* ln = e.children[0];
@@ -5361,23 +5608,31 @@ fn void emit_match_arms(Ctx* c, Node* m, int idx, Val sv, Dest d)
 
 // ── loops ───────────────────────────────────────────────────────────────────
 
-// Emit `jump ^head(current values of p_src...)`.
-// Emit `(carry..., [phase:i1])` — the argument list of a jump to the loop
-// join. `phase < 0` omits the bit (plain while); do-while passes 1 for the
-// body and 0 for the condition.
+// Emit `jump ^head(current values of p_src..., [phase:i1])`.
+// Coerce every argument first: a conversion — or a decision-2 trap-join
+// for a mismatched carry — emits into the stream, and that must land
+// BEFORE `jump ^head(`, never inside its argument list (the same rule
+// emit_edge follows for join jumps). `phase < 0` omits the bit (plain
+// while); do-while passes 1 for the body and 0 for the condition.
 fn void emit_loop_args(Ctx* c, LoopEnt* lp, Node* at, int phase)
 {
-    emit_s(c, "(");
+    char[65][160] pieces; // nparams = carries(<=64) + the binder/index
     for (int i = 0; i < lp.nparams; i++)
     {
         Val* cv = lookup_var(c, lp.p_src[i]);
         if (cv == null) { fail(c, at, (char*)"loop variable left scope"); return; }
-        if (i > 0) { emit_s(c, ", "); }
         Val ev = *cv;
         if (!coerce(c, &ev, lp.p_ty[i], at)) { return; }
-        char[160] piece;
-        val_str(&ev, &piece[0], 160);
-        emit_s(c, &piece[0]);
+        val_str(&ev, &pieces[i][0], 160);
+    }
+    emit_indent(c);
+    emit_s(c, "jump ^");
+    emit_s(c, &lp.head[0]);
+    emit_s(c, "(");
+    for (int i = 0; i < lp.nparams; i++)
+    {
+        if (i > 0) { emit_s(c, ", "); }
+        emit_s(c, &pieces[i][0]);
     }
     if (phase >= 0)
     {
@@ -5389,9 +5644,6 @@ fn void emit_loop_args(Ctx* c, LoopEnt* lp, Node* at, int phase)
 
 fn void emit_head_jump(Ctx* c, LoopEnt* lp, Node* at, int phase)
 {
-    emit_indent(c);
-    emit_s(c, "jump ^");
-    emit_s(c, &lp.head[0]);
     emit_loop_args(c, lp, at, phase);
 }
 
@@ -5579,9 +5831,6 @@ fn void emit_while(Ctx* c, Node* e, Dest d)
     c.depth++;
     // Initial edge: current outer values of the carried variables; a
     // do-while enters at phase 1 (the body runs before the condition).
-    emit_indent(c);
-    emit_s(c, "jump ^");
-    emit_s(c, head);
     emit_loop_args(c, lp, e, posttest ? 1 : -1);
     c.depth--;
     emit_indent(c);
@@ -5709,7 +5958,24 @@ fn void emit_for(Ctx* c, Node* e, Dest d)
 
     char*[64] pnames;
     TyInfo[64] ptys;
-    char* bp = fresh(c, binder);
+    char* bp;
+    if (iter_kind != 0 && !name_taken(c, binder))
+    {
+        // The join parameter below is the loop INDEX while the source
+        // binder names the ELEMENT bound inside the body. When the
+        // binder's spelling is still free, fresh() hands it to the index
+        // and the element's reg_var is then shadowed by the index's —
+        // the binder reads back as the i64 index, and `p.x` over an
+        // array-of-structs element refuses with no aggregate. Reserve
+        // the element's name first so the index falls back to binder_1.
+        mark_name(c, binder);
+        if (c.err != null) { return; }
+        bp = fresh(c, binder);
+    }
+    else
+    {
+        bp = fresh(c, binder);
+    }
     if (c.err != null) { return; }
     for (int i = 0; i < carry_n; i++)
     {
@@ -5858,27 +6124,31 @@ fn void emit_for(Ctx* c, Node* e, Dest d)
     emit_indent(c);
     emit_s(c, "in {\n");
     c.depth++;
-    emit_indent(c);
-    emit_s(c, "jump ^");
-    emit_s(c, head);
-    emit_s(c, "(");
+    char[65][160] epieces; // index + carries(<=64)
     {
         Val ev = lo;
         if (!coerce(c, &ev, lp.p_ty[0], e)) { return; }
-        char[160] piece;
-        val_str(&ev, &piece[0], 160);
-        emit_s(c, &piece[0]);
+        val_str(&ev, &epieces[0][0], 160);
     }
     for (int i = 0; i < carry_n; i++)
     {
         Val* cv = lookup_var(c, carry[i]);
         if (cv == null) { fail(c, e, (char*)"loop carry left scope"); return; }
-        emit_s(c, ", ");
         Val ev = *cv;
         if (!coerce(c, &ev, lp.p_ty[i + 1], e)) { return; }
-        char[160] piece;
-        val_str(&ev, &piece[0], 160);
-        emit_s(c, &piece[0]);
+        val_str(&ev, &epieces[i + 1][0], 160);
+    }
+    // Coercions above may have opened a conversion or trap-join; the jump
+    // text starts only once every argument is a plain string (the rule
+    // emit_edge states for join jumps).
+    emit_indent(c);
+    emit_s(c, "jump ^");
+    emit_s(c, head);
+    emit_s(c, "(");
+    for (int i = 0; i <= carry_n; i++)
+    {
+        if (i > 0) { emit_s(c, ", "); }
+        emit_s(c, &epieces[i][0]);
     }
     emit_s(c, ");\n");
     c.depth--;
@@ -11027,7 +11297,11 @@ fn void emit_clauses(Ctx* c, Node* fn_decl, int idx, Dest d)
     bool has_test = false;
     if (c.arity == 0)
     {
-        if (pat.kind != Nk.N_PAT_TUPLE || pat.child_count != 0)
+        // `| _ ->` over a parameterless signature is the catch-all: it
+        // always matches, exactly like the empty tuple pattern, so it
+        // needs no test (bind_clause binds nothing for a wildcard).
+        bool catchall = pat.kind == Nk.N_PAT_WILDCARD;
+        if (!catchall && (pat.kind != Nk.N_PAT_TUPLE || pat.child_count != 0))
         {
             fail(c, pat, (char*)"clause pattern does not match the parameter list");
             region_pop(c);
@@ -11047,6 +11321,13 @@ fn void emit_clauses(Ctx* c, Node* fn_decl, int idx, Dest d)
         Val pvv = *pv;
         has_test = pat_test(c, pat, pvv, &test);
         if (c.err != null) { region_pop(c); return; }
+    }
+    else if (pat.kind == Nk.N_PAT_WILDCARD)
+    {
+        // `| _ ->` over a spread parameter list: the catch-all always
+        // matches, so it emits its body with no per-slot test (and
+        // binds nothing — bind_clause leaves a wildcard alone).
+        has_test = false;
     }
     else
     {

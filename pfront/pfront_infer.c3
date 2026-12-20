@@ -2005,6 +2005,19 @@ fn int Inferencer.infer_call(Inferencer* inf, Node* e)
         cr = inf.tt.find(inf.tt.instantiate_fn(cr, 0));
     }
     pfront_types::TyNode* cn = &inf.tt.nodes[cr];
+    /*
+     A `() -> T` signature stores its unit input as ONE parameter, but the
+     call `f()` passes none: a LONE unit parameter counts as zero
+     parameters. Without this, every zero-argument call took the `np != na`
+     branch and advisory-ed N3102 "too few arguments" — the showcase's two
+     silent `arity errors`.
+    */
+    bool unit_only = false;
+    if (cn.kind == TyKind.TY_FN && cn.arg_count == 2)
+    {
+        int pu = inf.tt.find(cn.args[0]);
+        unit_only = inf.tt.nodes[pu].kind == TyKind.TY_UNIT;
+    }
 
     /*
      Collect argument types. When the callee is a known fn, each argument is
@@ -2025,6 +2038,7 @@ fn int Inferencer.infer_call(Inferencer* inf, Node* e)
     if (cn.kind == TyKind.TY_FN)
     {
         np0 = cn.arg_count > 0 ? cn.arg_count - 1 : 0;
+        if (unit_only) { np0 = 0; }
         ret0 = cn.arg_count > 0 ? cn.args[cn.arg_count - 1] : inf.tt.t_unit;
         if (np0 == 1 && argc > 1)
         {
@@ -2051,6 +2065,7 @@ fn int Inferencer.infer_call(Inferencer* inf, Node* e)
     if (cn.kind == TyKind.TY_FN)
     {
         usz np = cn.arg_count > 0 ? cn.arg_count - 1 : 0;
+        if (unit_only) { np = 0; }
         int ret = cn.arg_count > 0 ? cn.args[cn.arg_count - 1] : inf.tt.t_unit;
 
         // A single tuple parameter accepts a flattened argument list, which is

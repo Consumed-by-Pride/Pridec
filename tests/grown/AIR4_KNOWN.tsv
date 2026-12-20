@@ -1,5 +1,2 @@
-NOLOWER	tests/grown/regress/15_match_tuple.pie	clause pattern does not match the parameter list (tuple patterns)
-NOLOWER	tests/grown/regress/21_array_of_structs.pie	field access on aggregates not yet elaborated
-NOLOWER	tests/grown/regress/37_clauses_multi.pie	clause pattern does not match the parameter list
-NOLOWER	tests/grown/regress/51_atomic_c_target.pie	assignment only to plain locals (atomics)
-NOLOWER	tests/grown/regress/m03_method_refusals_and_shapes.pie	cast target not representable in AIR 4 (enum Area)
+NOLOWER	tests/grown/regress/51_atomic_c_target.pie	assignment only to plain locals is lowered (volatile *vp place)
+NOLOWER	tests/grown/regress/m03_method_refusals_and_shapes.pie	cast target not representable in AIR 4 (dyn Area interface cast)

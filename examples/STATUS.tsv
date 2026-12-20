@@ -12,7 +12,7 @@ fib.pie	0	0	0	front-end error-free; native behavior unverified
 generics_demo.pie	0	0	0	front-end error-free; native behavior unverified	
 hose_async_showcase.pie	0	2	1	front-end error-free; native behavior unverified	
 hybrid_scoped_effects_showcase.pie	0	21	1	front-end error-free; native behavior unverified	
-integration.pie	0	1	1	front-end error-free; native behavior unverified	refused: operator @ (tensor matmul has no AIR 4 form; open, see docs/dev/AIR4_NEEDS.md)
+integration.pie	0	0	0	front-end error-free; native behavior unverified
 irdl_showcase.pie	0	0	0	front-end error-free; native behavior unverified	
 json.pie	0	0	0	front-end error-free; native behavior unverified	
 member_demo.pie	0	0	0	front-end error-free; native behavior unverified	
