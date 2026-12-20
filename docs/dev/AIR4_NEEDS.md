@@ -838,3 +838,79 @@ PASS), run.sh rc=0 (pfront ≥260, stdlib 261/261), coverage 497/497,
 fmt 571/0, `make test-pfront-air4` PASS, depth 4/4, `make test-runtime`
 PASS, tokei PASS, `make -C AIR test` PASS (grammar differential, 382-
 program optimizer oracle, facts).
+
+## Rung 18 — the middle end: two conservative passes (branch `arena/1540943a-pridec`)
+
+**Scope**: two high-signal, semantics-preserving passes on the LAIR side
+of `optimize`, each with a failing-when-disabled test, a regenerated
+baseline with strict downward movement beyond Rung 17's 2539, and zero
+per-file regressions.
+
+**Pass A — jump threading / block merging (`thread_jumps`).** Lowering
+leaves two shapes behind: an empty block whose only act is a jump (a
+forwarding shell), and a block reached from one predecessor by an
+unconditional jump. The first is bypassed — every predecessor edge
+retargets the successor with the removed parameters replaced by the
+incoming edge arguments; the second is spliced — the predecessor absorbs
+the bindings and terminator, with the same substitution. An operand some
+*other* block mentions by name stops the transform, because LAIR names
+are visible to dominated blocks and the definition would disappear. A
+branch target is never spliced (the bindings would run on both arms) and
+a self-tail is never spliced (the loop would follow itself).
+
+**Pass B — same-block memory forwarding (`forward_memory`).** A load
+that repeats an earlier load from the same address reuses its result; a
+load right after a store to that address takes the stored value.
+Addresses compare only when they resolve to the same stack slot and the
+same constant offset (chained `addr` instructions with literal offsets
+sum); a store to another or unresolved address, a call, or any operation
+of unknown effect clears the state, so a match always means nothing could
+have changed memory in between. Equal widths are required, a literal fed
+to a conversion operand is not substituted (the Rung 17 width guard), and
+a load whose result is used outside its block keeps its binding — only
+the uses after it in this block are rewritten. A store also proves the
+address valid, so skipping the reload cannot skip a trap.
+
+**Round structure.** `optimize_function` now runs rounds of
+{thread → Facts → clean_block → orphan deletion} until a round reports
+no progress; every stage is monotone (it only deletes or folds toward
+fewer blocks and bindings), so the loop terminates, and the meter still
+bounds the work. Branch-folds inside `clean_block` create new empty
+single-pred blocks, which the next round's threading consumes; merging
+moves bindings across a boundary so a follow-up `clean_block` folds the
+exposed constants. Exhaustion at any point still discards the whole
+candidate (the input is only replaced on success).
+
+**Failing-when-disabled tests** (in `AIR/tests/optimize.cpp`): each pass
+has a dedicated fixture whose graph shrinks only with its pass enabled —
+18a counts `^` labels (3 blocks → 1, `report.threaded > 0`), 18b counts
+load bindings (`report.forwarded > 0`, no `load` left in the output) —
+and asserts the text is *byte-identical to the lower output* with that
+pass's budget flag set (`no_thread` / `no_mem`, new defaulted fields on
+`OptimizeBudget`). Both fixtures also run through `invariant()` (oracle
+at all 256 inputs) with the passes on. Three pre-existing tests that
+encode cross-block non-interference (dominated-block value survives,
+dominated child folding, cross-block CSE) now run with `no_thread`, since
+threading legally merges the blocks those tests need to keep apart; one
+textual assertion (`jump ^yes();`) became "the trap arm ^no was deleted",
+which proves the branch collapsed under either budget.
+
+**Latent bug found by the gate**: `simplify` computed `mask(width)`
+unconditionally before dispatching on the op, but `ult(%i, 200:ptr)`
+lowers with the pointer sentinel width (1000), which `mask` rejects —
+harmless while both operands were never literal, which pass B's
+store-to-load forwarding can now make literal. Fixed by computing the
+mask only for the wrapping `add`/`sub`/`mul`; `eq`/`ult` produce a bit
+and never needed it.
+
+**Baseline**: `make air-baseline` regenerated `tests/opt/BASELINE.tsv`
+— 628 rows, **movement 2662** (was 2539; +123), **zero per-file
+regressions** (0 rows rose against the old baseline). The largest wins
+are string-interpolation and hybrid-effect files (`96_interp`,
+`122_interp_typed`, `si01/si02`, `mlcee_contextual_effects_showcase`,
+`259_hybrid_hose_untyped`), which are load- and join-heavy.
+
+**Gates after the rung**: `make -C AIR test` PASS (grammar differential,
+385-program optimizer oracle — 382 + the three new cases, 95488 oracle
+observations), `make test-opt-gate` PASS (movement 2662), `make test`
+rc=0, run.sh, coverage, fmt, depth, runtime, tokei.

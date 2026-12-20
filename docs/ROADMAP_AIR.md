@@ -22,6 +22,18 @@ it.
 > is enforced by the gate's movement check. What this page still owes is
 > new passes on top of that harness.
 
+> **Rung 18 note (2026-12-20):** that debt is paid — two conservative LAIR
+> passes landed on the harness: jump threading / single-pred block merging
+> (empty forwarding shells from lowering disappear) and same-block
+> store-to-load forwarding / redundant-load elimination on stack slots
+> (`AIR/specs/optimization.md`). Each has its own failing-when-disabled
+> test (`no_thread` / `no_mem` budget flags), and `make air-baseline`
+> moved the number to **2662** bindings (from 2539) with zero per-file
+> regressions across the 628 verified modules. The roadmap's remaining
+> items (mem2reg, GVN, LICM, inlining) are bigger passes that need this
+> same per-pass rule: a test that fails when the pass is off, and a
+> baseline row that only ever goes down.
+
 > **Rewritten starting point (round 16).** Earlier revisions of this roadmap
 > planned to *move* an optimiser out of a backend (`pear2_opt`) and to reuse
 > `tests/pear2/` fixtures. Both are gone — the whole `pear2` tree was deleted at

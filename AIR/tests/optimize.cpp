@@ -137,7 +137,8 @@ void invariant(const std::string& source) {
     }
     if (report.work > 10000000 ||
         report.changed != (report.folded || report.propagated || report.removed ||
-                           report.branches || report.reused || report.reassociated))
+                           report.branches || report.reused || report.reassociated ||
+                           report.forwarded || report.threaded))
         throw std::runtime_error("bad optimize report");
     ++cases;
 }
@@ -421,7 +422,11 @@ int main() {
                 function_text("fn @f(%x:i8)->i8{^entry:%a = add %x, 0 : i8; jump ^child(); "
                               "^child(): %b = add %a, 1 : i8; %u = sub %x, %x : i8; ret %b;}"));
             auto original = write(dominated);
-            auto r = optimize(dominated);
+            // Threading off: the blocks stay apart, so the cross-block guard
+            // is what preserves %a. With threading on, rung 18 splices the
+            // child into ^entry and the same fold becomes legal; the oracle
+            // checks in the rung-18 tests cover that path.
+            auto r = optimize(dominated, {10000000, 1000000, /*no_thread=*/true, false});
             auto changed = write(dominated);
             if (changed.find("%a = add %x, 0") == std::string::npos)
                 throw std::runtime_error("folded a value used in another block");
@@ -436,7 +441,9 @@ int main() {
                 lower(function_text("fn @f(%x:i8)->i8{^entry:%y = add %x, 1 : i8; jump ^child(); "
                                     "^child(): %a = add %y, 0 : i8; ret %a;}"));
             auto before = write(dominated);
-            auto r = optimize(dominated);
+            // Threading off, as above: the guard under test needs the
+            // blocks to stay separate.
+            auto r = optimize(dominated, {10000000, 1000000, /*no_thread=*/true, false});
             auto text = write(dominated);
             if (text.find("%y = add %x, 1") == std::string::npos || !r.changed ||
                 text.find("%a = add %y, 0") != std::string::npos)
@@ -476,10 +483,13 @@ int main() {
             auto after = write(mod);
             if (after.find("%again") != std::string::npos || !report.changed)
                 throw std::runtime_error("dominating branch fact did not fold");
-            if (after.find("jump ^yes();") == std::string::npos)
+            // The fold collapses the branch; rung 18 may then splice the
+            // jump target in and thread the emptied shell away, so the
+            // durable proof of the collapse is that the trap arm ^no
+            // became unreachable and was deleted.
+            if (after.find("^no") != std::string::npos)
                 throw std::runtime_error("proven branch did not become a jump");
-            // The trap arm is kept as an unreachable block; behavior agrees
-            // on every i8 input including 16 and 255.
+            // Behavior agrees on every i8 input including 16 and 255.
             for (uint64_t x = 0; x < 256; ++x)
                 if (result(original, {x}) != result(mod, {x}))
                     throw std::runtime_error("fact folding changed result at " + std::to_string(x));
@@ -609,7 +619,10 @@ int main() {
                 lower(function_text("fn @f(%x:i8)->i8{^entry:%a = add %x, 5 : i8; jump ^c(); "
                                     "^c(): %b = add %x, 5 : i8; %s = add %a, %b : i8; ret %s;}"));
             auto mod = lower(write(split));
-            optimize(mod);
+            // Threading off: rung 18 would splice ^c into ^entry, after
+            // which the reuse is legal; the dominance guard needs the
+            // blocks to stay apart.
+            optimize(mod, {10000000, 1000000, /*no_thread=*/true, false});
             auto after = write(mod);
             if (after.find("%a = add %x, 5") == std::string::npos ||
                 after.find("%b = add %x, 5") == std::string::npos)
@@ -649,6 +662,59 @@ int main() {
             for (uint64_t x = 0; x < 256; ++x)
                 if (result(chain, {x}) != result(mod, {x}))
                     throw std::runtime_error("chained CSE changed result");
+            ++cases;
+        }
+        // Run 18a: an empty forwarding block is threaded away and the CFG
+        // shrinks. With jump threading disabled the structure must not.
+        {
+            auto count_blocks = [](const std::string& t) {
+                return std::count(t.begin(), t.end(), '^');
+            };
+            auto src = function_text(
+                "fn @f(%x:i8)->i8{^entry:%a = add %x, 1 : i8; jump ^mid(%a); "
+                "^mid(%b: i8): jump ^out(%b); ^out(%c: i8): ret %c;}");
+            auto plain = lower(src);
+            auto plain_text = write(plain);
+            auto blocks_before = count_blocks(plain_text);
+            auto enabled = lower(src);
+            auto on = optimize(enabled);
+            if (!on.threaded)
+                throw std::runtime_error("jump threading did not fire");
+            if (count_blocks(write(enabled)) >= blocks_before)
+                throw std::runtime_error("jump threading did not shrink the CFG");
+            verify(enabled);
+            invariant(src);
+            auto disabled = lower(src);
+            auto off = optimize(disabled, {10000000, 1000000, /*no_thread=*/true, false});
+            if (off.threaded || write(disabled) != plain_text)
+                throw std::runtime_error("CFG shrank with jump threading disabled");
+            ++cases;
+        }
+        // Run 18b: a load right after a store to the same slot takes the
+        // stored value and disappears. With load forwarding disabled it
+        // must stay.
+        {
+            auto src = function_text(
+                "fn @f(%x:i64)->i64{^entry:%p = stack 8 : ptr; %s = store %p, %x : i64; "
+                "%r = load %p : i64; ret %r;}");
+            auto plain = lower(src);
+            auto plain_text = write(plain);
+            auto enabled = lower(src);
+            auto on = optimize(enabled, {10000000, 1000000, /*no_thread=*/true, false});
+            if (!on.forwarded || on.removed < 1)
+                throw std::runtime_error("store-to-load forwarding did not fire");
+            if (write(enabled).find("load") != std::string::npos)
+                throw std::runtime_error("load survived forwarding");
+            verify(enabled);
+            for (uint64_t x = 0; x < 256; ++x) {
+                if (result(plain, {x}) != result(enabled, {x}))
+                    throw std::runtime_error("forwarding changed result");
+                ++checks;
+            }
+            auto disabled = lower(src);
+            auto off = optimize(disabled, {10000000, 1000000, false, /*no_mem=*/true});
+            if (off.forwarded || write(disabled) != plain_text)
+                throw std::runtime_error("load removed with forwarding disabled");
             ++cases;
         }
         // The reference examples survive the pass.

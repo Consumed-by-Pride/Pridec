@@ -186,13 +186,16 @@ std::optional<Candidate> simplify(const Binding& inst, Meter& meter) {
         if (!meter.charge(2))
             return {};
         uint64_t a = bits(left.text), b = bits(right.text);
-        uint64_t w = mask(width), result = 0;
+        uint64_t result = 0;
+        // Only the wrapping arithmetic needs the width mask. eq and ult
+        // produce a bit, and a pointer-typed comparison lowers with the
+        // pointer sentinel width, which mask() rejects by design.
         if (inst.op == "add")
-            result = (a + b) & w;
+            result = (a + b) & mask(width);
         else if (inst.op == "sub")
-            result = (a - b) & w;
+            result = (a - b) & mask(width);
         else if (inst.op == "mul")
-            result = (a * b) & w;
+            result = (a * b) & mask(width);
         else if (inst.op == "eq")
             result = a == b;
         else
@@ -302,9 +305,291 @@ bool reassociate_constants(const Block& block, Binding& inst, size_t current,
     return false;
 }
 
+// Run 18a: CFG threading. Lowering leaves blocks whose whole body is a
+// jump (a forwarding shell) and blocks with a single predecessor reached
+// only by an unconditional jump. Both are rewritten away: predecessor
+// edges retarget the successor with the bypassed parameters replaced by
+// the incoming edge arguments, or the single predecessor absorbs the
+// block's bindings and terminator. Every deleted block had exactly one
+// way in, and an operand some other block mentions by name stops the
+// transform, because LAIR names are visible to dominated blocks and the
+// definition would disappear from under them.
+bool thread_jumps(Function& f, Meter& meter, OptimizeReport& report) {
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        std::map<std::string, size_t> at;
+        for (size_t i = 0; i < f.blocks.size(); ++i)
+            if (!at.emplace(f.blocks[i].label, i).second)
+                throw std::invalid_argument("duplicate block label in jump threading");
+        const auto& entry = f.blocks[0].label;
+        // True when some block other than `bi` names one of bi's parameters
+        // (edges INTO bi carry values, they do not mention the parameters).
+        auto params_leak = [&](size_t bi) {
+            const auto& b = f.blocks[bi];
+            if (b.params.empty())
+                return false;
+            for (size_t j = 0; j < f.blocks.size(); ++j) {
+                if (j == bi)
+                    continue;
+                const auto& o = f.blocks[j];
+                auto seen = [&](std::string_view t) {
+                    for (const auto& p : b.params)
+                        if (p.name == t)
+                            return true;
+                    return false;
+                };
+                for (const auto& in : o.bindings)
+                    for (const auto& a : in.args)
+                        if (seen(a.text))
+                            return true;
+                if (seen(o.end.value.text))
+                    return true;
+                for (const auto& e : o.end.edges) {
+                    if (e.label == b.label)
+                        continue; // the edge into b, rewritten below
+                    for (const auto& a : e.args)
+                        if (seen(a.text))
+                            return true;
+                }
+            }
+            return false;
+        };
+        // (1) Bypass an empty block that only jumps.
+        for (size_t i = 0; i < f.blocks.size() && !changed; ++i) {
+            const auto& b = f.blocks[i];
+            if (b.label == entry || !b.bindings.empty() || b.end.kind != Kind::Jump ||
+                b.end.edges.size() != 1)
+                continue;
+            const auto& jump = b.end.edges[0];
+            if (jump.label == b.label || !at.count(jump.label))
+                continue; // self loop or missing successor
+            if (!meter.charge(1))
+                return false;
+            if (params_leak(i))
+                continue;
+            for (auto& p : f.blocks)
+                for (auto& pe : p.end.edges)
+                    if (pe.label == b.label) {
+                        std::vector<Value> args;
+                        args.reserve(jump.args.size());
+                        for (const auto& a : jump.args) {
+                            Value v = a;
+                            for (size_t k = 0; k < b.params.size() && k < pe.args.size(); ++k)
+                                if (a.text == b.params[k].name)
+                                    v = pe.args[k];
+                            args.push_back(std::move(v));
+                        }
+                        pe.label = jump.label;
+                        pe.args = std::move(args);
+                        ++report.threaded;
+                    }
+            f.blocks.erase(f.blocks.begin() + static_cast<ptrdiff_t>(i));
+            changed = true;
+        }
+        if (changed)
+            continue;
+        // (2) Splice a block into its only predecessor when that predecessor
+        // reaches it by an unconditional jump.
+        for (size_t i = 1; i < f.blocks.size() && !changed; ++i) {
+            const auto& b = f.blocks[i];
+            size_t pred = f.blocks.size();
+            bool single = true;
+            for (size_t j = 0; j < f.blocks.size(); ++j) {
+                for (const auto& e : f.blocks[j].end.edges)
+                    if (e.label == b.label) {
+                        if (pred != f.blocks.size() || j == i) {
+                            single = false;
+                            break;
+                        }
+                        pred = j;
+                    }
+                if (!single)
+                    break;
+            }
+            if (!single || pred == f.blocks.size())
+                continue;
+            const auto& p = f.blocks[pred];
+            if (p.end.kind != Kind::Jump || p.end.edges.size() != 1 ||
+                p.end.edges[0].label != b.label)
+                continue; // a branch target would run the bindings on both arms
+            if (b.end.kind == Kind::Jump && b.end.edges.size() == 1 &&
+                b.end.edges[0].label == b.label)
+                continue; // self tail: the loop would follow the splice
+            if (!meter.charge(1))
+                return false;
+            if (params_leak(i))
+                continue;
+            // The incoming edge arguments stand in for the parameters.
+            const auto in = f.blocks[pred].end.edges[0];
+            const auto params = f.blocks[i].params; // copied: the move below empties them
+            auto replace_param = [&](Value v) {
+                for (size_t k = 0; k < params.size() && k < in.args.size(); ++k)
+                    if (v.text == params[k].name)
+                        return in.args[k];
+                return v;
+            };
+            auto moved = std::move(f.blocks[i]); // erase invalidates the reference to b
+            for (auto& inst : moved.bindings)
+                for (auto& a : inst.args)
+                    a = replace_param(a);
+            moved.end.value = replace_param(moved.end.value);
+            for (auto& e : moved.end.edges)
+                for (auto& a : e.args)
+                    a = replace_param(a);
+            auto& target = f.blocks[pred];
+            for (auto& inst : moved.bindings)
+                target.bindings.push_back(std::move(inst));
+            target.end = std::move(moved.end);
+            f.blocks.erase(f.blocks.begin() + static_cast<ptrdiff_t>(i));
+            ++report.threaded;
+            changed = true;
+        }
+    }
+    return true;
+}
+// Run 18b: same-block memory redundancy. A load that repeats an earlier
+// load from the same address reuses its result, and a load that follows a
+// store to that address takes the stored value. Addresses are compared
+// only when they resolve to the same stack slot and the same constant
+// offset; a store to another or unresolved address, a call, or any
+// operation with unknown effect clears the state, so a match always means
+// nothing could have changed the memory in between. A store also proves
+// the address valid, so skipping the reload cannot skip a trap the load
+// would have raised. A load whose result is used outside this block keeps
+// its binding; only the uses after the load in this block are rewritten.
+bool forward_memory(Function& f, size_t index, Meter& meter, OptimizeReport& report) {
+    auto& b = f.blocks[index];
+    std::map<std::string, size_t> defs; // name -> index of its stack/addr binding
+    using Key = std::pair<std::string, long long>;
+    std::map<Key, std::pair<Value, unsigned>> stored;    // address -> stored value
+    std::map<Key, std::pair<std::string, unsigned>> loaded; // address -> earlier load
+    std::map<std::string, bool> gone;                   // erased load results
+    auto resolve = [&](const Value& start) -> std::optional<Key> {
+        Value cur = start;
+        long long off = 0;
+        for (int depth = 0; depth < 8; ++depth) {
+            if (literal(cur))
+                return std::nullopt;
+            auto it = defs.find(cur.text);
+            if (it == defs.end() || it->second >= b.bindings.size())
+                return std::nullopt;
+            const auto& d = b.bindings[it->second];
+            if (d.op == "stack")
+                return Key{cur.text, off};
+            if (d.op != "addr" || d.args.size() != 2)
+                return std::nullopt;
+            if (!literal(d.args[1]))
+                return std::nullopt; // variable offset: unresolved
+            long long step = 0;
+            auto text = d.args[1].text;
+            auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), step);
+            if (ec != std::errc{} || ptr != text.data() + text.size())
+                return std::nullopt;
+            off += step;
+            cur = d.args[0];
+        }
+        return std::nullopt;
+    };
+    for (size_t i = 0; i < b.bindings.size();) {
+        if (!meter.charge())
+            return false;
+        auto& inst = b.bindings[i];
+        if (inst.op == "stack" || inst.op == "addr") {
+            defs[inst.name] = i;
+            ++i;
+            continue;
+        }
+        if (inst.op == "store" && inst.args.size() >= 2) {
+            auto k = resolve(inst.args[0]);
+            if (!k) {
+                stored.clear();
+                loaded.clear();
+            } else {
+                // Same base with any offset may overlap; another base is
+                // a different slot and stays.
+                for (auto it = stored.begin(); it != stored.end();)
+                    it = it->first.first == k->first ? stored.erase(it) : std::next(it);
+                for (auto it = loaded.begin(); it != loaded.end();)
+                    it = it->first.first == k->first ? loaded.erase(it) : std::next(it);
+                stored.emplace(*k, std::pair{inst.args[1], inst.width});
+            }
+            ++i;
+            continue;
+        }
+        if (inst.op == "load" && inst.args.size() >= 1) {
+            auto k = resolve(inst.args[0]);
+            if (k) {
+                auto s = stored.find(*k);
+                if (s != stored.end() && s->second.second == inst.width &&
+                    !(literal(s->second.first) && conversion_operand_use(b, i + 1, inst.name))) {
+                    if (!meter.charge(3))
+                        return false;
+                    if (!replace_uses(b, i + 1, inst.name, s->second.first, meter))
+                        return false;
+                    report.forwarded++;
+                    bool outside = used_outside(f, index, inst.name, meter);
+                    if (meter.exhausted())
+                        return false;
+                    if (outside) {
+                        ++i; // keep the load for its outside uses
+                        continue;
+                    }
+                    report.removed++;
+                    gone[inst.name] = true;
+                    b.bindings.erase(b.bindings.begin() + static_cast<ptrdiff_t>(i));
+                    for (auto& [n, j] : defs)
+                        if (j > i)
+                            --j;
+                    continue;
+                }
+                auto l = loaded.find(*k);
+                if (l != loaded.end() && l->second.second == inst.width &&
+                    !gone[l->second.first]) {
+                    if (!meter.charge(3))
+                        return false;
+                    Value reuse = inst.args[0];
+                    reuse.text = l->second.first;
+                    reuse.width = 0;
+                    if (!replace_uses(b, i + 1, inst.name, reuse, meter))
+                        return false;
+                    report.forwarded++;
+                    bool outside = used_outside(f, index, inst.name, meter);
+                    if (meter.exhausted())
+                        return false;
+                    if (outside) {
+                        ++i;
+                        continue;
+                    }
+                    report.removed++;
+                    gone[inst.name] = true;
+                    b.bindings.erase(b.bindings.begin() + static_cast<ptrdiff_t>(i));
+                    for (auto& [n, j] : defs)
+                        if (j > i)
+                            --j;
+                    continue;
+                }
+                loaded.emplace(*k, std::pair{inst.name, inst.width});
+                ++i;
+                continue;
+            }
+            ++i;
+            continue;
+        }
+        bool known = pure(inst.op) || conversion_op(inst.op);
+        if (!known) {
+            stored.clear();
+            loaded.clear();
+        }
+        ++i;
+    }
+    return true;
+}
 bool clean_block(Function& f, size_t index, const Facts& facts, Meter& meter,
                  OptimizeReport& report) {
     auto& b = f.blocks[index];
+    if (!meter.limit.no_mem && !forward_memory(f, index, meter, report))
+        return false;
     bool again = true;
     while (again) {
         again = false;
@@ -440,35 +725,61 @@ bool clean_block(Function& f, size_t index, const Facts& facts, Meter& meter,
 bool optimize_function(Function& f, Meter& meter, OptimizeReport& report) {
     if (meter.exhausted())
         return false;
-    size_t remaining = meter.limit.work - report.work;
-    Facts facts(f, remaining);
-    if (!meter.charge(facts.work()))
-        return false;
-    if (facts.exhausted()) {
-        report.exhausted = true;
-        report.meter = "work";
-        meter.limit.work = 0;
-        return false;
-    }
-    for (size_t i = 0; i < f.blocks.size(); ++i)
-        if (!clean_block(f, i, facts, meter, report))
+    // Round structure: jump threading exposes single predecessors and
+    // removes forwarding shells, the fold pass consumes what that reveals,
+    // and a folded branch can strand another orphan — repeat while
+    // anything moves. Every stage is monotone (it only deletes blocks and
+    // bindings or turns a branch into a jump), so the loop stops when a
+    // round reports no progress; the meter still bounds the work.
+    bool progress = true;
+    while (progress) {
+        progress = false;
+        if (!meter.limit.no_thread) {
+            const size_t before = report.threaded;
+            if (!thread_jumps(f, meter, report))
+                return false;
+            if (report.threaded != before)
+                progress = true;
+        }
+        size_t remaining = meter.limit.work - report.work;
+        Facts facts(f, remaining);
+        if (!meter.charge(facts.work()))
             return false;
-    // A folded branch drops the untaken edge. When that arm loses its last
-    // predecessor the block is dead code, but verify's unreachable-block
-    // rule still rejects its references to the former dominator's values —
-    // delete the orphan instead of failing verification.
-    {
-        Flow flow(f);
-        vector<bool> reachable(f.blocks.size());
-        for (auto i : flow.order)
-            reachable[i] = true;
-        if (std::ranges::find(reachable, false) != reachable.end()) {
-            vector<Block> kept;
-            kept.reserve(f.blocks.size());
-            for (size_t i = 0; i < f.blocks.size(); ++i)
-                if (reachable[i])
-                    kept.push_back(std::move(f.blocks[i]));
-            f.blocks = std::move(kept);
+        if (facts.exhausted()) {
+            report.exhausted = true;
+            report.meter = "work";
+            meter.limit.work = 0;
+            return false;
+        }
+        const size_t before =
+            report.folded + report.propagated + report.removed + report.branches +
+            report.reused + report.reassociated + report.forwarded;
+        for (size_t i = 0; i < f.blocks.size(); ++i)
+            if (!clean_block(f, i, facts, meter, report))
+                return false;
+        if (report.folded + report.propagated + report.removed + report.branches +
+                report.reused + report.reassociated + report.forwarded !=
+            before)
+            progress = true;
+        // A folded branch drops the untaken edge. When that arm loses its
+        // last predecessor the block is dead code, but verify's
+        // unreachable-block rule still rejects its references to the
+        // former dominator's values — delete the orphan instead of
+        // failing verification.
+        {
+            Flow flow(f);
+            vector<bool> reachable(f.blocks.size());
+            for (auto i : flow.order)
+                reachable[i] = true;
+            if (std::ranges::find(reachable, false) != reachable.end()) {
+                vector<Block> kept;
+                kept.reserve(f.blocks.size());
+                for (size_t i = 0; i < f.blocks.size(); ++i)
+                    if (reachable[i])
+                        kept.push_back(std::move(f.blocks[i]));
+                f.blocks = std::move(kept);
+                progress = true;
+            }
         }
     }
     return true;
@@ -512,7 +823,8 @@ OptimizeReport optimize(Module& low, OptimizeBudget allowance) {
     }
     verify(candidate);
     report.changed = report.folded || report.propagated || report.removed || report.branches ||
-                      report.reused || report.reassociated;
+                      report.reused || report.reassociated || report.forwarded ||
+                      report.threaded;
     if (report.changed)
         low = std::move(candidate);
     return report;

@@ -5,9 +5,13 @@ namespace air4 {
 // Opt-in optimizers for structured AIR and lowered LAIR. Fast mode never
 // calls either pass. Work and abstract-space limits are deterministic per-pass
 // budgets; space units are not a promise about exact process memory or bytes.
+// The two flags disable individual passes so a test can prove that pass
+// is what reduced the graph; production runs leave them false.
 struct OptimizeBudget {
     size_t work = 2'000'000;
     size_t space = 1'000'000;
+    bool no_thread = false; // skip jump threading and block merging (LAIR)
+    bool no_mem = false;    // skip same-block load forwarding (LAIR)
 };
 struct OptimizeReport {
     bool changed = false;
@@ -20,6 +24,8 @@ struct OptimizeReport {
     size_t reused = 0;
     size_t branches = 0;
     size_t reassociated = 0;
+    size_t forwarded = 0; // loads replaced by a stored or earlier-loaded value
+    size_t threaded = 0;  // blocks removed by jump threading or merging
 };
 // Optimizes a verified or unverified LAIR module. On success the input is
 // replaced by a freshly verified candidate. On budget exhaustion the input
