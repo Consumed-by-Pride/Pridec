@@ -2950,6 +2950,20 @@ fn void Resolver.resolve_module(Resolver* r, Mod* m)
                     if (c != null && !pfront_core::is_pattern(c.kind)) { r.resolve_expr(c); }
                 }
                 if (d.type_ann != null) { r.resolve_type(d.type_ann); }
+                // A top-level `let` carries its annotation on the PATTERN
+                // (`let x : T = ...` -> pat-ident : T), which only the
+                // statement-level N_DECL_LET case resolves via bind_pattern.
+                // The top-level pass used to skip it, so an enum-typed
+                // global's `Color` stayed unresolved and lowered as an
+                // empty type (B07c, P015). Resolve ONLY the annotation here
+                // — calling bind_pattern would declare a second symbol whose
+                // decl is the pattern node, and lookups would then find that
+                // instead of the N_DECL_LET the global read path requires.
+                Node* lp = d.child(0);
+                if (d.kind == Nk.N_DECL_LET && lp != null && lp.type_ann != null)
+                {
+                    r.resolve_type(lp.type_ann);
+                }
             }
             case N_USE:
             case N_DOC:

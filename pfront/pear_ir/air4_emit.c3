@@ -2545,6 +2545,38 @@ fn TyInfo infer_ty(Ctx* c, Node* e)
             {
                 return ty_i1();
             }
+            // `a |> f` is `f(a)`: the pipe's type is the CALLEE's result —
+            // taking the LHS instead made `(1,2) |> fn ...` infer as the
+            // tuple's aggregate slot, and the def's body-wins rule then
+            // adopted `ptr` as the return type (lambda-pipe bug,14b).
+            if (bop == (int)Tk.TOKEN_PIPELINE && e.child_count >= 2)
+            {
+                Node* rn = e.children[1];
+                if (rn != null && rn.kind == Nk.N_EXPR_LAMBDA)
+                {
+                    TyInfo[MAX_PARAMS] ps;
+                    int np = 0;
+                    TyInfo rt = ty_unset();
+                    if (lambda_call_sig(c, rn, &ps[0], &np, &rt)) { return rt; }
+                    return ty_unset();
+                }
+                if (rn != null && rn.kind == Nk.N_EXPR_IDENT)
+                {
+                    char* nm = c.names.text(rn.name_id);
+                    if (nm != null)
+                    {
+                        for (int i = 0; i < c.fn_n; i++)
+                        {
+                            if (same(c.fns[i].name, nm)) { return c.fns[i].res; }
+                        }
+                        // A let-bound lambda's closure slot would need the
+                        // source let's signature — fall through to unset
+                        // rather than infer the closure pair itself.
+                    }
+                    return ty_unset();
+                }
+                return ty_unset();
+            }
             TyInfo t = infer_ty(c, e.children[0]);
             if (!t.set && e.child_count >= 2) { t = infer_ty(c, e.children[1]); }
             return t;
@@ -3273,6 +3305,11 @@ fn Val agg_access(Ctx* c, Val base, Node* idxn, Node* rhs, bool do_store, char* 
         emit_s(c, okn);
         emit_s(c, " {\n");
         c.depth = c.depth + 1;
+        // Isolate the then-branch: the access being gated (the store's RHS
+        // or a nested index) can open ITS OWN join, and that join must
+        // close inside this branch — before `} else {` — not at the
+        // producer's outer region_pop (18_slice_views, P054).
+        region_push(c);
         char* apn = fresh(c, null);
         if (c.err != null) { return val_lit(0, ty_default(), false); }
         char[160] dss;
@@ -3328,6 +3365,7 @@ fn Val agg_access(Ctx* c, Val base, Node* idxn, Node* rhs, bool do_store, char* 
             emit_s(c, &j.label[0]);
             emit_s(c, "\xe2\x9f\xa9\n");
         }
+        region_pop(c);
         c.depth = c.depth - 1;
         emit_indent(c);
         emit_s(c, "} else {\n");
@@ -3963,6 +4001,92 @@ fn void open_trap(Ctx* c, Node* at)
 // e carries the argument positions; `callee` supplies the name/resolution
 // (the callee ident for a plain call, the method node for a method/UFCS or
 // module-qualified call); `arg0` is the index of the first VALUE argument.
+// Beta-reduce a directly-called lambda (`E |> fn | t -> ...`, or a lambda
+// in callee position): bind the clause's parameter pattern(s) to the
+// argument values and lower the body in place — there is no closure to
+// build. Multi-clause lambdas, guards, and parameters used as functions
+// stay refused (they need the let-bound closure path).
+fn Val lower_lambda_call(Ctx* c, Node* lam, Node* e, int arg0, char* preferred, TyInfo* exp)
+{
+    Node* clause = null;
+    Node* body = null;
+    Node*[MAX_PARAMS] ppat;   // one pattern per parameter
+    int np = 0;
+    for (usz i = 0; i < lam.child_count; i++)
+    {
+        Node* ch = lam.children[i];
+        if (ch == null) { continue; }
+        if (ch.kind == Nk.N_DECL_PARAM)
+        {
+            if (np >= MAX_PARAMS) { fail(c, lam, (char*)"lambda has too many parameters"); return val_lit(0, ty_default(), false); }
+            ppat[np] = ch.child_count > 0 ? ch.children[0] : null;
+            np = np + 1;
+        }
+        else if (ch.kind == Nk.N_CLAUSE)
+        {
+            if (clause != null) { fail(c, lam, (char*)"multi-clause lambda call is not lowered to AIR 4"); return val_lit(0, ty_default(), false); }
+            clause = ch;
+        }
+        else { body = ch; }
+    }
+    if (clause != null)
+    {
+        if (clause.child_count < 2) { fail(c, lam, (char*)"malformed lambda clause"); return val_lit(0, ty_default(), false); }
+        if (clause.child_count >= 3 && clause.children[1].kind == Nk.N_GUARD)
+        {
+            fail(c, lam, (char*)"guarded lambda call is not lowered to AIR 4");
+            return val_lit(0, ty_default(), false);
+        }
+        Node* cp = clause.children[0];
+        np = 0;
+        if (cp.kind == Nk.N_PAT_TUPLE)
+        {
+            for (usz i = 0; i < cp.child_count && np < MAX_PARAMS; i++) { ppat[np] = cp.children[i]; np = np + 1; }
+        }
+        else
+        {
+            ppat[0] = cp;
+            np = 1;
+        }
+        body = clause.children[clause.child_count - 1];
+    }
+    if (body == null) { fail(c, lam, (char*)"lambda without a body"); return val_lit(0, ty_default(), false); }
+    int nargs = (int)e.child_count - arg0;
+    if (nargs != np)
+    {
+        // Wrong arity is a runtime type error in the untyped model, the
+        // same stance direct function calls take.
+        open_trap(c, e);
+        return val_lit(0, ty_default(), true);
+    }
+    region_push(c);
+    for (int i = 0; i < np; i++)
+    {
+        Node* pat = ppat[i];
+        if (pat == null || pat.kind != Nk.N_PAT_IDENT)
+        {
+            // Only simple binders beta-reduce; anything else (wildcards in
+            // odd positions, nested refutable shapes) needs the closure path.
+            if (pat != null && pat.kind == Nk.N_PAT_WILDCARD) { continue; }
+            region_pop(c);
+            fail(c, lam, (char*)"lambda parameter pattern is not lowered to AIR 4");
+            return val_lit(0, ty_default(), false);
+        }
+        TyInfo want = ty_unset();
+        Node* tn = pat.type_ann;
+        if (tn != null && ty_from_node(tn, c, &want) != 0) { want = ty_unset(); }
+        Val a = lower_val(c, e.children[i + arg0], null, want.set ? &want : null);
+        if (c.err != null) { region_pop(c); return a; }
+        if (want.set && !coerce(c, &a, want, e.children[i + arg0])) { region_pop(c); return val_lit(0, ty_default(), false); }
+        char* srcn = c.names.text(pat.name_id);
+        reg_var(c, srcn, a);
+        if (c.err != null) { region_pop(c); return val_lit(0, ty_default(), false); }
+    }
+    Val bv = lower_val(c, body, preferred, exp);
+    region_pop(c);
+    return bv;
+}
+
 fn Val lower_call_args(Ctx* c, Node* e, Node* callee, int arg0, char* preferred, TyInfo* exp) @noinline
 {
     if (callee == null || e.child_count < (usz)arg0)
@@ -3995,6 +4119,11 @@ fn Val lower_call_args(Ctx* c, Node* e, Node* callee, int arg0, char* preferred,
             return val_lit(0, ty_default(), false);
         }
         return emit_resume(c, kv, c.res.set ? c.res : kv.ty, e);
+    }
+    // A lambda in callee position (`E |> fn | t -> ...`): beta-reduce.
+    if (callee.kind == Nk.N_EXPR_LAMBDA)
+    {
+        return lower_lambda_call(c, callee, e, arg0, preferred, exp);
     }
     // Calling a literal (`("nope")()`) is a runtime type error — trap.
     {
@@ -8796,14 +8925,19 @@ fn bool global_accessors(Ctx* c, Node* g, TyInfo* gty, char* rd, char* wr, usz c
         return false;
     }
     // `let mut x : T = ...` carries T on the pattern; an untyped global
-    // takes the default width the way an untyped `let` does.
+    // takes the default width the way an untyped `let` does. A type that
+    // does not lower is a refusal, never an empty annotation in the text.
     *gty = ty_default();
     Node* tn = g.type_ann;
     if (tn == null && g.child_count >= 1 && g.children[0] != null)
     {
         tn = g.children[0].type_ann;
     }
-    if (tn != null) { ty_from_node(tn, c, gty); }
+    if (tn != null && (ty_from_node(tn, c, gty) != 0 || !gty.set))
+    {
+        fail(c, g, (char*)"global type is not representable in AIR 4");
+        return false;
+    }
     snprintf(rd, cap, "air4g_%s_rd", nm);
     snprintf(wr, cap, "air4g_%s_wr", nm);
     FnEnt* rf = import_ent(c, g, rd, 0, null, *gty);
@@ -9861,7 +9995,10 @@ fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
             // A tuple value is its data-stack slot (decision 4): lower each
             // component, reserve the slot, and store them at packed offsets.
             int n = (int)e.child_count;
-            if (n < 1 || n > 16)
+            // The slot cap tracks the wide-constructs test (20-element
+            // tuples; the old 16-slot arrays silently refused them once the
+            // lambda-pipe path started actually lowering the operand).
+            if (n < 1 || n > 20)
             {
                 fail(c, e, (char*)"tuple literal arity not supported for a slot");
                 return val_lit(0, ty_default(), false);
@@ -9869,8 +10006,8 @@ fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
             TyInfo at = ty_unset();
             bool have_ty = e.type_ann != null && ty_from_node(e.type_ann, c, &at) == 0 &&
                            at.agg != null;
-            Val[16] cs;
-            long[16] offs;
+            Val[20] cs;
+            long[20] offs;
             long total = 0;
             for (int i = 0; i < n; i++)
             {

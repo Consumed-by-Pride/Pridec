@@ -6,8 +6,5 @@ NOLOWER	tests/grown/regress/37_clauses_multi.pie	clause pattern does not match t
 NOLOWER	tests/grown/regress/51_atomic_c_target.pie	assignment only to plain locals (atomics)
 NOLOWER	tests/grown/regress/53_fnref_globals.pie	address-of needs a local binding (global fn refs)
 NOLOWER	tests/grown/regress/m03_method_refusals_and_shapes.pie	cast target not representable in AIR 4 (enum Area)
-VERIFY	tests/grown/regress/18_slice_views.pie	air4 check P054: slice-view region text rejected by the checker
-NOLOWER	tests/grown/hunt/B07_global_struct.pie	globals not yet lowered
 NOLOWER	tests/grown/hunt/B15_dead_loop_tail.pie	globals not yet lowered
 NOLOWER	tests/grown/hunt/z03_guardpayload.pie	globals not yet lowered
-VERIFY	tests/grown/hunt/B07c_global_enum.pie	air4 check P015: empty type in the global-accessor extern (enum-typed global)
