@@ -465,9 +465,10 @@ string facts_report(const Module& verified_lair) {
         throw std::invalid_argument("facts require LAIR; lower AIR first");
     string out = "{\"functions\":[";
     for (size_t fi = 0; fi < verified_lair.functions.size(); ++fi) {
-        if (fi)
-            out += ',';
         const auto& f = verified_lair.functions[fi];
+        if (f.is_extern) continue; // signature only — no facts to report
+        if (!out.empty() && out.back() != '[')
+            out += ',';
         Facts facts(f);
         out += "{\"name\":" + quote(f.name);
         out += ",\"work\":" + std::to_string(facts.work());

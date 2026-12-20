@@ -34,6 +34,11 @@ struct Checker {
             w = it->second;
         } else {
             w = v.width ? v.width : expected;
+            // LAIR attaches a literal's width from the operand context
+            // (text.md); where the context names no particular width —
+            // a stack size, an addr offset, a raw calli argument — a bare
+            // natural stands in as i64 for the range check.
+            if (!w) w = 64;
             const bool dotted = v.text.find('.') != std::string_view::npos;
             if (dotted || is_float_width(w)) {
                 // `1.5` is an IEEE-754 value: it needs a float width. An
@@ -108,18 +113,18 @@ struct Checker {
             } else if (inst.op == "load") {
                 if (inst.args.size() != 1) inst.at.fail("load takes exactly one operand");
                 if (!inst.width) inst.at.fail("load needs a result type");
-                if (value(inst.args[0]) != kPtrWidth)
+                if (value(inst.args[0], kPtrWidth) != kPtrWidth)
                     inst.at.fail("load operand must be ptr");
             } else if (inst.op == "store") {
                 if (inst.args.size() != 2)
                     inst.at.fail("store takes a pointer and a value");
-                if (value(inst.args[0]) != kPtrWidth)
+                if (value(inst.args[0], kPtrWidth) != kPtrWidth)
                     inst.at.fail("store target must be ptr");
                 inst.width = value(inst.args[1], inst.width);
             } else if (inst.op == "addr") {
                 if (inst.args.size() != 2)
                     inst.at.fail("addr takes a pointer and an offset");
-                if (value(inst.args[0]) != kPtrWidth)
+                if (value(inst.args[0], kPtrWidth) != kPtrWidth)
                     inst.at.fail("addr base must be ptr");
                 if (value(inst.args[1]) == kPtrWidth)
                     inst.at.fail("addr offset must be an integer");
@@ -137,7 +142,7 @@ struct Checker {
                 inst.width = kPtrWidth;
             } else if (inst.op == "calli") {
                 if (inst.args.empty()) inst.at.fail("calli needs a code pointer operand");
-                if (value(inst.args[0]) != kPtrWidth)
+                if (value(inst.args[0], kPtrWidth) != kPtrWidth)
                     inst.at.fail("calli target must be ptr");
                 if (!inst.width) inst.at.fail("calli needs a result type");
                 for (size_t i = 1; i < inst.args.size(); ++i) value(inst.args[i]);

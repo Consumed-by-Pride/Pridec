@@ -8,6 +8,11 @@
 namespace air4 {
 namespace {
 bool literal(const Value& value) { return !value.text.starts_with('%'); }
+bool conversion(const string& op) {
+    return op == "trunc" || op == "zext" || op == "sext" || op == "fpext" ||
+           op == "fptrunc" || op == "sitofp" || op == "uitofp" || op == "fptosi" ||
+           op == "fptoui" || op == "bitcast";
+}
 bool primitive(const string& op) {
     return op == "add" || op == "sub" || op == "mul" || op == "eq" || op == "ult";
 }
@@ -139,16 +144,25 @@ size_t scope_size(const Scope& scope) {
     return estimate.space;
 }
 
-void resolve(Value& value, const Scope& scope, Meter& meter) {
+void resolve(Value& value, const Scope& scope, Meter& meter, bool conversion_input = false) {
     if (!meter.charge())
         return;
     if (literal(value))
+        return;
+    // A conversion's input width is not recoverable from a bare LAIR
+    // literal (the binding annotation is the RESULT type), so conversion
+    // operands keep their bindings — no substitution at all.
+    if (conversion_input)
         return;
     if (auto found = scope.values.find(value.text); found != scope.values.end())
         value = found->second;
 }
 std::optional<std::pair<Value, bool>> simplify(const Binding& binding, Meter& meter) {
     if (!primitive(binding.op) || binding.args.size() != 2)
+        return {};
+    // bits()/mask() are integer-only; an IEEE operand is not a bit pattern
+    // to fold here, so float arithmetic stays untouched.
+    if (is_float_width(binding.width))
         return {};
     const auto& left = binding.args[0];
     const auto& right = binding.args[1];
@@ -197,6 +211,8 @@ bool reassociate(const vector<Binding>& previous, Binding& current, Meter& meter
     if ((current.op != "add" && current.op != "mul" && current.op != "sub") ||
         current.args.size() != 2)
         return false;
+    if (is_float_width(current.width))
+        return false; // bits()/mask() are integer-only
     size_t outer_first = current.op == "sub" ? 1 : 0;
     for (size_t outer_literal = outer_first; outer_literal < 2; ++outer_literal) {
         const auto& outer = current.args[outer_literal];
@@ -235,6 +251,30 @@ bool reassociate(const vector<Binding>& previous, Binding& current, Meter& meter
     return false;
 }
 
+// A binding whose reachable uses feed a conversion input must keep its
+// def: the use cannot take a substituted value, so erasing the def would
+// leave an undefined name. Structured AIR reaches every use through the
+// join/if children of this block's end.
+bool conv_use_reachable(const Function& f, size_t block_index, const string& name,
+                        int depth, Meter& meter) {
+    if (depth > 64)
+        return true; // conservative: keep the def
+    const auto& b = f.blocks.at(block_index);
+    for (const auto& inst : b.bindings) {
+        if (!meter.charge())
+            return true;
+        if (conversion(inst.op))
+            for (const auto& arg : inst.args)
+                if (arg.text == name)
+                    return true;
+    }
+    const auto& e = b.end;
+    if (e.kind == Kind::Join || e.kind == Kind::If)
+        return conv_use_reachable(f, e.first, name, depth + 1, meter) ||
+               conv_use_reachable(f, e.second, name, depth + 1, meter);
+    return false;
+}
+
 bool transform(Function& function, size_t block_index, Scope scope, Meter& meter,
                OptimizeReport& report) {
     if (!meter.charge())
@@ -249,8 +289,9 @@ bool transform(Function& function, size_t block_index, Scope scope, Meter& meter
     for (auto& binding : block.bindings) {
         if (!meter.charge())
             return false;
+        bool conv_input = conversion(binding.op);
         for (auto& argument : binding.args) {
-            resolve(argument, scope, meter);
+            resolve(argument, scope, meter, conv_input);
             if (meter.report.exhausted)
                 return false;
         }
@@ -258,7 +299,11 @@ bool transform(Function& function, size_t block_index, Scope scope, Meter& meter
             ++report.reassociated;
         if (meter.report.exhausted)
             return false;
-        if (auto replacement = simplify(binding, meter)) {
+        bool erase_ok = !conv_use_reachable(function, block_index, binding.name, 0, meter);
+        if (meter.report.exhausted)
+            return false;
+        if (auto replacement = erase_ok ? simplify(binding, meter)
+                                        : std::optional<std::pair<Value, bool>>{}) {
             if (!remember(scope, binding.name, replacement->first, scope_growth))
                 return false;
             ++report.propagated;
@@ -273,7 +318,9 @@ bool transform(Function& function, size_t block_index, Scope scope, Meter& meter
             if (!meter.charge(2))
                 return false;
             auto expression = key(binding);
-            if (auto found = scope.expressions.find(expression);
+            if (auto found = erase_ok && scope.expressions.find(expression) != scope.expressions.end()
+                    ? scope.expressions.find(expression)
+                    : scope.expressions.end();
                 found != scope.expressions.end()) {
                 if (!remember(scope, binding.name,
                               {binding.at, found->second, binding.result()}, scope_growth))
@@ -470,6 +517,7 @@ OptimizeReport optimize_air(Module& air, OptimizeBudget allowance) {
     allowance.space -= estimate.space * 2;
     Meter meter{allowance, report};
     for (auto& function : candidate.functions) {
+        if (function.is_extern) continue; // signature only — nothing to transform
         if (function.blocks.empty())
             throw std::logic_error("verified AIR function has no body");
         if (!transform(function, 0, {}, meter, report) ||

@@ -9,8 +9,10 @@ A function is a list of named basic blocks. Execution starts in the first block.
 ## Grammar
 
 ```ebnf
-file     = "lair", "4.0", ";", "module", global, "{", {function}, "}" ;
+file     = "lair", "4.0", ";", "module", global, "{", {decl}, "}" ;
+decl     = function | extern ;
 function = ["pub"], "fn", global, params, "->", type, "{", entry, {block}, "}" ;
+extern   = "extern", "fn", global, params, "->", type, ";" ;
 entry    = "^entry", ":", {binding}, term ;
 block    = dest, params, ":", {binding}, term ;
 binding  = local, "=", instr, ";" ;

@@ -88,7 +88,7 @@ PEAR_IR   := $(AIR_CORE) $(AIR4_EMIT)
 SOURCES   := $(PFRONT) $(PEAR_IR) $(THEORY)
 
 # ── Top-level targets ───────────────────────────────────────────────────
-.PHONY: all c3c lint-pride test test-pfront test-conform test-fmt test-bounty test-grown test-tokei test-harness test-experiments test-subtype test-type-store test-runtime test-abi-gate air4-checker pieparser clean
+.PHONY: all c3c lint-pride test test-pfront test-conform test-fmt test-bounty test-grown test-tokei test-harness test-experiments test-subtype test-type-store test-runtime test-abi-gate test-opt-gate air-baseline air4-checker pieparser clean
 
 all: $(BINARY)
 
@@ -127,7 +127,7 @@ c3c:
 	@$(C3C) --version >/dev/null && echo "c3c available: $(C3C)"
 
 # ── Tests ───────────────────────────────────────────────────────────────
-test: test-vision test-pfront test-conform test-fmt test-harness test-experiments test-subtype test-type-store test-bounty test-grown test-tokei test-runtime test-abi-gate
+test: test-vision test-pfront test-conform test-fmt test-harness test-experiments test-subtype test-type-store test-bounty test-grown test-tokei test-runtime test-abi-gate test-opt-gate
 
 # The goal sentence exists in exactly one place -- the owner's words -- and is
 # quoted in the four files a new agent is told to read. This checks it is still
@@ -250,6 +250,22 @@ test-runtime:
 .PHONY: test-abi-gate
 test-abi-gate: $(BINARY)
 	python3 tests/abi/gate.py
+
+# Middle-end gate (rung 17): every emitted .air optimizes through
+# air4's two passes and the LAIR output verifies, per-file binding
+# counts never rise against tests/opt/BASELINE.tsv, and the corpus
+# shows net movement -- a disabled pass moves nothing and fails here.
+.PHONY: test-opt-gate
+test-opt-gate: $(BINARY) air4-checker
+	PIEPARSER=./pieparser PFRONTC=./$(BINARY) AIR4=$${AIR4:-./AIR/build/air4} python3 tests/opt/gate.py
+
+# Regenerate the checked-in optimizer baseline; a diff means the
+# committed TSV is stale (commit the regenerated file as the review).
+.PHONY: air-baseline
+air-baseline: $(BINARY) air4-checker
+	PIEPARSER=./pieparser PFRONTC=./$(BINARY) AIR4=$${AIR4:-./AIR/build/air4} python3 tests/opt/gate.py --write-baseline
+	@git diff --quiet -- tests/opt/BASELINE.tsv || \
+	  { echo "BASELINE.tsv was stale; regenerated. Commit it."; exit 1; }
 
 # examples/tokei/stress.pie is generated: its value is the number of functions,
 # not their content. Regenerate and diff to prove the checked-in file is current

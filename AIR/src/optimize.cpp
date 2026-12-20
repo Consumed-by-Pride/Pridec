@@ -97,6 +97,25 @@ Estimate size_of(const Module& module) {
 }
 // A primitive is total and pure, so an unused result may disappear. Calls
 // may trap or diverge even when their result is unused and must stay.
+bool conversion_op(const string& op) {
+    return op == "trunc" || op == "zext" || op == "sext" || op == "fpext" ||
+           op == "fptrunc" || op == "sitofp" || op == "uitofp" || op == "fptosi" ||
+           op == "fptoui" || op == "bitcast";
+}
+// A conversion's input width is not recoverable from a bare LAIR literal
+// (the binding annotation is the RESULT type), so a folded constant must
+// not replace a conversion operand — the caller keeps the binding.
+bool conversion_operand_use(const Block& b, size_t after, const string& name) {
+    for (size_t i = after; i < b.bindings.size(); ++i) {
+        const auto& inst = b.bindings[i];
+        if (!conversion_op(inst.op))
+            continue;
+        for (const auto& arg : inst.args)
+            if (arg.text == name)
+                return true;
+    }
+    return false;
+}
 bool replace_uses(Block& b, size_t after, const string& name, const Value& with, Meter& meter) {
     auto substitute = [&](Value& v) -> bool {
         if (!meter.charge())
@@ -160,6 +179,9 @@ std::optional<Candidate> simplify(const Binding& inst, Meter& meter) {
     auto& left = inst.args.at(0);
     auto& right = inst.args.at(1);
     unsigned width = inst.width;
+    // bits()/mask() are integer-only; leave IEEE arithmetic untouched.
+    if (is_float_width(width))
+        return {};
     if (literal(left) && literal(right)) {
         if (!meter.charge(2))
             return {};
@@ -236,6 +258,8 @@ bool pure_expression(const Binding& inst) {
 // dead-result cleanup handles that case.
 bool reassociate_constants(const Block& block, Binding& inst, size_t current,
                           Meter& meter) {
+    if (is_float_width(inst.width))
+        return false; // bits()/mask() are integer-only
     if ((inst.op != "add" && inst.op != "mul" && inst.op != "sub") ||
         inst.args.size() != 2)
         return false;
@@ -322,7 +346,8 @@ bool clean_block(Function& f, size_t index, const Facts& facts, Meter& meter,
                     return false;
                 Expression key = expression_key(inst);
                 auto found = available.find(key);
-                if (found != available.end() && found->second != inst.name) {
+                if (found != available.end() && found->second != inst.name &&
+                    !conversion_operand_use(b, i + 1, inst.name)) {
                     Value reuse = inst.args[0];
                     reuse.at = inst.at;
                     reuse.text = found->second;
@@ -341,6 +366,11 @@ bool clean_block(Function& f, size_t index, const Facts& facts, Meter& meter,
                 auto range = facts.result_of(index, inst.name);
                 if (range && range->singleton() && range->lo <= 1)
                     candidate = Candidate{constant(inst, range->lo), true};
+            }
+            if (candidate && conversion_operand_use(b, i + 1, inst.name)) {
+                // Keep the binding: its name carries the width the
+                // conversion operand needs; a substituted value would not.
+                candidate = std::nullopt;
             }
             if (candidate) {
                 if (!replace_uses(b, i + 1, inst.name, candidate->value, meter))
@@ -423,6 +453,24 @@ bool optimize_function(Function& f, Meter& meter, OptimizeReport& report) {
     for (size_t i = 0; i < f.blocks.size(); ++i)
         if (!clean_block(f, i, facts, meter, report))
             return false;
+    // A folded branch drops the untaken edge. When that arm loses its last
+    // predecessor the block is dead code, but verify's unreachable-block
+    // rule still rejects its references to the former dominator's values —
+    // delete the orphan instead of failing verification.
+    {
+        Flow flow(f);
+        vector<bool> reachable(f.blocks.size());
+        for (auto i : flow.order)
+            reachable[i] = true;
+        if (std::ranges::find(reachable, false) != reachable.end()) {
+            vector<Block> kept;
+            kept.reserve(f.blocks.size());
+            for (size_t i = 0; i < f.blocks.size(); ++i)
+                if (reachable[i])
+                    kept.push_back(std::move(f.blocks[i]));
+            f.blocks = std::move(kept);
+        }
+    }
     return true;
 }
 } // namespace
@@ -449,6 +497,7 @@ OptimizeReport optimize(Module& low, OptimizeBudget allowance) {
     verify(candidate);
     Meter meter{allowance, report};
     for (auto& f : candidate.functions) {
+        if (f.is_extern) continue; // signature only — nothing to optimize
         if (!optimize_function(f, meter, report))
             break;
     }

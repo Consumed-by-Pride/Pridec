@@ -72,7 +72,10 @@ struct Builder {
 } // namespace
 void lower(Module& m) {
     if (m.low) throw std::invalid_argument("lower requires AIR input");
-    for (auto& f : m.functions) Builder{f, {}, {}}.run();
+    for (auto& f : m.functions) {
+        if (f.is_extern) continue; // signature only — no body to restructure
+        Builder{f, {}, {}}.run();
+    }
     m.low = true;
     verify(m);
 }

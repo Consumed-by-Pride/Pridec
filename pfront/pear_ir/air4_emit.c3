@@ -6103,7 +6103,8 @@ fn void emit_end(Ctx* c, Node* e, Dest d)
             TyInfo* rexp = null;
             if ((e.kind == Nk.N_EXPR_STRING || e.kind == Nk.N_EXPR_INTERP ||
                  e.kind == Nk.N_EXPR_LAMBDA ||
-                 e.kind == Nk.N_EXPR_ARRAY) && c.res.set) { rexp = &c.res; }
+                 e.kind == Nk.N_EXPR_ARRAY ||
+                 e.kind == Nk.N_EXPR_TUPLE) && c.res.set) { rexp = &c.res; }
             Val v = lower_val(c, e, null, rexp);
             if (c.err != null) { return; }
             emit_edge(c, v, d, e);
@@ -10254,6 +10255,15 @@ fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
             TyInfo at = ty_unset();
             bool have_ty = e.type_ann != null && ty_from_node(e.type_ann, c, &at) == 0 &&
                            at.agg != null;
+            if (!have_ty && exp != null && exp.set && exp.agg != null)
+            {
+                // No annotation on the literal, but the context knows the
+                // tuple type (a return or assignment position): the
+                // component types come from there, so a literal component
+                // like `0` prints with its width instead of bare.
+                at = *exp;
+                have_ty = true;
+            }
             Val[20] cs;
             long[20] offs;
             long total = 0;

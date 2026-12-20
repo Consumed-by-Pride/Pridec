@@ -85,6 +85,9 @@ void Grammar::air() {
 
 void Grammar::lair() {
     add(R::LairFunctions, {R::Visibility, T::Fn, R::Signature, R::LairBody, R::LairFunctions});
+    // `extern fn @name(params) -> type;` — signature only, no body (the
+    // LAIR spelling of air.md's `extern def` production).
+    add(R::LairFunctions, {{T::Word, U::Extern}, T::Fn, R::Signature, T::Semicolon, R::LairFunctions});
     add(R::LairFunctions, {});
     add(R::LairBody, {T::LeftBrace,
                       {T::Destination, U::Entry},

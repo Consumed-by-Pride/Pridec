@@ -75,7 +75,7 @@ Function Parser::function() {
         // `extern def @name(params) -> type;` — an import: the signature
         // joins the module's call table, there is no consumer and no body.
         bool ext = false;
-        if (!low && at(Tag::Word) && word() == "extern") {
+        if (at(Tag::Word) && word() == "extern") {
             ext = true;
             take();
         }

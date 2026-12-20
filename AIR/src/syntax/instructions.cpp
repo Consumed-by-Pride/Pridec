@@ -88,12 +88,22 @@ void Parser::operation(Binding& inst) {
         inst.width = type();
         return;
     }
-    if (!low && at(Tag::Fnptr)) {
+    if (at(Tag::Fnptr)) {
         // `fnptr(@f) : ptr` names a module function's code address; the
-        // global rides the operand slot so the index can resolve it.
+        // global rides the operand slot so the index can resolve it. LAIR
+        // spells it without the operand parentheses — `fnptr @f : ptr` —
+        // and takes the result type from the binding, like every LAIR op.
         Rule fnptr(*this, "fnptr");
         take();
         inst.op = "fnptr";
+        if (low) {
+            // LAIR: `fnptr @f : ptr` — bare global, binding supplies the type.
+            Value g{position(), {}};
+            g.text = name(Tag::Global, "function operand");
+            if (build_ir) inst.args.push_back(std::move(g));
+            return;
+        }
+        // AIR: `fnptr(@f) : ptr` carries its own annotation.
         auto left = need(Tag::LeftParen);
         Value g{position(), {}};
         g.text = name(Tag::Global, "function operand");
@@ -103,14 +113,18 @@ void Parser::operation(Binding& inst) {
         inst.width = type();
         return;
     }
-    if (!low && at(Tag::Calli)) {
+    if (at(Tag::Calli)) {
         // `calli(%fp, args...) : T` calls through a code pointer; the
         // annotation names the result because no signature carries it.
+        // LAIR keeps the parentheses, matching its direct `call`, and the
+        // binding supplies the type.
         Rule calli(*this, "calli");
         take();
         inst.op = "calli";
         if (build_ir) inst.args = arguments();
         else arguments();
+        if (low)
+            return;
         separator(Tag::Colon, "before calli result type");
         inst.width = type();
         return;

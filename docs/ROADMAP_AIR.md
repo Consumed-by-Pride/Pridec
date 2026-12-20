@@ -13,6 +13,15 @@ it.
 > above still stands; the optimizer work it describes now targets AIR 4.0 and
 > is tracked in `docs/dev/AIR4_NEEDS.md`.
 
+> **Rung 17 note (2026-12-20):** Phases 0 and 1 exist for AIR 4 inside the
+> checker itself — `air4 optimize` is the pass pipeline (structured-AIR pass,
+> lowering, LAIR cleanup; `AIR/specs/optimization.md`), `air4 facts` reports
+> ranges, and `tests/opt/gate.py` + `tests/opt/BASELINE.tsv` are the stats
+> baseline (`make air-baseline`, `make test-opt-gate`). The per-pass rule
+> ("a test that fails when the pass is disabled, and a number that moved")
+> is enforced by the gate's movement check. What this page still owes is
+> new passes on top of that harness.
+
 > **Rewritten starting point (round 16).** Earlier revisions of this roadmap
 > planned to *move* an optimiser out of a backend (`pear2_opt`) and to reuse
 > `tests/pear2/` fixtures. Both are gone — the whole `pear2` tree was deleted at

@@ -35,8 +35,8 @@ struct Writer {
             out << indent << (low ? "" : "let ") << inst.name << " = ";
             if (call) out << "call ";
             out << inst.op;
-            if (low && !call) out << ' ';
-            args(inst.args, !low || call);
+            if (low && !call && inst.op != "calli") out << ' ';
+            args(inst.args, !low || call || inst.op == "calli");
             bool cvt = inst.op == "trunc" || inst.op == "zext" || inst.op == "sext" ||
                        inst.op == "fpext" || inst.op == "fptrunc" || inst.op == "sitofp" ||
                        inst.op == "uitofp" || inst.op == "fptosi" || inst.op == "fptoui" ||
@@ -77,7 +77,7 @@ struct Writer {
     }
     void function(const Function& f) {
         if (f.is_extern) {
-            out << "  extern def " << f.name;
+            out << "  extern " << (low ? "fn " : "def ") << f.name;
             params(f.params);
             out << " -> " << width_name(f.result) << ";\n";
             return;
