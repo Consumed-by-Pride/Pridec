@@ -500,6 +500,15 @@ bool forward_memory(Function& f, size_t index, Meter& meter, OptimizeReport& rep
             ++i;
             continue;
         }
+        if (inst.op == "vstore") {
+            // A volatile write is observable: it never records forwarding
+            // state and invalidates everything a later plain load could
+            // have forwarded from.
+            stored.clear();
+            loaded.clear();
+            ++i;
+            continue;
+        }
         if (inst.op == "store" && inst.args.size() >= 2) {
             auto k = resolve(inst.args[0]);
             if (!k) {

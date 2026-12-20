@@ -3,13 +3,13 @@ mod os.linux
 use os.linux.syscalls
 
 -- §1  RAW SYSCALL BRIDGE
-fn syscall0 : i64 -> i64                                    #extern("syscall") #cc(c)
-fn syscall1 : (i64, i64) -> i64                             #extern("syscall") #cc(c)
-fn syscall2 : (i64, i64, i64) -> i64                        #extern("syscall") #cc(c)
-fn syscall3 : (i64, i64, i64, i64) -> i64                   #extern("syscall") #cc(c)
-fn syscall4 : (i64, i64, i64, i64, i64) -> i64              #extern("syscall") #cc(c)
-fn syscall5 : (i64, i64, i64, i64, i64, i64) -> i64         #extern("syscall") #cc(c)
-fn syscall6 : (i64, i64, i64, i64, i64, i64, i64) -> i64    #extern("syscall") #cc(c)
+fn syscall0 : i64 -> i64                                    #extern("syscall_1") #cc(c)
+fn syscall1 : (i64, i64) -> i64                             #extern("syscall_2") #cc(c)
+fn syscall2 : (i64, i64, i64) -> i64                        #extern("syscall_3") #cc(c)
+fn syscall3 : (i64, i64, i64, i64) -> i64                   #extern("syscall_4") #cc(c)
+fn syscall4 : (i64, i64, i64, i64, i64) -> i64              #extern("syscall_5") #cc(c)
+fn syscall5 : (i64, i64, i64, i64, i64, i64) -> i64         #extern("syscall_6") #cc(c)
+fn syscall6 : (i64, i64, i64, i64, i64, i64, i64) -> i64    #extern("syscall_7") #cc(c)
 
 -- §2  ERRNO VALUES (include/uapi/asm-generic/errno-base.h + errno.h)
 const EPERM           : i64 = 1i64

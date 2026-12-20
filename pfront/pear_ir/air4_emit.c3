@@ -705,6 +705,37 @@ fn bool is_slice_ai(Ctx* c, AggInfo* ai)
     return c != null && ai != null && ai == c.slice_ai;
 }
 
+// Layout of a `dyn I` trait object: a {vtable, data} pair on the data
+// stack — vtable pointer at offset 0, the receiver's slot pointer at 8.
+// Memoized per interface declaration; every value of `dyn I` shares it.
+fn AggInfo* dyn_agg_of(Ctx* c, Node* iface)
+{
+    if (c == null || iface == null) { return null; }
+    for (int i = 0; i < c.dyn_n; i++)
+    {
+        if (c.dyn_iface[i] == iface) { return c.dyn_ai[i]; }
+    }
+    if (c.dyn_n >= 32) { return null; }
+    if (c.agg_n >= 512) { return null; }
+    AggInfo* ai = &c.agg_pool[c.agg_n];
+    c.agg_n = c.agg_n + 1;
+    ai.size = 16;
+    ai.n = 2;
+    ai.un = false;
+    ai.tag_w = 0;
+    ai.decl = iface;
+    ai.f[0].name_id = (uint)c.names.intern((char*)"vtable", 6);
+    ai.f[0].off = 0;
+    ai.f[0].ty = ty_ptr(c, ty_unset());
+    ai.f[1].name_id = (uint)c.names.intern((char*)"data", 4);
+    ai.f[1].off = 8;
+    ai.f[1].ty = ty_ptr(c, ty_unset());
+    c.dyn_iface[c.dyn_n] = iface;
+    c.dyn_ai[c.dyn_n] = ai;
+    c.dyn_n = c.dyn_n + 1;
+    return ai;
+}
+
 // True for a str layout.
 fn bool is_str_ai(Ctx* c, AggInfo* ai)
 {
@@ -1011,6 +1042,24 @@ fn int ty_from_node(Node* type, Ctx* c, TyInfo* out)
         *out = ty_agg(c, ai);
         return 0;
     }
+    // `dyn Shape`: an interface name in type position is the trait
+    // object — the {vtable, data} pair slot (parser marks it with aux 77).
+    if (type.resolved != null && type.resolved.kind == Nk.N_DECL_INTERFACE)
+    {
+        AggInfo* dai = dyn_agg_of(c, type.resolved);
+        if (dai == null) { return 2; }
+        *out = ty_agg(c, dai);
+        return 0;
+    }
+    // `Self` inside an impl resolves to the impl declaration: the
+    // receiver parameter is the implementing type's slot pointer.
+    if (type.resolved != null && type.resolved.kind == Nk.N_DECL_IMPL)
+    {
+        if (type.resolved.child_count < 2) { return 2; }
+        Node* ibase = type.resolved.children[1];
+        if (ibase == null || ibase == type) { return 2; }
+        return ty_from_node(ibase, c, out);
+    }
     // Type aliases and newtypes resolve to their underlying type;
     // refinement intersections keep the representable operand.
     if (type.resolved != null &&
@@ -1303,6 +1352,11 @@ struct Ctx
     AggInfo*[512] agg_map_ai;
     int agg_map_n;
     AggInfo* str_ai; // memoized `str` layout: (ptr, len) (decision 7)
+    // `dyn I` trait-object layouts, memoized per interface declaration:
+    // the {vtable, data} pair every value of that dyn type shares.
+    Node*[32] dyn_iface;
+    AggInfo*[32] dyn_ai;
+    int dyn_n;
     AggInfo* slice_ai; // memoized `[T]` layout: (ptr, len), len in elements (decision 8)
     // Top-level type declarations by name (a `ty-path` like `geom::Vec2`
     // arrives without a resolved declaration; the emitter looks the last
@@ -3049,6 +3103,50 @@ fn Val lower_deref(Ctx* c, Node* e, char* preferred) @noinline
     return val_name(rname, res);
 }
 
+// `volatile *p` — an observable load (vload): the optimizer may not
+// forward it from earlier state the way a plain load may be.
+fn Val lower_volatile(Ctx* c, Node* e, char* preferred) @noinline
+{
+    if (e.child_count < 1) { fail(c, e, (char*)"malformed volatile"); return val_lit(0, ty_default(), false); }
+    Node* inner = e.children[0];
+    if (inner.kind != Nk.N_EXPR_DEREF || inner.child_count < 1)
+    {
+        fail(c, e, (char*)"volatile is only lowered through a pointer dereference");
+        return val_lit(0, ty_default(), false);
+    }
+    Node* pn = inner.children[0];
+    TyInfo want = ty_ptr(c, ty_unset());
+    Val p = lower_val(c, pn, null, &want);
+    if (c.err != null) { return p; }
+    if (!p.ty.set || !same(&p.ty.air[0], "ptr"))
+    {
+        fail(c, e, (char*)"deref of a non-pointer");
+        return val_lit(0, ty_default(), false);
+    }
+    Node* pty = expr_type_ann(pn);
+    TyInfo res = ty_unset();
+    if (pty == null || pty.kind != Nk.N_TY_PTR || !pointee_ty(pty, c, &res) || !res.set)
+    {
+        // A `ptr` annotation carries no pointee: the load is a word.
+        TyInfo elem = ty_ptr_elem_of(&p.ty);
+        if (elem.set && elem.width > 0) { res = elem; }
+        else { res = ty_make((char*)"i8", 8, false); }
+    }
+    char[160] ps;
+    val_str(&p, &ps[0], 160);
+    char* rname = fresh(c, preferred);
+    if (c.err != null) { return val_lit(0, ty_default(), false); }
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, rname);
+    emit_s(c, " = vload(");
+    emit_s(c, &ps[0]);
+    emit_s(c, ") : ");
+    emit_s(c, &res.air[0]);
+    emit_s(c, ";\n");
+    return val_name(rname, res);
+}
+
 // `p[i]` on a pointer is the load at the address `p + i`.
 // Probe an expression for an array / slice / string type without
 // lowering it (indices, literals, and typed names all resolve here).
@@ -4363,6 +4461,519 @@ fn Val lower_lambda_call(Ctx* c, Node* lam, Node* e, int arg0, char* preferred, 
     return bv;
 }
 
+// ── interface methods: static impl calls and `dyn` vtable dispatch ──────────
+
+// The impl declaration for (interface, implementing type), or null.
+fn Node* find_impl_in(Node* n, Node* iface, Node* base, int depth)
+{
+    if (n == null || depth > 6) { return null; }
+    if (n.kind == Nk.N_DECL_IMPL && n.child_count >= 2 &&
+        n.children[0] != null && n.children[0].resolved == iface &&
+        n.children[1] != null && n.children[1].resolved == base)
+    {
+        return n;
+    }
+    for (usz i = 0; i < n.child_count; i++)
+    {
+        Node* r = find_impl_in(n.children[i], iface, base, depth + 1);
+        if (r != null) { return r; }
+    }
+    return null;
+}
+
+fn Node* find_impl(Ctx* c, Node* iface, Node* base)
+{
+    if (c == null || c.root == null) { return null; }
+    return find_impl_in(c.root, iface, base, 0);
+}
+
+// An interface that declares the method and has an impl for `base`.
+fn Node* find_iface_for(Ctx* c, Node* n, uint mname, Node* base, int depth)
+{
+    if (c == null || n == null || depth > 6) { return null; }
+    if (n.kind == Nk.N_DECL_INTERFACE)
+    {
+        for (usz i = 0; i < n.child_count; i++)
+        {
+            Node* m = n.children[i];
+            if (m != null && m.kind == Nk.N_DECL_FN && m.name_id == mname &&
+                find_impl(c, n, base) != null)
+            {
+                return n;
+            }
+        }
+    }
+    for (usz i = 0; i < n.child_count; i++)
+    {
+        Node* r = find_iface_for(c, n.children[i], mname, base, depth + 1);
+        if (r != null) { return r; }
+    }
+    return null;
+}
+
+// Register an impl's method under a qualified AIR name: two impls may
+// declare the same method name and the AIR module has one namespace.
+fn FnEnt* register_impl_fn(Ctx* c, Node* mf, Node* iface, Node* base)
+{
+    int nc = register_fn(c, mf, c.fns, c.fn_n);
+    if (nc >= 0) { c.fn_n = nc; }
+    FnEnt* fe = null;
+    for (int i = 0; i < c.fn_n; i++)
+    {
+        if (c.fns[i].decl == mf) { fe = &c.fns[i]; break; }
+    }
+    if (fe == null) { return null; }
+    char* inm = c.names.text(iface.name_id);
+    char* bnm = c.names.text(base.name_id);
+    char* mnm = c.names.text(mf.name_id);
+    if (inm == null || bnm == null || mnm == null) { return fe; }
+    char[176] q;
+    snprintf(&q[0], 176, "%s_%s_%s", inm, bnm, mnm);
+    if (san_name(&q[0], 176, &q[0]))
+    {
+        usz ql = 0;
+        while (ql < 176 && q[ql] != 0) { ql = ql + 1; }
+        fe.name = c.names.text(c.names.intern(&q[0], ql));
+    }
+    return fe;
+}
+
+// The static aggregate type of a call-shaped expression, read from the
+// callee's declared return type without lowering (an argument like
+// `area(scale(q, 2))` must pick its impl from the inner call's result).
+fn bool static_ret_ty(Ctx* c, Node* n, TyInfo* out)
+{
+    if (c == null || n == null) { return false; }
+    Node* cal = null;
+    if (n.kind == Nk.N_EXPR_CALL) { cal = n.child_count >= 1 ? n.children[0] : null; }
+    else if (n.kind == Nk.N_EXPR_METHOD) { cal = n; }
+    if (cal == null || cal.resolved == null) { return false; }
+    Node* d = cal.resolved;
+    if (d.kind != Nk.N_DECL_FN) { return false; }
+    // A call whose callee is an interface method resolves its return type
+    // through the impl the first argument picks — the interface's own
+    // `Self` would read back as the dyn pair.
+    if (d.parent != null && d.parent.kind == Nk.N_DECL_INTERFACE &&
+        n.kind == Nk.N_EXPR_CALL && n.child_count >= 2)
+    {
+        TyInfo it = infer_ty(c, n.children[1]);
+        if (c.err != null) { return false; }
+        if (!it.set) { static_ret_ty(c, n.children[1], &it); }
+        if (!it.set || it.agg == null || it.agg.decl == null) { return false; }
+        Node* impl = find_impl(c, d.parent, it.agg.decl);
+        if (impl == null) { return false; }
+        Node* mf = null;
+        for (usz i = 0; i < impl.child_count; i++)
+        {
+            Node* m = impl.children[i];
+            if (m != null && m.kind == Nk.N_DECL_FN && m.name_id == d.name_id) { mf = m; break; }
+        }
+        if (mf == null) { return false; }
+        d = mf;
+    }
+    for (int i = 0; i < c.fn_n; i++)
+    {
+        if (c.fns[i].decl == d)
+        {
+            *out = c.fns[i].res;
+            return out.set;
+        }
+    }
+    if (d.type_ann != null && d.type_ann.kind == Nk.N_TY_FN && d.type_ann.child_count >= 1)
+    {
+        Node* rt = d.type_ann.children[d.type_ann.child_count - 1];
+        if (rt != null && ty_from_node(rt, c, out) == 0) { return out.set; }
+    }
+    return false;
+}
+
+// `recv.m(args)` on a static receiver whose type has an interface
+// method: call the impl directly (the receiver is argument 0, or the
+// first argument for the `Type.method(inst)` spelling).
+fn FnEnt* static_impl_ent(Ctx* c, Node* e, Node* callee, int arg0)
+{
+    Node* recv = callee.child_count >= 1 ? callee.children[0] : null;
+    if (recv == null) { return null; }
+    Node* iface = null;
+    Node* base_e = null;
+    if (recv.kind == Nk.N_EXPR_IDENT && recv.resolved != null &&
+        recv.resolved.kind == Nk.N_DECL_INTERFACE)
+    {
+        iface = recv.resolved;
+        if (e.child_count <= (usz)arg0) { return null; }
+        base_e = e.children[arg0];
+    }
+    else
+    {
+        TyInfo rt = infer_ty(c, recv);
+        if (c.err != null || !rt.set || rt.agg == null || rt.agg.decl == null) { return null; }
+        iface = find_iface_for(c, c.root, callee.name_id, rt.agg.decl, 0);
+        if (iface == null) { return null; }
+        base_e = recv;
+    }
+    TyInfo bt = infer_ty(c, base_e);
+    if (c.err != null || !bt.set || bt.agg == null || bt.agg.decl == null) { return null; }
+    Node* impl = find_impl(c, iface, bt.agg.decl);
+    if (impl == null) { return null; }
+    Node* mf = null;
+    for (usz i = 0; i < impl.child_count; i++)
+    {
+        Node* m = impl.children[i];
+        if (m != null && m.kind == Nk.N_DECL_FN && m.name_id == callee.name_id) { mf = m; break; }
+    }
+    if (mf == null) { return null; }
+    return register_impl_fn(c, mf, iface, bt.agg.decl);
+}
+
+// `d.m(args)` on a `dyn` receiver: load {vtable, data} from the trait
+// object, take the method's slot, and `calli` it — the receiver rides
+// the env operand (env-first convention: the callee's first parameter
+// is Self), the explicit argument list carries only the declared
+// arguments after Self.
+fn Val dyn_dispatch(Ctx* c, Node* e, Node* callee, int arg0, char* preferred, TyInfo* exp)
+{
+    Node* dynv = null;
+    int base = arg0 + 1;
+    if (callee.kind == Nk.N_EXPR_METHOD)
+    {
+        Node* recv = callee.child_count >= 1 ? callee.children[0] : null;
+        if (recv == null) { fail(c, e, (char*)"malformed method call"); return val_lit(0, ty_default(), false); }
+        if (recv.kind == Nk.N_EXPR_IDENT && recv.resolved != null &&
+            recv.resolved.kind == Nk.N_DECL_INTERFACE)
+        {
+            // `Type.method(d, …)` — the dyn value is the first argument.
+            if (e.child_count < 2) { fail(c, e, (char*)"dyn dispatch needs a receiver"); return val_lit(0, ty_default(), false); }
+            dynv = e.children[1];
+            base = 2;
+        }
+        else
+        {
+            dynv = recv;
+            base = 1;
+        }
+    }
+    else
+    {
+        // A bare call (`area(d)`): the first argument is the receiver.
+        if (e.child_count <= (usz)arg0)
+        {
+            fail(c, e, (char*)"dyn dispatch needs a receiver");
+            return val_lit(0, ty_default(), false);
+        }
+        dynv = e.children[arg0];
+        base = arg0 + 1;
+    }
+    if (dynv == null) { fail(c, e, (char*)"dyn dispatch needs a receiver"); return val_lit(0, ty_default(), false); }
+    TyInfo rt = infer_ty(c, dynv);
+    if (c.err != null) { return val_lit(0, ty_default(), false); }
+    if (!rt.set || rt.agg == null || rt.agg.decl == null ||
+        rt.agg.decl.kind != Nk.N_DECL_INTERFACE)
+    {
+        fail(c, e, (char*)"dyn dispatch needs a dyn-typed receiver");
+        return val_lit(0, ty_default(), false);
+    }
+    Node* iface = rt.agg.decl;
+    // Method slot: the running position among the interface's methods.
+    int idx = -1;
+    Node* mdecl = null;
+    int slot = 0;
+    for (usz i = 0; i < iface.child_count; i++)
+    {
+        Node* m = iface.children[i];
+        if (m == null || m.kind != Nk.N_DECL_FN) { continue; }
+        if (m.name_id == callee.name_id) { idx = slot; mdecl = m; break; }
+        slot = slot + 1;
+    }
+    if (mdecl == null || idx < 0)
+    {
+        fail(c, e, (char*)"interface declares no such method");
+        return val_lit(0, ty_default(), false);
+    }
+    TyInfo[MAX_PARAMS] mps;
+    int mnp = 0;
+    TyInfo mrt = ty_unset();
+    if (mdecl.type_ann == null || !fn_arrow(c, mdecl.type_ann, &mps[0], &mnp, &mrt))
+    {
+        fail(c, e, (char*)"interface method signature is not representable in AIR 4");
+        return val_lit(0, ty_default(), false);
+    }
+    int narg = (int)e.child_count - base;
+    if (narg != mnp - 1)
+    {
+        // Wrong arity is a runtime type error in the untyped model.
+        open_trap(c, e);
+        return val_lit(0, mrt, true);
+    }
+    Val d = lower_val(c, dynv, null, null);
+    if (c.err != null) { return d; }
+    char[160] ds;
+    val_str(&d, &ds[0], 160);
+    char* vtn = fresh(c, null);
+    if (c.err != null) { return val_lit(0, ty_default(), false); }
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, vtn);
+    emit_s(c, " = load(");
+    emit_s(c, &ds[0]);
+    emit_s(c, ") : ptr;\n");
+    char* dnn = fresh(c, null);
+    if (c.err != null) { return val_lit(0, ty_default(), false); }
+    {
+        char* aan = fresh(c, null);
+        if (c.err != null) { return val_lit(0, ty_default(), false); }
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, aan);
+        emit_s(c, " = addr(");
+        emit_s(c, &ds[0]);
+        emit_s(c, ", 8:i64);\n");
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, dnn);
+        emit_s(c, " = load(%");
+        emit_s(c, aan);
+        emit_s(c, ") : ptr;\n");
+    }
+    char* fpa = fresh(c, null);
+    if (c.err != null) { return val_lit(0, ty_default(), false); }
+    {
+        char[48] off;
+        snprintf(&off[0], 48, "%d:i64", idx * 16);
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, fpa);
+        emit_s(c, " = addr(%");
+        emit_s(c, vtn);
+        emit_s(c, ", ");
+        emit_s(c, &off[0]);
+        emit_s(c, ");\n");
+    }
+    char* fpn = fresh(c, null);
+    if (c.err != null) { return val_lit(0, ty_default(), false); }
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, fpn);
+    emit_s(c, " = load(%");
+    emit_s(c, fpa);
+    emit_s(c, ") : ptr;\n");
+    char* argz = (char*)calloc(1, 4096);
+    if (argz == null) { fail(c, e, (char*)"out of memory"); return val_lit(0, ty_default(), false); }
+    argz[0] = 0;
+    for (int i = 0; i < narg; i++)
+    {
+        TyInfo want = mps[i + 1];
+        Val a = lower_val(c, e.children[i + base], null, want.set ? &want : null);
+        if (c.err != null) { free(argz); return a; }
+        if (!coerce(c, &a, want, e.children[i + base])) { free(argz); return val_lit(0, ty_default(), false); }
+        char[160] piece;
+        val_str(&a, &piece[0], 160);
+        if (i > 0) { append_str(argz, 4096, ", "); }
+        append_str(argz, 4096, &piece[0]);
+    }
+    if (c.err != null) { free(argz); return val_lit(0, ty_default(), false); }
+    char* rn = fresh(c, preferred);
+    if (c.err != null) { free(argz); return val_lit(0, ty_default(), false); }
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, rn);
+    emit_s(c, " = calli(%");
+    emit_s(c, fpn);
+    emit_s(c, ", %");
+    emit_s(c, dnn);
+    if (narg > 0) { emit_s(c, ", "); emit_s(c, argz); }
+    emit_s(c, ") : ");
+    emit_s(c, &mrt.air[0]);
+    emit_s(c, ";\n");
+    free(argz);
+    return val_name(rn, mrt);
+}
+
+// `e as dyn I`: build the trait object — a stack vtable of {fnptr, env}
+// pairs (one per interface method, resolved against the operand's
+// static type) plus the {vtable, data} pair slot the dyn type names.
+fn Val lower_dyn_cast(Ctx* c, Node* e, TyInfo to, char* preferred, TyInfo* exp)
+{
+    Node* iface = to.agg != null ? to.agg.decl : null;
+    if (iface == null || e.child_count < 1)
+    {
+        fail(c, e, (char*)"malformed dyn cast");
+        return val_lit(0, ty_default(), false);
+    }
+    Node* base_e = e.children[0];
+    Val b = lower_val(c, base_e, null, null);
+    if (c.err != null) { return b; }
+    if (!b.ty.set || b.ty.agg == null || b.ty.agg.decl == null)
+    {
+        fail(c, e, (char*)"dyn cast needs a typed aggregate operand");
+        return val_lit(0, ty_default(), false);
+    }
+    Node* base = b.ty.agg.decl;
+    Node* impl = find_impl(c, iface, base);
+    if (impl == null)
+    {
+        char[64] inm;
+        char[64] bnm;
+        char* ip = c.names.text(iface.name_id);
+        char* bp = c.names.text(base.name_id);
+        copy_str(&inm[0], 64, ip != null ? ip : "?");
+        copy_str(&bnm[0], 64, bp != null ? bp : "?");
+        char[240] msg;
+        snprintf(&msg[0], 240, "no impl of %s for %s in dyn cast", &inm[0], &bnm[0]);
+        fail(c, e, &msg[0]);
+        return val_lit(0, ty_default(), false);
+    }
+    // Count the interface's methods: one {fnptr, env} slot each.
+    int nmt = 0;
+    for (usz i = 0; i < iface.child_count; i++)
+    {
+        Node* m = iface.children[i];
+        if (m != null && m.kind == Nk.N_DECL_FN) { nmt = nmt + 1; }
+    }
+    if (nmt == 0)
+    {
+        fail(c, e, (char*)"dyn cast on an interface with no methods");
+        return val_lit(0, ty_default(), false);
+    }
+    Val vt = emit_stack_slot(c, (long)nmt * 16, null);
+    if (c.err != null) { return vt; }
+    char[160] vs;
+    val_str(&vt, &vs[0], 160);
+    int sl = 0;
+    for (usz i = 0; i < iface.child_count; i++)
+    {
+        Node* m = iface.children[i];
+        if (m == null || m.kind != Nk.N_DECL_FN) { continue; }
+        Node* mf = null;
+        for (usz j = 0; j < impl.child_count; j++)
+        {
+            Node* im = impl.children[j];
+            if (im != null && im.kind == Nk.N_DECL_FN && im.name_id == m.name_id) { mf = im; break; }
+        }
+        if (mf == null)
+        {
+            char* mnm = c.names.text(m.name_id);
+            char[240] msg;
+            snprintf(&msg[0], 240, "impl is missing interface method %s",
+                     mnm != null ? mnm : "?");
+            fail(c, e, &msg[0]);
+            return val_lit(0, ty_default(), false);
+        }
+        FnEnt* fe = register_impl_fn(c, mf, iface, base);
+        if (fe == null)
+        {
+            if (c.err == null) { fail(c, e, (char*)"impl method could not be registered"); }
+            return val_lit(0, ty_default(), false);
+        }
+        long off = (long)sl * 16;
+        {
+            char* pa = fresh(c, null);
+            if (c.err != null) { return val_lit(0, ty_default(), false); }
+            char[48] ob;
+            snprintf(&ob[0], 48, "%ld:i64", off);
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, pa);
+            emit_s(c, " = addr(");
+            emit_s(c, &vs[0]);
+            emit_s(c, ", ");
+            emit_s(c, &ob[0]);
+            emit_s(c, ");\n");
+            char* fp = fresh(c, null);
+            if (c.err != null) { return val_lit(0, ty_default(), false); }
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, fp);
+            emit_s(c, " = fnptr(@");
+            emit_s(c, fe.name);
+            emit_s(c, ") : ptr;\n");
+            char* st = fresh(c, null);
+            if (c.err != null) { return val_lit(0, ty_default(), false); }
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, st);
+            emit_s(c, " = store(%");
+            emit_s(c, pa);
+            emit_s(c, ", %");
+            emit_s(c, fp);
+            emit_s(c, ");\n");
+        }
+        {
+            // The env field: static impls capture nothing (0 : ptr); a
+            // closure impl will store its environment here.
+            char* pa = fresh(c, null);
+            if (c.err != null) { return val_lit(0, ty_default(), false); }
+            char[48] ob;
+            snprintf(&ob[0], 48, "%ld:i64", off + 8);
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, pa);
+            emit_s(c, " = addr(");
+            emit_s(c, &vs[0]);
+            emit_s(c, ", ");
+            emit_s(c, &ob[0]);
+            emit_s(c, ");\n");
+            char* st = fresh(c, null);
+            if (c.err != null) { return val_lit(0, ty_default(), false); }
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, st);
+            emit_s(c, " = store(%");
+            emit_s(c, pa);
+            emit_s(c, ", 0:ptr);\n");
+        }
+        sl = sl + 1;
+    }
+    // The trait-object slot: {vtable, data}.
+    Val slot = emit_stack_slot(c, 16, preferred);
+    if (c.err != null) { return slot; }
+    slot.ty = to;
+    char[160] ss;
+    val_str(&slot, &ss[0], 160);
+    {
+        char* p0 = fresh(c, null);
+        if (c.err != null) { return slot; }
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, p0);
+        emit_s(c, " = addr(");
+        emit_s(c, &ss[0]);
+        emit_s(c, ", 0:i64);\n");
+        char* u0 = fresh(c, null);
+        if (c.err != null) { return slot; }
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, u0);
+        emit_s(c, " = store(%");
+        emit_s(c, p0);
+        emit_s(c, ", ");
+        emit_s(c, &vs[0]);
+        emit_s(c, ");\n");
+    }
+    {
+        char* p1 = fresh(c, null);
+        if (c.err != null) { return slot; }
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, p1);
+        emit_s(c, " = addr(");
+        emit_s(c, &ss[0]);
+        emit_s(c, ", 8:i64);\n");
+        char* u1 = fresh(c, null);
+        if (c.err != null) { return slot; }
+        char[160] bs;
+        val_str(&b, &bs[0], 160);
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, u1);
+        emit_s(c, " = store(%");
+        emit_s(c, p1);
+        emit_s(c, ", ");
+        emit_s(c, &bs[0]);
+        emit_s(c, ");\n");
+    }
+    return slot;
+}
+
 fn Val lower_call_args(Ctx* c, Node* e, Node* callee, int arg0, char* preferred, TyInfo* exp) @noinline
 {
     if (callee == null || e.child_count < (usz)arg0)
@@ -4583,7 +5194,85 @@ fn Val lower_call_args(Ctx* c, Node* e, Node* callee, int arg0, char* preferred,
         }
     }
     FnEnt* fe = null;
-    if (nm != null)
+    // Interface methods bind here: a `dyn` receiver dispatches through
+    // its vtable, a static receiver calls the impl directly (m03 c1/c2/c5).
+    if (fe == null && callee.kind == Nk.N_EXPR_METHOD)
+    {
+        Node* mrecv = callee.child_count >= 1 ? callee.children[0] : null;
+        bool dynr = false;
+        if (mrecv != null)
+        {
+            if (mrecv.kind == Nk.N_EXPR_IDENT && mrecv.resolved != null &&
+                mrecv.resolved.kind == Nk.N_DECL_INTERFACE)
+            {
+                // `Type.method(...)`: dyn only if the first argument is.
+                if (e.child_count >= 2)
+                {
+                    TyInfo at0 = infer_ty(c, e.children[1]);
+                    if (c.err != null) { return val_lit(0, ty_default(), false); }
+                    dynr = at0.set && at0.agg != null && at0.agg.decl != null &&
+                           at0.agg.decl.kind == Nk.N_DECL_INTERFACE;
+                }
+            }
+            else
+            {
+                TyInfo rt0 = infer_ty(c, mrecv);
+                if (c.err != null) { return val_lit(0, ty_default(), false); }
+                dynr = rt0.set && rt0.agg != null && rt0.agg.decl != null &&
+                       rt0.agg.decl.kind == Nk.N_DECL_INTERFACE;
+            }
+        }
+        if (dynr)
+        {
+            return dyn_dispatch(c, e, callee, arg0, preferred, exp);
+        }
+        fe = static_impl_ent(c, e, callee, arg0);
+        if (c.err != null) { return val_lit(0, ty_default(), false); }
+    }
+    // A bare call to an interface method (`area(b)`): the first argument's
+    // static type picks the impl — the same rule the method spelling uses.
+    if (fe == null && callee.kind == Nk.N_EXPR_IDENT && callee.resolved != null &&
+        callee.resolved.kind == Nk.N_DECL_FN &&
+        callee.resolved.parent != null &&
+        callee.resolved.parent.kind == Nk.N_DECL_INTERFACE &&
+        e.child_count > (usz)arg0)
+    {
+        TyInfo at0 = infer_ty(c, e.children[arg0]);
+        if (c.err != null) { return val_lit(0, ty_default(), false); }
+        if (!at0.set) { static_ret_ty(c, e.children[arg0], &at0); }
+        if (c.err != null) { return val_lit(0, ty_default(), false); }
+        if (at0.set && at0.agg != null && at0.agg.decl != null &&
+            at0.agg.decl.kind == Nk.N_DECL_INTERFACE)
+        {
+            // The first argument is `dyn`: it is the receiver, dispatched
+            // through its vtable.
+            return dyn_dispatch(c, e, callee, arg0, preferred, exp);
+        }
+        if (at0.set && at0.agg != null && at0.agg.decl != null)
+        {
+            Node* iface = callee.resolved.parent;
+            Node* impl = find_impl(c, iface, at0.agg.decl);
+            if (impl != null)
+            {
+                Node* mf = null;
+                for (usz i = 0; i < impl.child_count; i++)
+                {
+                    Node* m = impl.children[i];
+                    if (m != null && m.kind == Nk.N_DECL_FN &&
+                        m.name_id == callee.resolved.name_id) { mf = m; break; }
+                }
+                if (mf != null)
+                {
+                    fe = register_impl_fn(c, mf, iface, at0.agg.decl);
+                    if (c.err != null) { return val_lit(0, ty_default(), false); }
+                }
+            }
+        }
+    }
+    // A same-named registered function binds only when the interface
+    // paths above did not: an impl method must not be shadowed by an
+    // earlier registration of the bare method name (an import stub).
+    if (fe == null && nm != null)
     {
         for (int i = 0; i < c.fn_n; i++)
         {
@@ -6611,7 +7300,7 @@ fn void emit_end(Ctx* c, Node* e, Dest d)
 // `*p = v` is a store through the pointer; the pointee the source annotation
 // carries tells the value's type, since the IR's `ptr` does not. Split out of
 // emit_stmt so nested control flow keeps one small frame per level.
-fn void emit_store_deref(Ctx* c, Node* e)
+fn void emit_store_deref(Ctx* c, Node* e, bool vol)
 {
     Node* d = e.children[0];
     if (d.child_count < 1)
@@ -6641,7 +7330,7 @@ fn void emit_store_deref(Ctx* c, Node* e)
     emit_indent(c);
     emit_s(c, "let %");
     emit_s(c, un);
-    emit_s(c, " = store(");
+    emit_s(c, vol ? " = vstore(" : " = store(");
     emit_s(c, &ps[0]);
     emit_s(c, ", ");
     emit_s(c, &vs[0]);
@@ -7038,7 +7727,29 @@ fn void emit_stmt(Ctx* c, Node* e)
             }
             if (e.children[0].kind == Nk.N_EXPR_DEREF)
             {
-                emit_store_deref(c, e);
+                emit_store_deref(c, e, false);
+                return;
+            }
+            if (e.children[0].kind == Nk.N_EXPR_VOLATILE)
+            {
+                // `volatile *p = v` — an observable write (vstore).
+                Node* vi = e.children[0];
+                if (vi.child_count < 1 || vi.children[0].kind != Nk.N_EXPR_DEREF)
+                {
+                    fail(c, e, (char*)"volatile assignment needs a pointer dereference");
+                    return;
+                }
+                Node* inner = vi.children[0];
+                if (inner.child_count < 1)
+                {
+                    fail(c, e, (char*)"malformed deref assignment");
+                    return;
+                }
+                // Retarget: emit_store_deref reads children[0] as the deref.
+                Node* tmp = e.children[0];
+                e.children[0] = inner;
+                emit_store_deref(c, e, true);
+                e.children[0] = tmp;
                 return;
             }
             if (e.children[0].kind == Nk.N_EXPR_INDEX)
@@ -10841,6 +11552,14 @@ fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
                     return val_lit(0, ty_default(), false);
                 }
             }
+            // `e as dyn I` builds the trait object: a {vtable, data} pair
+            // whose vtable is this cast's (interface, static type) impl
+            // table and whose data pointer is the operand's slot.
+            if (to.set && to.agg != null && to.agg.decl != null &&
+                to.agg.decl.kind == Nk.N_DECL_INTERFACE)
+            {
+                return lower_dyn_cast(c, e, to, preferred, exp);
+            }
             Node* c0 = e.children[0];
             bool lit0 = c0.kind == Nk.N_EXPR_INT || c0.kind == Nk.N_EXPR_BOOL ||
                         c0.kind == Nk.N_EXPR_CHAR || c0.kind == Nk.N_EXPR_FLOAT;
@@ -10962,7 +11681,8 @@ fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
                 (recv.resolved.kind == Nk.N_PROGRAM || recv.resolved.kind == Nk.N_MODULE);
             bool ty_recv = recv.kind == Nk.N_EXPR_IDENT && recv.resolved != null &&
                 (recv.resolved.kind == Nk.N_DECL_STRUCT || recv.resolved.kind == Nk.N_DECL_TYPE ||
-                 recv.resolved.kind == Nk.N_DECL_ENUM || recv.resolved.kind == Nk.N_DECL_UNION);
+                 recv.resolved.kind == Nk.N_DECL_ENUM || recv.resolved.kind == Nk.N_DECL_UNION ||
+                 recv.resolved.kind == Nk.N_DECL_INTERFACE);
             int arg0 = (qualified || ty_recv) ? 1 : 0;
             return lower_call_args(c, e, e, arg0, preferred, exp);
         }
@@ -11071,6 +11791,8 @@ fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
             return lower_ref(c, e, preferred);
         case Nk.N_EXPR_DEREF:
             return lower_deref(c, e, preferred);
+        case Nk.N_EXPR_VOLATILE:
+            return lower_volatile(c, e, preferred);
         case Nk.N_EXPR_ARRAY:
             return lower_array_lit(c, e, preferred, exp);
         case Nk.N_EXPR_INDEX:

@@ -14,6 +14,7 @@ command  = {binding}, end ;
 binding  = "let", local, "=", operation, ";" ;
 operation = op, "(", value, ",", value, ")" | cvt, "(", value, ")", ":", type
          | "load", "(", value, ")", ":", type
+         | "vload", "(", value, ")", ":", type
          | "stack", "(", value, ")", ":", type
          | "fnptr", "(", global, ")", ":", type
          | "calli", args, ":", type
@@ -23,7 +24,7 @@ op       = "add" | "sub" | "mul" | "eq" | "ult"
 cvt      = "trunc" | "zext" | "sext"
          | "fpext" | "fptrunc" | "sitofp" | "uitofp"
          | "fptosi" | "fptoui" | "bitcast" ;
-mem      = "store" | "addr" ;
+mem      = "store" | "addr" | "vstore" ;
 value    = local | (natural | decimal), ":", type ;
 args     = "(", [value, {",", value}], ")" ;
 end      = "⟨", value, "|", dest, "⟩"
@@ -48,6 +49,7 @@ A body has exactly one final command. No fallthrough after a cut, implicit retur
 - Float arithmetic reuses the operator spelling with float operands: `add`/`sub`/`mul` are IEEE-754 on `f32`/`f64`, and `fdiv` is IEEE division — total, yielding infinities and NaN instead of trapping. `feq`/`flt`/`fle` are the IEEE comparisons producing `i1` (NaN compares false); `eq` remains the bit-pattern comparison and `ult` the integer ordering. The float conversions ride the same annotated-unary binding as `trunc`/`zext`/`sext`, and `bitcast` reinterprets equal bit sizes. Exact meanings are defined in the [shared value model](text.md).
 - `fnptr` and `calli` carry function values (decision 5). `let %p = fnptr(@f) : ptr;` names a module function's code address; `let %r = calli(%fp, %env, %a) : i64;` calls through a code pointer with an explicit argument list and result type, because the callee's signature is not recoverable from the operand. Both are ordered bindings like `call`: their effects ride the state chain in binding order. The argument convention is the producer's business — AIR checks that the target is a `ptr` and that each argument is a well-typed value, not that they match any signature.
 - `load`, `store`, `addr` and `stack` are ordered bindings: like `call`, their effects ride the state chain in binding order and the optimizer may not reorder across them. `let %v = load(%p) : i64;` names the loaded type; `let %u = store(%p, %v);` returns `%v`; `let %q = addr(%p, %n);` adds a byte offset; `let %s = stack(%n) : ptr;` reserves `%n` bytes of data stack. Their exact meanings are defined in the [shared value model](text.md).
+- `vload` and `vstore` are the volatile forms of `load` and `store`: same operands, same result types (`vload` annotates its loaded type, `vstore` returns the stored value), but both are observable events — the optimizer may neither forward a `vload` from earlier state nor eliminate either operation, and a `vstore` invalidates all forwarded load/store facts. Producers emit them where the source marks a memory access volatile; AIR does not add ordering beyond the binding chain above.
 
 ## How the calculus fits
 

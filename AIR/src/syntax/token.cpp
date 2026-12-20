@@ -131,6 +131,7 @@ bool conversion(Tag tag) {
 bool memory(Tag tag) {
     switch (tag) {
     case Tag::Store:
+    case Tag::VStore:
     case Tag::Addr:
         return true;
     default:

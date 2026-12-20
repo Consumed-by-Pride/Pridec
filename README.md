@@ -12,6 +12,11 @@
 **The goal, verbatim** (quoted in `VISION.md`; the four files a new agent is
 told to read carry it word for word):
 
+> **"The genuinely most complex language of all time which works better than any
+> other language if you could use it"**
+
+The revised pitch:
+
 > **"Lowkenuinely one of the most complex languages ever made. 
 > exposes the entire compiler for you to hijack whatever you want, and goes way further than C/C++, Zig, Mojo, Nim, etc. (not yet though)."**
 

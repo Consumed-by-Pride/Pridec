@@ -1000,3 +1000,48 @@ Clearing the freeze audit's must-fix ledger
   v0.8.7 was rebuilt from source (`github.com/c3lang/c3c`, tag v0.8.7,
   `-DC3_WITH_LLVM=OFF`, `-Werror` stripped for GCC) into
   `~/.cache/c3tool/c3c087` with the stdlib at `~/c3lib087/std`.
+
+### Rung 21
+
+- **Volatile ops exist now**: `vload(%p) : T` (annotated unary, like
+  `load`) and `vstore(%p, %v)` (binary memory, like `store`) are in the
+  spec (`air.md` grammar + an ordered-bindings bullet), the C++ parser
+  (keyword/Tag/`memory()`/annotated-unary branch/grammar rules), verify
+  (typing mirrors load/store), write-back (`vload` carries its
+  annotation), and the optimizer (not `pure`; `vstore` clears the
+  forwarded fact maps wholesale; `vload` never sources forwarding).
+  The emitter lowers `volatile *p = v` to `vstore` and `volatile *p`
+  to `vload`; a `volatile` over a non-deref refuses. Grammar.py's
+  markdown differential and the C++ grammar must stay in lockstep —
+  both were updated together.
+- **`dyn` lowering (emitter-only, no spec change)**: `dyn I` values
+  are the `{vtable, data}` pair slot (memoized `dyn_agg_of`, interface
+  decl on `AggInfo.decl`); `e as dyn I` builds a per-cast stack
+  vtable of `{fnptr, env}` pairs (impl picked by the operand's static
+  type, env `0 : ptr`) and stores `{vtable, data}`; `d.m(args)` is
+  `calli(%fn, %data, args) : T` with the receiver riding the env
+  operand — the env-first convention where the callee's first
+  parameter is `Self`. Static interface calls (`sq.area()`,
+  `Type.method(x)`, bare `area(x)`) bind the impl under a qualified
+  `Iface_Base_method` name; a dyn first argument dispatches instead.
+  `Self` in an impl signature resolves to the implementing type; a
+  `fnptr` target must be a registered function, so impl methods are
+  registered on demand (register_fn + rename). Bare interface-method
+  calls whose first argument's type needs a call-result probe use
+  `static_ret_ty` (declared return type, resolved through the inner
+  call's impl).
+- **Syscall shapes renamed**: `stdlib/os/linux.pie` declares
+  `#extern("syscall_1")` … `#extern("syscall_7")` (one per arity,
+  matching `runtime/pride_abi.c`); the glibc `syscall` allowlist row
+  is dropped. A variadic `@syscall` AIR 4 ABI attribute is deferred to
+  the backend rung.
+- **Frozen rulings (audit §2.5/§2.6)**: execution story is
+  lowering-only *for now (we will come to it soon)*; the
+  `pfrontc` 0/1/2/3 exit contract stands; the RUNTIME_ABI §7 phantom
+  accessor line is deleted.
+- **Known observation (not a rung-21 bug)**: in a long `if` chain the
+  join-content pairing can duplicate an earlier check's call/constants
+  into a later flag's block when two checks share shapes — visible in
+  m03's c3/c4 pair pre-dating this rung (both checks are trivially
+  true on the test's inputs, so the emitted flags agree anyway). The
+  join/flag alignment deserves its own look when execution returns.

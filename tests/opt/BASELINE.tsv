@@ -299,10 +299,12 @@ legacy/tests/air3/prog/ag02_nested_wide_aggregates.pie	408	400
 legacy/tests/air3/prog/ar01_repeat.pie	861	846
 legacy/tests/air3/prog/ar02_array_by_value_200.pie	407	404
 legacy/tests/air3/prog/ar03_long_array_literal.pie	315	308
+legacy/tests/air3/prog/at01_atomics.pie	29	29
 legacy/tests/air3/prog/at02_decl_attrs.pie	32	30
 legacy/tests/air3/prog/cc01_fn_value.pie	34	34
 legacy/tests/air3/prog/cl01_escaping_closure.pie	207	202
 legacy/tests/air3/prog/dy01_static_vtable.pie	200	198
+legacy/tests/air3/prog/dy02_dyn_trait_objects.pie	109	106
 legacy/tests/air3/prog/fe01_for_each.pie	81	33
 legacy/tests/air3/prog/fe02_air_validity_pin.pie	115	90
 legacy/tests/air3/prog/fe03_offsetof.pie	0	0
@@ -314,7 +316,8 @@ legacy/tests/air3/prog/fx05_recursive_handle.pie	30	30
 legacy/tests/air3/prog/fx06_abort_in_closure.pie	38	38
 legacy/tests/air3/prog/gl01_const_globals.pie	179	175
 legacy/tests/air3/prog/gl02_const_table_256.pie	1070	1066
-legacy/tests/air3/prog/if01_impl_methods.pie	8	8
+legacy/tests/air3/prog/if01_impl_methods.pie	28	26
+legacy/tests/air3/prog/if02_bare_method_call.pie	35	35
 legacy/tests/air3/prog/li01_literal_vars.pie	42	36
 legacy/tests/air3/prog/msp01_quote_splice.pie	27	26
 legacy/tests/air3/prog/par01_offside_else.pie	9	9

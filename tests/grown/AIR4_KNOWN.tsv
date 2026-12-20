@@ -1,2 +1,3 @@
-NOLOWER	tests/grown/regress/51_atomic_c_target.pie	assignment only to plain locals is lowered (volatile *vp place)
-NOLOWER	tests/grown/regress/m03_method_refusals_and_shapes.pie	cast target not representable in AIR 4 (dyn Area interface cast)
+# AIR 4 subset gaps awaiting a lowering fix. Empty as of rung 21:
+# volatile store/load (51_atomic_c_target) and dyn interface cast
+# (m03_method_refusals_and_shapes) both lower and check clean now.

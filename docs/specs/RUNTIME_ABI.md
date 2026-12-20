@@ -240,7 +240,6 @@ post-rung-19 ledger.
 
 | symbol family | reason | owner |
 |---|---|---|
-| `air4g_<name>_rd` / `_wr` | globals accessors: air4 declares them per `.global`/`.mutable` but the globals section that would define them is pending — **no row in `owed.tsv` yet** (no emitted file references the accessors; add the rows with the first emission, audit item 17) | globals rung (`AIR4_NEEDS` §globals) |
 | `emit`, `keep`, `sink`, `take` (+ per-file test externs) | source-declared stubs in lowering-only tests; never linked, execution deferred | `defer_exec` |
 
 ## 8. Recorded deltas (ABI 3.1-era → AIR 4 + HOSE)

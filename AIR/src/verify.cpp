@@ -115,11 +115,16 @@ struct Checker {
                 if (!inst.width) inst.at.fail("load needs a result type");
                 if (value(inst.args[0], kPtrWidth) != kPtrWidth)
                     inst.at.fail("load operand must be ptr");
-            } else if (inst.op == "store") {
-                if (inst.args.size() != 2)
-                    inst.at.fail("store takes a pointer and a value");
+            } else if (inst.op == "vload") {
+                if (inst.args.size() != 1) inst.at.fail("vload takes exactly one operand");
+                if (!inst.width) inst.at.fail("vload needs a result type");
                 if (value(inst.args[0], kPtrWidth) != kPtrWidth)
-                    inst.at.fail("store target must be ptr");
+                    inst.at.fail("vload operand must be ptr");
+            } else if (inst.op == "store" || inst.op == "vstore") {
+                if (inst.args.size() != 2)
+                    inst.at.fail(inst.op + " takes a pointer and a value");
+                if (value(inst.args[0], kPtrWidth) != kPtrWidth)
+                    inst.at.fail(inst.op + " target must be ptr");
                 inst.width = value(inst.args[1], inst.width);
             } else if (inst.op == "addr") {
                 if (inst.args.size() != 2)

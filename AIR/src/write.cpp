@@ -45,7 +45,7 @@ struct Writer {
             // every LAIR binding, a conversion, and the annotated bindings
             // `load`, `stack`, `fnptr` and `calli` (their result types are
             // not recoverable from the operand).
-            if (low || cvt || inst.op == "load" || inst.op == "stack" ||
+            if (low || cvt || inst.op == "load" || inst.op == "vload" || inst.op == "stack" ||
                 inst.op == "fnptr" || inst.op == "calli")
                 out << " : " << width_name(inst.width);
             out << ";\n";
