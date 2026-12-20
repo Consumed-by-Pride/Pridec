@@ -222,10 +222,17 @@ and for consumers that opt in. See `docs/dev/AIR4_NEEDS.md` §data-stack.
 ## 6. Fiber primitives
 
 Provided by `runtime/pride_fiber.c` (context-swap quartet). The HOSE
-engine builds on them. air4 does not yet *emit* fiber spawn/yield/resume
-calls itself — those appear in `.air` only through source `#extern`
-bindings (`__pride_fiber_*`, present in `examples/`). Emission of AIR's
-`fiber` ops is a separate pending rung; the providers are stable.
+engine builds on them. air4 emits fiber spawn/yield/resume through the
+source `#extern` bindings in `stdlib/pride/effects.pie`
+(`__pride_fiber_*`) — there is no separate fiber emitter. Rung 19 closed
+the underlying gap: `register_fn` gave every bodyless multi-parameter
+extern arity 1, so every ≥2-argument extern call (fiber spawn/resume
+included) vanished behind a wrong-arity trap-join. With the generic fix,
+the showcase and `tests/exec/44_hybrid_scoped_effects.pie` emit real
+calls; `fiber_resume` reads the returned word as `i64` (one pointer-width
+word at the C boundary) so resume sites never trip the decision-2
+ptr↔int trap. See `docs/specs/LOWERING_FREEZE_AUDIT.md` for the full
+post-rung-19 ledger.
 
 ## 7. Owed ledger
 
@@ -233,7 +240,7 @@ bindings (`__pride_fiber_*`, present in `examples/`). Emission of AIR's
 
 | symbol family | reason | owner |
 |---|---|---|
-| `air4g_<name>_rd` / `_wr` | globals accessors: air4 declares them per `.global`/`.mutable` but the globals section that would define them is pending | globals rung (`AIR4_NEEDS` §globals) |
+| `air4g_<name>_rd` / `_wr` | globals accessors: air4 declares them per `.global`/`.mutable` but the globals section that would define them is pending — **no row in `owed.tsv` yet** (no emitted file references the accessors; add the rows with the first emission, audit item 17) | globals rung (`AIR4_NEEDS` §globals) |
 | `emit`, `keep`, `sink`, `take` (+ per-file test externs) | source-declared stubs in lowering-only tests; never linked, execution deferred | `defer_exec` |
 
 ## 8. Recorded deltas (ABI 3.1-era → AIR 4 + HOSE)

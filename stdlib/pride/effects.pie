@@ -55,10 +55,11 @@ fn fiber_spawn : (ptr, ptr) -> ptr #extern("__pride_fiber_spawn") #cc(c)
 
 -- Switch into the fiber, passing arg as the resume value.
 -- Returns whatever the fiber yields (or its final return value once completed).
--- This HOSE binding carries effect values as i64; the AIR lowering declares
--- the same symbol with ptr(u8) parameters (air_low.c3 rt_decl). Both are one
--- pointer-width word on a 64-bit target (docs/specs/RUNTIME_ABI.md §1a).
-fn fiber_resume : (ptr, i64) -> ptr #extern("__pride_fiber_resume") #cc(c)
+-- The yielded word is an i64 end to end: the C symbol returns `void*`, one
+-- pointer-width word on a 64-bit target, and the AIR side reads it as i64 so
+-- no ptr<->int conversion (which the AIR 4 kernel defines as a trap,
+-- decision 2) is ever needed at a resume site.
+fn fiber_resume : (ptr, i64) -> i64 #extern("__pride_fiber_resume") #cc(c)
 
 -- Yield from within a running fiber, passing arg back to the resumer.
 -- Returns the value passed to the next fiber_resume call.

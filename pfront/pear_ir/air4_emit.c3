@@ -11,7 +11,6 @@ module air4_emit;
 import pfront_core;
 import pfront_lex;
 import pfront_constfold;
-
 extern fn void* fopen(char* path, char* mode);
 extern fn int fputs(char* text, void* stream);
 extern fn int fclose(void* stream);
@@ -1334,6 +1333,9 @@ struct Ctx
 
     FnEnt* fns;
     int fn_n;
+    // register_fn's reuse hit: the index of an existing entry that carries
+    // the same C symbol AND arity as the declaration just registered.
+    int fn_reuse;
     // Stable storage for mangled instantiation names.
     char[MAX_FNS * FN_POOL_STRIDE] fn_pool;
     usz fn_pool_n;
@@ -4358,6 +4360,10 @@ fn Val lower_call_args(Ctx* c, Node* e, Node* callee, int arg0, char* preferred,
             {
                 if (c.fns[i].decl == callee.resolved) { fe = &c.fns[i]; break; }
             }
+            if (fe == null && c.fn_reuse >= 0 && c.fn_reuse < c.fn_n)
+            {
+                fe = &c.fns[c.fn_reuse];
+            }
             if (fe == null)
             {
                 fail(c, e, (char*)"extern function could not be registered");
@@ -4518,6 +4524,10 @@ fn Val lower_call_args(Ctx* c, Node* e, Node* callee, int arg0, char* preferred,
             for (int i = 0; i < c.fn_n; i++)
             {
                 if (c.fns[i].decl == rs) { fe2 = &c.fns[i]; break; }
+            }
+            if (fe2 == null && c.fn_reuse >= 0 && c.fn_reuse < c.fn_n)
+            {
+                fe2 = &c.fns[c.fn_reuse];
             }
             if (fe2 == null)
             {
@@ -10145,6 +10155,35 @@ fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
                     return val_lit((ulong)ord, vt, false);
                 }
             }
+            // A module-qualified global (`syscalls.NR_CLOSE`): the
+            // resolver bound the whole chain to the const itself, and the
+            // module head has no declaration to lower as a value — read the
+            // global through its accessor exactly like the bare-ident path.
+            Node* qg = e.resolved;
+            if (qg != null && (qg.kind == Nk.N_DECL_LET ||
+                               qg.kind == Nk.N_DECL_CONST ||
+                               qg.kind == Nk.N_DECL_STATIC))
+            {
+                TyInfo gty;
+                char[160] rd;
+                char[160] wr;
+                char[160] ad;
+                if (!global_accessors(c, qg, &gty, &rd[0], &wr[0], &ad[0], 160))
+                {
+                    return val_lit(0, ty_default(), false);
+                }
+                char* rname = fresh(c, preferred);
+                if (c.err != null) { return val_lit(0, ty_default(), false); }
+                emit_indent(c);
+                emit_s(c, "let %");
+                emit_s(c, rname);
+                emit_s(c, " = call @");
+                emit_s(c, &rd[0]);
+                emit_s(c, "(\n    );\n");
+                Val gv = val_name(rname, gty);
+                if (exp != null && exp.set) { gv = fit_to(c, gv, *exp, preferred, e); }
+                return gv;
+            }
             // An aggregate field read: the base lowers to its slot pointer
             // (a `ptr` base points straight at the object), then `addr` +
             // `load` name the field at its packed offset.
@@ -11859,6 +11898,7 @@ fn char* hp_var(Ctx* c, Node* at)
 
 fn int register_fn(Ctx* c, Node* ch, FnEnt* fns, int count)
 {
+    c.fn_reuse = -1;
     // A `rewrite` block parses as a synthetic N_DECL_FN whose children are
     // rules, not code — the TRS pass applies them before lowering, so the
     // legacy path skips the decl entirely (air_lower.decl_fn: "the skip is
@@ -11902,9 +11942,46 @@ fn int register_fn(Ctx* c, Node* ch, FnEnt* fns, int count)
                 sb0[esl0] = 0;
                 if (san_name(&sb0[0], 176, &sb0[0])) { copy_str(&nbuf[0], 176, &sb0[0]); }
             }
+            // The shape of an extern's signature, needed BEFORE the dedup:
+            // one C symbol can back several source shapes (glibc's variadic
+            // `syscall` behind syscall0..syscall6), and each shape needs its
+            // own AIR def — runtime/pride_abi.c provides syscall_1..7 under
+            // exactly those names.
+            int ext_arity = -1;
+            {
+                Node* sigx = ch.type_ann;
+                if (sigx != null && sigx.kind == Nk.N_TY_FN && sigx.child_count >= 1)
+                {
+                    Node* inx = sigx.children[0];
+                    ext_arity = 0;
+                    if (inx != null && inx.kind == Nk.N_TY_TUPLE) { ext_arity = (int)inx.child_count; }
+                    else if (inx != null && inx.kind != Nk.N_TY_UNIT) { ext_arity = 1; }
+                }
+            }
+            bool sym_clash = false;
             for (int i = 0; i < count; i++)
             {
-                if (fns[i].ext && same(fns[i].name, &nbuf[0])) { return count; }
+                if (fns[i].ext && same(fns[i].name, &nbuf[0]))
+                {
+                    if (ext_arity >= 0 && fns[i].arity == ext_arity)
+                    {
+                        // Identical import: reuse the entry (the caller
+                        // picks it up through c.fn_reuse — its decl-loop
+                        // matches THIS declaration, not the one that
+                        // created the entry).
+                        c.fn_reuse = i;
+                        return count;
+                    }
+                    // Same symbol, different shape — not the same import.
+                    sym_clash = true;
+                    break;
+                }
+            }
+            if (sym_clash && ext_arity >= 0)
+            {
+                char[176] alt;
+                snprintf(&alt[0], 176, "%s_%d", &nbuf[0], ext_arity);
+                copy_str(&nbuf[0], 176, &alt[0]);
             }
         }
         // Redefinitions are legal in Pfront; give each a unique AIR name.
@@ -12077,7 +12154,31 @@ fn int register_fn(Ctx* c, Node* ch, FnEnt* fns, int count)
         else if (input.kind == Nk.N_TY_TUPLE)
         {
             Node* fp = first_clause_pat(ch);
-            if (fp != null && fp.kind == Nk.N_PAT_TUPLE)
+            if (fp == null && decl_is_extern(ch))
+            {
+                // A bodyless extern has no clause pattern to spread, but its
+                // call sites still pass the parameters individually:
+                // `fn fiber_spawn : (ptr, ptr) -> ptr #extern(...)` is a
+                // two-parameter import. Expanding the signature tuple keeps
+                // nargs == arity at every call site; treating it as one
+                // tuple parameter made every multi-argument extern call a
+                // wrong-arity trap (the call vanished behind a trap join).
+                arity = (int)input.child_count;
+                if (arity > MAX_PARAMS) { fail(c, ch, (char*)"too many parameters"); return -1; }
+                for (int k = 0; k < arity; k++)
+                {
+                    if (ty_from_node(input.children[k], c, &ptys[k]) != 0)
+                    {
+                        char[160] td;
+                        char[240] tm;
+                        ty_desc(input.children[k], c.names, &td[0], 160);
+                        snprintf(&tm[0], 240, "parameter type is not representable in AIR 4: %s", &td[0]);
+                        fail(c, ch, &tm[0]);
+                        return -1;
+                    }
+                }
+            }
+            else if (fp != null && fp.kind == Nk.N_PAT_TUPLE)
             {
                 // Tuple pattern over a tuple-typed signature = spread params:
                 // `fn add : (i32, i32) -> i32 | (a, b) -> ...`.

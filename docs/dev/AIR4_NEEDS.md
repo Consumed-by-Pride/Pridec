@@ -914,3 +914,46 @@ are string-interpolation and hybrid-effect files (`96_interp`,
 385-program optimizer oracle — 382 + the three new cases, 95488 oracle
 observations), `make test-opt-gate` PASS (movement 2662), `make test`
 rc=0, run.sh, coverage, fmt, depth, runtime, tokei.
+
+### Rung 19: fiber ops, extern arity, and the freeze audit (2026-12-20, this branch)
+
+*Status: coverage **497/497**, opt-gate **630/630 zero ledgered**,
+grown 53/5/0, abi-gate PASS, `make -C AIR test` PASS (385 programs,
+95488 observations), fmt 614/0, tokei PASS, runtime PASS. The
+`hybrid_scoped_effects` showcase row is gone from `tests/opt/known.tsv`
+(the file has zero rows).*
+
+- **Root cause of the fiber-op owed**: `register_fn`'s `N_TY_TUPLE`
+  branch treated every bodyless `#extern` (`fp == null`) as one parameter
+  over the whole tuple — arity 1. Every ≥2-argument extern call
+  (`fiber_spawn`, `fiber_resume`, `syscallN`, …) then failed
+  `nargs != fe.arity` at `lower_call_args` and was replaced by a
+  trap-join, silently: the call never printed, the block continued in the
+  unreachable continuation, and `air4 check` still passed. Fixed by
+  expanding the signature tuple for bodyless externs
+  (`fp == null && decl_is_extern(ch)` → `arity = input.child_count`,
+  per-child `ptys`). This is generic — no fiber special case.
+- **Same-symbol, different-arity externs**: `syscall0..syscall6` all
+  `#extern("syscall")`. The symbol dedup reused the first entry whatever
+  its shape, so the second distinct arity could not register
+  ("extern function could not be registered"). The dedup is now
+  arity-aware: identical shape reuses the entry (exposed through
+  `Ctx.fn_reuse` for the call sites' decl-loop miss), different shape
+  renames to `sym_<arity>` — `runtime/pride_abi.c` provides
+  `syscall_1..7` under exactly those names.
+- **Module-alias value chains**: `try_resolve_module_chain` gained the
+  alias path its call-side twin (`try_resolve_qualified_call`) already
+  had — `use os.linux.syscalls` + `syscalls.NR_CLOSE` left the chain
+  unbound, and with args now actually evaluated the emitter refused the
+  module head as a value ("identifier is not a local binding").
+  `N_EXPR_FIELD` also handles a resolver-bound const/let/static target
+  through its accessor before attempting an aggregate read.
+- **`fiber_resume` is `-> i64`**: the C symbol returns `void*`, one
+  pointer-width word; the i64 signature keeps resume sites clear of the
+  decision-2 ptr↔int trap. The showcase passes handles (not cells) to
+  `fiber_resume`/`cont_fuse` and spawns through a real `fiber_entry`
+  (yield 1, 2, return null — the `tests/exec/44` shape).
+- **Audit**: `docs/specs/LOWERING_FREEZE_AUDIT.md` lists every remaining
+  ledger row (5 NOLOWER, 4 owed, 1 STATUS refusal, §8 deltas, plus the
+  items found here) as must-fix / decide / accept for the semantics
+  freeze.

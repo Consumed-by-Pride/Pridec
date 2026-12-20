@@ -98,7 +98,7 @@ conformance/cases/150_comptime_consts.pie	0	0
 conformance/cases/151_if_then_break.pie	10	0
 conformance/cases/152_if_then_continue.pie	11	0
 conformance/cases/153_extern_puts.pie	1	1
-conformance/cases/154_extern_multi.pie	0	0
+conformance/cases/154_extern_multi.pie	1	1
 conformance/cases/155_alloc_sizes.pie	6	6
 conformance/cases/156_nested_loop_break.pie	26	5
 conformance/cases/157_do_while_continue.pie	12	11
@@ -117,7 +117,7 @@ conformance/cases/168_effect_io.pie	12	0
 conformance/cases/169_nested_effects.pie	29	28
 conformance/cases/16_effect_declared_ok.pie	1	1
 conformance/cases/170_extern_math.pie	6	6
-conformance/cases/171_extern_stdio.pie	0	0
+conformance/cases/171_extern_stdio.pie	3	3
 conformance/cases/172_struct_array.pie	78	78
 conformance/cases/173_multi_return.pie	80	77
 conformance/cases/174_generics_constrained.pie	47	23
@@ -179,7 +179,7 @@ conformance/cases/255_mutable_globals.pie	48	48
 conformance/cases/256_union_intersect_nested.pie	3	3
 conformance/cases/257_comptime_stage_generic.pie	5	4
 conformance/cases/258_effect_handler_multi_op.pie	39	38
-conformance/cases/259_hybrid_hose_untyped.pie	666	611
+conformance/cases/259_hybrid_hose_untyped.pie	669	614
 conformance/cases/25_struct_unknown_field.pie	0	0
 conformance/cases/260_lint_self_assign.pie	1	1
 conformance/cases/261_lint_const_condition.pie	1	1
@@ -257,7 +257,7 @@ conformance/cases/98_do_while.pie	4	3
 conformance/cases/99_break_value.pie	10	0
 examples/01_comptime_generic_specialization.pie	171	155
 examples/02_algebraic_effects_state_logger.pie	247	199
-examples/03_hose_prompt_dynamic_wind.pie	116	95
+examples/03_hose_prompt_dynamic_wind.pie	130	106
 examples/04_stdlib_collections_crypto.pie	637	612
 examples/05_modal_stage_checker.pie	433	415
 examples/algebraic_async_io.pie	289	286
@@ -266,12 +266,13 @@ examples/checks_demo.pie	6	4
 examples/effect_demo.pie	37	37
 examples/fib.pie	71	57
 examples/generics_demo.pie	6	6
-examples/hose_async_showcase.pie	418	395
+examples/hose_async_showcase.pie	445	422
+examples/hybrid_scoped_effects_showcase.pie	40	32
 examples/irdl_showcase.pie	6	6
 examples/json.pie	65	65
 examples/member_demo.pie	18	17
 examples/micro_c.pie	98	93
-examples/mlcee_contextual_effects_showcase.pie	795	731
+examples/mlcee_contextual_effects_showcase.pie	798	734
 examples/operator_demo.pie	46	45
 examples/pgen_demo.pie	0	0
 examples/pride/template.pie	187	153
@@ -283,7 +284,7 @@ examples/sigils.pie	51	49
 examples/ssi_demo.pie	13	5
 examples/tensor_demo.pie	0	0
 examples/time_calendar_showcase.pie	107	103
-examples/tokei/languages.pie	2125	2045
+examples/tokei/languages.pie	4788	4708
 examples/tokei/model.pie	2362	2362
 examples/tokei/stress.pie	3856	3506
 examples/typecheck_demo.pie	7	5
@@ -334,12 +335,13 @@ legacy/tests/air3/prog_native/ef05_many_handles_abort.pie	64	61
 legacy/tests/air3/prog_native/ef06_resume_forms.pie	40	39
 legacy/tests/air3/prog_native/ef07_resume_twice_traps.pie	30	30
 legacy/tests/air3/prog_native/ef08_one_shot_behind_answer.pie	40	40
-legacy/tests/air3/prog_native/ep02_uring_records.pie	185	177
+legacy/tests/air3/prog_native/ep01_epoll_records.pie	332	254
+legacy/tests/air3/prog_native/ep02_uring_records.pie	201	193
 legacy/tests/air3/prog_native/rd01_reduction_split.pie	31	25
 legacy/tests/air3/prog_native/rd02_split_two_accs.pie	20	17
 legacy/tests/air3/prog_native/si01_string_interp.pie	102	94
 legacy/tests/air3/prog_native/si02_interp_str.pie	60	55
-legacy/tests/air3/prog_native/tls01_thread_local.pie	13	13
+legacy/tests/air3/prog_native/tls01_thread_local.pie	28	28
 legacy/tests/lowering/alias_value.pie	1	1
 legacy/tests/lowering/alloc_scalar.pie	5	5
 legacy/tests/lowering/bounds_checked.pie	12	12
@@ -505,7 +507,7 @@ tests/pfront/92_quals.pie	29	27
 tests/pfront/93_commute.pie	90	31
 tests/pfront/95_schedsink.pie	5	5
 tests/pfront/96_interp.pie	152	135
-tests/pfront/96_session.pie	547	530
+tests/pfront/96_session.pie	588	571
 tests/pfront/97_hered.pie	71	62
 tests/pfront/97_modal_fmt.pie	75	55
 tests/pfront/98_dataflow.pie	10	5

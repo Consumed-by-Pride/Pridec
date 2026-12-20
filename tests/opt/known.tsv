@@ -1,4 +1,3 @@
 # Sources the middle-end gate skips, with the reason. A row whose source
 # starts passing fails the gate (stale entry) — remove it when fixed.
 # path	reason
-examples/hybrid_scoped_effects_showcase.pie	fiber-op emission owed (RUNTIME_ABI "Still owed"): an effect-call let inside a while loop garbles the back-edge — the join shell lands inside the jump's argument list

@@ -22,16 +22,26 @@ fn generator_task : i64 -> i64
         };
         n
 
+-- The generator's fiber body: a real entry point (the runtime jumps
+-- straight here on the first resume; a null entry would fault). It yields
+-- 1 and 2, then returns null to finish the fiber — the same shape
+-- tests/exec/44_hybrid_scoped_effects.pie drives.
+fn fiber_entry : ptr -> ptr
+  | _env ->
+      effects.fiber_yield(1);
+      effects.fiber_yield(2);
+      null
+
 fn demo_fiber_generator : () -> i64
     | () ->
-        let fib = effects.fiber_spawn(null, null);
+        let fib = effects.fiber_spawn(fiber_entry as ptr, null);
         let mut sum : i64 = 0;
         let mut i : i64 = 0;
         while true do {
             if i >= 5 then {
                 break;
             };
-            let val : i64 = effects.fiber_resume(&fib, i);
+            let val : i64 = effects.fiber_resume(fib, i);
             sum = sum + val;
             i = i + 1;
         };
@@ -49,7 +59,7 @@ fn demo_scoped_prompt_continuations : () -> bool
         
         -- Split continuation into functorial components k_in and k_out
         let cont = effects.cont_split(null);
-        let fused_ptr : ptr = effects.cont_fuse(&cont);
+        let fused_ptr : ptr = effects.cont_fuse(cont);
         
         -- Verify Wu, Schrijvers, Yang et al.'s structured fusion law:
         --   fmap f (fuse k_in k_out) == fuse (fmap f k_in) k_out

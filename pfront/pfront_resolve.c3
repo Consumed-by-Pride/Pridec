@@ -1795,6 +1795,60 @@ fn bool Resolver.try_resolve_module_chain(Resolver* r, Node* e)
         }
         if (take == 1) { break; }
     }
+
+    // ALIAS path (mirrors try_resolve_qualified_call): the first segment
+    // may be a `use` alias, which never matches a module's literal dotted
+    // name — `use os.linux.syscalls` binds the alias `syscalls`, and
+    // `syscalls.NR_CLOSE` is a value chain, not a call. Without this the
+    // chain stayed unbound and the emitter refused the module head as a
+    // value ("identifier is not a local binding") the moment multi-arg
+    // extern sites began evaluating their arguments at all.
+    if (n >= 2)
+    {
+        Sym* cand = r.scopes == null
+                  ? null
+                  : r.scopes.lookup(segs[0], pfront_core::NS_TYPE);
+        while (cand != null)
+        {
+            if (cand.kind == pfront_core::SymKind.SYM_MODULE && cand.owner != null)
+            {
+                for (int ns = 0; ns < pfront_core::NS_COUNT; ns++)
+                {
+                    Sym* s = cand.owner.find_export(segs[n - 1], ns);
+                    if (s != null)
+                    {
+                        e.resolved = s.decl;
+                        e.sym = s;
+                        s.used = true;
+                        cand.used = true;
+                        e.flags = e.flags | pfront_core::NF_RESOLVED;
+                        r.resolved_count = r.resolved_count + 1;
+                        if (s.decl != null) { s.decl.flags = s.decl.flags | pfront_core::NF_USED; }
+                        mark_chain_resolved(e.child(0));
+                        return true;
+                    }
+                }
+            }
+            else if (cand.kind == pfront_core::SymKind.SYM_MODULE && cand.owner == null
+                     && cand.decl != null && cand.decl.kind == Nk.N_MODULE)
+            {
+                // INLINE MOD: no Mod* owner, the members live in the AST.
+                Node* member = find_decl_by_name(cand.decl, segs[n - 1], 0);
+                if (member != null)
+                {
+                    e.resolved = member;
+                    e.sym = cand;
+                    cand.used = true;
+                    e.flags = e.flags | pfront_core::NF_RESOLVED;
+                    r.resolved_count = r.resolved_count + 1;
+                    member.flags = member.flags | pfront_core::NF_USED;
+                    mark_chain_resolved(e.child(0));
+                    return true;
+                }
+            }
+            cand = cand.next;
+        }
+    }
     return false;
 }
 
