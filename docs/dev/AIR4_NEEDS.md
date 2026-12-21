@@ -1045,3 +1045,47 @@ Clearing the freeze audit's must-fix ledger
   m03's c3/c4 pair pre-dating this rung (both checks are trivially
   true on the test's inputs, so the emitted flags agree anyway). The
   join/flag alignment deserves its own look when execution returns.
+
+### Rung 22
+
+- **Devirtualization landed in `optimize_air`** (no spec change): a
+  `calli` whose code pointer provably comes from a `fnptr` binding of a
+  registered function, with matching arity and result width and no
+  escaping base, folds to that function's direct `call`. Facts are
+  keyed by `(local stack slot, constant offset)` exactly like
+  forwarding; the join continuation's scope drops its parameters and
+  everything killed by either body. Signatures are keyed by the
+  function name *with* `@`. A dynamic element offset (`mul(%i,16)`)
+  stays ambiguous and correctly refuses to fold — dy02's four `calli`
+  are the witness that0 folds is right, not a bug. Corpus: `calli`
+  43→32 at rung 23's baseline; m03's single `calli` folds to
+  `call @Area_Sq_area(%sq)`.
+
+### Rung 23
+
+- **Cut elimination landed in `optimize_air`** (spec paragraph added
+  to `optimization.md`): single-entry joins β-reduce into their one
+  jump site, joins nothing enters from outside their continuation are
+  deleted, and joins that stay fold parameters their body never reads
+  or whose sites all pass the same visible value. The guard is
+  verify's lexical scoping alone — every transfer to `^j` sits inside
+  the join construct — not a dominator tree (`Flow` cannot run on AIR:
+  blocks carry no labels before lowering). A cut that loses its only
+  parameter becomes `jump ^j()` (P050 forbids cut argument lists).
+  `no_cut` appends to `OptimizeBudget`; `beta`/`joinparams`/`deadjoins`
+  joined the report and the changed≡OR invariant.
+- **AIR-stage op counters**: `air4 optimize-air` (AIR pass only) and
+  `air4 ops` (IR counter JSON) exist; `opt-gate` takes joins and
+  transfers (jump+cut) before/after per file, forbids per-file and
+  baseline rises, and requires both corpus totals to fall strictly —
+  the failing-when-disabled gate for the pass. Rung 23 moved joins
+  1880→1103 and transfers 2790→2255 over 634 files, zero regressions;
+  LAIR counts also moved (down on 76 files), so `BASELINE.tsv` carries
+  six AIR-stage columns and was re-recorded as the review.
+- **Two latent bugs surfaced by writing AIR back out**: the CSE alias
+  stored the result width on a local reference (P021 when printed) and
+  the AIR printer annotated locals — both fixed; `air4 optimize` had
+  hidden this by lowering before any write. The `build/optimize` test
+  binary's `-MMD` output also clobbered `build/optimize.o`'s dependency
+  file (same for `facts`), which silently linked a stale object after
+  a header change — the test rules now write `*.bin.d`.
