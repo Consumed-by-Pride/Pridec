@@ -343,8 +343,11 @@ bool transform(Function& function, size_t block_index, Scope scope, Meter& meter
                     ? scope.expressions.find(expression)
                     : scope.expressions.end();
                 found != scope.expressions.end()) {
+                // The remembered value is another local: it carries its own
+                // binding's type, and AIR prints no annotation on a reference
+                // (P021), so the width stays zero.
                 if (!remember(scope, binding.name,
-                              {binding.at, found->second, binding.result()}, scope_growth))
+                              {binding.at, found->second, 0}, scope_growth))
                     return false;
                 ++report.reused;
                 ++report.removed;
@@ -813,6 +816,315 @@ bool remove_dead(Function& function, size_t block_index, Meter& meter, OptimizeR
     }
     return true;
 }
+// ---- continuation-tree cut elimination -------------------------------------
+// A join owns a continuation body K and a continuation-escape body C; C runs
+// first, and verify's scoping puts every transfer to `^j` inside that one
+// construct, with the join's bindings and everything above them available at
+// K and at every site alike. That lexical fact, not a dominator tree, is what
+// these three rewrites rest on: a join no site outside K ever enters is dead,
+// a join whose K holds no site for itself has exactly one entry — its single
+// site in C — and inlining K there moves code instead of copying it, so no
+// rewrite can grow the program or outlive a binding. Loop headers keep a site
+// in K (the back edge), multi-entry joins keep their body, and a parameter is
+// folded only when every site agrees on its value and that value is visible
+// above the continuation.
+
+// Names visible at a block: the bindings on the path from the root plus the
+// parameters bound at a continuation root. Frames point at their parent, so a
+// visibility question walks the path and never copies it.
+struct NameFrame {
+    const NameFrame* parent = nullptr;
+    vector<string> names;
+};
+bool visible(const NameFrame* frame, const string& name) {
+    for (; frame; frame = frame->parent)
+        for (const auto& candidate : frame->names)
+            if (candidate == name)
+                return true;
+    return false;
+}
+// Every block in the subtree rooted at `i` whose transfer targets `dest`.
+// Scanned fresh at each join: its children have already rewritten their own
+// subtrees, so the counts are exactly the ones the rewrite will act on.
+void collect_sites(const Function& function, size_t i, const string& dest,
+                   vector<size_t>& sites, Meter& meter) {
+    if (!meter.charge())
+        return;
+    const auto& block = function.blocks[i];
+    const auto& end = block.end;
+    if (end.kind == Kind::Cut) {
+        if (end.dest == dest)
+            sites.push_back(i);
+    } else if (end.kind == Kind::Jump) {
+        for (const auto& edge : end.edges)
+            if (edge.label == dest) {
+                sites.push_back(i);
+                break;
+            }
+    }
+    if (end.kind == Kind::If || end.kind == Kind::Join) {
+        collect_sites(function, end.first, dest, sites, meter);
+        if (!meter.report.exhausted)
+            collect_sites(function, end.second, dest, sites, meter);
+    }
+}
+// Replace every read of `name` in the subtree with `value`: binding
+// arguments, the cut/return/if value and jump arguments. Declarations are
+// untouched — names are unique, so a read never collides with a binder.
+void substitute(Function& function, size_t i, const string& name, const Value& value,
+                Meter& meter) {
+    if (!meter.charge())
+        return;
+    auto& block = function.blocks[i];
+    for (auto& binding : block.bindings)
+        for (auto& argument : binding.args)
+            if (argument.text == name)
+                argument = value;
+    auto& end = block.end;
+    if (end.value.text == name)
+        end.value = value;
+    for (auto& edge : end.edges)
+        for (auto& argument : edge.args)
+            if (argument.text == name)
+                argument = value;
+    if (end.kind == Kind::If || end.kind == Kind::Join) {
+        substitute(function, end.first, name, value, meter);
+        if (!meter.report.exhausted)
+            substitute(function, end.second, name, value, meter);
+    }
+}
+// What site `site` passes for the parameter at `p`, or null when the shape is
+// not the verified one (a cut only ever meets a unary join).
+const Value* site_argument(const End& site, size_t p, size_t arity) {
+    if (site.kind == Kind::Cut)
+        return arity == 1 ? &site.value : nullptr;
+    if (site.kind == Kind::Jump && !site.edges.empty() && p < site.edges[0].args.size())
+        return &site.edges[0].args[p];
+    return nullptr;
+}
+// A join that stays (its continuation is entered from more than one place, or
+// from its own back edge): drop parameters K never reads and stand the sites'
+// agreed-upon value in for the ones it does. Every site counts — a back edge
+// inside K passes the parameter too, so agreement has to hold there as well,
+// and each site's argument list has to lose the parameter with it.
+bool fold_params(Function& function, OptimizeReport& report, Meter& meter, size_t i,
+                 const vector<size_t>& inside, const vector<size_t>& outside,
+                 const NameFrame& frame) {
+    auto& join = function.blocks[i].end;
+    const Params& params = join.params;
+    if (params.empty() || outside.empty())
+        return true;
+    vector<size_t> sites;
+    sites.reserve(inside.size() + outside.size());
+    sites.insert(sites.end(), outside.begin(), outside.end());
+    sites.insert(sites.end(), inside.begin(), inside.end());
+    for (size_t s : sites) { // only the verified shape is rewritten
+        const auto& site = function.blocks[s].end;
+        if (site.kind == Kind::Cut ? params.size() != 1
+                                   : site.edges.empty() ||
+                                         site.edges[0].args.size() != params.size())
+            return true;
+    }
+    vector<char> drop(params.size(), 0), replaced(params.size(), 0);
+    vector<Value> replacement(params.size());
+    for (size_t p = 0; p < params.size(); ++p) {
+        if (!meter.charge())
+            return false;
+        bool used = used_in_subtree(function, join.first, params[p].name, meter);
+        if (meter.report.exhausted)
+            return false;
+        if (!used) {
+            drop[p] = 1; // nothing in K reads it
+            continue;
+        }
+        const Value* first = site_argument(function.blocks[sites[0]].end, p, params.size());
+        if (!first)
+            continue;
+        bool uniform = true;
+        for (size_t s : sites) {
+            const Value* argument = site_argument(function.blocks[s].end, p, params.size());
+            if (!argument || argument->text != first->text || argument->width != first->width) {
+                uniform = false;
+                break;
+            }
+        }
+        // The entry site sits in C and cannot name anything defined inside K,
+        // so an agreed-upon value is visible above the continuation — which is
+        // exactly where substituting it into K keeps it in scope.
+        if (!uniform || (!literal(*first) && !visible(&frame, first->text)))
+            continue;
+        drop[p] = 1;
+        replaced[p] = 1;
+        replacement[p] = *first;
+    }
+    size_t dropped = 0;
+    for (char d : drop)
+        dropped += d != 0;
+    if (!dropped)
+        return true;
+    for (size_t p = 0; p < params.size(); ++p)
+        if (drop[p] && replaced[p]) {
+            substitute(function, join.first, params[p].name, replacement[p], meter);
+            if (meter.report.exhausted)
+                return false;
+        }
+    // Sites first: they still index the original parameter list.
+    vector<size_t> keep;
+    for (size_t p = 0; p < params.size(); ++p)
+        if (!drop[p])
+            keep.push_back(p);
+    for (size_t s : sites) {
+        auto& site = function.blocks[s].end;
+        if (site.kind == Kind::Cut) {
+            // The join lost its only parameter and a cut carries exactly one
+            // value: the surviving transfer is a plain jump.
+            End jump;
+            jump.at = site.at;
+            jump.kind = Kind::Jump;
+            jump.edges.push_back(Edge{site.dest, {}});
+            site = jump;
+        } else {
+            vector<Value> arguments;
+            arguments.reserve(keep.size());
+            for (size_t p : keep)
+                arguments.push_back(site.edges[0].args[p]);
+            site.edges[0].args = std::move(arguments);
+        }
+    }
+    Params reduced;
+    reduced.reserve(keep.size());
+    for (size_t p : keep)
+        reduced.push_back(params[p]);
+    join.params = std::move(reduced);
+    report.joinparams += dropped;
+    return true;
+}
+// Post-order over the continuation tree: children first, then the join they
+// hang under. A block is orphaned only by its parent's decision, which runs
+// after the block's own, so every index the walk holds is live when used.
+bool cut_blocks(Function& function, OptimizeReport& report, Meter& meter, size_t i,
+                const NameFrame* parent, const Params& bound) {
+    Reservation space(meter, bound.size() + function.blocks[i].bindings.size());
+    if (!space)
+        return false;
+    NameFrame frame;
+    frame.parent = parent;
+    for (const auto& parameter : bound)
+        frame.names.push_back(parameter.name);
+    for (const auto& binding : function.blocks[i].bindings)
+        frame.names.push_back(binding.name);
+    auto& block = function.blocks[i];
+    auto& end = block.end;
+    if (end.kind == Kind::If || end.kind == Kind::Join) {
+        if (!cut_blocks(function, report, meter, end.first, &frame,
+                        end.kind == Kind::Join ? end.params : Params{}))
+            return false;
+        if (!cut_blocks(function, report, meter, end.second, &frame, {}))
+            return false;
+    }
+    if (end.kind != Kind::Join)
+        return true;
+    vector<size_t> sites_in, sites_out;
+    collect_sites(function, end.first, end.dest, sites_in, meter);
+    if (!meter.report.exhausted)
+        collect_sites(function, end.second, end.dest, sites_out, meter);
+    if (meter.report.exhausted)
+        return false;
+    if (sites_out.empty()) {
+        // Dead: K is reachable only through transfers that do not exist. The
+        // escape body takes the join's place; K's whole subtree goes with it.
+        auto& escape = function.blocks[end.second];
+        block.bindings.insert(block.bindings.end(), escape.bindings.begin(),
+                              escape.bindings.end());
+        end = escape.end;
+        ++report.deadjoins;
+        return true;
+    }
+    if (sites_out.size() == 1 && sites_in.empty()) {
+        // β: one entry, from the single site in C. The continuation's
+        // bindings follow the site's own, its transfer replaces the site's,
+        // and the escape body then collapses into the join's block — in that
+        // order, so a site that is the escape body itself survives the move.
+        const End& site_end = function.blocks[sites_out[0]].end;
+        vector<Value> arguments;
+        if (site_end.kind == Kind::Cut) {
+            if (end.params.size() != 1)
+                return true;
+            arguments.push_back(site_end.value);
+        } else {
+            if (site_end.edges.empty() || site_end.edges[0].args.size() != end.params.size())
+                return true;
+            arguments = site_end.edges[0].args;
+        }
+        for (size_t p = 0; p < end.params.size(); ++p) {
+            substitute(function, end.first, end.params[p].name, arguments[p], meter);
+            if (meter.report.exhausted)
+                return false;
+        }
+        auto& site_block = function.blocks[sites_out[0]];
+        auto& continuation = function.blocks[end.first];
+        site_block.bindings.insert(site_block.bindings.end(), continuation.bindings.begin(),
+                                   continuation.bindings.end());
+        site_block.end = continuation.end;
+        auto& escape = function.blocks[end.second];
+        block.bindings.insert(block.bindings.end(), escape.bindings.begin(),
+                              escape.bindings.end());
+        end = escape.end;
+        ++report.beta;
+        return true;
+    }
+    return fold_params(function, report, meter, i, sites_in, sites_out, frame);
+}
+// Drop the blocks a rewrite orphaned: keep only what block 0 still reaches,
+// in source order, and relink the child indices. Without this the printer and
+// the lowering already skip unreferenced blocks (both walk from 0), but the
+// in-memory module would keep counting them.
+bool compact(Function& function, Meter& meter) {
+    const size_t count = function.blocks.size();
+    vector<char> reachable(count, 0);
+    vector<size_t> pending{0};
+    reachable[0] = 1;
+    size_t live = 1;
+    while (!pending.empty()) {
+        if (!meter.charge())
+            return false;
+        size_t i = pending.back();
+        pending.pop_back();
+        const auto& end = function.blocks[i].end;
+        if (end.kind == Kind::If || end.kind == Kind::Join)
+            for (size_t child : {end.first, end.second})
+                if (!reachable[child]) {
+                    reachable[child] = 1;
+                    ++live;
+                    pending.push_back(child);
+                }
+    }
+    if (live == count)
+        return true;
+    vector<size_t> remap(count, count);
+    vector<Block> kept;
+    kept.reserve(live);
+    for (size_t i = 0; i < count; ++i)
+        if (reachable[i]) {
+            remap[i] = kept.size();
+            kept.push_back(std::move(function.blocks[i]));
+        }
+    for (auto& block : kept)
+        if (block.end.kind == Kind::If || block.end.kind == Kind::Join) {
+            block.end.first = remap[block.end.first];
+            block.end.second = remap[block.end.second];
+        }
+    function.blocks = std::move(kept);
+    return true;
+}
+// Run the three rewrites over one function, then compact what they orphaned.
+bool cut_elim(Function& function, OptimizeReport& report, Meter& meter) {
+    if (function.blocks.empty())
+        return true;
+    if (!cut_blocks(function, report, meter, 0, nullptr, function.params))
+        return false;
+    return compact(function, meter);
+}
 Estimate size_of(const Module& module) {
     // Include every copied IR record, vector element and string payload. This
     // estimate is also metered as work before the candidate copy is made.
@@ -881,6 +1193,7 @@ OptimizeReport optimize_air(Module& air, OptimizeBudget allowance) {
             throw std::logic_error("verified AIR function has no body");
         std::set<string> escaped;
         if (!transform(function, 0, {}, meter, report) ||
+            (!allowance.no_cut && !cut_elim(function, report, meter)) ||
             !devirt(report, signatures, function, 0, {}, escaped, meter) ||
             !remove_dead(function, 0, meter, report))
             break;
@@ -894,7 +1207,8 @@ OptimizeReport optimize_air(Module& air, OptimizeBudget allowance) {
     }
     verify(candidate);
     report.changed = report.folded || report.propagated || report.removed || report.reused ||
-                     report.reassociated || report.forwarded;
+                     report.reassociated || report.forwarded || report.beta ||
+                     report.joinparams || report.deadjoins;
     if (report.changed)
         air = std::move(candidate);
     return report;

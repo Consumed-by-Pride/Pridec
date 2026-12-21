@@ -1,22 +1,33 @@
-#!/usr/bin/env python3
-"""Middle-end gate — rung 17 (problem group ③, optimizations).
+"""opt-gate: the corpus-wide optimizer gate. Compares four pipelines.
 
-Emits the active corpus with pfrontc (same corpus as tests/abi/gate.py),
-then for every emitted .air:
+For every `.pie` source in tests/pfront, conformance/cases, examples and
+legacy/tests that `pfrontc` emits AIR for, and for every source the
+optimizer handles:
 
-  1. `air4 lower`  — the unoptimized LAIR reference,
-  2. `air4 optimize` — AIR pass, lowering, LAIR pass (must succeed),
-  3. `air4 check` on the optimizer's output (must verify),
-  4. `air4 metrics` on both texts for the per-file binding counts.
+  1. `air4 lower`        — plain lowering (the control)
+  2. `air4 optimize`     — AIR pass, lowering, LAIR pass (must succeed)
+  3. `air4 check`        — the optimized result must verify
+  4. `air4 optimize-air` — AIR pass only; its output is re-read and verified
+     by `air4 ops`, and the AIR-stage join/jump/calli counters are taken
+     before and after (`air4 ops` on the input and on the output)
 
-Counts are compared against the checked-in baseline (tests/opt/BASELINE.tsv):
+Failures: a source that lowers but does not optimize, whose optimized result
+fails `check`, or whose AIR-stage output fails to re-read is a failure; a
+source that refuses to lower is a refusal and is counted, not optimized.
+Every optimized source is compared against BASELINE.tsv: the LAIR binding
+count may not grow past `lower` or rise above the recorded `opt`, and the
+AIR-stage join and transfer (jump+cut) counts may not rise above the
+recorded after-counts. Corpus-wide, the LAIR movement must be positive and
+the AIR-stage join and transfer totals must move strictly down — a disabled
+or no-op pass moves nothing and fails here, which is the roadmap's
+"a test that fails when the pass is disabled" rule.
 
-  * opt bindings must never exceed plain-lower bindings for a file —
-    the optimizer never grows a program;
-  * opt bindings must not rise against the baseline row;
-  * total movement (sum of lower - opt over the corpus) must be positive —
-    a disabled or no-op pass moves nothing and fails here, which is the
-    roadmap's "a test that fails when the pass is disabled" rule.
+The pass itself is allowed to rewrite joins: a single-entry join is inlined
+into its one jump site (β-reduction), unused join parameters are dropped
+(a unary join's last parameter rewrites its cut sites to `jump ^j()`), and
+a join with no entry from outside its continuation is deleted. `jumps` in
+this gate counts jump AND cut ends, so those rewrites cannot register as a
+spurious regression.
 
 `--write-baseline` (make air-baseline) regenerates the TSV; a source that
 appears or disappears must be re-recorded, so the diff is the review.
@@ -105,15 +116,35 @@ def bindings_of(text: bytes) -> int:
     return json.loads(r.stdout)["bindings"]
 
 
-def load_baseline() -> dict[str, tuple[int, int]]:
-    rows: dict[str, tuple[int, int]] = {}
+def ops_of(text: bytes) -> dict[str, int]:
+    """IR counters of one AIR program: joins, jumps, cuts, callis, ..."""
+    r = run([str(AIR4), "ops", "-"], stdin=text)
+    if r.returncode != 0:
+        raise RuntimeError(r.stderr.decode(errors='replace').strip()[:300])
+    return json.loads(r.stdout)
+
+
+def transfers(ops: dict[str, int]) -> int:
+    """Jump and cut ends together: both are transfers to a continuation."""
+    return ops["jumps"] + ops["cuts"]
+
+
+def load_baseline() -> dict[str, tuple]:
+    """name -> (lower, opt) or (lower, opt, air) with air the six AIR-stage
+    counts (joins, joins_o, transfers, transfers_o, callis, callis_o).
+    Rows written before the AIR-stage columns existed carry no air tuple."""
+    rows: dict[str, tuple] = {}
     if not BASELINE.is_file():
         return rows
     for line in BASELINE.read_text().splitlines():
         if not line or line.startswith("#"):
             continue
-        name, lower, opt = line.split("\t")
-        rows[name] = (int(lower), int(opt))
+        parts = line.split("\t")
+        if len(parts) < 3:
+            die(f"malformed baseline row: {line!r}")
+        name, lower, opt = parts[0], int(parts[1]), int(parts[2])
+        air = tuple(int(v) for v in parts[3:9]) if len(parts) >= 9 else None
+        rows[name] = (lower, opt, air)
     return rows
 
 
@@ -131,10 +162,14 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="opt-gate-") as temp_root:
         emitted, refused = emit_corpus(Path(temp_root))
 
-        def analyze(item: tuple[str, Path]) -> tuple[str, int, int] | str:
+        def analyze(item: tuple[str, Path]) -> tuple | str | None:
             rel, air = item
             if rel in known:
                 return None  # ledgered gap — checked for staleness below
+            try:
+                air_before = ops_of(air.read_bytes())
+            except RuntimeError as e:
+                return f"OPS {rel}: {e}"
             lowered = run([str(AIR4), "lower", str(air)])
             if lowered.returncode != 0:
                 return f"LOWER {rel}: {lowered.stderr.decode(errors='replace').strip().splitlines()[:1]}"
@@ -144,9 +179,18 @@ def main() -> int:
             checked = run([str(AIR4), "check", "-"], stdin=optimized.stdout)
             if checked.returncode != 0:
                 return f"CHECK {rel}: {checked.stderr.decode(errors='replace').strip().splitlines()[:1]}"
-            return rel, bindings_of(lowered.stdout), bindings_of(optimized.stdout)
+            optimized_air = run([str(AIR4), "optimize-air", str(air)])
+            if optimized_air.returncode != 0:
+                return (f"OPTIMIZE-AIR {rel}: "
+                        f"{(optimized_air.stderr or optimized_air.stdout).decode(errors='replace').strip().splitlines()[:1]}")
+            try:
+                air_after = ops_of(optimized_air.stdout)  # re-reads and verifies the output
+            except RuntimeError as e:
+                return f"AIR-CHECK {rel}: {e}"
+            return rel, bindings_of(lowered.stdout), bindings_of(optimized.stdout), \
+                air_before, air_after
 
-        results: list[tuple[str, int, int] | str | None] = []
+        results: list = []
         with ThreadPoolExecutor(max_workers=4) as pool:
             results.extend(pool.map(analyze, emitted))
 
@@ -163,8 +207,7 @@ def main() -> int:
                 stale_known.append(rel)
 
     failures = [r for r in results if isinstance(r, str)]
-    current = {r[0]: (r[1], r[2]) for r in results
-               if isinstance(r, tuple)}
+    current = {r[0]: (r[1], r[2], r[3], r[4]) for r in results if isinstance(r, tuple)}
     skipped = sum(1 for r in results if r is None)
     for rel in stale_known:
         print(f"opt-gate: STALE known row (now optimizes cleanly): {rel}"
@@ -175,9 +218,16 @@ def main() -> int:
             for f in failures:
                 print(f"opt-gate: {f}")
             die("cannot write baseline while the pipeline fails")
-        lines = [f"{rel}\t{lower}\t{opt}" for rel, (lower, opt) in sorted(current.items())]  # known rows carry no counts
+        # known rows carry no counts
+        lines = [f"{rel}\t{lower}\t{opt}\t"
+                 f"{ab['joins']}\t{aa['joins']}\t"
+                 f"{transfers(ab)}\t{transfers(aa)}\t"
+                 f"{ab['callis']}\t{aa['callis']}"
+                 for rel, (lower, opt, ab, aa) in sorted(current.items())]
         BASELINE.write_text(
-            "# per-source LAIR binding counts: plain lower vs air4 optimize\n"
+            "# per-source counts: plain lower vs air4 optimize (LAIR bindings), then\n"
+            "# AIR-stage joins, transfers (jump+cut ends) and callis before/after\n"
+            "# `air4 optimize-air` (a cut to ^f.exit is a return, not a transfer)\n"
             "# regenerate with `make air-baseline`; commit the diff as the review\n"
             + "\n".join(lines) + "\n"
         )
@@ -187,9 +237,9 @@ def main() -> int:
     for f in failures:
         print(f"opt-gate: {f}")
 
-    grew = [rel for rel, (lower, opt) in current.items() if opt > lower]
+    grew = [rel for rel, (lower, opt, _, _) in current.items() if opt > lower]
     for rel in grew[:10]:
-        lower, opt = current[rel]
+        lower, opt = current[rel][:2]
         print(f"opt-gate: GREW {rel}: {lower} -> {opt} bindings")
 
     stale = [rel for rel in baseline if rel not in current]
@@ -203,21 +253,55 @@ def main() -> int:
     for rel in missing[:10]:
         print(f"opt-gate: MISSING baseline row (new source): {rel} — run `make air-baseline`")
 
-    movement = sum(lower - opt for lower, opt in current.values())
+    # AIR-stage: per-file join/transfer counts may not rise (live) or above
+    # the recorded after-counts (baseline); the corpus totals must fall.
+    air_regress = [rel for rel, (_, _, ab, aa) in current.items()
+                   if aa["joins"] > ab["joins"] or transfers(aa) > transfers(ab)]
+    air_rose = [(rel, baseline[rel][2], current[rel][3]) for rel in current
+                if rel in baseline and baseline[rel][2] is not None
+                and (current[rel][3]["joins"] > baseline[rel][2][1]
+                     or transfers(current[rel][3]) > baseline[rel][2][3])]
+    for rel, _, _ in air_regress[:10]:
+        ab, aa = current[rel][2], current[rel][3]
+        print(f"opt-gate: AIR REGRESSION {rel}: joins {ab['joins']}->{aa['joins']}, "
+              f"transfers {transfers(ab)}->{transfers(aa)}")
+    for rel, was, now in air_rose[:10]:
+        print(f"opt-gate: AIR ROSE {rel}: baseline joins {was[1]}/transfers {was[3]} -> "
+              f"now {now['joins']}/{transfers(now)}")
 
-    if failures or grew or stale or missing or rose or stale_known:
+    movement = sum(lower - opt for lower, opt, _, _ in current.values())
+    joins_before = sum(ab["joins"] for _, _, ab, _ in current.values())
+    joins_after = sum(aa["joins"] for _, _, _, aa in current.values())
+    jumps_before = sum(transfers(ab) for _, _, ab, _ in current.values())
+    jumps_after = sum(transfers(aa) for _, _, _, aa in current.values())
+    callis_before = sum(ab["callis"] for _, _, ab, _ in current.values())
+    callis_after = sum(aa["callis"] for _, _, _, aa in current.values())
+
+    if failures or grew or stale or missing or rose or stale_known or air_regress or air_rose:
         print(f"opt-gate: FAIL — {len(failures)} pipeline, {len(grew)} grew, "
               f"{len(rose)} rose, {len(stale)} stale, {len(missing)} missing, "
-              f"{len(stale_known)} stale-known")
+              f"{len(stale_known)} stale-known, {len(air_regress)} air-regress, "
+              f"{len(air_rose)} air-rose")
         return 1
     if movement <= 0:
         print(f"opt-gate: FAIL — optimizer moved nothing (movement={movement}); "
               "a disabled pass must fail here")
         return 1
+    if joins_after >= joins_before:
+        print(f"opt-gate: FAIL — AIR joins did not fall ({joins_before} -> {joins_after}); "
+              "a disabled cut-elimination pass must fail here")
+        return 1
+    if jumps_after >= jumps_before:
+        print(f"opt-gate: FAIL — AIR transfers did not fall ({jumps_before} -> {jumps_after}); "
+              "a disabled cut-elimination pass must fail here")
+        return 1
 
     print(f"opt-gate: PASS — emitted {len(emitted)} ({refused} refused, "
           f"{skipped} ledgered), optimized+verified {len(current)}, "
-          f"baseline ok, movement {movement} bindings (lower - opt)")
+          f"baseline ok, movement {movement} bindings (lower - opt), "
+          f"AIR joins {joins_before}->{joins_after}, "
+          f"transfers {jumps_before}->{jumps_after}, "
+          f"callis {callis_before}->{callis_after}")
     return 0
 
 

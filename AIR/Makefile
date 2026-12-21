@@ -27,11 +27,15 @@ build/behavior: tests/behavior.cpp src/ir.hpp $(LIB)
 build/syntax-test: tests/syntax.cpp $(LIB)
 	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(FLAGS) $< $(LIB) $(LDFLAGS) -o $@
 
+# The test binaries are named like their objects (build/optimize.o), so their
+# -MMD output needs its own file: written to build/optimize.d it would erase
+# the object's dependencies and silently link a stale object after a header
+# change.
 build/optimize: tests/optimize.cpp src/optimize.hpp $(LIB)
-	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(FLAGS) $< $(LIB) $(LDFLAGS) -o $@
+	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(FLAGS) -MF build/optimize.bin.d $< $(LIB) $(LDFLAGS) -o $@
 
 build/facts: tests/facts.cpp src/facts.hpp $(LIB)
-	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(FLAGS) $< $(LIB) $(LDFLAGS) -o $@
+	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(FLAGS) -MF build/facts.bin.d $< $(LIB) $(LDFLAGS) -o $@
 
 build/incremental build/stream: build/%: tests/%.cpp $(LIB)
 	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(FLAGS) $< $(LIB) $(LDFLAGS) -o $@

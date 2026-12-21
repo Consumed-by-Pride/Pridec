@@ -5,13 +5,14 @@ namespace air4 {
 // Opt-in optimizers for structured AIR and lowered LAIR. Fast mode never
 // calls either pass. Work and abstract-space limits are deterministic per-pass
 // budgets; space units are not a promise about exact process memory or bytes.
-// The two flags disable individual passes so a test can prove that pass
+// The flags disable individual passes so a test can prove that pass
 // is what reduced the graph; production runs leave them false.
 struct OptimizeBudget {
     size_t work = 2'000'000;
     size_t space = 1'000'000;
     bool no_thread = false; // skip jump threading and block merging (LAIR)
     bool no_mem = false;    // skip same-block load forwarding (LAIR)
+    bool no_cut = false;    // skip continuation-tree cut elimination (AIR)
 };
 struct OptimizeReport {
     bool changed = false;
@@ -26,6 +27,9 @@ struct OptimizeReport {
     size_t reassociated = 0;
     size_t forwarded = 0; // loads replaced by a stored or earlier-loaded value
     size_t threaded = 0;  // blocks removed by jump threading or merging
+    size_t beta = 0;      // single-entry joins inlined into their one jump site
+    size_t joinparams = 0;  // join parameters folded away
+    size_t deadjoins = 0;   // joins deleted with no entry from outside K
 };
 // Optimizes a verified or unverified LAIR module. On success the input is
 // replaced by a freshly verified candidate. On budget exhaustion the input
@@ -36,7 +40,10 @@ OptimizeReport optimize(Module& low, OptimizeBudget allowance = {});
 // The pass folds and propagates pure bindings and reuses dominating pure
 // expressions; direct calls and control structure are preserved, and a
 // `calli` whose code pointer provably comes from a local non-escaping
-// vtable becomes that function's direct call. On exhaustion the original
+// vtable becomes that function's direct call. Continuation-tree cut
+// elimination then inlines a single-entry join into its one jump site,
+// folds join parameters the sites agree on, and deletes joins nothing
+// enters from outside their continuation. On exhaustion the original
 // module remains untouched.
 OptimizeReport optimize_air(Module& air, OptimizeBudget allowance = {});
 } // namespace air4

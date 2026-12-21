@@ -15,6 +15,8 @@ int run(int argc, char** argv) {
         return std::cout ? 0 : 2;
     }
     bool optimize_command = command == "optimize";
+    bool optimize_air_command = command == "optimize-air";
+    bool ops_command = command == "ops";
     bool facts_command = command == "facts";
     bool stream = command == "stream";
     bool audit = command == "audit";
@@ -55,6 +57,7 @@ int run(int argc, char** argv) {
         ((argc != 3 && !(argc == 4 && (point || fragment || diff_command))) ||
          (fragment && argc != 4) ||
          (action < 0 && query < 0 && !stream && !audit && !fragment && !optimize_command &&
+          !optimize_air_command && !ops_command &&
           !rename_command && !facts_command && !diff_command && !merge_command &&
           !space_command))) {
         std::cerr
@@ -63,7 +66,7 @@ int run(int argc, char** argv) {
                "       air4 summary|metrics|semantic|calls|lint|unresolved FILE|-\n"
                "       air4 select|refs FILE|- BYTE\n"
                "       air4 stream|audit FILE|-\n"
-               "       air4 optimize|facts FILE|-\n"
+               "       air4 optimize|optimize-air|ops|facts FILE|-\n"
                "       air4 grammar air|lair [STATE]\n"
                "       air4 match FILE|- PRODUCTION PATTERN\n"
                "       air4 rewrite FILE|- PRODUCTION PATTERN REPLACEMENT\n"
@@ -210,6 +213,40 @@ int run(int argc, char** argv) {
             std::cout << result << std::flush;
         air4_free(result);
         return std::cout ? code : 2;
+    }
+    if (optimize_air_command) {
+        auto module = air4::read(text);
+        air4::verify(module);
+        if (module.low)
+            throw std::invalid_argument("optimize-air requires AIR input");
+        air4::optimize_air(module);
+        std::cout << air4::write(module);
+        return std::cout ? 0 : 2;
+    }
+    if (ops_command) {
+        auto module = air4::read(text);
+        air4::verify(module);
+        std::size_t joins = 0, jumps = 0, cuts = 0, callis = 0, blocks = 0, bindings = 0;
+        for (const auto& function : module.functions) {
+            if (function.is_extern) continue; // signatures have no instructions
+            for (const auto& block : function.blocks) {
+                ++blocks;
+                bindings += block.bindings.size();
+                for (const auto& inst : block.bindings)
+                    if (inst.op == "calli")
+                        ++callis;
+                if (block.end.kind == air4::Kind::Join)
+                    ++joins;
+                else if (block.end.kind == air4::Kind::Jump)
+                    ++jumps;
+                else if (block.end.kind == air4::Kind::Cut && block.end.dest != function.exit)
+                    ++cuts; // a cut to ^f.exit is a return, not a transfer to a join
+            }
+        }
+        std::cout << "{\"joins\":" << joins << ",\"jumps\":" << jumps << ",\"cuts\":" << cuts
+                  << ",\"callis\":" << callis << ",\"blocks\":" << blocks
+                  << ",\"bindings\":" << bindings << "}\n";
+        return std::cout ? 0 : 2;
     }
     if (facts_command) {
         auto module = air4::read(text);

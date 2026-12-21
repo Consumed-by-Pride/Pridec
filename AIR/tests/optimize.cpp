@@ -138,8 +138,22 @@ void invariant(const std::string& source) {
     if (report.work > 10000000 ||
         report.changed != (report.folded || report.propagated || report.removed ||
                            report.branches || report.reused || report.reassociated ||
-                           report.forwarded || report.threaded))
-        throw std::runtime_error("bad optimize report");
+                           report.forwarded || report.threaded || report.beta ||
+                           report.joinparams || report.deadjoins))
+        throw std::runtime_error("bad optimize report: work=" + std::to_string(report.work) +
+                                 " changed=" + std::to_string(report.changed) +
+                                 " folded=" + std::to_string(report.folded) +
+                                 " propagated=" + std::to_string(report.propagated) +
+                                 " removed=" + std::to_string(report.removed) +
+                                 " branches=" + std::to_string(report.branches) +
+                                 " reused=" + std::to_string(report.reused) +
+                                 " reassoc=" + std::to_string(report.reassociated) +
+                                 " forwarded=" + std::to_string(report.forwarded) +
+                                 " threaded=" + std::to_string(report.threaded) +
+                                 " beta=" + std::to_string(report.beta) +
+                                 " joinparams=" + std::to_string(report.joinparams) +
+                                 " deadjoins=" + std::to_string(report.deadjoins) +
+                                 " src=" + source);
     ++cases;
 }
 } // namespace
@@ -715,6 +729,140 @@ int main() {
             auto off = optimize(disabled, {10000000, 1000000, false, /*no_mem=*/true});
             if (off.forwarded || write(disabled) != plain_text)
                 throw std::runtime_error("load removed with forwarding disabled");
+            ++cases;
+        }
+        // Run 23: continuation-tree cut elimination. Each of the three
+        // rewrites fires with the pass enabled, leaves the join structure
+        // untouched behind `no_cut`, and both variants agree with the
+        // independent oracle at every input.
+        auto joins_in = [](const Module& m) {
+            size_t n = 0;
+            for (const auto& f : m.functions)
+                for (const auto& b : f.blocks)
+                    if (b.end.kind == Kind::Join)
+                        ++n;
+            return n;
+        };
+        // 23a: a join with exactly one jump is that jump's continuation. The
+        // body takes the site's block and the join disappears; disabled, the
+        // structure must not move. The site sits inside the escape body's if,
+        // so the splice lands deeper than the body itself.
+        {
+            auto src = function_text(
+                "def @f(%x:i8,%c:i1)->i8 as ^r{let %one = add(0:i8, 1:i8); "
+                "join ^k(%v:i8) {let %w = mul(%v, 3:i8); <%w | ^r>} "
+                "in {if %c {jump ^k(%one); } else {<%x | ^r>}}}", false);
+            auto original = read(src);
+            verify(original);
+            if (joins_in(original) != 1)
+                throw std::runtime_error("β witness must start with one join");
+            auto enabled = original;
+            auto on = optimize_air(enabled);
+            verify(enabled);
+            if (on.exhausted || !on.beta || joins_in(enabled) != 0)
+                throw std::runtime_error("single-entry join did not β-reduce");
+            auto disabled = original;
+            auto off = optimize_air(disabled, {10000000, 1000000, false, false, true});
+            if (off.exhausted || off.beta || joins_in(disabled) != 1)
+                throw std::runtime_error("join vanished with cut elimination disabled");
+            for (uint64_t x = 0; x < 256; ++x)
+                for (uint64_t c = 0; c < 2; ++c) {
+                    auto a = result(original, {x, c});
+                    if (a != result(enabled, {x, c}) || a != result(disabled, {x, c}))
+                        throw std::runtime_error("β-reduction changed an observation");
+                    ++checks;
+                }
+            ++cases;
+        }
+        // 23b: no site outside the continuation ever enters the join, so K is
+        // unreachable and the escape body takes the join's place.
+        {
+            auto src = function_text(
+                "def @f(%x:i8)->i8 as ^r{join ^k(%v:i8) {<%v | ^r>} "
+                "in {<%x | ^r>}}", false);
+            auto original = read(src);
+            verify(original);
+            auto enabled = original;
+            auto on = optimize_air(enabled);
+            verify(enabled);
+            if (on.exhausted || !on.deadjoins || joins_in(enabled) != 0)
+                throw std::runtime_error("unentered join was not deleted");
+            auto disabled = original;
+            auto off = optimize_air(disabled, {10000000, 1000000, false, false, true});
+            if (off.exhausted || off.deadjoins || joins_in(disabled) != 1)
+                throw std::runtime_error("dead join survived with cut elimination disabled");
+            for (uint64_t x = 0; x < 256; ++x) {
+                auto a = result(original, {x});
+                if (a != result(enabled, {x}) || a != result(disabled, {x}))
+                    throw std::runtime_error("dead-join deletion changed an observation");
+                ++checks;
+            }
+            ++cases;
+        }
+        // 23c: entered from the entry edge and its own back edge, the join is
+        // a loop header — it must not β-reduce — but its parameters fold: one
+        // is never read, one is the same constant at every site, one is the
+        // same visible name at every site.
+        {
+            auto src = function_text(
+                "def @f(%x:i8)->i8 as ^r{"
+                "join ^k(%acc:i8, %junk:i8, %step:i8, %base:i8) {"
+                "let %next = sub(%acc, %step); let %zero = eq(%acc, 0:i8); "
+                "if %zero {<%base | ^r>} else {jump ^k(%next, 7:i8, 1:i8, %x); }} "
+                "in {jump ^k(%x, 7:i8, 1:i8, %x); }}", false);
+            auto original = read(src);
+            verify(original);
+            auto enabled = original;
+            auto on = optimize_air(enabled);
+            verify(enabled);
+            if (on.exhausted || on.beta || on.joinparams != 3)
+                throw std::runtime_error("loop-header join parameters did not fold");
+            if (write(enabled).find("join ^k(%acc: i8)") == std::string::npos)
+                throw std::runtime_error("folded join kept a dropped parameter");
+            auto disabled = original;
+            auto off = optimize_air(disabled, {10000000, 1000000, false, false, true});
+            if (off.exhausted || off.joinparams ||
+                write(disabled).find("join ^k(%acc: i8, %junk: i8") == std::string::npos)
+                throw std::runtime_error("parameters folded with cut elimination disabled");
+            for (uint64_t x = 0; x < 256; ++x) {
+                auto a = result(original, {x});
+                if (a != result(enabled, {x}) || a != result(disabled, {x}))
+                    throw std::runtime_error("parameter folding changed an observation");
+                ++checks;
+            }
+            ++cases;
+        }
+        // 23d: a unary join entered from both branches keeps its body but
+        // loses its unread parameter, and each cut — which carries exactly
+        // one value — becomes a plain jump to the now-empty parameter list.
+        {
+            auto src = function_text(
+                "def @f(%x:i8,%c:i1)->i8 as ^r{join ^k(%junk:i8) {<%x | ^r>} "
+                "in {let %y = add(%x, 1:i8); "
+                "if %c {<%y | ^k>} else {<%x | ^k>}}}", false);
+            auto original = read(src);
+            verify(original);
+            auto enabled = original;
+            auto on = optimize_air(enabled);
+            verify(enabled);
+            if (on.exhausted || on.beta || on.joinparams != 1)
+                throw std::runtime_error("cut-site parameter did not fold");
+            auto text = write(enabled);
+            if (text.find("join ^k()") == std::string::npos ||
+                text.find("jump ^k()") == std::string::npos)
+                throw std::runtime_error("cut site did not become a plain jump");
+            auto disabled = original;
+            auto off = optimize_air(disabled, {10000000, 1000000, false, false, true});
+            if (off.exhausted || off.joinparams ||
+                write(disabled).find("join ^k(%junk: i8)") == std::string::npos)
+                throw std::runtime_error("cut-site join reduced while disabled");
+            for (uint64_t x = 0; x < 256; ++x)
+                for (uint64_t c = 0; c < 2; ++c) {
+                    auto a = result(original, {x, c});
+                    if (a != result(enabled, {x, c}) || a != result(disabled, {x, c}))
+                        throw std::runtime_error("cut-to-jump rewrite changed an observation");
+                    ++checks;
+                }
             ++cases;
         }
         // The reference examples survive the pass.

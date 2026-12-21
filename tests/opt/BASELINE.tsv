@@ -1,636 +1,638 @@
-# per-source LAIR binding counts: plain lower vs air4 optimize
+# per-source counts: plain lower vs air4 optimize (LAIR bindings), then
+# AIR-stage joins, transfers (jump+cut ends) and callis before/after
+# `air4 optimize-air` (a cut to ^f.exit is a return, not a transfer)
 # regenerate with `make air-baseline`; commit the diff as the review
-conformance/cases/02_dup_binding_pattern.pie	0	0
-conformance/cases/03_clean_simple.pie	1	1
-conformance/cases/04_if_cond_not_bool.pie	2	2
-conformance/cases/05_arity_too_few.pie	1	1
-conformance/cases/06_arity_too_many.pie	0	0
-conformance/cases/07_arith_nonnumeric.pie	1	1
-conformance/cases/08_mixed_numeric.pie	0	0
-conformance/cases/09_clean_generic_id.pie	1	1
-conformance/cases/100_closure_zero_capture.pie	12	12
-conformance/cases/100_hashmap_basic.pie	10	10
-conformance/cases/101_arena_alloc.pie	12	12
-conformance/cases/101_closure_capture.pie	17	16
-conformance/cases/102_enum_match.pie	0	0
-conformance/cases/102_nested_struct.pie	21	21
-conformance/cases/103_multiline_if.pie	13	6
-conformance/cases/103_newtype.pie	0	0
-conformance/cases/104_interface.pie	0	0
-conformance/cases/104_while_sum.pie	6	5
-conformance/cases/105_recursive_fib.pie	9	8
-conformance/cases/105_recursive_type.pie	8	8
-conformance/cases/106_multi_return.pie	6	3
-conformance/cases/106_mutual_recursion.pie	6	6
-conformance/cases/107_closure_capture.pie	12	12
-conformance/cases/107_tuple_let.pie	7	7
-conformance/cases/108_bitops.pie	58	58
-conformance/cases/108_tuple_destructure.pie	5	5
-conformance/cases/109_struct_update.pie	37	37
-conformance/cases/109_wrapping_arith.pie	2	2
-conformance/cases/10_field_nonstruct.pie	0	0
-conformance/cases/110_match_patterns.pie	4	4
-conformance/cases/110_string_ptr.pie	5	5
-conformance/cases/111_bool_logic.pie	15	15
-conformance/cases/111_effect_chain.pie	7	7
-conformance/cases/112_bitops.pie	59	58
-conformance/cases/112_defer.pie	8	5
-conformance/cases/113_cast_chain.pie	2	2
-conformance/cases/113_pointer_arith.pie	5	5
-conformance/cases/114_generic_identity.pie	0	0
-conformance/cases/114_generic_multi.pie	0	0
-conformance/cases/115_for_range.pie	4	0
-conformance/cases/115_module_path.pie	6	6
-conformance/cases/116_labelled_break.pie	6	0
-conformance/cases/116_nested_loops.pie	11	0
-conformance/cases/117_alloc_array.pie	9	1
-conformance/cases/117_early_return_loop.pie	8	0
-conformance/cases/118_alloc_free.pie	9	2
-conformance/cases/118_break_label.pie	6	5
-conformance/cases/119_continue_label.pie	6	0
-conformance/cases/119_string_ops.pie	5	5
-conformance/cases/11_logical_nonbool.pie	5	3
-conformance/cases/120_cast_chain.pie	4	4
-conformance/cases/120_extern_cc.pie	0	0
-conformance/cases/121_let_chain.pie	4	4
-conformance/cases/121_naked_fn.pie	0	0
-conformance/cases/122_struct_methods.pie	34	34
-conformance/cases/122_union_type.pie	4	4
-conformance/cases/123_for_inclusive.pie	5	0
-conformance/cases/123_multi_clause_fn.pie	36	34
-conformance/cases/124_closure_multi_arg.pie	23	23
-conformance/cases/124_higher_order.pie	29	29
-conformance/cases/125_closure_return.pie	16	13
-conformance/cases/125_effectful_print.pie	5	5
-conformance/cases/126_defer_scope.pie	26	12
-conformance/cases/126_recursive_let.pie	37	35
-conformance/cases/127_labeled_break.pie	19	5
-conformance/cases/127_match_int_ranges.pie	7	4
-conformance/cases/128_do_while_loop.pie	5	4
-conformance/cases/128_nested_closure.pie	24	23
-conformance/cases/129_const_expr.pie	3	3
-conformance/cases/129_effect_compose.pie	8	8
-conformance/cases/12_index_nonindex.pie	0	0
-conformance/cases/130_generic_constraint_multi.pie	0	0
-conformance/cases/130_newtype_wrapper.pie	2	2
-conformance/cases/131_module_type_use.pie	12	12
-conformance/cases/132_newtype_arith.pie	2	2
-conformance/cases/133_interface_default.pie	3	3
-conformance/cases/134_ub_divide.pie	31	29
-conformance/cases/135_ptr_null_check.pie	4	4
-conformance/cases/136_cast_chain.pie	3	3
-conformance/cases/137_bitwise_ops.pie	58	57
-conformance/cases/138_os_constants.pie	0	0
-conformance/cases/139_parse_helpers.pie	39	5
-conformance/cases/13_clean_recursive.pie	4	4
-conformance/cases/140_sorting.pie	45	0
-conformance/cases/141_hash_fns.pie	41	32
-conformance/cases/142_ring_buffer.pie	33	32
-conformance/cases/143_number_theory.pie	58	54
-conformance/cases/144_utf8.pie	30	21
-conformance/cases/145_struct_methods.pie	170	170
-conformance/cases/146_generic_pair.pie	0	0
-conformance/cases/147_effect_result.pie	55	52
-conformance/cases/148_multi_effect.pie	18	6
-conformance/cases/149_alloc_patterns.pie	29	4
-conformance/cases/14_clean_match.pie	4	3
-conformance/cases/150_comptime_consts.pie	0	0
-conformance/cases/151_if_then_break.pie	10	0
-conformance/cases/152_if_then_continue.pie	11	0
-conformance/cases/153_extern_puts.pie	1	1
-conformance/cases/154_extern_multi.pie	1	1
-conformance/cases/155_alloc_sizes.pie	6	6
-conformance/cases/156_nested_loop_break.pie	26	5
-conformance/cases/157_do_while_continue.pie	12	11
-conformance/cases/158_alloc_struct.pie	16	16
-conformance/cases/159_while_break_val.pie	7	0
-conformance/cases/15_effect_undeclared.pie	10	10
-conformance/cases/160_for_continue.pie	19	11
-conformance/cases/161_utf8_basics.pie	8	0
-conformance/cases/162_pointer_ops.pie	19	4
-conformance/cases/163_recursive_structs.pie	12	12
-conformance/cases/164_higher_order.pie	12	12
-conformance/cases/165_bit_manipulation.pie	58	57
-conformance/cases/166_string_processing.pie	33	13
-conformance/cases/167_math_ops.pie	60	55
-conformance/cases/168_effect_io.pie	12	0
-conformance/cases/169_nested_effects.pie	29	28
-conformance/cases/16_effect_declared_ok.pie	1	1
-conformance/cases/170_extern_math.pie	6	6
-conformance/cases/171_extern_stdio.pie	3	3
-conformance/cases/172_struct_array.pie	78	78
-conformance/cases/173_multi_return.pie	80	77
-conformance/cases/174_generics_constrained.pie	47	23
-conformance/cases/175_pattern_guards.pie	34	25
-conformance/cases/176_vm_opcodes.pie	49	49
-conformance/cases/177_bitops_advanced.pie	106	106
-conformance/cases/178_sorting_algorithms.pie	53	18
-conformance/cases/179_string_algo.pie	37	7
-conformance/cases/17_ub_bang.pie	17	16
-conformance/cases/180_closure_basics.pie	16	16
-conformance/cases/181_http_parse.pie	56	49
-conformance/cases/182_websocket.pie	63	59
-conformance/cases/183_dns_types.pie	58	57
-conformance/cases/184_memory_layout.pie	33	27
-conformance/cases/185_numeric_conversions.pie	16	13
-conformance/cases/186_atomic_ops.pie	14	13
-conformance/cases/187_fiber_basics.pie	36	35
-conformance/cases/188_channel_ops.pie	95	94
-conformance/cases/189_protocol_bits.pie	133	133
-conformance/cases/18_match_nonexhaustive.pie	1	1
-conformance/cases/190_gc_basics.pie	57	56
-conformance/cases/191_profiler_basics.pie	39	35
-conformance/cases/192_vm_execution.pie	91	91
-conformance/cases/193_crypto_basics.pie	100	100
-conformance/cases/194_compression.pie	65	62
-conformance/cases/195_matrix_ops.pie	58	10
-conformance/cases/196_break_label.pie	33	0
-conformance/cases/197_continue_label.pie	26	0
-conformance/cases/198_defer_basic.pie	23	13
-conformance/cases/199_label_for.pie	27	0
-conformance/cases/19_match_exhaustive_bool.pie	2	2
-conformance/cases/200_defer_with_ptr.pie	15	10
-conformance/cases/201_naked_fn.pie	0	0
-conformance/cases/202_offset_of.pie	7	7
-conformance/cases/203_defer_multi_scope.pie	27	18
-conformance/cases/204_struct_update.pie	70	70
-conformance/cases/205_struct_update_bool.pie	59	59
-conformance/cases/206_full_pipeline.pie	99	77
-conformance/cases/207_ascii_type_union.pie	13	10
-conformance/cases/208_multiarm_handler.pie	27	26
-conformance/cases/209_struct_field_index.pie	39	39
-conformance/cases/20_generic_constraint_ok.pie	2	2
-conformance/cases/210_perform_coerce.pie	11	0
-conformance/cases/211_ascii_union_inline.pie	14	9
-conformance/cases/21_generic_constraint_violated.pie	2	2
-conformance/cases/22_ord_constraint_ok.pie	4	3
-conformance/cases/23_named_struct_ok.pie	2	2
-conformance/cases/244_enum_payload_multi.pie	11	11
-conformance/cases/245_enum_payload_ok.pie	0	0
-conformance/cases/246_nested_generic_app.pie	4	4
-conformance/cases/248_union_field_write.pie	39	35
-conformance/cases/249_effect_row_polymorphism.pie	47	47
-conformance/cases/24_struct_field_mismatch.pie	7	7
-conformance/cases/250_enum_match_sealed.pie	17	17
-conformance/cases/251_enum_arm_order.pie	6	2
-conformance/cases/253_enum_clause_patterns.pie	21	17
-conformance/cases/254_slice_basics.pie	71	58
-conformance/cases/255_mutable_globals.pie	48	48
-conformance/cases/256_union_intersect_nested.pie	3	3
-conformance/cases/257_comptime_stage_generic.pie	5	4
-conformance/cases/258_effect_handler_multi_op.pie	39	38
-conformance/cases/259_hybrid_hose_untyped.pie	669	614
-conformance/cases/25_struct_unknown_field.pie	0	0
-conformance/cases/260_lint_self_assign.pie	1	1
-conformance/cases/261_lint_const_condition.pie	1	1
-conformance/cases/262_clean_identities.pie	1	1
-conformance/cases/26_mutate_immutable.pie	0	0
-conformance/cases/27_assign_type_mismatch.pie	0	0
-conformance/cases/28_return_type_mismatch.pie	0	0
-conformance/cases/29_union_subtype_ok.pie	2	2
-conformance/cases/30_union_subtype_bad.pie	2	2
-conformance/cases/31_intersect_subtype_ok.pie	1	1
-conformance/cases/32_handler_discharge_ok.pie	19	19
-conformance/cases/33_handler_partial_leak.pie	24	24
-conformance/cases/34_open_row_ok.pie	0	0
-conformance/cases/35_match_no_catchall.pie	2	2
-conformance/cases/36_deref_nonpointer.pie	0	0
-conformance/cases/37_deref_pointer_ok.pie	1	1
-conformance/cases/38_shift_float.pie	0	0
-conformance/cases/39_compare_kinds.pie	0	0
-conformance/cases/40_cast_ok.pie	1	1
-conformance/cases/41_matmul_mismatch.pie	0	0
-conformance/cases/42_nested_generic_ok.pie	4	4
-conformance/cases/43_if_literal_adapts.pie	3	2
-conformance/cases/44_if_typed_branch_warns.pie	3	2
-conformance/cases/45_match_literal_adapts.pie	1	1
-conformance/cases/46_enum_guidance.pie	0	0
-conformance/cases/48_trait_guidance.pie	0	0
-conformance/cases/49_realistic_vm.pie	43	32
-conformance/cases/50_realistic_kernel.pie	33	33
-conformance/cases/51_generic_struct.pie	0	0
-conformance/cases/52_generic_struct_two.pie	0	0
-conformance/cases/53_generic_struct_concrete.pie	5	4
-conformance/cases/54_recursive_generic.pie	0	0
-conformance/cases/55_generic_map.pie	0	0
-conformance/cases/56_concrete_field_still_warns.pie	0	0
-conformance/cases/57_cross_module_generic_type.pie	0	0
-conformance/cases/58_use_alias.pie	2	2
-conformance/cases/59_cross_module_collision.pie	3	3
-conformance/cases/60_str_primitive.pie	0	0
-conformance/cases/61_aggregate_cmp_warns.pie	1	1
-conformance/cases/62_bool_order_warns.pie	1	1
-conformance/cases/63_union_exhaustive_clean.pie	11	11
-conformance/cases/64_call_nonfn_warns.pie	0	0
-conformance/cases/65_fn_param_call_clean.pie	4	4
-conformance/cases/66_pgen_metavars.pie	0	0
-conformance/cases/67_rewrite_metavars.pie	0	0
-conformance/cases/68_rank3_tensor.pie	35	35
-conformance/cases/69_tensor_elemwise_mismatch.pie	0	0
-conformance/cases/71_irdl_dialect_clean.pie	0	0
-conformance/cases/73_irdl_lowering.pie	2	2
-conformance/cases/74_handler_resume.pie	20	20
-conformance/cases/75_with_binding.pie	2	2
-conformance/cases/76_irdl_multirule.pie	2	2
-conformance/cases/77_ffi_attrs.pie	1	1
-conformance/cases/78_standalone_graph.pie	0	0
-conformance/cases/79_irdl_guarded.pie	3	3
-conformance/cases/80_irdl_variadic.pie	1	1
-conformance/cases/81_clause_guard_typed.pie	3	3
-conformance/cases/82_xmod_arg_check.pie	2	2
-conformance/cases/83_xmod_field_check.pie	0	0
-conformance/cases/84_ascii_union_guidance.pie	0	0
-conformance/cases/85_unsafe_block.pie	2	2
-conformance/cases/86_unchecked_block.pie	1	1
-conformance/cases/87_sizeof_type.pie	0	0
-conformance/cases/88_alloc_free.pie	1	1
-conformance/cases/89_transmute.pie	2	2
-conformance/cases/90_poison_freeze.pie	1	1
-conformance/cases/91_trap_assume.pie	19	16
-conformance/cases/92_ptr_arith.pie	5	5
-conformance/cases/93_address_of.pie	3	3
-conformance/cases/94_struct_update.pie	9	9
-conformance/cases/95_nested_struct.pie	4	4
-conformance/cases/96_while_loop.pie	5	0
-conformance/cases/97_for_range.pie	4	3
-conformance/cases/98_do_while.pie	4	3
-conformance/cases/99_break_value.pie	10	0
-examples/01_comptime_generic_specialization.pie	171	155
-examples/02_algebraic_effects_state_logger.pie	247	199
-examples/03_hose_prompt_dynamic_wind.pie	130	106
-examples/04_stdlib_collections_crypto.pie	637	612
-examples/05_modal_stage_checker.pie	433	415
-examples/algebraic_async_io.pie	289	286
-examples/allocator.pie	227	226
-examples/checks_demo.pie	6	4
-examples/effect_demo.pie	37	37
-examples/fib.pie	71	57
-examples/generics_demo.pie	6	6
-examples/hose_async_showcase.pie	445	422
-examples/hybrid_scoped_effects_showcase.pie	40	32
-examples/integration.pie	60	59
-examples/irdl_showcase.pie	6	6
-examples/json.pie	65	65
-examples/member_demo.pie	18	17
-examples/micro_c.pie	98	93
-examples/mlcee_contextual_effects_showcase.pie	798	734
-examples/operator_demo.pie	46	45
-examples/pgen_demo.pie	0	0
-examples/pride/template.pie	187	153
-examples/resolve_demo.pie	30	26
-examples/rewrite_demo.pie	6	5
-examples/rfc_number.pie	111	111
-examples/showcase.pie	137	131
-examples/sigils.pie	51	49
-examples/ssi_demo.pie	13	5
-examples/tensor_demo.pie	0	0
-examples/time_calendar_showcase.pie	107	103
-examples/tokei/languages.pie	4788	4708
-examples/tokei/model.pie	2362	2362
-examples/tokei/stress.pie	3856	3506
-examples/typecheck_demo.pie	7	5
-examples/union_intersection_showcase.pie	2	2
-examples/vec_math_showcase.pie	139	133
-legacy/tests/air/bounds/loop.pie	31	28
-legacy/tests/air/bounds/nested.pie	18	11
-legacy/tests/air/bounds/unchecked.pie	11	9
-legacy/tests/air3/prog/ag01_wide_struct.pie	256	255
-legacy/tests/air3/prog/ag02_nested_wide_aggregates.pie	408	400
-legacy/tests/air3/prog/ar01_repeat.pie	861	846
-legacy/tests/air3/prog/ar02_array_by_value_200.pie	407	404
-legacy/tests/air3/prog/ar03_long_array_literal.pie	315	308
-legacy/tests/air3/prog/at01_atomics.pie	29	29
-legacy/tests/air3/prog/at02_decl_attrs.pie	32	30
-legacy/tests/air3/prog/cc01_fn_value.pie	34	34
-legacy/tests/air3/prog/cl01_escaping_closure.pie	207	202
-legacy/tests/air3/prog/dy01_static_vtable.pie	200	198
-legacy/tests/air3/prog/dy02_dyn_trait_objects.pie	109	106
-legacy/tests/air3/prog/fe01_for_each.pie	81	33
-legacy/tests/air3/prog/fe02_air_validity_pin.pie	115	90
-legacy/tests/air3/prog/fe03_offsetof.pie	0	0
-legacy/tests/air3/prog/fe04_join_binders.pie	22	15
-legacy/tests/air3/prog/fx02_abort_deep.pie	25	25
-legacy/tests/air3/prog/fx03_deep_handler.pie	46	46
-legacy/tests/air3/prog/fx04_cond_resume.pie	33	32
-legacy/tests/air3/prog/fx05_recursive_handle.pie	30	30
-legacy/tests/air3/prog/fx06_abort_in_closure.pie	38	38
-legacy/tests/air3/prog/gl01_const_globals.pie	179	175
-legacy/tests/air3/prog/gl02_const_table_256.pie	1070	1066
-legacy/tests/air3/prog/if01_impl_methods.pie	28	26
-legacy/tests/air3/prog/if02_bare_method_call.pie	35	35
-legacy/tests/air3/prog/li01_literal_vars.pie	42	36
-legacy/tests/air3/prog/msp01_quote_splice.pie	27	26
-legacy/tests/air3/prog/par01_offside_else.pie	9	9
-legacy/tests/air3/prog/pw01_target_width.pie	19	14
-legacy/tests/air3/prog/sl01_subslices.pie	99	84
-legacy/tests/air3/prog/sl02_range_trap.pie	29	24
-legacy/tests/air3/prog/tp01_tuples.pie	20	19
-legacy/tests/air3/prog/wd01_wide_sigs.pie	79	79
-legacy/tests/air3/prog/wd02_wide_signatures.pie	380	380
-legacy/tests/air3/prog_fs/fs01_start.pie	4	4
-legacy/tests/air3/prog_fs/fs03_own_runtime.pie	16458	16458
-legacy/tests/air3/prog_fs32/fs32_01_int80.pie	4	4
-legacy/tests/air3/prog_native/bf01_block_splice.pie	3	0
-legacy/tests/air3/prog_native/ef01_nontail_resume.pie	32	32
-legacy/tests/air3/prog_native/ef02_return_arm.pie	32	32
-legacy/tests/air3/prog_native/ef03_nested_nontail.pie	57	57
-legacy/tests/air3/prog_native/ef04_generator_sum.pie	30	29
-legacy/tests/air3/prog_native/ef05_many_handles_abort.pie	64	61
-legacy/tests/air3/prog_native/ef06_resume_forms.pie	40	39
-legacy/tests/air3/prog_native/ef07_resume_twice_traps.pie	30	30
-legacy/tests/air3/prog_native/ef08_one_shot_behind_answer.pie	40	40
-legacy/tests/air3/prog_native/ep01_epoll_records.pie	332	254
-legacy/tests/air3/prog_native/ep02_uring_records.pie	201	193
-legacy/tests/air3/prog_native/rd01_reduction_split.pie	31	25
-legacy/tests/air3/prog_native/rd02_split_two_accs.pie	20	17
-legacy/tests/air3/prog_native/si01_string_interp.pie	102	94
-legacy/tests/air3/prog_native/si02_interp_str.pie	60	55
-legacy/tests/air3/prog_native/tls01_thread_local.pie	28	28
-legacy/tests/lowering/alias_value.pie	1	1
-legacy/tests/lowering/alloc_scalar.pie	5	5
-legacy/tests/lowering/bounds_checked.pie	12	12
-legacy/tests/lowering/bounds_proven.pie	11	9
-legacy/tests/lowering/c01_field_assign.pie	12	11
-legacy/tests/lowering/c02_compound_assign.pie	1	0
-legacy/tests/lowering/c03_array_store.pie	12	12
-legacy/tests/lowering/c04_while.pie	14	11
-legacy/tests/lowering/c05_for_range.pie	4	1
-legacy/tests/lowering/c06_loop_break.pie	8	1
-legacy/tests/lowering/c07_continue.pie	19	17
-legacy/tests/lowering/c08_match_guard.pie	6	5
-legacy/tests/lowering/c09_match_dense.pie	5	5
-legacy/tests/lowering/c10_enum_match.pie	14	14
-legacy/tests/lowering/c11_higher_order.pie	14	14
-legacy/tests/lowering/c12_tuple.pie	10	9
-legacy/tests/lowering/c13_syscall_exit.pie	1	1
-legacy/tests/lowering/c14_syscall_value.pie	4	3
-legacy/tests/lowering/c15_comptime.pie	0	0
-legacy/tests/lowering/c16_recursion.pie	9	8
-legacy/tests/lowering/c18_nested_struct.pie	15	14
-legacy/tests/lowering/c19_ptr_store.pie	3	2
-legacy/tests/lowering/c20_cast_widths.pie	0	0
-legacy/tests/lowering/c21_interface_impl.pie	6	6
-legacy/tests/lowering/c22_generic.pie	1	1
-legacy/tests/lowering/c23_short_circuit.pie	5	0
-legacy/tests/lowering/c24_if_expr.pie	3	0
-legacy/tests/lowering/c25_mut_global.pie	15	15
-legacy/tests/lowering/coerce_pp.pie	6	6
-legacy/tests/lowering/coerce_pt.pie	2	2
-legacy/tests/lowering/e01_handle_resume.pie	32	32
-legacy/tests/lowering/e02_handle_abort.pie	21	21
-legacy/tests/lowering/e03_resume_kw.pie	20	20
-legacy/tests/lowering/e04_two_ops.pie	41	41
-legacy/tests/lowering/e05_nested_handlers.pie	45	45
-legacy/tests/lowering/e06_pure_in_handler.pie	19	19
-legacy/tests/lowering/h01_prompt_stdlib.pie	4	4
-legacy/tests/lowering/m01_comptime_fold.pie	0	0
-legacy/tests/lowering/m02_quote_splice.pie	7	7
-legacy/tests/lowering/m03_comptime_arith.pie	0	0
-legacy/tests/lowering/posttest_marker.pie	4	3
-legacy/tests/lowering/wide_refut.pie	3	3
-legacy/tests/modules/basic/helper.pie	1	1
-legacy/tests/modules/nested/geom/util.pie	1	1
-legacy/tests/modules/stdlib/main.pie	108	98
-legacy/tests/modules/types/shapes.pie	16	16
-tests/pfront/01_match_inline.pie	8	8
-tests/pfront/02_bitor_in_arm.pie	20	20
-tests/pfront/03_continuation.pie	27	20
-tests/pfront/04_let_block_init.pie	2	2
-tests/pfront/05_then_brace.pie	4	3
-tests/pfront/06_if_then_multiline.pie	0	0
-tests/pfront/07_crossmod.pie	2	2
-tests/pfront/09_nonexhaustive.pie	2	2
-tests/pfront/100_records_semantics.pie	0	0
-tests/pfront/101_records_wide.pie	0	0
-tests/pfront/102_semantic_types.pie	1	1
-tests/pfront/107_uninhabited_let.pie	0	0
-tests/pfront/109_null_singleton.pie	0	0
-tests/pfront/10_consteval.pie	0	0
-tests/pfront/110_builtin_type_coverage.pie	0	0
-tests/pfront/111_strict_types_promote.pie	1	1
-tests/pfront/112_fn_value_hint.pie	28	28
-tests/pfront/114_width128.pie	0	0
-tests/pfront/115_never_direction.pie	0	0
-tests/pfront/116_generic_instantiation.pie	39	39
-tests/pfront/117_diag_messages_distinct.pie	4	4
-tests/pfront/118_let_binding_type_cached.pie	11	10
-tests/pfront/119_field_init_and_repeat.pie	587	585
-tests/pfront/120_lambda_typed.pie	16	16
-tests/pfront/121_oneline_return_checked.pie	4	4
-tests/pfront/122_interp_typed.pie	95	82
-tests/pfront/123_perform_handle_typed.pie	36	36
-tests/pfront/124_quote_typed.pie	14	14
-tests/pfront/125_assume_freeze_typed.pie	4	3
-tests/pfront/126_machine_ops_typed.pie	8	8
-tests/pfront/127_destructure_typed.pie	20	20
-tests/pfront/128_match_binds_typed.pie	30	30
-tests/pfront/129_for_binder_typed.pie	32	30
-tests/pfront/130_float_literal_adapts.pie	1	1
-tests/pfront/131_method_typed.pie	2	2
-tests/pfront/132_struct_lit_fields.pie	24	24
-tests/pfront/133_variant_payload.pie	10	10
-tests/pfront/134_struct_pattern_field.pie	2	2
-tests/pfront/135_array_length.pie	12	12
-tests/pfront/136_array_to_slice.pie	31	31
-tests/pfront/137_slice_type.pie	59	44
-tests/pfront/138_non_callable.pie	22	22
-tests/pfront/139_index_base.pie	53	49
-tests/pfront/13_typemismatch.pie	1	1
-tests/pfront/140_for_iterable.pie	41	35
-tests/pfront/141_unary_operands.pie	17	11
-tests/pfront/14_arity.pie	1	1
-tests/pfront/16_cast_trunc.pie	0	0
-tests/pfront/17_recursion.pie	11	11
-tests/pfront/18_flow.pie	10	1
-tests/pfront/20_do_block.pie	5	4
-tests/pfront/21_nested_init_if.pie	8	6
-tests/pfront/22_visibility.pie	1	1
-tests/pfront/23_kw_field_name.pie	13	12
-tests/pfront/24_kw_module_type.pie	0	0
-tests/pfront/25_qualified_struct_lit.pie	5	4
-tests/pfront/26_effects_perform.pie	5	5
-tests/pfront/30_gradual_sort.pie	0	0
-tests/pfront/31_trs_rule.pie	0	0
-tests/pfront/32b_irdl_lowering.pie	1	1
-tests/pfront/33_comptime_let.pie	0	0
-tests/pfront/34_exhaustive_witness.pie	2	2
-tests/pfront/35_egraph_rewrite.pie	1	1
-tests/pfront/38_immutable_assign.pie	0	0
-tests/pfront/39_ptr_field_write.pie	2	2
-tests/pfront/41_decided_branch.pie	3	0
-tests/pfront/42_opt_algebraic.pie	1	0
-tests/pfront/43_opt_dce.pie	0	0
-tests/pfront/44_opt_purity.pie	1	1
-tests/pfront/45_opt_branch.pie	0	0
-tests/pfront/46_liveness_loop.pie	7	1
-tests/pfront/47_liveness_local.pie	3	1
-tests/pfront/48_opt_cascade.pie	0	0
-tests/pfront/49_kw_tail_binder.pie	22	22
-tests/pfront/50_qualified_call.pie	1	1
-tests/pfront/51_semi_fields.pie	1	1
-tests/pfront/52_kw_handle_arg.pie	1	1
-tests/pfront/53_resume_juxtapose.pie	18	18
-tests/pfront/54_upper_binder.pie	9	9
-tests/pfront/55_array_repeat.pie	0	0
-tests/pfront/56_while_then.pie	11	0
-tests/pfront/57_mut_tuple_pat.pie	12	12
-tests/pfront/58_kw_stage_field.pie	7	7
-tests/pfront/59_cast_bitor.pie	26	26
-tests/pfront/60_wrapped_cond.pie	34	34
-tests/pfront/61_nested_inline_else.pie	35	27
-tests/pfront/62_polymorphism.pie	3	3
-tests/pfront/63_modsys.pie	5	5
-tests/pfront/64_then_stmt_kw.pie	14	1
-tests/pfront/65_op_continuation.pie	9	9
-tests/pfront/66_inline_let_chain.pie	7	7
-tests/pfront/67_interface_self.pie	0	0
-tests/pfront/68_brace_semi_close.pie	4	2
-tests/pfront/69_alias_collision.pie	4	4
-tests/pfront/70_comment_in_braces.pie	5	4
-tests/pfront/71_elseif_init.pie	42	24
-tests/pfront/72_implicit_block_leak.pie	65	56
-tests/pfront/73_soft_then_kw.pie	12	7
-tests/pfront/74_hanging_indent_stack.pie	82	61
-tests/pfront/75_local_shadows_module.pie	10	10
-tests/pfront/76_numeric_suffix_hex.pie	0	0
-tests/pfront/77_field_types.pie	10	10
-tests/pfront/78_inline_then_chain_siblings.pie	33	17
-tests/pfront/79_constfold.pie	1	1
-tests/pfront/79_trs_scoped.pie	2	2
-tests/pfront/80_trs_guards.pie	4	4
-tests/pfront/81_trs_confluence.pie	6	4
-tests/pfront/83_nbe_normalise.pie	52	48
-tests/pfront/84_eclass_analysis.pie	3	3
-tests/pfront/85_ub_poison.pie	27	4
-tests/pfront/86_sct_termination.pie	83	74
-tests/pfront/88_handlers.pie	148	147
-tests/pfront/89_closures.pie	23	22
-tests/pfront/90_cps.pie	57	43
-tests/pfront/91_matching.pie	72	68
-tests/pfront/92_quals.pie	29	27
-tests/pfront/93_commute.pie	90	31
-tests/pfront/95_schedsink.pie	5	5
-tests/pfront/96_interp.pie	152	135
-tests/pfront/96_session.pie	588	571
-tests/pfront/97_hered.pie	71	62
-tests/pfront/97_modal_fmt.pie	75	55
-tests/pfront/98_dataflow.pie	10	5
-tests/pfront/99_ssa_cfg.pie	4	0
-tests/pfront/air4/add_u32.pie	1	1
-tests/pfront/air4/calls.pie	2	2
-tests/pfront/air4/casts.pie	3	3
-tests/pfront/air4/eq_u32.pie	1	1
-tests/pfront/air4/floats.pie	7	7
-tests/pfront/air4/if_u32.pie	1	1
-tests/pfront/air4/mul_u32.pie	1	1
-tests/pfront/air4/ptrs.pie	8	8
-tests/pfront/air4/signed_lt_i32.pie	3	2
-tests/pfront/air4/sub_u32.pie	1	1
-tests/pfront/air4/temp_collision.pie	1	1
-tests/pfront/air4/ult_u32.pie	1	1
-tests/pfront/bug/fixed/layout_elseif_nest.pie	12	6
-tests/pfront/bug/min/char_classify.pie	25	15
-tests/pfront/bug/min/float_repro.pie	16	9
-tests/pfront/bug/min/if_deep_nest_then.pie	19	8
-tests/pfront/bug/min/if_then_chain.pie	5	5
-tests/pfront/bug/min/if_then_init.pie	17	10
-tests/pfront/coll/lib.pie	1	1
-tests/pfront/coll/pkg.pie	0	0
-tests/pfront/coll/pkg/pkg.pie	0	0
-tests/pfront/fuzz/bare_cr.pie	0	0
-tests/pfront/fuzz/dup_fn.pie	0	0
-tests/pfront/fuzz/emoji.pie	0	0
-tests/pfront/fuzz/empty.pie	0	0
-tests/pfront/fuzz/f_trs_nonterminating_min.pie	0	0
-tests/pfront/fuzz/grammar/s00_0001.pie	0	0
-tests/pfront/fuzz/grammar/s00_0002.pie	0	0
-tests/pfront/fuzz/grammar/s00_0003.pie	0	0
-tests/pfront/fuzz/grammar/s00_0017.pie	0	0
-tests/pfront/fuzz/grammar/s00_0064.pie	0	0
-tests/pfront/fuzz/grammar/s00_0065.pie	0	0
-tests/pfront/fuzz/grammar/s00_0100.pie	0	0
-tests/pfront/fuzz/grammar/s00_0257.pie	0	0
-tests/pfront/fuzz/grammar/s01_0001.pie	1	1
-tests/pfront/fuzz/grammar/s02_0001.pie	1	1
-tests/pfront/fuzz/grammar/s02_0002.pie	2	2
-tests/pfront/fuzz/grammar/s02_0003.pie	3	3
-tests/pfront/fuzz/grammar/s02_0017.pie	17	17
-tests/pfront/fuzz/grammar/s02_0064.pie	64	64
-tests/pfront/fuzz/grammar/s02_0065.pie	65	65
-tests/pfront/fuzz/grammar/s02_0100.pie	100	100
-tests/pfront/fuzz/grammar/s02_0257.pie	257	257
-tests/pfront/fuzz/grammar/s02_0700.pie	700	700
-tests/pfront/fuzz/grammar/s04_0001.pie	0	0
-tests/pfront/fuzz/grammar/s04_0002.pie	0	0
-tests/pfront/fuzz/grammar/s04_0003.pie	0	0
-tests/pfront/fuzz/grammar/s04_0017.pie	0	0
-tests/pfront/fuzz/grammar/s04_0064.pie	0	0
-tests/pfront/fuzz/grammar/s04_0065.pie	0	0
-tests/pfront/fuzz/grammar/s04_0100.pie	0	0
-tests/pfront/fuzz/grammar/s04_0257.pie	0	0
-tests/pfront/fuzz/grammar/s04_0700.pie	0	0
-tests/pfront/fuzz/grammar/s06_0001.pie	0	0
-tests/pfront/fuzz/grammar/s06_0002.pie	0	0
-tests/pfront/fuzz/grammar/s06_0003.pie	0	0
-tests/pfront/fuzz/grammar/s06_0017.pie	0	0
-tests/pfront/fuzz/grammar/s06_0064.pie	0	0
-tests/pfront/fuzz/grammar/s06_0065.pie	0	0
-tests/pfront/fuzz/grammar/s06_0100.pie	0	0
-tests/pfront/fuzz/grammar/s06_0257.pie	0	0
-tests/pfront/fuzz/grammar/s06_0700.pie	0	0
-tests/pfront/fuzz/grammar/s07_0001.pie	0	0
-tests/pfront/fuzz/grammar/s07_0002.pie	0	0
-tests/pfront/fuzz/grammar/s07_0003.pie	0	0
-tests/pfront/fuzz/grammar/s07_0017.pie	0	0
-tests/pfront/fuzz/grammar/s07_0064.pie	0	0
-tests/pfront/fuzz/grammar/s07_0065.pie	0	0
-tests/pfront/fuzz/grammar/s07_0100.pie	0	0
-tests/pfront/fuzz/grammar/s07_0257.pie	0	0
-tests/pfront/fuzz/grammar/s07_0700.pie	0	0
-tests/pfront/fuzz/grammar/s08_0001.pie	1	1
-tests/pfront/fuzz/grammar/s08_0002.pie	2	2
-tests/pfront/fuzz/grammar/s08_0003.pie	3	3
-tests/pfront/fuzz/grammar/s08_0017.pie	17	17
-tests/pfront/fuzz/grammar/s08_0064.pie	64	64
-tests/pfront/fuzz/grammar/s08_0065.pie	65	65
-tests/pfront/fuzz/grammar/s08_0100.pie	100	100
-tests/pfront/fuzz/grammar/s08_0257.pie	257	257
-tests/pfront/fuzz/grammar/s08_0700.pie	700	700
-tests/pfront/fuzz/grammar/s09_0001.pie	0	0
-tests/pfront/fuzz/grammar/s09_0002.pie	0	0
-tests/pfront/fuzz/grammar/s09_0003.pie	0	0
-tests/pfront/fuzz/grammar/s09_0017.pie	0	0
-tests/pfront/fuzz/grammar/s09_0064.pie	0	0
-tests/pfront/fuzz/grammar/s09_0065.pie	0	0
-tests/pfront/fuzz/grammar/s09_0100.pie	0	0
-tests/pfront/fuzz/grammar/s09_0257.pie	0	0
-tests/pfront/fuzz/grammar/s09_0700.pie	0	0
-tests/pfront/fuzz/huge_int.pie	0	0
-tests/pfront/fuzz/lone_surrogate_ish.pie	0	0
-tests/pfront/fuzz/no_mod.pie	0	0
-tests/pfront/fuzz/only_indent.pie	0	0
-tests/pfront/fuzz/only_mod.pie	0	0
-tests/pfront/fuzz/utf8_ident.pie	0	0
-tests/pfront/lib/math.pie	1	1
-tests/pfront/mod1/thing.pie	0	0
-tests/pfront/modsys/lib.pie	1	1
-tests/pfront/modsys/sub/deep.pie	2	2
-tests/pfront/stress/s01_typealgebra.pie	19	12
-tests/pfront/stress/s02_metaprog.pie	167	166
-tests/pfront/stress/s03_effects_data.pie	201	194
-tests/pfront/syntax/x01_precedence_matrix.pie	1971	1835
-tests/pfront/syntax/x02_unicode_ops.pie	27	23
-tests/pfront/syntax/x03_control_flow.pie	46	14
-tests/pfront/syntax/x04_clauses_patterns.pie	79	73
-tests/pfront/syntax/x05_lowlevel_ub.pie	34	30
-tests/pfront/syntax/x06_effects_generics.pie	61	61
-tests/pfront/syntax/x07_meta_attrs.pie	41	41
-tests/pfront/syntax/x08_deep_nesting.pie	600	400
-tests/pfront/syntax/x09_torture_scale.pie	1599	1599
-tests/pfront/syntax/x10_contextual_keywords.pie	10	10
-tests/pfront/syntax/x10_graph_compiler.pie	64	59
-tests/pfront/syntax/x11_actor_protocol.pie	154	147
-tests/pfront/syntax/x11_or_patterns.pie	34	34
-tests/pfront/syntax/x12_deep_rewrite.pie	380	380
-tests/pfront/syntax/x13_wide_constructs.pie	290	290
-tests/pfront/vis/lib.pie	0	0
+conformance/cases/02_dup_binding_pattern.pie	0	0	0	0	0	0	0	0
+conformance/cases/03_clean_simple.pie	1	1	0	0	0	0	0	0
+conformance/cases/04_if_cond_not_bool.pie	2	2	0	0	0	0	0	0
+conformance/cases/05_arity_too_few.pie	1	1	1	0	0	0	0	0
+conformance/cases/06_arity_too_many.pie	0	0	1	0	0	0	0	0
+conformance/cases/07_arith_nonnumeric.pie	1	1	0	0	0	0	0	0
+conformance/cases/08_mixed_numeric.pie	0	0	1	0	0	0	0	0
+conformance/cases/09_clean_generic_id.pie	1	1	0	0	0	0	0	0
+conformance/cases/100_closure_zero_capture.pie	12	12	0	0	0	0	1	1
+conformance/cases/100_hashmap_basic.pie	10	10	0	0	0	0	0	0
+conformance/cases/101_arena_alloc.pie	12	12	0	0	0	0	0	0
+conformance/cases/101_closure_capture.pie	17	15	0	0	0	0	1	0
+conformance/cases/102_enum_match.pie	0	0	0	0	0	0	0	0
+conformance/cases/102_nested_struct.pie	21	21	0	0	0	0	0	0
+conformance/cases/103_multiline_if.pie	13	6	0	0	0	0	0	0
+conformance/cases/103_newtype.pie	0	0	0	0	0	0	0	0
+conformance/cases/104_interface.pie	0	0	0	0	0	0	0	0
+conformance/cases/104_while_sum.pie	6	5	2	1	3	2	0	0
+conformance/cases/105_recursive_fib.pie	9	8	0	0	0	0	0	0
+conformance/cases/105_recursive_type.pie	8	6	0	0	0	0	0	0
+conformance/cases/106_multi_return.pie	6	3	0	0	0	0	0	0
+conformance/cases/106_mutual_recursion.pie	6	6	0	0	0	0	0	0
+conformance/cases/107_closure_capture.pie	12	12	0	0	0	0	0	0
+conformance/cases/107_tuple_let.pie	7	7	0	0	0	0	0	0
+conformance/cases/108_bitops.pie	58	58	9	9	18	18	0	0
+conformance/cases/108_tuple_destructure.pie	5	5	0	0	0	0	0	0
+conformance/cases/109_struct_update.pie	37	37	0	0	0	0	0	0
+conformance/cases/109_wrapping_arith.pie	2	2	0	0	0	0	0	0
+conformance/cases/10_field_nonstruct.pie	0	0	0	0	0	0	0	0
+conformance/cases/110_match_patterns.pie	4	4	0	0	0	0	0	0
+conformance/cases/110_string_ptr.pie	5	5	2	1	3	2	0	0
+conformance/cases/111_bool_logic.pie	15	15	0	0	0	0	0	0
+conformance/cases/111_effect_chain.pie	7	7	0	0	0	0	0	0
+conformance/cases/112_bitops.pie	59	58	9	8	17	16	0	0
+conformance/cases/112_defer.pie	8	5	0	0	0	0	0	0
+conformance/cases/113_cast_chain.pie	2	2	1	0	0	0	0	0
+conformance/cases/113_pointer_arith.pie	5	5	2	0	0	0	0	0
+conformance/cases/114_generic_identity.pie	0	0	0	0	0	0	0	0
+conformance/cases/114_generic_multi.pie	0	0	0	0	0	0	0	0
+conformance/cases/115_for_range.pie	4	0	2	1	3	2	0	0
+conformance/cases/115_module_path.pie	6	6	0	0	0	0	0	0
+conformance/cases/116_labelled_break.pie	6	0	3	2	5	4	0	0
+conformance/cases/116_nested_loops.pie	11	0	4	2	6	4	0	0
+conformance/cases/117_alloc_array.pie	9	1	2	1	3	2	0	0
+conformance/cases/117_early_return_loop.pie	8	0	3	1	4	2	0	0
+conformance/cases/118_alloc_free.pie	9	2	1	1	2	2	0	0
+conformance/cases/118_break_label.pie	6	5	3	2	5	4	0	0
+conformance/cases/119_continue_label.pie	6	0	3	1	5	3	0	0
+conformance/cases/119_string_ops.pie	5	5	0	0	0	0	0	0
+conformance/cases/11_logical_nonbool.pie	5	3	0	0	0	0	0	0
+conformance/cases/120_cast_chain.pie	4	4	0	0	0	0	0	0
+conformance/cases/120_extern_cc.pie	0	0	0	0	0	0	0	0
+conformance/cases/121_let_chain.pie	4	4	0	0	0	0	0	0
+conformance/cases/121_naked_fn.pie	0	0	0	0	0	0	0	0
+conformance/cases/122_struct_methods.pie	34	34	0	0	0	0	0	0
+conformance/cases/122_union_type.pie	4	4	0	0	0	0	0	0
+conformance/cases/123_for_inclusive.pie	5	0	2	1	3	2	0	0
+conformance/cases/123_multi_clause_fn.pie	36	34	8	7	15	14	0	0
+conformance/cases/124_closure_multi_arg.pie	23	23	0	0	0	0	1	1
+conformance/cases/124_higher_order.pie	29	29	0	0	0	0	3	3
+conformance/cases/125_closure_return.pie	16	12	0	0	0	0	2	0
+conformance/cases/125_effectful_print.pie	5	5	0	0	0	0	0	0
+conformance/cases/126_defer_scope.pie	26	12	5	4	9	8	0	0
+conformance/cases/126_recursive_let.pie	37	35	6	6	12	12	0	0
+conformance/cases/127_labeled_break.pie	19	5	7	4	11	8	0	0
+conformance/cases/127_match_int_ranges.pie	7	4	0	0	0	0	0	0
+conformance/cases/128_do_while_loop.pie	5	4	2	1	4	3	0	0
+conformance/cases/128_nested_closure.pie	24	21	0	0	0	0	2	0
+conformance/cases/129_const_expr.pie	3	3	0	0	0	0	0	0
+conformance/cases/129_effect_compose.pie	8	7	0	0	0	0	0	0
+conformance/cases/12_index_nonindex.pie	0	0	1	0	0	0	0	0
+conformance/cases/130_generic_constraint_multi.pie	0	0	0	0	0	0	0	0
+conformance/cases/130_newtype_wrapper.pie	2	2	0	0	0	0	0	0
+conformance/cases/131_module_type_use.pie	12	12	0	0	0	0	0	0
+conformance/cases/132_newtype_arith.pie	2	2	0	0	0	0	0	0
+conformance/cases/133_interface_default.pie	3	3	0	0	0	0	0	0
+conformance/cases/134_ub_divide.pie	31	29	6	6	12	12	0	0
+conformance/cases/135_ptr_null_check.pie	4	4	0	0	0	0	0	0
+conformance/cases/136_cast_chain.pie	3	3	0	0	0	0	0	0
+conformance/cases/137_bitwise_ops.pie	58	57	9	8	16	16	0	0
+conformance/cases/138_os_constants.pie	0	0	0	0	0	0	0	0
+conformance/cases/139_parse_helpers.pie	39	5	6	4	10	8	0	0
+conformance/cases/13_clean_recursive.pie	4	4	0	0	0	0	0	0
+conformance/cases/140_sorting.pie	45	0	6	3	9	6	0	0
+conformance/cases/141_hash_fns.pie	41	32	7	5	12	10	0	0
+conformance/cases/142_ring_buffer.pie	33	32	3	3	6	6	0	0
+conformance/cases/143_number_theory.pie	58	54	9	7	16	14	0	0
+conformance/cases/144_utf8.pie	30	21	5	4	9	8	0	0
+conformance/cases/145_struct_methods.pie	170	170	0	0	0	0	0	0
+conformance/cases/146_generic_pair.pie	0	0	0	0	0	0	0	0
+conformance/cases/147_effect_result.pie	55	51	6	4	10	8	0	0
+conformance/cases/148_multi_effect.pie	18	5	1	1	2	2	0	0
+conformance/cases/149_alloc_patterns.pie	29	4	6	3	9	6	0	0
+conformance/cases/14_clean_match.pie	4	3	0	0	0	0	0	0
+conformance/cases/150_comptime_consts.pie	0	0	0	0	0	0	0	0
+conformance/cases/151_if_then_break.pie	10	0	3	2	5	4	0	0
+conformance/cases/152_if_then_continue.pie	11	0	3	1	5	3	0	0
+conformance/cases/153_extern_puts.pie	1	1	0	0	0	0	0	0
+conformance/cases/154_extern_multi.pie	1	1	0	0	0	0	0	0
+conformance/cases/155_alloc_sizes.pie	6	6	0	0	0	0	0	0
+conformance/cases/156_nested_loop_break.pie	26	5	6	4	10	8	0	0
+conformance/cases/157_do_while_continue.pie	12	11	3	1	6	4	0	0
+conformance/cases/158_alloc_struct.pie	16	16	0	0	0	0	0	0
+conformance/cases/159_while_break_val.pie	7	0	3	2	5	4	0	0
+conformance/cases/15_effect_undeclared.pie	10	9	0	0	0	0	0	0
+conformance/cases/160_for_continue.pie	19	11	6	4	11	9	0	0
+conformance/cases/161_utf8_basics.pie	8	0	3	2	5	4	0	0
+conformance/cases/162_pointer_ops.pie	19	4	3	2	5	4	0	0
+conformance/cases/163_recursive_structs.pie	12	12	0	0	0	0	0	0
+conformance/cases/164_higher_order.pie	12	12	0	0	0	0	2	2
+conformance/cases/165_bit_manipulation.pie	58	57	12	9	21	18	0	0
+conformance/cases/166_string_processing.pie	33	13	8	5	13	10	0	0
+conformance/cases/167_math_ops.pie	60	55	9	8	17	16	0	0
+conformance/cases/168_effect_io.pie	12	0	1	1	2	2	0	0
+conformance/cases/169_nested_effects.pie	29	26	3	3	6	6	0	0
+conformance/cases/16_effect_declared_ok.pie	1	1	0	0	0	0	0	0
+conformance/cases/170_extern_math.pie	6	6	0	0	0	0	0	0
+conformance/cases/171_extern_stdio.pie	3	3	0	0	0	0	0	0
+conformance/cases/172_struct_array.pie	78	78	0	0	0	0	0	0
+conformance/cases/173_multi_return.pie	80	77	6	6	12	12	0	0
+conformance/cases/174_generics_constrained.pie	47	23	0	0	0	0	0	0
+conformance/cases/175_pattern_guards.pie	34	25	3	3	6	6	0	0
+conformance/cases/176_vm_opcodes.pie	49	49	4	4	8	8	0	0
+conformance/cases/177_bitops_advanced.pie	106	106	8	8	16	16	0	0
+conformance/cases/178_sorting_algorithms.pie	53	18	11	7	18	14	0	0
+conformance/cases/179_string_algo.pie	37	7	8	5	13	10	0	0
+conformance/cases/17_ub_bang.pie	17	16	3	3	6	6	0	0
+conformance/cases/180_closure_basics.pie	16	16	0	0	0	0	3	3
+conformance/cases/181_http_parse.pie	56	49	3	3	6	6	0	0
+conformance/cases/182_websocket.pie	63	59	8	8	17	17	0	0
+conformance/cases/183_dns_types.pie	58	57	4	4	8	8	0	0
+conformance/cases/184_memory_layout.pie	33	27	9	4	9	8	0	0
+conformance/cases/185_numeric_conversions.pie	16	13	0	0	0	0	0	0
+conformance/cases/186_atomic_ops.pie	14	13	0	0	0	0	0	0
+conformance/cases/187_fiber_basics.pie	36	35	5	5	10	10	0	0
+conformance/cases/188_channel_ops.pie	95	94	3	3	6	6	0	0
+conformance/cases/189_protocol_bits.pie	133	133	11	11	22	22	0	0
+conformance/cases/18_match_nonexhaustive.pie	1	1	0	0	0	0	0	0
+conformance/cases/190_gc_basics.pie	57	56	7	7	14	14	0	0
+conformance/cases/191_profiler_basics.pie	39	35	5	4	9	8	0	0
+conformance/cases/192_vm_execution.pie	91	91	4	4	8	8	0	0
+conformance/cases/193_crypto_basics.pie	100	100	10	10	20	20	0	0
+conformance/cases/194_compression.pie	65	62	5	4	9	8	0	0
+conformance/cases/195_matrix_ops.pie	58	10	7	4	11	8	0	0
+conformance/cases/196_break_label.pie	33	0	10	6	16	12	0	0
+conformance/cases/197_continue_label.pie	26	0	8	4	13	9	0	0
+conformance/cases/198_defer_basic.pie	23	13	0	0	0	0	0	0
+conformance/cases/199_label_for.pie	27	0	8	4	13	9	0	0
+conformance/cases/19_match_exhaustive_bool.pie	2	2	0	0	0	0	0	0
+conformance/cases/200_defer_with_ptr.pie	15	10	0	0	0	0	0	0
+conformance/cases/201_naked_fn.pie	0	0	0	0	0	0	0	0
+conformance/cases/202_offset_of.pie	7	7	0	0	0	0	0	0
+conformance/cases/203_defer_multi_scope.pie	27	18	0	0	0	0	0	0
+conformance/cases/204_struct_update.pie	70	70	0	0	0	0	0	0
+conformance/cases/205_struct_update_bool.pie	59	59	0	0	0	0	0	0
+conformance/cases/206_full_pipeline.pie	99	77	5	3	8	6	0	0
+conformance/cases/207_ascii_type_union.pie	13	10	0	0	0	0	0	0
+conformance/cases/208_multiarm_handler.pie	27	24	0	0	0	0	0	0
+conformance/cases/209_struct_field_index.pie	39	39	0	0	0	0	0	0
+conformance/cases/20_generic_constraint_ok.pie	2	2	0	0	0	0	0	0
+conformance/cases/210_perform_coerce.pie	11	0	4	2	6	4	0	0
+conformance/cases/211_ascii_union_inline.pie	14	9	0	0	0	0	0	0
+conformance/cases/21_generic_constraint_violated.pie	2	2	0	0	0	0	0	0
+conformance/cases/22_ord_constraint_ok.pie	4	3	0	0	0	0	0	0
+conformance/cases/23_named_struct_ok.pie	2	2	0	0	0	0	0	0
+conformance/cases/244_enum_payload_multi.pie	11	11	0	0	0	0	0	0
+conformance/cases/245_enum_payload_ok.pie	0	0	0	0	0	0	0	0
+conformance/cases/246_nested_generic_app.pie	4	4	0	0	0	0	0	0
+conformance/cases/248_union_field_write.pie	39	35	2	0	2	0	0	0
+conformance/cases/249_effect_row_polymorphism.pie	47	44	1	0	1	0	2	2
+conformance/cases/24_struct_field_mismatch.pie	7	7	0	0	0	0	0	0
+conformance/cases/250_enum_match_sealed.pie	17	17	0	0	0	0	0	0
+conformance/cases/251_enum_arm_order.pie	6	2	0	0	0	0	0	0
+conformance/cases/253_enum_clause_patterns.pie	21	17	0	0	0	0	0	0
+conformance/cases/254_slice_basics.pie	71	56	4	1	5	2	0	0
+conformance/cases/255_mutable_globals.pie	48	48	1	1	2	2	0	0
+conformance/cases/256_union_intersect_nested.pie	3	3	0	0	0	0	0	0
+conformance/cases/257_comptime_stage_generic.pie	5	4	1	1	2	2	0	0
+conformance/cases/258_effect_handler_multi_op.pie	39	34	2	0	2	0	0	0
+conformance/cases/259_hybrid_hose_untyped.pie	669	612	34	4	33	9	0	0
+conformance/cases/25_struct_unknown_field.pie	0	0	0	0	0	0	0	0
+conformance/cases/260_lint_self_assign.pie	1	1	0	0	0	0	0	0
+conformance/cases/261_lint_const_condition.pie	1	1	0	0	0	0	0	0
+conformance/cases/262_clean_identities.pie	1	1	0	0	0	0	0	0
+conformance/cases/26_mutate_immutable.pie	0	0	0	0	0	0	0	0
+conformance/cases/27_assign_type_mismatch.pie	0	0	0	0	0	0	0	0
+conformance/cases/28_return_type_mismatch.pie	0	0	0	0	0	0	0	0
+conformance/cases/29_union_subtype_ok.pie	2	2	0	0	0	0	0	0
+conformance/cases/30_union_subtype_bad.pie	2	2	0	0	0	0	0	0
+conformance/cases/31_intersect_subtype_ok.pie	1	1	0	0	0	0	0	0
+conformance/cases/32_handler_discharge_ok.pie	19	17	1	0	1	0	0	0
+conformance/cases/33_handler_partial_leak.pie	24	21	2	0	2	0	0	0
+conformance/cases/34_open_row_ok.pie	0	0	0	0	0	0	0	0
+conformance/cases/35_match_no_catchall.pie	2	2	0	0	0	0	0	0
+conformance/cases/36_deref_nonpointer.pie	0	0	0	0	0	0	0	0
+conformance/cases/37_deref_pointer_ok.pie	1	1	0	0	0	0	0	0
+conformance/cases/38_shift_float.pie	0	0	1	0	0	0	0	0
+conformance/cases/39_compare_kinds.pie	0	0	1	0	0	0	0	0
+conformance/cases/40_cast_ok.pie	1	1	0	0	0	0	0	0
+conformance/cases/41_matmul_mismatch.pie	0	0	0	0	0	0	0	0
+conformance/cases/42_nested_generic_ok.pie	4	4	0	0	0	0	0	0
+conformance/cases/43_if_literal_adapts.pie	3	2	0	0	0	0	0	0
+conformance/cases/44_if_typed_branch_warns.pie	3	2	0	0	0	0	0	0
+conformance/cases/45_match_literal_adapts.pie	1	1	0	0	0	0	0	0
+conformance/cases/46_enum_guidance.pie	0	0	0	0	0	0	0	0
+conformance/cases/48_trait_guidance.pie	0	0	0	0	0	0	0	0
+conformance/cases/49_realistic_vm.pie	43	32	6	5	11	10	0	0
+conformance/cases/50_realistic_kernel.pie	33	33	3	3	6	6	0	0
+conformance/cases/51_generic_struct.pie	0	0	0	0	0	0	0	0
+conformance/cases/52_generic_struct_two.pie	0	0	0	0	0	0	0	0
+conformance/cases/53_generic_struct_concrete.pie	5	4	0	0	0	0	0	0
+conformance/cases/54_recursive_generic.pie	0	0	0	0	0	0	0	0
+conformance/cases/55_generic_map.pie	0	0	0	0	0	0	0	0
+conformance/cases/56_concrete_field_still_warns.pie	0	0	0	0	0	0	0	0
+conformance/cases/57_cross_module_generic_type.pie	0	0	0	0	0	0	0	0
+conformance/cases/58_use_alias.pie	2	2	0	0	0	0	0	0
+conformance/cases/59_cross_module_collision.pie	3	3	0	0	0	0	0	0
+conformance/cases/60_str_primitive.pie	0	0	0	0	0	0	0	0
+conformance/cases/61_aggregate_cmp_warns.pie	1	1	0	0	0	0	0	0
+conformance/cases/62_bool_order_warns.pie	1	1	0	0	0	0	0	0
+conformance/cases/63_union_exhaustive_clean.pie	11	11	0	0	0	0	0	0
+conformance/cases/64_call_nonfn_warns.pie	0	0	1	0	0	0	0	0
+conformance/cases/65_fn_param_call_clean.pie	4	4	0	0	0	0	1	1
+conformance/cases/66_pgen_metavars.pie	0	0	0	0	0	0	0	0
+conformance/cases/67_rewrite_metavars.pie	0	0	0	0	0	0	0	0
+conformance/cases/68_rank3_tensor.pie	35	35	0	0	0	0	0	0
+conformance/cases/69_tensor_elemwise_mismatch.pie	0	0	0	0	0	0	0	0
+conformance/cases/71_irdl_dialect_clean.pie	0	0	0	0	0	0	0	0
+conformance/cases/73_irdl_lowering.pie	2	2	0	0	0	0	0	0
+conformance/cases/74_handler_resume.pie	20	19	1	0	1	0	0	0
+conformance/cases/75_with_binding.pie	2	2	0	0	0	0	0	0
+conformance/cases/76_irdl_multirule.pie	2	2	0	0	0	0	0	0
+conformance/cases/77_ffi_attrs.pie	1	1	0	0	0	0	0	0
+conformance/cases/78_standalone_graph.pie	0	0	0	0	0	0	0	0
+conformance/cases/79_irdl_guarded.pie	3	3	0	0	0	0	0	0
+conformance/cases/80_irdl_variadic.pie	1	1	0	0	0	0	0	0
+conformance/cases/81_clause_guard_typed.pie	3	3	0	0	0	0	0	0
+conformance/cases/82_xmod_arg_check.pie	2	2	1	0	0	0	0	0
+conformance/cases/83_xmod_field_check.pie	0	0	0	0	0	0	0	0
+conformance/cases/84_ascii_union_guidance.pie	0	0	0	0	0	0	0	0
+conformance/cases/85_unsafe_block.pie	2	2	1	0	1	0	0	0
+conformance/cases/86_unchecked_block.pie	1	1	1	0	1	0	0	0
+conformance/cases/87_sizeof_type.pie	0	0	0	0	0	0	0	0
+conformance/cases/88_alloc_free.pie	1	1	0	0	0	0	0	0
+conformance/cases/89_transmute.pie	2	2	0	0	0	0	0	0
+conformance/cases/90_poison_freeze.pie	1	1	0	0	0	0	0	0
+conformance/cases/91_trap_assume.pie	19	16	3	3	6	6	0	0
+conformance/cases/92_ptr_arith.pie	5	5	0	0	0	0	0	0
+conformance/cases/93_address_of.pie	3	3	0	0	0	0	0	0
+conformance/cases/94_struct_update.pie	9	9	0	0	0	0	0	0
+conformance/cases/95_nested_struct.pie	4	4	0	0	0	0	0	0
+conformance/cases/96_while_loop.pie	5	0	2	1	3	2	0	0
+conformance/cases/97_for_range.pie	4	3	2	1	3	2	0	0
+conformance/cases/98_do_while.pie	4	3	2	1	4	3	0	0
+conformance/cases/99_break_value.pie	10	0	3	2	5	4	0	0
+examples/01_comptime_generic_specialization.pie	171	155	18	11	29	22	0	0
+examples/02_algebraic_effects_state_logger.pie	247	192	21	5	26	10	0	0
+examples/03_hose_prompt_dynamic_wind.pie	130	104	13	3	14	6	0	0
+examples/04_stdlib_collections_crypto.pie	637	597	73	35	93	73	0	0
+examples/05_modal_stage_checker.pie	433	415	40	17	47	34	0	0
+examples/algebraic_async_io.pie	289	285	4	1	5	2	0	0
+examples/allocator.pie	227	218	19	3	17	6	0	0
+examples/checks_demo.pie	6	4	0	0	0	0	0	0
+examples/effect_demo.pie	37	34	2	0	1	0	0	0
+examples/fib.pie	71	57	13	9	21	18	0	0
+examples/generics_demo.pie	6	6	0	0	0	0	0	0
+examples/hose_async_showcase.pie	445	418	23	11	29	22	0	0
+examples/hybrid_scoped_effects_showcase.pie	40	30	9	4	10	8	0	0
+examples/integration.pie	60	55	1	0	1	0	0	0
+examples/irdl_showcase.pie	6	6	0	0	0	0	0	0
+examples/json.pie	65	55	4	0	1	0	0	0
+examples/member_demo.pie	18	17	0	0	0	0	0	0
+examples/micro_c.pie	98	93	12	9	20	18	0	0
+examples/mlcee_contextual_effects_showcase.pie	798	734	37	6	42	14	0	0
+examples/operator_demo.pie	46	45	6	6	12	12	0	0
+examples/pgen_demo.pie	0	0	0	0	0	0	0	0
+examples/pride/template.pie	187	153	25	17	40	34	0	0
+examples/resolve_demo.pie	30	26	3	0	3	0	0	0
+examples/rewrite_demo.pie	6	5	0	0	0	0	0	0
+examples/rfc_number.pie	111	100	14	6	24	17	0	0
+examples/showcase.pie	137	128	13	8	20	17	0	0
+examples/sigils.pie	51	49	1	0	0	0	0	0
+examples/ssi_demo.pie	13	5	4	3	8	7	0	0
+examples/tensor_demo.pie	0	0	0	0	0	0	0	0
+examples/time_calendar_showcase.pie	107	103	7	7	14	14	0	0
+examples/tokei/languages.pie	4788	4704	27	7	24	14	0	0
+examples/tokei/model.pie	2362	2362	16	16	16	16	0	0
+examples/tokei/stress.pie	3856	3506	350	350	700	700	0	0
+examples/typecheck_demo.pie	7	5	0	0	0	0	0	0
+examples/union_intersection_showcase.pie	2	2	0	0	0	0	0	0
+examples/vec_math_showcase.pie	139	133	12	10	22	20	0	0
+legacy/tests/air/bounds/loop.pie	31	28	8	2	10	4	0	0
+legacy/tests/air/bounds/nested.pie	18	11	2	0	2	0	0	0
+legacy/tests/air/bounds/unchecked.pie	11	9	2	0	1	0	0	0
+legacy/tests/air3/prog/ag01_wide_struct.pie	256	255	3	3	6	6	0	0
+legacy/tests/air3/prog/ag02_nested_wide_aggregates.pie	408	400	4	0	4	0	0	0
+legacy/tests/air3/prog/ar01_repeat.pie	861	846	10	4	14	8	0	0
+legacy/tests/air3/prog/ar02_array_by_value_200.pie	407	404	6	0	5	0	0	0
+legacy/tests/air3/prog/ar03_long_array_literal.pie	315	308	3	0	3	0	0	0
+legacy/tests/air3/prog/at01_atomics.pie	29	29	0	0	0	0	0	0
+legacy/tests/air3/prog/at02_decl_attrs.pie	32	30	1	0	1	0	0	0
+legacy/tests/air3/prog/cc01_fn_value.pie	34	34	1	0	0	0	1	1
+legacy/tests/air3/prog/cl01_escaping_closure.pie	207	202	2	0	2	0	5	5
+legacy/tests/air3/prog/dy01_static_vtable.pie	200	198	1	0	1	0	3	3
+legacy/tests/air3/prog/dy02_dyn_trait_objects.pie	109	106	4	1	5	2	4	4
+legacy/tests/air3/prog/fe01_for_each.pie	81	33	11	6	18	13	0	0
+legacy/tests/air3/prog/fe02_air_validity_pin.pie	115	89	17	10	29	22	0	0
+legacy/tests/air3/prog/fe03_offsetof.pie	0	0	13	0	10	0	0	0
+legacy/tests/air3/prog/fe04_join_binders.pie	22	15	9	5	14	10	0	0
+legacy/tests/air3/prog/fx02_abort_deep.pie	25	24	1	0	1	0	0	0
+legacy/tests/air3/prog/fx03_deep_handler.pie	46	44	3	0	3	0	0	0
+legacy/tests/air3/prog/fx04_cond_resume.pie	33	31	2	1	3	2	0	0
+legacy/tests/air3/prog/fx05_recursive_handle.pie	30	29	1	0	1	0	0	0
+legacy/tests/air3/prog/fx06_abort_in_closure.pie	38	37	1	0	1	0	2	2
+legacy/tests/air3/prog/gl01_const_globals.pie	179	175	3	1	4	2	0	0
+legacy/tests/air3/prog/gl02_const_table_256.pie	1070	1066	11	5	16	10	0	0
+legacy/tests/air3/prog/if01_impl_methods.pie	28	26	1	0	0	0	0	0
+legacy/tests/air3/prog/if02_bare_method_call.pie	35	35	0	0	0	0	0	0
+legacy/tests/air3/prog/li01_literal_vars.pie	42	36	6	1	3	2	0	0
+legacy/tests/air3/prog/msp01_quote_splice.pie	27	25	0	0	0	0	2	1
+legacy/tests/air3/prog/par01_offside_else.pie	9	9	1	1	3	3	0	0
+legacy/tests/air3/prog/pw01_target_width.pie	19	14	0	0	0	0	0	0
+legacy/tests/air3/prog/sl01_subslices.pie	99	83	5	1	6	2	0	0
+legacy/tests/air3/prog/sl02_range_trap.pie	29	24	1	0	1	0	0	0
+legacy/tests/air3/prog/tp01_tuples.pie	20	16	1	0	0	0	0	0
+legacy/tests/air3/prog/wd01_wide_sigs.pie	79	77	1	0	0	0	0	0
+legacy/tests/air3/prog/wd02_wide_signatures.pie	380	379	0	0	0	0	1	0
+legacy/tests/air3/prog_fs/fs01_start.pie	4	4	1	0	0	0	0	0
+legacy/tests/air3/prog_fs/fs03_own_runtime.pie	16458	16458	10	10	14	14	1	1
+legacy/tests/air3/prog_fs32/fs32_01_int80.pie	4	4	1	0	0	0	0	0
+legacy/tests/air3/prog_native/bf01_block_splice.pie	3	0	1	0	1	0	0	0
+legacy/tests/air3/prog_native/ef01_nontail_resume.pie	32	31	1	0	1	0	0	0
+legacy/tests/air3/prog_native/ef02_return_arm.pie	32	31	1	0	1	0	0	0
+legacy/tests/air3/prog_native/ef03_nested_nontail.pie	57	55	2	0	2	0	0	0
+legacy/tests/air3/prog_native/ef04_generator_sum.pie	30	27	3	1	4	2	0	0
+legacy/tests/air3/prog_native/ef05_many_handles_abort.pie	64	60	10	8	18	16	0	0
+legacy/tests/air3/prog_native/ef06_resume_forms.pie	40	35	2	0	2	0	0	0
+legacy/tests/air3/prog_native/ef07_resume_twice_traps.pie	30	28	1	0	1	0	0	0
+legacy/tests/air3/prog_native/ef08_one_shot_behind_answer.pie	40	39	2	1	3	2	0	0
+legacy/tests/air3/prog_native/ep01_epoll_records.pie	332	249	24	6	25	16	0	0
+legacy/tests/air3/prog_native/ep02_uring_records.pie	201	189	14	3	12	6	0	0
+legacy/tests/air3/prog_native/rd01_reduction_split.pie	31	25	10	4	14	8	0	0
+legacy/tests/air3/prog_native/rd02_split_two_accs.pie	20	17	6	2	8	4	0	0
+legacy/tests/air3/prog_native/si01_string_interp.pie	102	94	10	9	21	20	0	0
+legacy/tests/air3/prog_native/si02_interp_str.pie	60	55	6	5	11	10	0	0
+legacy/tests/air3/prog_native/tls01_thread_local.pie	28	28	0	0	0	0	0	0
+legacy/tests/lowering/alias_value.pie	1	1	0	0	0	0	0	0
+legacy/tests/lowering/alloc_scalar.pie	5	5	0	0	0	0	0	0
+legacy/tests/lowering/bounds_checked.pie	12	12	1	0	1	0	0	0
+legacy/tests/lowering/bounds_proven.pie	11	9	1	0	1	0	0	0
+legacy/tests/lowering/c01_field_assign.pie	12	11	0	0	0	0	0	0
+legacy/tests/lowering/c02_compound_assign.pie	1	0	0	0	0	0	0	0
+legacy/tests/lowering/c03_array_store.pie	12	12	0	0	0	0	0	0
+legacy/tests/lowering/c04_while.pie	14	11	5	2	7	4	0	0
+legacy/tests/lowering/c05_for_range.pie	4	1	2	1	3	2	0	0
+legacy/tests/lowering/c06_loop_break.pie	8	1	3	2	5	4	0	0
+legacy/tests/lowering/c07_continue.pie	19	17	6	4	11	9	0	0
+legacy/tests/lowering/c08_match_guard.pie	6	5	0	0	0	0	0	0
+legacy/tests/lowering/c09_match_dense.pie	5	5	0	0	0	0	0	0
+legacy/tests/lowering/c10_enum_match.pie	14	14	0	0	0	0	0	0
+legacy/tests/lowering/c11_higher_order.pie	14	14	0	0	0	0	1	1
+legacy/tests/lowering/c12_tuple.pie	10	9	0	0	0	0	0	0
+legacy/tests/lowering/c13_syscall_exit.pie	1	1	0	0	0	0	0	0
+legacy/tests/lowering/c14_syscall_value.pie	4	3	1	0	1	0	0	0
+legacy/tests/lowering/c15_comptime.pie	0	0	0	0	0	0	0	0
+legacy/tests/lowering/c16_recursion.pie	9	8	1	0	1	0	0	0
+legacy/tests/lowering/c18_nested_struct.pie	15	14	0	0	0	0	0	0
+legacy/tests/lowering/c19_ptr_store.pie	3	2	0	0	0	0	0	0
+legacy/tests/lowering/c20_cast_widths.pie	0	0	0	0	0	0	0	0
+legacy/tests/lowering/c21_interface_impl.pie	6	6	0	0	0	0	0	0
+legacy/tests/lowering/c22_generic.pie	1	1	0	0	0	0	0	0
+legacy/tests/lowering/c23_short_circuit.pie	5	0	2	0	2	0	0	0
+legacy/tests/lowering/c24_if_expr.pie	3	0	1	1	2	2	0	0
+legacy/tests/lowering/c25_mut_global.pie	15	15	0	0	0	0	0	0
+legacy/tests/lowering/coerce_pp.pie	6	4	1	0	0	0	0	0
+legacy/tests/lowering/coerce_pt.pie	2	2	1	0	0	0	0	0
+legacy/tests/lowering/e01_handle_resume.pie	32	31	1	0	1	0	0	0
+legacy/tests/lowering/e02_handle_abort.pie	21	19	1	0	1	0	0	0
+legacy/tests/lowering/e03_resume_kw.pie	20	18	2	0	2	0	0	0
+legacy/tests/lowering/e04_two_ops.pie	41	38	1	0	1	0	0	0
+legacy/tests/lowering/e05_nested_handlers.pie	45	43	3	0	3	0	0	0
+legacy/tests/lowering/e06_pure_in_handler.pie	19	17	1	0	1	0	0	0
+legacy/tests/lowering/h01_prompt_stdlib.pie	4	4	1	0	0	0	0	0
+legacy/tests/lowering/m01_comptime_fold.pie	0	0	0	0	0	0	0	0
+legacy/tests/lowering/m02_quote_splice.pie	7	7	0	0	0	0	0	0
+legacy/tests/lowering/m03_comptime_arith.pie	0	0	0	0	0	0	0	0
+legacy/tests/lowering/posttest_marker.pie	4	3	2	1	4	3	0	0
+legacy/tests/lowering/wide_refut.pie	3	3	0	0	0	0	0	0
+legacy/tests/modules/basic/helper.pie	1	1	0	0	0	0	0	0
+legacy/tests/modules/nested/geom/util.pie	1	1	0	0	0	0	0	0
+legacy/tests/modules/stdlib/main.pie	108	98	20	15	34	30	0	0
+legacy/tests/modules/types/shapes.pie	16	16	0	0	0	0	0	0
+tests/pfront/01_match_inline.pie	8	6	0	0	0	0	0	0
+tests/pfront/02_bitor_in_arm.pie	20	20	3	3	6	6	0	0
+tests/pfront/03_continuation.pie	27	20	0	0	0	0	0	0
+tests/pfront/04_let_block_init.pie	2	2	1	1	3	3	0	0
+tests/pfront/05_then_brace.pie	4	3	0	0	0	0	0	0
+tests/pfront/06_if_then_multiline.pie	0	0	1	1	2	2	0	0
+tests/pfront/07_crossmod.pie	2	2	0	0	0	0	0	0
+tests/pfront/09_nonexhaustive.pie	2	2	0	0	0	0	0	0
+tests/pfront/100_records_semantics.pie	0	0	0	0	0	0	0	0
+tests/pfront/101_records_wide.pie	0	0	0	0	0	0	0	0
+tests/pfront/102_semantic_types.pie	1	1	3	0	1	0	0	0
+tests/pfront/107_uninhabited_let.pie	0	0	0	0	0	0	0	0
+tests/pfront/109_null_singleton.pie	0	0	0	0	0	0	0	0
+tests/pfront/10_consteval.pie	0	0	0	0	0	0	0	0
+tests/pfront/110_builtin_type_coverage.pie	0	0	0	0	0	0	0	0
+tests/pfront/111_strict_types_promote.pie	1	1	0	0	0	0	0	0
+tests/pfront/112_fn_value_hint.pie	28	28	1	0	0	0	1	1
+tests/pfront/114_width128.pie	0	0	0	0	0	0	0	0
+tests/pfront/115_never_direction.pie	0	0	2	0	0	0	0	0
+tests/pfront/116_generic_instantiation.pie	39	39	0	0	0	0	0	0
+tests/pfront/117_diag_messages_distinct.pie	4	4	2	0	0	0	0	0
+tests/pfront/118_let_binding_type_cached.pie	11	10	1	0	0	0	0	0
+tests/pfront/119_field_init_and_repeat.pie	587	585	0	0	0	0	0	0
+tests/pfront/120_lambda_typed.pie	16	16	1	0	0	0	0	0
+tests/pfront/121_oneline_return_checked.pie	4	4	2	0	0	0	0	0
+tests/pfront/122_interp_typed.pie	95	82	7	7	16	16	0	0
+tests/pfront/123_perform_handle_typed.pie	36	33	3	0	2	0	0	0
+tests/pfront/124_quote_typed.pie	14	14	1	0	0	0	0	0
+tests/pfront/125_assume_freeze_typed.pie	4	3	0	0	0	0	0	0
+tests/pfront/126_machine_ops_typed.pie	8	8	3	0	0	0	0	0
+tests/pfront/127_destructure_typed.pie	20	10	2	0	0	0	0	0
+tests/pfront/128_match_binds_typed.pie	30	20	2	0	0	0	0	0
+tests/pfront/129_for_binder_typed.pie	32	26	5	1	6	2	0	0
+tests/pfront/130_float_literal_adapts.pie	1	1	0	0	0	0	0	0
+tests/pfront/131_method_typed.pie	2	2	1	0	0	0	0	0
+tests/pfront/132_struct_lit_fields.pie	24	24	0	0	0	0	0	0
+tests/pfront/133_variant_payload.pie	10	10	1	0	0	0	0	0
+tests/pfront/134_struct_pattern_field.pie	2	2	0	0	0	0	0	0
+tests/pfront/135_array_length.pie	12	12	2	0	0	0	0	0
+tests/pfront/136_array_to_slice.pie	31	31	1	0	0	0	0	0
+tests/pfront/137_slice_type.pie	59	44	2	0	2	0	0	0
+tests/pfront/138_non_callable.pie	22	22	9	0	0	0	0	0
+tests/pfront/139_index_base.pie	53	49	5	0	3	0	0	0
+tests/pfront/13_typemismatch.pie	1	1	0	0	0	0	0	0
+tests/pfront/140_for_iterable.pie	41	35	18	4	12	8	0	0
+tests/pfront/141_unary_operands.pie	17	11	2	0	0	0	0	0
+tests/pfront/14_arity.pie	1	1	1	0	0	0	0	0
+tests/pfront/16_cast_trunc.pie	0	0	0	0	0	0	0	0
+tests/pfront/17_recursion.pie	11	11	0	0	0	0	0	0
+tests/pfront/18_flow.pie	10	1	4	2	6	4	0	0
+tests/pfront/20_do_block.pie	5	4	3	2	5	4	0	0
+tests/pfront/21_nested_init_if.pie	8	6	2	2	4	4	0	0
+tests/pfront/22_visibility.pie	1	1	0	0	0	0	0	0
+tests/pfront/23_kw_field_name.pie	13	12	0	0	0	0	0	0
+tests/pfront/24_kw_module_type.pie	0	0	0	0	0	0	0	0
+tests/pfront/25_qualified_struct_lit.pie	5	4	0	0	0	0	0	0
+tests/pfront/26_effects_perform.pie	5	5	0	0	0	0	0	0
+tests/pfront/30_gradual_sort.pie	0	0	1	0	0	0	0	0
+tests/pfront/31_trs_rule.pie	0	0	0	0	0	0	0	0
+tests/pfront/32b_irdl_lowering.pie	1	1	0	0	0	0	0	0
+tests/pfront/33_comptime_let.pie	0	0	0	0	0	0	0	0
+tests/pfront/34_exhaustive_witness.pie	2	2	0	0	0	0	0	0
+tests/pfront/35_egraph_rewrite.pie	1	1	0	0	0	0	0	0
+tests/pfront/38_immutable_assign.pie	0	0	0	0	0	0	0	0
+tests/pfront/39_ptr_field_write.pie	2	2	0	0	0	0	0	0
+tests/pfront/41_decided_branch.pie	3	0	0	0	0	0	0	0
+tests/pfront/42_opt_algebraic.pie	1	0	0	0	0	0	0	0
+tests/pfront/43_opt_dce.pie	0	0	0	0	0	0	0	0
+tests/pfront/44_opt_purity.pie	1	1	0	0	0	0	0	0
+tests/pfront/45_opt_branch.pie	0	0	1	0	1	0	0	0
+tests/pfront/46_liveness_loop.pie	7	1	2	1	3	2	0	0
+tests/pfront/47_liveness_local.pie	3	1	0	0	0	0	0	0
+tests/pfront/48_opt_cascade.pie	0	0	0	0	0	0	0	0
+tests/pfront/49_kw_tail_binder.pie	22	22	3	3	6	6	0	0
+tests/pfront/50_qualified_call.pie	1	1	0	0	0	0	0	0
+tests/pfront/51_semi_fields.pie	1	1	0	0	0	0	0	0
+tests/pfront/52_kw_handle_arg.pie	1	1	0	0	0	0	0	0
+tests/pfront/53_resume_juxtapose.pie	18	16	2	0	2	0	0	0
+tests/pfront/54_upper_binder.pie	9	9	0	0	0	0	0	0
+tests/pfront/55_array_repeat.pie	0	0	0	0	0	0	0	0
+tests/pfront/56_while_then.pie	11	0	4	2	6	4	0	0
+tests/pfront/57_mut_tuple_pat.pie	12	12	0	0	0	0	0	0
+tests/pfront/58_kw_stage_field.pie	7	7	1	0	0	0	0	0
+tests/pfront/59_cast_bitor.pie	26	26	3	3	6	6	0	0
+tests/pfront/60_wrapped_cond.pie	34	34	6	6	13	13	0	0
+tests/pfront/61_nested_inline_else.pie	35	27	2	2	4	4	0	0
+tests/pfront/62_polymorphism.pie	3	3	0	0	0	0	0	0
+tests/pfront/63_modsys.pie	5	5	0	0	0	0	0	0
+tests/pfront/64_then_stmt_kw.pie	14	1	6	3	10	7	0	0
+tests/pfront/65_op_continuation.pie	9	9	0	0	0	0	0	0
+tests/pfront/66_inline_let_chain.pie	7	7	0	0	0	0	0	0
+tests/pfront/67_interface_self.pie	0	0	0	0	0	0	0	0
+tests/pfront/68_brace_semi_close.pie	4	2	1	1	3	3	0	0
+tests/pfront/69_alias_collision.pie	4	4	0	0	0	0	0	0
+tests/pfront/70_comment_in_braces.pie	5	4	0	0	0	0	0	0
+tests/pfront/71_elseif_init.pie	42	24	6	6	18	18	0	0
+tests/pfront/72_implicit_block_leak.pie	65	56	3	3	8	8	0	0
+tests/pfront/73_soft_then_kw.pie	12	7	0	0	0	0	0	0
+tests/pfront/74_hanging_indent_stack.pie	82	61	3	3	6	6	0	0
+tests/pfront/75_local_shadows_module.pie	10	10	0	0	0	0	0	0
+tests/pfront/76_numeric_suffix_hex.pie	0	0	0	0	0	0	0	0
+tests/pfront/77_field_types.pie	10	10	0	0	0	0	0	0
+tests/pfront/78_inline_then_chain_siblings.pie	33	17	1	1	9	9	0	0
+tests/pfront/79_constfold.pie	1	1	0	0	0	0	0	0
+tests/pfront/79_trs_scoped.pie	2	2	0	0	0	0	0	0
+tests/pfront/80_trs_guards.pie	4	4	0	0	0	0	0	0
+tests/pfront/81_trs_confluence.pie	6	4	0	0	0	0	0	0
+tests/pfront/83_nbe_normalise.pie	52	45	3	0	1	0	3	0
+tests/pfront/84_eclass_analysis.pie	3	3	0	0	0	0	0	0
+tests/pfront/85_ub_poison.pie	27	4	5	2	6	4	0	0
+tests/pfront/86_sct_termination.pie	83	70	13	3	14	6	0	0
+tests/pfront/88_handlers.pie	148	138	13	2	14	4	0	0
+tests/pfront/89_closures.pie	23	22	3	0	0	0	0	0
+tests/pfront/90_cps.pie	57	43	7	4	10	8	0	0
+tests/pfront/91_matching.pie	72	62	0	0	0	0	0	0
+tests/pfront/92_quals.pie	29	27	1	0	0	0	0	0
+tests/pfront/93_commute.pie	90	31	16	9	25	18	0	0
+tests/pfront/95_schedsink.pie	5	5	0	0	0	0	0	0
+tests/pfront/96_interp.pie	152	135	9	9	20	20	0	0
+tests/pfront/96_session.pie	588	565	34	13	39	26	0	0
+tests/pfront/97_hered.pie	71	61	4	2	6	4	1	0
+tests/pfront/97_modal_fmt.pie	75	55	14	10	22	20	0	0
+tests/pfront/98_dataflow.pie	10	5	3	2	5	4	0	0
+tests/pfront/99_ssa_cfg.pie	4	0	3	2	5	4	0	0
+tests/pfront/air4/add_u32.pie	1	1	0	0	0	0	0	0
+tests/pfront/air4/calls.pie	2	2	0	0	0	0	0	0
+tests/pfront/air4/casts.pie	3	3	0	0	0	0	0	0
+tests/pfront/air4/eq_u32.pie	1	1	0	0	0	0	0	0
+tests/pfront/air4/floats.pie	7	7	0	0	0	0	0	0
+tests/pfront/air4/if_u32.pie	1	1	0	0	0	0	0	0
+tests/pfront/air4/mul_u32.pie	1	1	0	0	0	0	0	0
+tests/pfront/air4/ptrs.pie	8	8	0	0	0	0	0	0
+tests/pfront/air4/signed_lt_i32.pie	3	2	0	0	0	0	0	0
+tests/pfront/air4/sub_u32.pie	1	1	0	0	0	0	0	0
+tests/pfront/air4/temp_collision.pie	1	1	0	0	0	0	0	0
+tests/pfront/air4/ult_u32.pie	1	1	0	0	0	0	0	0
+tests/pfront/bug/fixed/layout_elseif_nest.pie	12	6	1	1	9	9	0	0
+tests/pfront/bug/min/char_classify.pie	25	15	0	0	0	0	0	0
+tests/pfront/bug/min/float_repro.pie	16	9	1	1	4	4	0	0
+tests/pfront/bug/min/if_deep_nest_then.pie	19	8	0	0	0	0	0	0
+tests/pfront/bug/min/if_then_chain.pie	5	5	0	0	0	0	0	0
+tests/pfront/bug/min/if_then_init.pie	17	10	1	1	4	4	0	0
+tests/pfront/coll/lib.pie	1	1	0	0	0	0	0	0
+tests/pfront/coll/pkg.pie	0	0	0	0	0	0	0	0
+tests/pfront/coll/pkg/pkg.pie	0	0	0	0	0	0	0	0
+tests/pfront/fuzz/bare_cr.pie	0	0	0	0	0	0	0	0
+tests/pfront/fuzz/dup_fn.pie	0	0	0	0	0	0	0	0
+tests/pfront/fuzz/emoji.pie	0	0	0	0	0	0	0	0
+tests/pfront/fuzz/empty.pie	0	0	0	0	0	0	0	0
+tests/pfront/fuzz/f_trs_nonterminating_min.pie	0	0	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s00_0001.pie	0	0	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s00_0002.pie	0	0	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s00_0003.pie	0	0	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s00_0017.pie	0	0	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s00_0064.pie	0	0	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s00_0065.pie	0	0	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s00_0100.pie	0	0	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s00_0257.pie	0	0	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s01_0001.pie	1	1	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s02_0001.pie	1	1	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s02_0002.pie	2	2	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s02_0003.pie	3	3	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s02_0017.pie	17	17	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s02_0064.pie	64	64	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s02_0065.pie	65	65	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s02_0100.pie	100	100	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s02_0257.pie	257	257	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s02_0700.pie	700	700	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s04_0001.pie	0	0	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s04_0002.pie	0	0	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s04_0003.pie	0	0	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s04_0017.pie	0	0	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s04_0064.pie	0	0	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s04_0065.pie	0	0	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s04_0100.pie	0	0	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s04_0257.pie	0	0	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s04_0700.pie	0	0	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s06_0001.pie	0	0	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s06_0002.pie	0	0	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s06_0003.pie	0	0	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s06_0017.pie	0	0	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s06_0064.pie	0	0	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s06_0065.pie	0	0	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s06_0100.pie	0	0	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s06_0257.pie	0	0	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s06_0700.pie	0	0	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s07_0001.pie	0	0	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s07_0002.pie	0	0	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s07_0003.pie	0	0	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s07_0017.pie	0	0	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s07_0064.pie	0	0	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s07_0065.pie	0	0	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s07_0100.pie	0	0	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s07_0257.pie	0	0	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s07_0700.pie	0	0	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s08_0001.pie	1	1	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s08_0002.pie	2	2	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s08_0003.pie	3	3	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s08_0017.pie	17	17	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s08_0064.pie	64	64	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s08_0065.pie	65	65	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s08_0100.pie	100	100	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s08_0257.pie	257	257	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s08_0700.pie	700	700	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s09_0001.pie	0	0	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s09_0002.pie	0	0	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s09_0003.pie	0	0	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s09_0017.pie	0	0	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s09_0064.pie	0	0	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s09_0065.pie	0	0	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s09_0100.pie	0	0	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s09_0257.pie	0	0	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s09_0700.pie	0	0	0	0	0	0	0	0
+tests/pfront/fuzz/huge_int.pie	0	0	0	0	0	0	0	0
+tests/pfront/fuzz/lone_surrogate_ish.pie	0	0	0	0	0	0	0	0
+tests/pfront/fuzz/no_mod.pie	0	0	0	0	0	0	0	0
+tests/pfront/fuzz/only_indent.pie	0	0	0	0	0	0	0	0
+tests/pfront/fuzz/only_mod.pie	0	0	0	0	0	0	0	0
+tests/pfront/fuzz/utf8_ident.pie	0	0	0	0	0	0	0	0
+tests/pfront/lib/math.pie	1	1	0	0	0	0	0	0
+tests/pfront/mod1/thing.pie	0	0	0	0	0	0	0	0
+tests/pfront/modsys/lib.pie	1	1	0	0	0	0	0	0
+tests/pfront/modsys/sub/deep.pie	2	2	0	0	0	0	0	0
+tests/pfront/stress/s01_typealgebra.pie	19	12	1	0	0	0	0	0
+tests/pfront/stress/s02_metaprog.pie	167	166	9	3	7	6	0	0
+tests/pfront/stress/s03_effects_data.pie	201	174	10	0	8	0	0	0
+tests/pfront/syntax/x01_precedence_matrix.pie	1971	1835	47	11	22	22	0	0
+tests/pfront/syntax/x02_unicode_ops.pie	27	23	0	0	0	0	0	0
+tests/pfront/syntax/x03_control_flow.pie	46	14	18	7	26	16	0	0
+tests/pfront/syntax/x04_clauses_patterns.pie	79	65	3	3	6	6	0	0
+tests/pfront/syntax/x05_lowlevel_ub.pie	34	28	1	0	1	0	0	0
+tests/pfront/syntax/x06_effects_generics.pie	61	58	3	0	3	0	0	0
+tests/pfront/syntax/x07_meta_attrs.pie	41	41	0	0	0	0	0	0
+tests/pfront/syntax/x08_deep_nesting.pie	600	400	0	0	0	0	0	0
+tests/pfront/syntax/x09_torture_scale.pie	1599	1599	0	0	0	0	0	0
+tests/pfront/syntax/x10_contextual_keywords.pie	10	10	2	0	0	0	0	0
+tests/pfront/syntax/x10_graph_compiler.pie	64	59	2	1	3	2	0	0
+tests/pfront/syntax/x11_actor_protocol.pie	154	142	11	6	17	12	0	0
+tests/pfront/syntax/x11_or_patterns.pie	34	32	0	0	0	0	0	0
+tests/pfront/syntax/x12_deep_rewrite.pie	380	380	0	0	0	0	0	0
+tests/pfront/syntax/x13_wide_constructs.pie	290	290	0	0	0	0	0	0
+tests/pfront/vis/lib.pie	0	0	0	0	0	0	0	0

@@ -17,7 +17,9 @@ struct Writer {
     }
     void value(const Value& v) {
         out << v.text;
-        if (!low && v.width) out << ":" << width_name(v.width);
+        // A reference takes its type from its binding — AIR prints no
+        // annotation on a local (P021) — so only literals carry one here.
+        if (!low && v.width && !v.text.starts_with('%')) out << ":" << width_name(v.width);
     }
     void args(const vector<Value>& a, bool parens) {
         if (parens) out << '(';
