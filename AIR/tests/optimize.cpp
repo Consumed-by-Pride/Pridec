@@ -947,6 +947,69 @@ int main() {
             }
             ++cases;
         }
+        // Run 24b: pure-node late scheduling. In the AIR dialect a pure
+        // binding sinks past a conversion to just above its first use; a
+        // barrier (here a store — air.md:51) stops it; behind `no_sched`
+        // nothing moves. Every variant agrees with the oracle at every
+        // input.
+        {
+            auto src = function_text(
+                "def @f(%x:i64,%y:i64)->i64 as ^r{"
+                "let %a = add(%x, 1:i64); let %t = trunc(%y) : i32; "
+                "let %u = add(%a, %y); <%u | ^r>}", false);
+            auto original = read(src);
+            verify(original);
+            auto enabled = original;
+            auto on = optimize_air(enabled);
+            verify(enabled);
+            if (!on.scheduled)
+                throw std::runtime_error("pure binding did not sink past the conversion");
+            auto text = write(enabled);
+            auto conv_at = text.find("trunc");
+            auto sunk_at = text.find("%a");
+            if (conv_at == std::string::npos || sunk_at == std::string::npos ||
+                conv_at > sunk_at)
+                throw std::runtime_error("sunk binding stayed above the conversion");
+            // The barrier guard: a store after the definition stops the
+            // sink — ordered state keeps its position. The value is the
+            // result itself, so no other pass can fold it away.
+            auto bsrc = function_text(
+                "def @f(%x:i64,%y:i64)->i64 as ^r{"
+                "let %p = stack(8:i64) : ptr; let %a = add(%x, %y); "
+                "let %s = store(%p, %y); <%a | ^r>}",
+                false);
+            auto boriginal = read(bsrc);
+            verify(boriginal);
+            auto benabled = boriginal;
+            auto bon = optimize_air(benabled);
+            verify(benabled);
+            auto btext = write(benabled);
+            auto store_at = btext.find("store");
+            auto b_a_at = btext.find("%a");
+            if (bon.scheduled || store_at == std::string::npos ||
+                b_a_at == std::string::npos || b_a_at > store_at)
+                throw std::runtime_error("binding crossed a store barrier");
+            auto disabled = original;
+            auto off = optimize_air(disabled, {10000000, 1000000, false, false,
+                                              false, /*no_sched=*/true});
+            auto off_text = write(disabled);
+            auto off_conv = off_text.find("trunc");
+            auto off_a = off_text.find("%a");
+            if (off.scheduled || off_conv == std::string::npos ||
+                off_a == std::string::npos || off_a > off_conv)
+                throw std::runtime_error("binding sank with scheduling disabled");
+            for (uint64_t x = 0; x < 256; ++x) {
+                uint64_t y = x * 3 + 1;
+                auto a = result(original, {x, y});
+                if (a != result(enabled, {x, y}) || a != result(disabled, {x, y}))
+                    throw std::runtime_error("scheduling changed an observation");
+                auto b = result(boriginal, {x, y});
+                if (b != result(benabled, {x, y}))
+                    throw std::runtime_error("barrier program changed an observation");
+                ++checks;
+            }
+            ++cases;
+        }
         // The reference examples survive the pass.
         for (std::string name : {"tick", "guard", "sum"}) {
             std::ifstream in("LAIR/examples/" + name + ".lair");

@@ -245,7 +245,8 @@ int run(int argc, char** argv) {
         }
         std::cout << "{\"joins\":" << joins << ",\"jumps\":" << jumps << ",\"cuts\":" << cuts
                   << ",\"callis\":" << callis << ",\"blocks\":" << blocks
-                  << ",\"bindings\":" << bindings << "}\n";
+                  << ",\"bindings\":" << bindings
+                  << ",\"misplaced\":" << air4::misplaced_pure(module) << "}\n";
         return std::cout ? 0 : 2;
     }
     if (facts_command) {

@@ -816,6 +816,60 @@ bool remove_dead(Function& function, size_t block_index, Meter& meter, OptimizeR
     }
     return true;
 }
+// ---- pure-node late scheduling --------------------------------------------
+// Run 24b: a pure binding sinks to the latest position inside its block
+// that keeps it legal. It never passes a binding that uses its result,
+// never passes another pure primitive (their relative order is the
+// tie-break that keeps the result stable), and never crosses an ordered
+// binding — `air.md:51` names load, store, addr, stack and call, whose
+// effects ride the state chain in binding order — so no state op moves.
+// What it may pass is a conversion: a stateless reinterpretation of a
+// value that is already there. SSA names are unique (verify rejects
+// duplicates) and every operand definition sits above the original
+// position, so crossing cannot capture a different definition or leave
+// the value undefined; control transfers are block ends, not bindings,
+// and stay fixed. The scan runs bottom-up so each binding settles after
+// the uses below it, and repeats while anything sinks. `misplaced_pure`
+// counts what a run would still move: positive on input, zero on the
+// output of this pass — the gate's failing-when-disabled number.
+bool crossable(const Binding& b) { return conversion(b.op); }
+size_t sink_boundary(const vector<Binding>& list, size_t i) {
+    for (size_t j = i + 1; j < list.size(); ++j) {
+        for (const auto& arg : list[j].args)
+            if (arg.text == list[i].name)
+                return j; // a use must stay above its definition
+        if (primitive(list[j].op))
+            return j; // primitives keep their relative order
+        if (!crossable(list[j]))
+            return j; // ordered state or an unknown op blocks
+    }
+    return list.size();
+}
+bool late_schedule(Function& function, Meter& meter, OptimizeReport& report) {
+    for (auto& block : function.blocks) {
+        auto& list = block.bindings;
+        bool moved = true;
+        while (moved) {
+            moved = false;
+            for (size_t i = list.size(); i-- > 0;) {
+                if (!meter.charge())
+                    return false;
+                if (!primitive(list[i].op))
+                    continue;
+                size_t j = sink_boundary(list, i);
+                if (j - 1 == i)
+                    continue;
+                Binding moving = std::move(list[i]);
+                list.erase(list.begin() + static_cast<ptrdiff_t>(i));
+                list.insert(list.begin() + static_cast<ptrdiff_t>(j - 1),
+                            std::move(moving));
+                ++report.scheduled;
+                moved = true;
+            }
+        }
+    }
+    return true;
+}
 // ---- continuation-tree cut elimination -------------------------------------
 // A join owns a continuation body K and a continuation-escape body C; C runs
 // first, and verify's scoping puts every transfer to `^j` inside that one
@@ -1160,6 +1214,20 @@ Estimate size_of(const Module& module) {
 }
 } // namespace
 
+size_t misplaced_pure(const Module& air) {
+    size_t count = 0;
+    for (const auto& function : air.functions) {
+        if (function.is_extern)
+            continue;
+        for (const auto& block : function.blocks)
+            for (size_t i = 0; i < block.bindings.size(); ++i)
+                if (primitive(block.bindings[i].op) &&
+                    sink_boundary(block.bindings, i) - 1 > i)
+                    ++count;
+    }
+    return count;
+}
+
 OptimizeReport optimize_air(Module& air, OptimizeBudget allowance) {
     if (air.low)
         throw std::invalid_argument("AIR optimization requires AIR input");
@@ -1195,7 +1263,8 @@ OptimizeReport optimize_air(Module& air, OptimizeBudget allowance) {
         if (!transform(function, 0, {}, meter, report) ||
             (!allowance.no_cut && !cut_elim(function, report, meter)) ||
             !devirt(report, signatures, function, 0, {}, escaped, meter) ||
-            !remove_dead(function, 0, meter, report))
+            !remove_dead(function, 0, meter, report) ||
+            (!allowance.no_sched && !late_schedule(function, meter, report)))
             break;
     }
     if (report.exhausted) {
@@ -1208,7 +1277,7 @@ OptimizeReport optimize_air(Module& air, OptimizeBudget allowance) {
     verify(candidate);
     report.changed = report.folded || report.propagated || report.removed || report.reused ||
                      report.reassociated || report.forwarded || report.beta ||
-                     report.joinparams || report.deadjoins;
+                     report.joinparams || report.deadjoins || report.scheduled;
     if (report.changed)
         air = std::move(candidate);
     return report;

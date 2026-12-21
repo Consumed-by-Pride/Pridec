@@ -1089,3 +1089,41 @@ Clearing the freeze audit's must-fix ledger
   binary's `-MMD` output also clobbered `build/optimize.o`'s dependency
   file (same for `facts`), which silently linked a stale object after
   a header change — the test rules now write `*.bin.d`.
+
+### Rung 24
+
+- **Exact-range store evidence (24a, `forward_memory`)**: addresses
+  were already compared as (slot, constant-offset) pairs, but any
+  resolved store erased every fact on its slot, so the second store to
+  a stack slot destroyed evidence at offsets it never wrote. A plain
+  store now kills exactly the facts on its base whose byte range
+  overlaps its own: spans come from the width code (integer widths are
+  bit counts, f32/f64 fixed, ptr one word, unknown = never disjoint),
+  overlap is saturating, and unresolved stores, `vstore`, calls and
+  unknown effects keep clearing everything (rung 21 stands). The load
+  path already required equal widths, so a surviving fact can only
+  forward a value of its own size. Three witnesses: disjoint i64
+  stores on one slot forward the first value (fails without the
+  change), an overlapping store still kills, a same-key store still
+  overwrites; oracle 256× each, all behind `no_mem` for the disabled
+  side. Per-source after-counts fell on 20 files, none rose, so
+  `BASELINE.tsv` was re-recorded tighter.
+- **Pure-node late scheduling (24b, `late_schedule` in
+  `air_optimize`)**: a pure primitive sinks to the latest legal
+  position in its block — never past a use of its result, never past
+  another primitive (their relative order is the tie-break that keeps
+  the result stable), never across an ordered binding (`air.md:51`:
+  load, store, addr, stack, call); what it may pass is a conversion.
+  Bottom-up scan repeated while anything sinks; `no_sched` is the
+  budget flag, `scheduled` joined the report and the changed≡OR
+  invariant (the first cut of this pass silently discarded its own
+  candidate because `changed` did not count it). `air4 ops` now
+  reports `misplaced` — pure bindings that could still sink — and
+  opt-gate requires it positive on input and exactly zero on
+  optimize-air output: `misplaced 5->0` over 634 files. Witness24b
+  (sink past a conversion; a store barrier stops it; `no_sched` holds
+  it; oracle 256×) fails without the pass in the chain.
+- **No spec amendment**: forwarding substitutes rather than reorders,
+  and pure-node moves reorder no state op, so `air.md:50-51` and the
+  line-39 scheduling contract in `optimization.md` both stand as
+  written; the line-39 experiment is now the implemented rule.

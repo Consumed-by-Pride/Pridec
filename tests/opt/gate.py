@@ -296,12 +296,27 @@ def main() -> int:
               "a disabled cut-elimination pass must fail here")
         return 1
 
+    # Run 24b: pure bindings that could still sink inside their block.
+    # The corpus must contain some (a number that moves) and optimize-air
+    # must drain every one of them (a disabled scheduler fails here).
+    mis_before = sum(o.get("misplaced", 0) for _, _, o, _ in current.values())
+    mis_after = sum(a.get("misplaced", 0) for _, _, _, a in current.values())
+    if mis_after:
+        print(f"opt-gate: FAIL — {mis_after} pure bindings still misplaced after "
+              "optimize-air; a disabled scheduler must fail here")
+        return 1
+    if mis_before <= 0:
+        print("opt-gate: FAIL — no misplaced pure bindings in the corpus "
+              "(the scheduling gate needs a number that moves)")
+        return 1
+
     print(f"opt-gate: PASS — emitted {len(emitted)} ({refused} refused, "
           f"{skipped} ledgered), optimized+verified {len(current)}, "
           f"baseline ok, movement {movement} bindings (lower - opt), "
           f"AIR joins {joins_before}->{joins_after}, "
           f"transfers {jumps_before}->{jumps_after}, "
-          f"callis {callis_before}->{callis_after}")
+          f"callis {callis_before}->{callis_after}, "
+          f"misplaced {mis_before}->{mis_after}")
     return 0
 
 

@@ -13,6 +13,7 @@ struct OptimizeBudget {
     bool no_thread = false; // skip jump threading and block merging (LAIR)
     bool no_mem = false;    // skip same-block load forwarding (LAIR)
     bool no_cut = false;    // skip continuation-tree cut elimination (AIR)
+    bool no_sched = false;  // skip pure-node late scheduling within blocks (AIR)
 };
 struct OptimizeReport {
     bool changed = false;
@@ -30,6 +31,7 @@ struct OptimizeReport {
     size_t beta = 0;      // single-entry joins inlined into their one jump site
     size_t joinparams = 0;  // join parameters folded away
     size_t deadjoins = 0;   // joins deleted with no entry from outside K
+    size_t scheduled = 0;   // pure bindings moved to their latest legal position
 };
 // Optimizes a verified or unverified LAIR module. On success the input is
 // replaced by a freshly verified candidate. On budget exhaustion the input
@@ -43,7 +45,11 @@ OptimizeReport optimize(Module& low, OptimizeBudget allowance = {});
 // vtable becomes that function's direct call. Continuation-tree cut
 // elimination then inlines a single-entry join into its one jump site,
 // folds join parameters the sites agree on, and deletes joins nothing
-// enters from outside their continuation. On exhaustion the original
-// module remains untouched.
+// enters from outside their continuation. Each block then sinks its pure
+// bindings to their latest legal position inside the block. On exhaustion
+// the original module remains untouched.
 OptimizeReport optimize_air(Module& air, OptimizeBudget allowance = {});
+// How many pure bindings in a verified AIR module could still sink inside
+// their block: zero on the output of optimize_air, positive before it.
+size_t misplaced_pure(const Module& air);
 } // namespace air4
