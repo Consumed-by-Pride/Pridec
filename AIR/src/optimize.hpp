@@ -15,6 +15,7 @@ struct OptimizeBudget {
     bool no_cut = false;    // skip continuation-tree cut elimination (AIR)
     bool no_sched = false;  // skip pure-node late scheduling within blocks (AIR)
     bool no_trap = false;   // skip proof-driven trap pruning (both stages)
+    bool no_tree = false;   // skip structured tree rewrites (arm merge, test factor)
 };
 struct OptimizeReport {
     bool changed = false;
@@ -34,6 +35,8 @@ struct OptimizeReport {
     size_t deadjoins = 0;   // joins deleted with no entry from outside K
     size_t scheduled = 0;   // pure bindings moved to their latest legal position
     size_t traps = 0;       // trap blocks deleted because their guard was proven
+    size_t merged = 0;      // ifs deleted because their two arms are equal
+    size_t factored = 0;    // shared arm test moved above its if
 };
 // Optimizes a verified or unverified LAIR module. On success the input is
 // replaced by a freshly verified candidate. On budget exhaustion the input
@@ -54,4 +57,5 @@ OptimizeReport optimize_air(Module& air, OptimizeBudget allowance = {});
 // How many pure bindings in a verified AIR module could still sink inside
 // their block: zero on the output of optimize_air, positive before it.
 size_t misplaced_pure(const Module& air);
+size_t mergeable(const Module& air);
 } // namespace air4

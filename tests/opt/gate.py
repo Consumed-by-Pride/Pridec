@@ -315,6 +315,19 @@ def main() -> int:
               "(the scheduling gate needs a number that moves)")
         return 1
 
+    # Run 26: ifs whose arms are equal up to renaming must exist on input
+    # and be gone from optimize-air output — a disabled merge fails here.
+    mer_before = sum(o.get("mergeable", 0) for _, _, o, _ in current.values())
+    mer_after = sum(a.get("mergeable", 0) for _, _, _, a in current.values())
+    if mer_after:
+        print(f"opt-gate: FAIL — {mer_after} mergeable ifs still present after "
+              "optimize-air; a disabled arm merge must fail here")
+        return 1
+    if mer_before <= 0:
+        print("opt-gate: FAIL — no mergeable ifs in the corpus "
+              "(the merging gate needs a number that moves)")
+        return 1
+
     # Run 25: a trap block may not appear where the lowered form had none,
     # and the corpus total must strictly fall — a disabled proof pass fails
     # here. The AIR stage may only lose traps, never gain them.
@@ -345,7 +358,8 @@ def main() -> int:
           f"transfers {jumps_before}->{jumps_after}, "
           f"callis {callis_before}->{callis_after}, "
           f"misplaced {mis_before}->{mis_after}, "
-          f"traps {traps_before}->{traps_after}")
+          f"traps {traps_before}->{traps_after}, "
+          f"mergeable {mer_before}->{mer_after}")
     return 0
 
 

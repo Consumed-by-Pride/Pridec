@@ -1242,6 +1242,265 @@ bool reduce_constant_ifs(Function& function, OptimizeReport& report, Meter& mete
     report.traps += traps_before - traps_after;
     return true;
 }
+// ---- structured tree rewrites --------------------------------------------
+// Alpha-equivalence of two subtrees: bindings, ends and join destinations
+// matched under a renaming. A name defined above the arms is shared and
+// must spell alike; an arm-local name maps bijectively. `meter` may be null
+// for the ops counter, which only reads.
+struct Alpha {
+    const Function& function;
+    Meter* meter;
+    std::map<string, string> names;  // arm-A name -> arm-B name
+    std::map<string, string> labels; // arm-A ^k -> arm-B ^k
+    Alpha(const Function& f, Meter* m = nullptr) : function(f), meter(m) {}
+    bool charge() const {
+        return !meter || meter->charge();
+    }
+    bool mapped_to(const string& b) const {
+        for (const auto& [a, v] : names)
+            if (v == b)
+                return true;
+        for (const auto& [a, v] : labels)
+            if (v == b)
+                return true;
+        return false;
+    }
+    bool value(const Value& a, const Value& b) {
+        if (a.width != b.width)
+            return false;
+        bool an = !a.text.empty() && (a.text[0] == '%' || a.text[0] == '^');
+        bool bn = !b.text.empty() && (b.text[0] == '%' || b.text[0] == '^');
+        if (an != bn)
+            return false;
+        if (!an)
+            return a.text == b.text;
+        if (auto it = names.find(a.text); it != names.end())
+            return it->second == b.text;
+        if (auto it = labels.find(a.text); it != labels.end())
+            return it->second == b.text;
+        return a.text == b.text && !mapped_to(b.text);
+    }
+    bool define(const string& a, const string& b) {
+        if (auto it = names.find(a); it != names.end())
+            return it->second == b;
+        if (mapped_to(b))
+            return false;
+        names[a] = b;
+        return true;
+    }
+    bool destination(const string& a, const string& b) {
+        if (a == b)
+            return true;
+        if (auto it = labels.find(a); it != labels.end())
+            return it->second == b;
+        if (a.rfind('^', 0) == 0 && b.rfind('^', 0) == 0 &&
+            a != function.exit && b != function.exit && !mapped_to(b)) {
+            labels[a] = b;
+            return true;
+        }
+        return false;
+    }
+    bool edge(const Edge& a, const Edge& b) {
+        if (!destination(a.label, b.label) || a.args.size() != b.args.size())
+            return false;
+        for (size_t i = 0; i < a.args.size(); ++i)
+            if (!value(a.args[i], b.args[i]))
+                return false;
+        return true;
+    }
+    bool end(const End& a, const End& b) {
+        if (a.kind != b.kind || !charge())
+            return false;
+        switch (a.kind) {
+        case Kind::If:
+            return value(a.value, b.value) && subtree(a.first, b.first) &&
+                   subtree(a.second, b.second);
+        case Kind::Join:
+            if (a.params.size() != b.params.size() ||
+                !destination(a.dest, b.dest))
+                return false;
+            for (size_t i = 0; i < a.params.size(); ++i)
+                if (a.params[i].width != b.params[i].width ||
+                    !define(a.params[i].name, b.params[i].name))
+                    return false;
+            return subtree(a.first, b.first) && subtree(a.second, b.second);
+        case Kind::Jump:
+        case Kind::Branch:
+            if (a.edges.size() != b.edges.size())
+                return false;
+            if (a.kind == Kind::Branch && !value(a.value, b.value))
+                return false;
+            for (size_t i = 0; i < a.edges.size(); ++i)
+                if (!edge(a.edges[i], b.edges[i]))
+                    return false;
+            return true;
+        case Kind::Cut:
+            return value(a.value, b.value) && destination(a.dest, b.dest);
+        case Kind::Trap:
+        case Kind::Return:
+            return value(a.value, b.value);
+        }
+        return false;
+    }
+    bool subtree(size_t a, size_t b) {
+        if (a == b)
+            return true; // shared node
+        if (!charge())
+            return false;
+        const auto& ba = function.blocks[a];
+        const auto& bb = function.blocks[b];
+        if (ba.params.size() != bb.params.size() ||
+            ba.bindings.size() != bb.bindings.size())
+            return false;
+        for (size_t i = 0; i < ba.params.size(); ++i)
+            if (ba.params[i].width != bb.params[i].width ||
+                !define(ba.params[i].name, bb.params[i].name))
+                return false;
+        for (size_t i = 0; i < ba.bindings.size(); ++i) {
+            const auto& x = ba.bindings[i];
+            const auto& y = bb.bindings[i];
+            if (x.op != y.op || x.width != y.width || x.args.size() != y.args.size())
+                return false;
+            for (size_t j = 0; j < x.args.size(); ++j)
+                if (!value(x.args[j], y.args[j]))
+                    return false;
+            if (!define(x.name, y.name))
+                return false;
+        }
+        return end(ba.end, bb.end);
+    }
+};
+// An `if` whose arms are equal up to renaming selects nothing: the first
+// arm takes the block's place and the second leaves with compact. The
+// splice mirrors the dead-join collapse — nothing outside a body jumps
+// into it, which is what makes the discarded subtree safe to drop.
+bool merge_arms(Function& function, OptimizeReport& report, Meter& meter) {
+    if (function.blocks.empty())
+        return true;
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (size_t i = 0; i < function.blocks.size(); ++i) {
+            auto& block = function.blocks[i];
+            auto& end = block.end;
+            if (end.kind != Kind::If || end.first == end.second)
+                continue;
+            if (!meter.charge())
+                return false;
+            const auto& arm = function.blocks[end.first];
+            if (!arm.params.empty()) // an if passes no edge arguments
+                continue;
+            Alpha alpha{function, &meter};
+            if (!alpha.subtree(end.first, end.second))
+                continue;
+            block.bindings.insert(block.bindings.end(), arm.bindings.begin(),
+                                  arm.bindings.end());
+            end = arm.end;
+            ++report.merged;
+            changed = true;
+        }
+        if (!compact(function, meter))
+            return false;
+    }
+    return true;
+}
+// Replace every use of `from` with `to` inside one subtree.
+bool rename_uses(Function& function, size_t index, const string& from,
+                 const string& to, Meter& meter) {
+    if (!meter.charge())
+        return false;
+    auto& block = function.blocks[index];
+    auto fix = [&](Value& value) {
+        if (value.text == from)
+            value.text = to;
+    };
+    for (auto& binding : block.bindings)
+        for (auto& argument : binding.args)
+            fix(argument);
+    fix(block.end.value);
+    for (auto& edge : block.end.edges)
+        for (auto& argument : edge.args)
+            fix(argument);
+    if (block.end.kind == Kind::If || block.end.kind == Kind::Join)
+        return rename_uses(function, block.end.first, from, to, meter) &&
+               rename_uses(function, block.end.second, from, to, meter);
+    return true;
+}
+// Both arms do nothing but test the same condition: the test moves above
+// the `if` — its definition runs unconditionally, which is free for a pure
+// primitive — and the arms keep the original branch. The duplicate
+// definition leaves, and any use of it in the second arm's subtree now
+// names the survivor. Only the one-binding form ships: with more arm
+// bindings the duplicated work would outweigh the dropped definition.
+bool factor_tests(Function& function, OptimizeReport& report, Meter& meter) {
+    if (function.blocks.empty())
+        return true;
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (size_t i = 0; i < function.blocks.size(); ++i) {
+            auto& block = function.blocks[i];
+            auto& end = block.end;
+            if (end.kind != Kind::If || end.first == end.second)
+                continue;
+            auto& yes = function.blocks[end.first];
+            auto& no = function.blocks[end.second];
+            if (yes.bindings.size() != 1 || no.bindings.size() != 1 ||
+                yes.end.kind != Kind::If || no.end.kind != Kind::If)
+                continue;
+            if (!meter.charge())
+                return false;
+            const Binding& test_yes = yes.bindings[0];
+            const Binding& test_no = no.bindings[0];
+            if (!primitive(test_yes.op) || test_yes.op != test_no.op ||
+                test_yes.width != test_no.width ||
+                test_yes.args.size() != test_no.args.size())
+                continue;
+            bool same_args = true;
+            for (size_t a = 0; a < test_yes.args.size(); ++a)
+                if (test_yes.args[a].text != test_no.args[a].text)
+                    same_args = false;
+            if (!same_args || yes.end.value.text != test_yes.name ||
+                no.end.value.text != test_no.name)
+                continue;
+            // The second arm's subtree stops naming its own definition.
+            if (!rename_uses(function, end.second, test_no.name, test_yes.name,
+                             meter))
+                return false;
+            Binding moved = test_yes;
+            block.bindings.push_back(moved);
+            yes.end.value = end.value; // both arms keep the original branch
+            no.end.value = end.value;
+            yes.bindings.clear();
+            no.bindings.clear();
+            end.value.text = moved.name;
+            ++report.factored;
+            changed = true;
+        }
+    }
+    return true;
+}
+// Merge, factor and dead-code removal expose each other's shapes: a
+// splice orphans a condition whose erasure aligns two arms, and late
+// scheduling's reordering can align binding lists. Alternate to a
+// fixpoint — each application strictly drops a block or a binding, so
+// the loop terminates on its own.
+bool tree_rewrite(Function& function, OptimizeReport& report, Meter& meter) {
+    if (function.blocks.empty())
+        return true;
+    size_t before = report.merged + report.factored + report.removed;
+    while (true) {
+        if (!merge_arms(function, report, meter))
+            return false;
+        if (!factor_tests(function, report, meter))
+            return false;
+        if (!remove_dead(function, 0, meter, report))
+            return false;
+        if (report.merged + report.factored + report.removed == before)
+            return true;
+        before = report.merged + report.factored + report.removed;
+    }
+}
 Estimate size_of(const Module& module) {
     // Include every copied IR record, vector element and string payload. This
     // estimate is also metered as work before the candidate copy is made.
@@ -1291,6 +1550,22 @@ size_t misplaced_pure(const Module& air) {
     return count;
 }
 
+size_t mergeable(const Module& air) {
+    size_t count = 0;
+    for (const auto& function : air.functions) {
+        if (function.is_extern)
+            continue;
+        for (const auto& block : function.blocks) {
+            if (block.end.kind != Kind::If || block.end.first == block.end.second)
+                continue;
+            Alpha alpha{function, nullptr};
+            if (alpha.subtree(block.end.first, block.end.second))
+                ++count;
+        }
+    }
+    return count;
+}
+
 OptimizeReport optimize_air(Module& air, OptimizeBudget allowance) {
     if (air.low)
         throw std::invalid_argument("AIR optimization requires AIR input");
@@ -1328,7 +1603,8 @@ OptimizeReport optimize_air(Module& air, OptimizeBudget allowance) {
             (!allowance.no_trap && !reduce_constant_ifs(function, report, meter)) ||
             !devirt(report, signatures, function, 0, {}, escaped, meter) ||
             !remove_dead(function, 0, meter, report) ||
-            (!allowance.no_sched && !late_schedule(function, meter, report)))
+            (!allowance.no_sched && !late_schedule(function, meter, report)) ||
+            (!allowance.no_tree && !tree_rewrite(function, report, meter)))
             break;
     }
     if (report.exhausted) {
@@ -1342,7 +1618,8 @@ OptimizeReport optimize_air(Module& air, OptimizeBudget allowance) {
     report.changed = report.folded || report.propagated || report.removed || report.reused ||
                      report.reassociated || report.forwarded || report.beta ||
                      report.joinparams || report.deadjoins || report.scheduled ||
-                     report.branches || report.traps;
+                     report.branches || report.traps || report.merged ||
+                     report.factored;
     if (report.changed)
         air = std::move(candidate);
     return report;

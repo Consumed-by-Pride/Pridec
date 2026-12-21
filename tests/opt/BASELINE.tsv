@@ -257,11 +257,11 @@ conformance/cases/96_while_loop.pie	5	0	2	1	3	2	0	0
 conformance/cases/97_for_range.pie	4	3	2	1	3	2	0	0
 conformance/cases/98_do_while.pie	4	3	2	1	4	3	0	0
 conformance/cases/99_break_value.pie	10	0	3	2	5	4	0	0
-examples/01_comptime_generic_specialization.pie	171	155	18	11	29	22	0	0
+examples/01_comptime_generic_specialization.pie	171	154	18	11	29	22	0	0
 examples/02_algebraic_effects_state_logger.pie	247	192	21	5	26	10	0	0
 examples/03_hose_prompt_dynamic_wind.pie	130	104	13	3	14	6	0	0
-examples/04_stdlib_collections_crypto.pie	637	592	73	35	93	72	0	0
-examples/05_modal_stage_checker.pie	433	415	40	17	47	34	0	0
+examples/04_stdlib_collections_crypto.pie	637	589	73	35	93	71	0	0
+examples/05_modal_stage_checker.pie	433	414	40	17	47	34	0	0
 examples/algebraic_async_io.pie	289	285	4	1	5	2	0	0
 examples/allocator.pie	227	218	19	3	17	6	0	0
 examples/checks_demo.pie	6	4	0	0	0	0	0	0
@@ -287,7 +287,7 @@ examples/sigils.pie	51	49	1	0	0	0	0	0
 examples/ssi_demo.pie	13	5	4	3	8	7	0	0
 examples/tensor_demo.pie	0	0	0	0	0	0	0	0
 examples/time_calendar_showcase.pie	107	103	7	7	14	14	0	0
-examples/tokei/languages.pie	4788	4704	27	7	24	14	0	0
+examples/tokei/languages.pie	4788	4669	27	7	24	14	0	0
 examples/tokei/model.pie	2362	2362	16	16	16	16	0	0
 examples/tokei/stress.pie	3856	3506	350	350	700	700	0	0
 examples/typecheck_demo.pie	7	5	0	0	0	0	0	0
@@ -445,7 +445,7 @@ tests/pfront/16_cast_trunc.pie	0	0	0	0	0	0	0	0
 tests/pfront/17_recursion.pie	11	11	0	0	0	0	0	0
 tests/pfront/18_flow.pie	10	1	4	2	6	4	0	0
 tests/pfront/20_do_block.pie	5	4	3	2	5	3	0	0
-tests/pfront/21_nested_init_if.pie	8	6	2	2	4	4	0	0
+tests/pfront/21_nested_init_if.pie	8	3	2	2	4	3	0	0
 tests/pfront/22_visibility.pie	1	1	0	0	0	0	0	0
 tests/pfront/23_kw_field_name.pie	13	12	0	0	0	0	0	0
 tests/pfront/24_kw_module_type.pie	0	0	0	0	0	0	0	0
@@ -496,7 +496,7 @@ tests/pfront/74_hanging_indent_stack.pie	82	61	3	3	6	6	0	0
 tests/pfront/75_local_shadows_module.pie	10	10	0	0	0	0	0	0
 tests/pfront/76_numeric_suffix_hex.pie	0	0	0	0	0	0	0	0
 tests/pfront/77_field_types.pie	10	10	0	0	0	0	0	0
-tests/pfront/78_inline_then_chain_siblings.pie	33	13	1	1	9	9	0	0
+tests/pfront/78_inline_then_chain_siblings.pie	33	13	1	1	9	8	0	0
 tests/pfront/79_constfold.pie	1	1	0	0	0	0	0	0
 tests/pfront/79_trs_scoped.pie	2	2	0	0	0	0	0	0
 tests/pfront/80_trs_guards.pie	4	4	0	0	0	0	0	0
@@ -504,11 +504,11 @@ tests/pfront/81_trs_confluence.pie	6	4	0	0	0	0	0	0
 tests/pfront/83_nbe_normalise.pie	52	45	3	0	1	0	3	0
 tests/pfront/84_eclass_analysis.pie	3	3	0	0	0	0	0	0
 tests/pfront/85_ub_poison.pie	27	4	5	0	6	0	0	0
-tests/pfront/86_sct_termination.pie	83	70	13	3	14	6	0	0
+tests/pfront/86_sct_termination.pie	83	67	13	3	14	6	0	0
 tests/pfront/88_handlers.pie	148	138	13	2	14	4	0	0
 tests/pfront/89_closures.pie	23	22	3	0	0	0	0	0
 tests/pfront/90_cps.pie	57	43	7	4	10	8	0	0
-tests/pfront/91_matching.pie	72	62	0	0	0	0	0	0
+tests/pfront/91_matching.pie	72	60	0	0	0	0	0	0
 tests/pfront/92_quals.pie	29	27	1	0	0	0	0	0
 tests/pfront/93_commute.pie	90	31	16	9	25	18	0	0
 tests/pfront/95_schedsink.pie	5	5	0	0	0	0	0	0
@@ -530,7 +530,7 @@ tests/pfront/air4/signed_lt_i32.pie	3	2	0	0	0	0	0	0
 tests/pfront/air4/sub_u32.pie	1	1	0	0	0	0	0	0
 tests/pfront/air4/temp_collision.pie	1	1	0	0	0	0	0	0
 tests/pfront/air4/ult_u32.pie	1	1	0	0	0	0	0	0
-tests/pfront/bug/fixed/layout_elseif_nest.pie	12	6	1	1	9	9	0	0
+tests/pfront/bug/fixed/layout_elseif_nest.pie	12	6	1	1	9	8	0	0
 tests/pfront/bug/min/char_classify.pie	25	11	0	0	0	0	0	0
 tests/pfront/bug/min/float_repro.pie	16	9	1	1	4	4	0	0
 tests/pfront/bug/min/if_deep_nest_then.pie	19	8	0	0	0	0	0	0
@@ -589,7 +589,7 @@ tests/pfront/fuzz/grammar/s07_0065.pie	0	0	0	0	0	0	0	0
 tests/pfront/fuzz/grammar/s07_0100.pie	0	0	0	0	0	0	0	0
 tests/pfront/fuzz/grammar/s07_0257.pie	0	0	0	0	0	0	0	0
 tests/pfront/fuzz/grammar/s07_0700.pie	0	0	0	0	0	0	0	0
-tests/pfront/fuzz/grammar/s08_0001.pie	1	1	0	0	0	0	0	0
+tests/pfront/fuzz/grammar/s08_0001.pie	1	0	0	0	0	0	0	0
 tests/pfront/fuzz/grammar/s08_0002.pie	2	2	0	0	0	0	0	0
 tests/pfront/fuzz/grammar/s08_0003.pie	3	3	0	0	0	0	0	0
 tests/pfront/fuzz/grammar/s08_0017.pie	17	17	0	0	0	0	0	0

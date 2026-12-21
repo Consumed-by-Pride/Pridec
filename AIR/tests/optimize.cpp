@@ -139,7 +139,8 @@ void invariant(const std::string& source) {
         report.changed != (report.folded || report.propagated || report.removed ||
                            report.branches || report.reused || report.reassociated ||
                            report.forwarded || report.threaded || report.beta ||
-                           report.joinparams || report.deadjoins || report.traps))
+                           report.joinparams || report.deadjoins || report.traps ||
+                           report.merged || report.factored))
         throw std::runtime_error("bad optimize report: work=" + std::to_string(report.work) +
                                  " changed=" + std::to_string(report.changed) +
                                  " folded=" + std::to_string(report.folded) +
@@ -154,6 +155,8 @@ void invariant(const std::string& source) {
                                  " joinparams=" + std::to_string(report.joinparams) +
                                  " deadjoins=" + std::to_string(report.deadjoins) +
                                  " traps=" + std::to_string(report.traps) +
+                                 " merged=" + std::to_string(report.merged) +
+                                 " factored=" + std::to_string(report.factored) +
                                  " src=" + source);
     ++cases;
 }
@@ -1163,6 +1166,148 @@ int main() {
                 ++checks;
             }
             ++cases;
+        }
+        // Run 26: structured tree rewrites. An `if` whose arms are equal
+        // up to renaming selects nothing — the survivor takes the block's
+        // place and the other arm leaves with compact. Behind `no_tree`
+        // nothing collapses. Every variant agrees with the oracle.
+        {
+            auto src = function_text(
+                "def @f(%x:i64,%c:i1)->i64 as ^r{if %c{<%x|^r>}else{<%x|^r>}}", false);
+            auto original = read(src);
+            verify(original);
+            auto enabled = original;
+            auto on = optimize_air(enabled);
+            verify(enabled);
+            auto on_text = write(enabled);
+            if (on_text.find("if ") != std::string::npos || on.merged < 1)
+                throw std::runtime_error("equal arms did not collapse: " + on_text);
+            auto disabled = original;
+            auto off = optimize_air(disabled, {10000000, 1000000, false, false, false, false,
+                                               false, /*no_tree=*/true});
+            verify(disabled);
+            if (write(disabled).find("if ") == std::string::npos || off.merged != 0)
+                throw std::runtime_error("equal arms collapsed with the flag off");
+            for (uint64_t x = 0; x < 256; ++x) {
+                uint64_t c = x & 1;
+                auto a = result(original, {x, c});
+                if (a != result(enabled, {x, c}) || a != result(disabled, {x, c}))
+                    throw std::runtime_error("arm collapse changed an observation at " +
+                                             std::to_string(x));
+                ++checks;
+            }
+            ++cases;
+        }
+        // The arms are equal only up to renaming: fresh local names on
+        // each side still collapse.
+        {
+            auto src = function_text(
+                "def @f(%x:i64,%c:i1)->i64 as ^r{"
+                "if %c{let %a=add(%x,1:i64);<%a|^r>}"
+                "else{let %b=add(%x,1:i64);<%b|^r>}}",
+                false);
+            auto original = read(src);
+            verify(original);
+            auto enabled = original;
+            auto on = optimize_air(enabled);
+            verify(enabled);
+            auto on_text = write(enabled);
+            if (on_text.find("if ") != std::string::npos || on.merged < 1)
+                throw std::runtime_error("renamed arms did not collapse: " + on_text);
+            auto disabled = original;
+            auto off = optimize_air(disabled, {10000000, 1000000, false, false, false, false,
+                                               false, /*no_tree=*/true});
+            verify(disabled);
+            if (write(disabled).find("if ") == std::string::npos || off.merged != 0)
+                throw std::runtime_error("renamed arms collapsed with the flag off");
+            for (uint64_t x = 0; x < 256; ++x) {
+                uint64_t c = x & 1;
+                auto a = result(original, {x, c});
+                if (a != result(enabled, {x, c}) || a != result(disabled, {x, c}))
+                    throw std::runtime_error("renamed collapse changed an observation");
+                ++checks;
+            }
+            ++cases;
+        }
+        // Both arms do nothing but run the same test: the test moves above
+        // the `if`, the duplicate definition leaves, and the arms keep the
+        // original branch. With `no_tree` both definitions stay.
+        {
+            auto src = function_text(
+                "def @f(%x:i64,%y:i64,%p:i64)->i64 as ^r{"
+                "let %c=eq(%p,0:i64);"
+                "if %c{let %d1=eq(%x,%y);if %d1{<%x|^r>}else{<%y|^r>}}"
+                "else{let %d2=eq(%x,%y);if %d2{<%y|^r>}else{<%x|^r>}}}",
+                false);
+            auto original = read(src);
+            verify(original);
+            auto count_tests = [](const std::string& text) {
+                size_t at = 0, seen = 0;
+                while ((at = text.find("eq(%x, %y)", at)) != std::string::npos) {
+                    ++seen;
+                    at += 10;
+                }
+                return seen;
+            };
+            if (count_tests(write(original)) != 2)
+                throw std::runtime_error("factoring fixture must start with two tests");
+            auto enabled = original;
+            auto on = optimize_air(enabled);
+            verify(enabled);
+            auto on_text = write(enabled);
+            if (on.factored < 1 || count_tests(on_text) != 1)
+                throw std::runtime_error("shared test was not factored: " + on_text);
+            auto disabled = original;
+            auto off = optimize_air(disabled, {10000000, 1000000, false, false, false, false,
+                                               false, /*no_tree=*/true});
+            verify(disabled);
+            if (off.factored != 0 || count_tests(write(disabled)) != 2)
+                throw std::runtime_error("shared test factored with the flag off");
+            for (uint64_t i = 0; i < 256; ++i) {
+                uint64_t x = i, y = i * 3 + 1, p = i & 1;
+                auto a = result(original, {x, y, p});
+                if (a != result(enabled, {x, y, p}) || a != result(disabled, {x, y, p}))
+                    throw std::runtime_error("factoring changed an observation at " +
+                                             std::to_string(i));
+                ++checks;
+            }
+            ++cases;
+        }
+        // Guards: arms that differ — in their value or in their store —
+        // are not equal and stay under the flag and without it.
+        {
+            for (const char* body :
+                 {"if %c{<%x|^r>}else{<%y|^r>}",
+                  "let %p=stack(8:i64):ptr;"
+                  "if %c{let %s1=store(%p,%x);<%x|^r>}"
+                  "else{let %s2=store(%p,%y);<%y|^r>}"}) {
+                auto src = function_text(
+                    std::string("def @f(%x:i64,%y:i64,%c:i1)->i64 as ^r{") + body + "}",
+                    false);
+                auto original = read(src);
+                verify(original);
+                auto enabled = original;
+                auto on = optimize_air(enabled);
+                verify(enabled);
+                if (write(enabled).find("if ") == std::string::npos || on.merged != 0 ||
+                    on.factored != 0)
+                    throw std::runtime_error("unequal arms were rewritten");
+                auto disabled = original;
+                auto off = optimize_air(disabled, {10000000, 1000000, false, false, false,
+                                                   false, false, /*no_tree=*/true});
+                verify(disabled);
+                if (off.merged != 0 || off.factored != 0)
+                    throw std::runtime_error("unequal arms rewritten with the flag off");
+                for (uint64_t i = 0; i < 256; ++i) {
+                    uint64_t c = i & 1;
+                    auto a = result(original, {i, i + 7, c});
+                    if (a != result(enabled, {i, i + 7, c}) ||
+                        a != result(disabled, {i, i + 7, c}))
+                        throw std::runtime_error("guard program changed an observation");
+                    ++checks;
+                }
+                ++cases;
+            }
         }
         // The reference examples survive the pass.
         for (std::string name : {"tick", "guard", "sum"}) {

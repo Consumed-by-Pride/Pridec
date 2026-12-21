@@ -1165,3 +1165,49 @@ Clearing the freeze audit's must-fix ledger
   negation flip, the orphaned trap), and `air4 ops`'s counter list
   gains traps. `BASELINE.tsv` re-recorded on 13 rows, all AIR
   transfers-after, none risen; no LAIR binding count moved.
+### Rung 26
+
+- **Identical-arm collapse (`merge_arms`)**: an `if` whose two arms
+  are equal up to renaming selects nothing. Equality is exact
+  alpha-equivalence — bindings, ends and join destinations matched
+  under a bijection, fresh local names on either side, names defined
+  above the arms shared and required to spell alike — so effectful
+  arms that differ in one operand or one store are not equal and
+  stay. The first arm's bindings and end take the block's place and
+  the second arm's subtree leaves with compact, the splice
+  cut-elimination already performs for dead joins; the condition's
+  now-unused pure definition leaves with the dead-code sweep that
+  follows. On the emitted corpus `mergeable` — the `air4 ops`
+  opportunity counter, mirroring `misplaced` — reads 21 on input
+  and exactly zero on optimize-air output: `mergeable 21->0` over
+  634 files. Witness 26a (equal cuts), 26b (equal only up to
+  renaming) fail without the pass; the arms are mostly
+  elseif-chain tails from the lexer generators.
+- **Shared-test factoring (`factor_tests`, witness-only)**: when
+  both arms do nothing but test the same condition, the test moves
+  above the `if` — a pure primitive running unconditionally is free
+  — the arms keep the original branch, and the duplicate definition
+  leaves; uses of it in the second arm's subtree name the survivor.
+  Only the one-binding form ships: with more arm bindings the
+  duplicated work would outweigh the dropped definition. The corpus
+  holds no opportunity (pfront never emits a dominating test name
+  shared across arms), so the rule is witness 26c alone — two
+  `eq(%x, %y)` definitions become one — behind the same flag.
+- **One flag, one fixpoint**: `no_tree` sleeps both rewrites; the
+  pre-existing passes are untouched behind it. Merge, factor and
+  dead-code removal alternate inside `tree_rewrite` because each
+  exposes the others' shapes — a splice orphans a condition whose
+  erasure aligns two arms, and late scheduling's reordering aligns
+  binding lists — and each application strictly drops a block or a
+  binding, so the loop terminates on its own. Chain order:
+  scheduling, then the tree pass last. Guard witness 26d (arms
+  differing in value or in their store) proves the pass declines
+  both with and without the flag; oracle 256x each; the suite
+  reads 402 programs, 100352 observations.
+- **Spec and baseline**: `optimization.md` — the preservation
+  sentence gains the equal-arms exception alongside the
+  constant-if one, and a paragraph describes both rewrites and
+  their fixpoint. `BASELINE.tsv` re-recorded on 10 rows, all
+  decreases (LAIR bindings on 8 files, AIR transfers-after on 4,
+  two files both), none risen; corpus movement grew
+  3075 -> 3124 bindings.
