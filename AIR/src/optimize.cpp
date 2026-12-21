@@ -448,16 +448,44 @@ bool thread_jumps(Function& f, Meter& meter, OptimizeReport& report) {
     }
     return true;
 }
+// Byte span of a width code: integer widths are bit counts, the floats are
+// fixed-size, and a pointer is one machine word (8 bytes on this target).
+// Any other code is an unknown width and must never be proven disjoint.
+size_t byte_span(unsigned width) {
+    if (width >= 1 && width <= 64)
+        return (width + 7) / 8;
+    if (width == kF32Width)
+        return 4;
+    if (width == kF64Width)
+        return 8;
+    if (width == kPtrWidth)
+        return 8;
+    return 0;
+}
+// Do the byte ranges [a, a + as) and [b, b + bs) touch? A zero span means
+// the width is unknown, so the answer is conservatively "yes".
+bool ranges_overlap(long long a, size_t as, long long b, size_t bs) {
+    if (as == 0 || bs == 0)
+        return true;
+    auto end = [](long long at, size_t span) -> long long {
+        long long e = at + static_cast<long long>(span);
+        return e < at ? std::numeric_limits<long long>::max() : e;
+    };
+    return a < end(b, bs) && b < end(a, as);
+}
 // Run 18b: same-block memory redundancy. A load that repeats an earlier
 // load from the same address reuses its result, and a load that follows a
 // store to that address takes the stored value. Addresses are compared
 // only when they resolve to the same stack slot and the same constant
-// offset; a store to another or unresolved address, a call, or any
-// operation with unknown effect clears the state, so a match always means
-// nothing could have changed the memory in between. A store also proves
-// the address valid, so skipping the reload cannot skip a trap the load
-// would have raised. A load whose result is used outside this block keeps
-// its binding; only the uses after the load in this block are rewritten.
+// offset, and a plain store invalidates exactly the facts on that slot
+// whose byte range it overlaps — evidence at a disjoint offset of the
+// same slot survives (run 24a). A store to an unresolved address, a call,
+// or any operation with unknown effect clears the state, so a match always
+// means nothing could have changed the memory in between. A store also
+// proves the address valid, so skipping the reload cannot skip a trap the
+// load would have raised. A load whose result is used outside this block
+// keeps its binding; only the uses after the load in this block are
+// rewritten.
 bool forward_memory(Function& f, size_t index, Meter& meter, OptimizeReport& report) {
     auto& b = f.blocks[index];
     std::map<std::string, size_t> defs; // name -> index of its stack/addr binding
@@ -515,12 +543,25 @@ bool forward_memory(Function& f, size_t index, Meter& meter, OptimizeReport& rep
                 stored.clear();
                 loaded.clear();
             } else {
-                // Same base with any offset may overlap; another base is
-                // a different slot and stays.
+                // Same base, overlapping bytes: the store kills the fact.
+                // Same base with a disjoint range keeps its evidence —
+                // the store wrote elsewhere in the slot (run 24a). Another
+                // base is a different slot and stays.
+                auto span = byte_span(inst.width);
+                auto kills = [&](long long off, unsigned fact_width) {
+                    return ranges_overlap(k->second, span, off,
+                                          byte_span(fact_width));
+                };
                 for (auto it = stored.begin(); it != stored.end();)
-                    it = it->first.first == k->first ? stored.erase(it) : std::next(it);
+                    it = it->first.first == k->first &&
+                                 kills(it->first.second, it->second.second)
+                             ? stored.erase(it)
+                             : std::next(it);
                 for (auto it = loaded.begin(); it != loaded.end();)
-                    it = it->first.first == k->first ? loaded.erase(it) : std::next(it);
+                    it = it->first.first == k->first &&
+                                 kills(it->first.second, it->second.second)
+                             ? loaded.erase(it)
+                             : std::next(it);
                 stored.emplace(*k, std::pair{inst.args[1], inst.width});
             }
             ++i;

@@ -865,6 +865,88 @@ int main() {
                 }
             ++cases;
         }
+        // Run 24a: a plain store invalidates exactly the byte range it
+        // overlaps on its slot. Disjoint evidence on the same slot
+        // survives the store and still forwards; an overlapping store
+        // still kills; a same-key store still overwrites; behind
+        // `no_mem` nothing moves. Every enabled variant agrees with the
+        // oracle at every input.
+        // 24a-1: two disjoint i64 stores on one slot — the load after
+        // them takes the first value, which no store touched. Before run
+        // 24a the second store killed the first fact and the load stayed.
+        {
+            auto src = function_text(
+                "fn @f(%x:i64,%y:i64)->i64{^entry:%p = stack 16 : ptr; "
+                "%q = addr %p, 8 : ptr; %s0 = store %p, %x : i64; "
+                "%s1 = store %q, %y : i64; %r = load %p : i64; ret %r;}");
+            auto plain = lower(src);
+            auto plain_text = write(plain);
+            auto enabled = lower(src);
+            auto on = optimize(enabled, {10000000, 1000000, /*no_thread=*/true, false});
+            if (!on.forwarded || on.removed < 1)
+                throw std::runtime_error("disjoint store evidence did not forward");
+            if (write(enabled).find("load") != std::string::npos)
+                throw std::runtime_error("load survived disjoint-store forwarding");
+            verify(enabled);
+            for (uint64_t x = 0; x < 256; ++x) {
+                if (result(plain, {x, x + 1}) != result(enabled, {x, x + 1}))
+                    throw std::runtime_error("disjoint-store forwarding changed result");
+                ++checks;
+            }
+            auto disabled = lower(src);
+            auto off = optimize(disabled, {10000000, 1000000, false, /*no_mem=*/true});
+            if (off.forwarded || write(disabled) != plain_text)
+                throw std::runtime_error("disjoint load removed with forwarding disabled");
+            ++cases;
+        }
+        // 24a-2: an overlapping store (base+4 under an i64 at base+0)
+        // kills the earlier fact — the load keeps its binding and no
+        // stale value is forwarded. This guard holds before and after
+        // run 24a.
+        {
+            auto src = function_text(
+                "fn @f(%x:i64,%y:i64)->i64{^entry:%p = stack 16 : ptr; "
+                "%q = addr %p, 4 : ptr; %s0 = store %p, %x : i64; "
+                "%s1 = store %q, %y : i64; %r = load %p : i64; ret %r;}");
+            auto plain = lower(src);
+            auto plain_text = write(plain);
+            auto enabled = lower(src);
+            auto on = optimize(enabled, {10000000, 1000000, /*no_thread=*/true, false});
+            if (write(enabled).find("load") == std::string::npos)
+                throw std::runtime_error("overlapping store forwarded a stale value");
+            verify(enabled);
+            for (uint64_t x = 0; x < 256; ++x) {
+                if (result(plain, {x, x + 1}) != result(enabled, {x, x + 1}))
+                    throw std::runtime_error("overlap guard changed result");
+                ++checks;
+            }
+            auto disabled = lower(src);
+            auto off = optimize(disabled, {10000000, 1000000, false, /*no_mem=*/true});
+            if (off.forwarded || write(disabled) != plain_text)
+                throw std::runtime_error("overlap program changed behind no_mem");
+            ++cases;
+        }
+        // 24a-3: a same-key store still overwrites — the load takes the
+        // second value, never the first.
+        {
+            auto src = function_text(
+                "fn @f(%x:i64,%y:i64)->i64{^entry:%p = stack 8 : ptr; "
+                "%s0 = store %p, %x : i64; %s1 = store %p, %y : i64; "
+                "%r = load %p : i64; ret %r;}");
+            auto plain = lower(src);
+            auto enabled = lower(src);
+            auto on = optimize(enabled, {10000000, 1000000, /*no_thread=*/true, false});
+            if (!on.forwarded || write(enabled).find("load") != std::string::npos)
+                throw std::runtime_error("same-key overwrite did not forward");
+            verify(enabled);
+            for (uint64_t x = 0; x < 256; ++x) {
+                uint64_t y = x ^ 0x5A;
+                if (result(plain, {x, y}) != result(enabled, {x, y}))
+                    throw std::runtime_error("same-key overwrite forwarded a stale value");
+                ++checks;
+            }
+            ++cases;
+        }
         // The reference examples survive the pass.
         for (std::string name : {"tick", "guard", "sum"}) {
             std::ifstream in("LAIR/examples/" + name + ".lair");
