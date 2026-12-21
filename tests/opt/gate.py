@@ -185,10 +185,14 @@ def main() -> int:
                         f"{(optimized_air.stderr or optimized_air.stdout).decode(errors='replace').strip().splitlines()[:1]}")
             try:
                 air_after = ops_of(optimized_air.stdout)  # re-reads and verifies the output
+                # Run 25: trap blocks in the LAIR stages — plain lower
+                # versus the full optimize pipeline.
+                low_traps = ops_of(lowered.stdout)["traps"]
+                opt_traps = ops_of(optimized.stdout)["traps"]
             except RuntimeError as e:
                 return f"AIR-CHECK {rel}: {e}"
             return rel, bindings_of(lowered.stdout), bindings_of(optimized.stdout), \
-                air_before, air_after
+                air_before, air_after, low_traps, opt_traps
 
         results: list = []
         with ThreadPoolExecutor(max_workers=4) as pool:
@@ -208,6 +212,7 @@ def main() -> int:
 
     failures = [r for r in results if isinstance(r, str)]
     current = {r[0]: (r[1], r[2], r[3], r[4]) for r in results if isinstance(r, tuple)}
+    traps = {r[0]: (r[5], r[6]) for r in results if isinstance(r, tuple)}
     skipped = sum(1 for r in results if r is None)
     for rel in stale_known:
         print(f"opt-gate: STALE known row (now optimizes cleanly): {rel}"
@@ -310,13 +315,37 @@ def main() -> int:
               "(the scheduling gate needs a number that moves)")
         return 1
 
+    # Run 25: a trap block may not appear where the lowered form had none,
+    # and the corpus total must strictly fall — a disabled proof pass fails
+    # here. The AIR stage may only lose traps, never gain them.
+    trap_rise = [(rel, before, after) for rel, (before, after) in traps.items()
+                 if after > before]
+    for rel, before, after in trap_rise[:10]:
+        print(f"opt-gate: TRAP RISE {rel}: {before} -> {after} trap blocks")
+    air_trap_rise = [rel for rel, (_, _, ab, aa) in current.items()
+                     if aa.get("traps", 0) > ab.get("traps", 0)]
+    for rel in air_trap_rise[:10]:
+        print(f"opt-gate: AIR TRAP RISE {rel}: "
+              f"{current[rel][2]['traps']} -> {current[rel][3]['traps']} trap blocks")
+    traps_before = sum(before for before, _ in traps.values())
+    traps_after = sum(after for _, after in traps.values())
+    if trap_rise or air_trap_rise:
+        print(f"opt-gate: FAIL — {len(trap_rise)} trap-rise, "
+              f"{len(air_trap_rise)} air-trap-rise")
+        return 1
+    if traps_after >= traps_before:
+        print(f"opt-gate: FAIL — traps did not fall ({traps_before} -> {traps_after}); "
+              "a disabled trap-pruning pass must fail here")
+        return 1
+
     print(f"opt-gate: PASS — emitted {len(emitted)} ({refused} refused, "
           f"{skipped} ledgered), optimized+verified {len(current)}, "
           f"baseline ok, movement {movement} bindings (lower - opt), "
           f"AIR joins {joins_before}->{joins_after}, "
           f"transfers {jumps_before}->{jumps_after}, "
           f"callis {callis_before}->{callis_after}, "
-          f"misplaced {mis_before}->{mis_after}")
+          f"misplaced {mis_before}->{mis_after}, "
+          f"traps {traps_before}->{traps_after}")
     return 0
 
 

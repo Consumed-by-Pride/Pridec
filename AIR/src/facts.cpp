@@ -15,6 +15,11 @@ uint64_t max_of(unsigned width) {
     return width == 64 ? ~uint64_t{0} : (uint64_t{1} << width) - 1;
 }
 bool is_literal(const Value& v) { return !v.text.starts_with('%'); }
+bool conversion(const string& op) {
+    return op == "trunc" || op == "zext" || op == "sext" || op == "fpext" ||
+           op == "fptrunc" || op == "sitofp" || op == "uitofp" || op == "fptosi" ||
+           op == "fptoui" || op == "bitcast";
+}
 uint64_t literal_bits(std::string_view text) {
     if (text.empty())
         throw std::logic_error("range analysis saw an empty literal");
@@ -83,6 +88,10 @@ struct Facts::State {
     std::map<string, unsigned> widths;
     std::map<string, size_t> labels;
     std::map<string, Test> tests;
+    // A branch condition that is a boolean negation: sub(1, %t) or
+    // sub(%t, 1) names the tested value %t it flips.
+    std::map<string, string> negations;
+    bool trap_proof;
     std::vector<size_t> rank;
     // Which branch slots are feasible after the block's bindings. Slots are
     // 0 (true) and 1 (false). A fixed condition enables exactly one slot.
@@ -120,9 +129,9 @@ struct Facts::State {
         t.usable = true;
         return t;
     }
-    explicit State(const Function& f, size_t work_limit)
+    explicit State(const Function& f, size_t work_limit, bool proof)
         : function(f), limit(work_limit), flow(f), entries(f.blocks.size()), exits(f.blocks.size()),
-          results(f.blocks.size()), reached(f.blocks.size()),
+          results(f.blocks.size()), reached(f.blocks.size()), trap_proof(proof),
           rank(f.blocks.size(), f.blocks.size()), slots(f.blocks.size(), {true, true}) {
         for (const auto& p : f.params)
             widths[p.name] = p.width;
@@ -137,6 +146,22 @@ struct Facts::State {
                 auto test = classify(inst);
                 if (test.usable)
                     tests[inst.name] = std::move(test);
+                else if (inst.op == "sub" && inst.args.size() == 2) {
+                    // sub(1, %t) and sub(%t, 1) over integers are the
+                    // negation of %t when %t is a boolean test; refine()
+                    // looks the flipped slot up through this map.
+                    bool one_left = is_literal(inst.args[0]) &&
+                                    inst.args[0].text.find_first_not_of("0123456789") ==
+                                        std::string_view::npos &&
+                                    literal_bits(inst.args[0].text) == 1;
+                    bool one_right = is_literal(inst.args[1]) &&
+                                     inst.args[1].text.find_first_not_of("0123456789") ==
+                                         std::string_view::npos &&
+                                     literal_bits(inst.args[1].text) == 1;
+                    if (one_left != one_right)
+                        negations[inst.name] =
+                            one_left ? inst.args[1].text : inst.args[0].text;
+                }
             }
         }
         for (size_t i = 0; i < flow.order.size(); ++i)
@@ -167,7 +192,45 @@ struct Facts::State {
             throw std::logic_error("range analysis saw an out-of-range literal");
         return {bits, bits};
     }
+    // A conversion keeps its value when the move is representable: widening
+    // without reinterpretation, truncation that fits, sign extension of a
+    // range that is entirely one side of the sign bit. Everything else —
+    // float moves, bit reinterpretations, ranges that wrap — stays full.
+    Range transfer_conversion(const Binding& inst, const Env& env) {
+        if (!trap_proof || inst.args.size() != 1 || !is_int_width(inst.width))
+            return Range::full(inst.result());
+        const auto& source = inst.args[0];
+        if (is_literal(source))
+            return Range::full(inst.result());
+        unsigned from = width_of(source.text);
+        if (!is_int_width(from))
+            return Range::full(inst.result());
+        Range in = range_in(env, source.text);
+        unsigned to = inst.width;
+        if (inst.op == "zext" && from < to)
+            return in;
+        if (inst.op == "bitcast" && from == to)
+            return in;
+        if (inst.op == "trunc" && to < from) {
+            if (in.hi <= max_of(to))
+                return in;
+            return Range::full(inst.result());
+        }
+        if (inst.op == "sext" && to > from) {
+            uint64_t sign = uint64_t{1} << (from - 1);
+            if (in.hi < sign)
+                return in; // wholly non-negative: zero-extension
+            if (in.lo >= sign) {
+                uint64_t lift = max_of(to) - max_of(from);
+                return {in.lo + lift, in.hi + lift};
+            }
+            return Range::full(inst.result());
+        }
+        return Range::full(inst.result());
+    }
     Range transfer_instruction(const Binding& inst, const Env& env) {
+        if (conversion(inst.op))
+            return transfer_conversion(inst, env);
         if (inst.op.starts_with('@') || (!comparison(inst.op) && !arithmetic(inst.op)))
             return Range::full(inst.result());
         if (inst.args.size() != 2)
@@ -216,8 +279,19 @@ struct Facts::State {
     // The slot is 0 for the true edge and 1 for the false edge.
     void refine(Env& env, const string& condition, size_t slot) {
         auto it = tests.find(condition);
-        if (it == tests.end())
-            return;
+        if (it == tests.end()) {
+            // The branch may test a negation: sub(1, %t) over booleans is
+            // the flip of %t, so the slot %t itself sees is inverted.
+            if (!trap_proof)
+                return;
+            auto negated = negations.find(condition);
+            if (negated == negations.end())
+                return;
+            it = tests.find(negated->second);
+            if (it == tests.end())
+                return;
+            slot ^= 1;
+        }
         const auto& t = it->second;
         uint64_t max = max_of(t.width);
         if (t.constant > max)
@@ -344,9 +418,9 @@ struct Facts::State {
     }
 };
 
-Facts::Facts(const Function& verified, size_t work_budget)
+Facts::Facts(const Function& verified, size_t work_budget, bool trap_proof)
     : function(verified), work_limit(work_budget),
-      state(std::make_unique<State>(verified, work_budget)) {
+      state(std::make_unique<State>(verified, work_budget, trap_proof)) {
     auto& s = *state;
     Env start;
     for (const auto& p : verified.params)

@@ -32,7 +32,8 @@ class Facts {
     std::unique_ptr<State> state;
 
   public:
-    explicit Facts(const Function& verified, size_t work_budget = 500000);
+    explicit Facts(const Function& verified, size_t work_budget = 500000,
+                   bool trap_proof = true);
     Facts(const Facts&) = delete;
     Facts& operator=(const Facts&) = delete;
     ~Facts();

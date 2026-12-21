@@ -1127,3 +1127,41 @@ Clearing the freeze audit's must-fix ledger
   and pure-node moves reorder no state op, so `air.md:50-51` and the
   line-39 scheduling contract in `optimization.md` both stand as
   written; the line-39 experiment is now the implemented rule.
+### Rung 25
+
+- **Trap pruning by proof (`facts` transfers + negation refine, both
+  stages)**: a trap arm the range facts retire now loses its last
+  entry. Two gaps closed. A conversion (`trunc`, `zext`, `sext`,
+  same-width `bitcast`) keeps its source range when the move is
+  representable — widening without reinterpretation, a truncation
+  whose range fits, a sign extension of a range wholly on one side
+  of the sign bit; floats, bit reinterpretations and wrapping
+  ranges stay full. A branch condition that is a boolean negation
+  (`sub(1, %t)` or `sub(%t, 1)` over a test) refines through the
+  flip, so the pfront `assume b != 0` shape — `ne = sub(1, eq)`
+  — narrows its subject. On the AIR side an `if` whose condition
+  has folded to a literal splices its taken arm into the block —
+  the splice cut-elimination already performs for dead joins — and
+  the discarded subtree leaves with `compact`; the fixpoint
+  surfaces nested literals. One budget flag, `no_trap`, sleeps all
+  three; the pre-existing provable-guard path keeps pruning with
+  the flag set, so the flag gates the new rules, not the old ones.
+- **`traps` report and gate**: `OptimizeReport.traps` counts trap
+  blocks deleted because their guard was proven — the LAIR orphan
+  cleanup's Trap-ended drops and the AIR reduction's discarded
+  subtree; cut-elimination's pre-existing join deletions are not
+  counted. `air4 ops` reports `traps` per program, and opt-gate
+  requires no per-file rise through either stage plus a strict
+  corpus fall at the LAIR stage: `traps 663->585` over 634 files
+  (the AIR stage is rise-only — the corpus may hold no literal
+  if). Three failing-when-disabled witnesses (conversion,
+  negation, AIR literal if) and a guard witness for the path the
+  facts already knew; oracle 256x each; the suite reads 397
+  programs, 99072 observations.
+- **Spec and baseline**: `optimization.md` — `optimize-air`'s
+  preservation sentence gains the constant-if exception ("a guard
+  the facts retired cannot keep its trap"), the LAIR pass paragraph
+  gains the pruning promise (representable conversions, the
+  negation flip, the orphaned trap), and `air4 ops`'s counter list
+  gains traps. `BASELINE.tsv` re-recorded on 13 rows, all AIR
+  transfers-after, none risen; no LAIR binding count moved.

@@ -792,7 +792,7 @@ bool optimize_function(Function& f, Meter& meter, OptimizeReport& report) {
                 progress = true;
         }
         size_t remaining = meter.limit.work - report.work;
-        Facts facts(f, remaining);
+        Facts facts(f, remaining, !meter.limit.no_trap);
         if (!meter.charge(facts.work()))
             return false;
         if (facts.exhausted()) {
@@ -824,9 +824,15 @@ bool optimize_function(Function& f, Meter& meter, OptimizeReport& report) {
             if (std::ranges::find(reachable, false) != reachable.end()) {
                 vector<Block> kept;
                 kept.reserve(f.blocks.size());
-                for (size_t i = 0; i < f.blocks.size(); ++i)
+                for (size_t i = 0; i < f.blocks.size(); ++i) {
+                    // A trap block with no entry is a guard the facts
+                    // proved unnecessary; it leaves with the round's
+                    // orphans and is counted for the report.
+                    if (!reachable[i] && f.blocks[i].end.kind == Kind::Trap)
+                        ++report.traps;
                     if (reachable[i])
                         kept.push_back(std::move(f.blocks[i]));
+                }
                 f.blocks = std::move(kept);
                 progress = true;
             }
@@ -874,7 +880,7 @@ OptimizeReport optimize(Module& low, OptimizeBudget allowance) {
     verify(candidate);
     report.changed = report.folded || report.propagated || report.removed || report.branches ||
                       report.reused || report.reassociated || report.forwarded ||
-                      report.threaded;
+                      report.threaded || report.traps;
     if (report.changed)
         low = std::move(candidate);
     return report;

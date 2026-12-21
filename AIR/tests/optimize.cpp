@@ -139,7 +139,7 @@ void invariant(const std::string& source) {
         report.changed != (report.folded || report.propagated || report.removed ||
                            report.branches || report.reused || report.reassociated ||
                            report.forwarded || report.threaded || report.beta ||
-                           report.joinparams || report.deadjoins))
+                           report.joinparams || report.deadjoins || report.traps))
         throw std::runtime_error("bad optimize report: work=" + std::to_string(report.work) +
                                  " changed=" + std::to_string(report.changed) +
                                  " folded=" + std::to_string(report.folded) +
@@ -153,6 +153,7 @@ void invariant(const std::string& source) {
                                  " beta=" + std::to_string(report.beta) +
                                  " joinparams=" + std::to_string(report.joinparams) +
                                  " deadjoins=" + std::to_string(report.deadjoins) +
+                                 " traps=" + std::to_string(report.traps) +
                                  " src=" + source);
     ++cases;
 }
@@ -1006,6 +1007,159 @@ int main() {
                 auto b = result(boriginal, {x, y});
                 if (b != result(benabled, {x, y}))
                     throw std::runtime_error("barrier program changed an observation");
+                ++checks;
+            }
+            ++cases;
+        }
+        // Run 25: trap pruning by proof. A conversion behind a guard keeps
+        // the guard's range, the equality it feeds folds, and the orphaned
+        // trap block leaves with the round — `traps` counts the deletion.
+        // Behind `no_trap` the new proof rules sleep and the guard stays.
+        {
+            auto src = function_text(
+                "fn @f(%x:i32)->i32{"
+                "^entry:%c0=ult %x,8:i32;br %c0,^ok(),^bad();"
+                "^bad():ret 0;"
+                "^ok():%t=trunc %x:i8;%e=eq %t,99:i8;br %e,^boom(),^fine();"
+                "^boom():trap;^fine():ret %x;}");
+            auto baseline = lower(src);
+            auto enabled = baseline;
+            auto on = optimize(enabled, {10000000, 1000000, true, false, false, false, false});
+            verify(enabled);
+            auto on_text = write(enabled);
+            if (on_text.find("trap") != std::string::npos || on.traps < 1)
+                throw std::runtime_error("conversion guard survived with proof: " + on_text);
+            auto disabled = baseline;
+            auto off = optimize(disabled, {10000000, 1000000, true, false, false, false,
+                                           /*no_trap=*/true});
+            verify(disabled);
+            auto off_text = write(disabled);
+            if (off_text.find("trap") == std::string::npos || off.traps != 0)
+                throw std::runtime_error("conversion guard pruned with the flag off");
+            for (uint64_t x = 0; x < 256; ++x) {
+                auto a = result(baseline, {x});
+                if (a != result(enabled, {x}) || a != result(disabled, {x}))
+                    throw std::runtime_error("conversion guard changed an observation at " +
+                                             std::to_string(x));
+                ++checks;
+            }
+            ++cases;
+        }
+        // The negation shape: a branch on sub(1, %q) refines through the
+        // flip, so the equality behind it folds against the refined range.
+        // With `no_trap` the look-through sleeps and the guard stays.
+        {
+            auto src = function_text(
+                "fn @f(%x:i32)->i32{"
+                "^entry:%q=eq %x,0:i32;%ne=sub 1,%q:i1;br %ne,^nz(),^z();"
+                "^z():ret 0;"
+                "^nz():%e2=eq %x,0:i32;br %e2,^boom(),^fine();"
+                "^boom():trap;^fine():ret %x;}");
+            auto baseline = lower(src);
+            auto enabled = baseline;
+            auto on = optimize(enabled, {10000000, 1000000, true, false, false, false, false});
+            verify(enabled);
+            auto on_text = write(enabled);
+            if (on_text.find("trap") != std::string::npos || on.traps < 1)
+                throw std::runtime_error("negated guard survived with proof: " + on_text);
+            auto disabled = baseline;
+            auto off = optimize(disabled, {10000000, 1000000, true, false, false, false,
+                                           /*no_trap=*/true});
+            verify(disabled);
+            auto off_text = write(disabled);
+            if (off_text.find("trap") == std::string::npos || off.traps != 0)
+                throw std::runtime_error("negated guard pruned with the flag off");
+            for (uint64_t x = 0; x < 256; ++x) {
+                auto a = result(baseline, {x});
+                if (a != result(enabled, {x}) || a != result(disabled, {x}))
+                    throw std::runtime_error("negated guard changed an observation at " +
+                                             std::to_string(x));
+                ++checks;
+            }
+            ++cases;
+        }
+        // The guard path the facts already knew: a prior branch narrows the
+        // subject and the equality folds without any conversion help. It
+        // prunes on both sides of the flag — `no_trap` gates the new proof
+        // rules, not the existing ones.
+        {
+            auto src = function_text(
+                "fn @f(%x:i32)->i32{"
+                "^entry:%c0=ult %x,8:i32;br %c0,^ok(),^bad();"
+                "^bad():ret 0;"
+                "^ok():%e=eq %x,99:i32;br %e,^boom(),^fine();"
+                "^boom():trap;^fine():ret %x;}");
+            auto baseline = lower(src);
+            auto enabled = baseline;
+            auto on = optimize(enabled, {10000000, 1000000, true, false, false, false, false});
+            verify(enabled);
+            if (write(enabled).find("trap") != std::string::npos || on.traps < 1)
+                throw std::runtime_error("plain guard did not prune");
+            auto disabled = baseline;
+            auto off = optimize(disabled, {10000000, 1000000, true, false, false, false,
+                                           /*no_trap=*/true});
+            verify(disabled);
+            if (write(disabled).find("trap") != std::string::npos || off.traps < 1)
+                throw std::runtime_error("plain guard pruning depends on the flag");
+            for (uint64_t x = 0; x < 256; ++x) {
+                auto a = result(baseline, {x});
+                if (a != result(enabled, {x}) || a != result(disabled, {x}))
+                    throw std::runtime_error("plain guard changed an observation at " +
+                                             std::to_string(x));
+                ++checks;
+            }
+            ++cases;
+        }
+        // The AIR side: an `if` on a literal splices its taken arm into the
+        // block and the discarded trap leaves with compact; nested literals
+        // reduce in the same fixpoint; a parameter condition is untouched.
+        {
+            auto src = function_text(
+                "def @f(%x:i64)->i64 as ^r{if 0:i1{trap;}else{<%x|^r>}}", false);
+            auto original = read(src);
+            verify(original);
+            auto enabled = original;
+            auto on = optimize_air(enabled);
+            verify(enabled);
+            auto on_text = write(enabled);
+            if (on_text.find("trap") != std::string::npos || on.branches < 1 || on.traps < 1)
+                throw std::runtime_error("literal if did not reduce: " + on_text);
+            auto disabled = original;
+            auto off = optimize_air(disabled, {10000000, 1000000, false, false, false, false,
+                                               /*no_trap=*/true});
+            verify(disabled);
+            auto off_text = write(disabled);
+            if (off_text.find("trap") == std::string::npos || off.branches != 0 ||
+                off.traps != 0)
+                throw std::runtime_error("literal if reduced with the flag off");
+            auto nested_src = function_text(
+                "def @f(%x:i64)->i64 as ^r{if 1:i1{if 0:i1{trap;}else{<%x|^r>}}else{trap;}}",
+                false);
+            auto nested = read(nested_src);
+            verify(nested);
+            auto nested_on = optimize_air(nested);
+            verify(nested);
+            if (write(nested).find("trap") != std::string::npos || nested_on.traps < 2)
+                throw std::runtime_error("nested literal ifs did not reduce to the value");
+            // A parameter condition is not a literal: the guard stays.
+            auto guard_src = function_text(
+                "def @f(%x:i64,%c:i1)->i64 as ^r{if %c{trap;}else{<%x|^r>}}", false);
+            auto guard = read(guard_src);
+            verify(guard);
+            auto guard_on = optimize_air(guard);
+            verify(guard);
+            if (write(guard).find("trap") == std::string::npos || guard_on.traps != 0)
+                throw std::runtime_error("parametric guard was reduced");
+            for (uint64_t x = 0; x < 256; ++x) {
+                uint64_t c = x & 1;
+                auto a = result(original, {x});
+                if (a != result(enabled, {x}) || a != result(disabled, {x}) ||
+                    a != result(read(src), {x}))
+                    throw std::runtime_error("literal if changed an observation at " +
+                                             std::to_string(x));
+                auto g = result(guard, {x, c});
+                if (g != result(read(guard_src), {x, c}))
+                    throw std::runtime_error("parametric guard changed an observation");
                 ++checks;
             }
             ++cases;

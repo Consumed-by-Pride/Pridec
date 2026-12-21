@@ -14,6 +14,7 @@ struct OptimizeBudget {
     bool no_mem = false;    // skip same-block load forwarding (LAIR)
     bool no_cut = false;    // skip continuation-tree cut elimination (AIR)
     bool no_sched = false;  // skip pure-node late scheduling within blocks (AIR)
+    bool no_trap = false;   // skip proof-driven trap pruning (both stages)
 };
 struct OptimizeReport {
     bool changed = false;
@@ -32,6 +33,7 @@ struct OptimizeReport {
     size_t joinparams = 0;  // join parameters folded away
     size_t deadjoins = 0;   // joins deleted with no entry from outside K
     size_t scheduled = 0;   // pure bindings moved to their latest legal position
+    size_t traps = 0;       // trap blocks deleted because their guard was proven
 };
 // Optimizes a verified or unverified LAIR module. On success the input is
 // replaced by a freshly verified candidate. On budget exhaustion the input

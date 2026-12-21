@@ -1179,6 +1179,69 @@ bool cut_elim(Function& function, OptimizeReport& report, Meter& meter) {
         return false;
     return compact(function, meter);
 }
+// An `if` whose condition has folded to a literal takes one arm: the arm's
+// bindings and its end take the block's place — the splice a dead join
+// performs — and the discarded arm leaves with compact. Nested literals
+// surface as the loop returns to the block, so the pass runs to a fixpoint.
+// Nothing outside a body jumps into it (verify's scoping), which is what
+// makes the discarded subtree safe to drop.
+bool reduce_constant_ifs(Function& function, OptimizeReport& report, Meter& meter) {
+    if (function.blocks.empty())
+        return true;
+    size_t traps_before = 0;
+    for (const auto& block : function.blocks)
+        if (block.end.kind == Kind::Trap)
+            ++traps_before;
+    vector<char> dead(function.blocks.size(), 0);
+    // The discarded arm and everything under it lose their only entry; the
+    // taken arm's block is absorbed, though its children live on in the end
+    // that replaced it. Both stop the fixpoint from re-reducing corpses.
+    auto discard = [&](auto&& self, size_t i) -> void {
+        if (dead[i])
+            return;
+        dead[i] = 1;
+        const auto& end = function.blocks[i].end;
+        if (end.kind == Kind::If || end.kind == Kind::Join) {
+            self(self, end.first);
+            self(self, end.second);
+        }
+    };
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (size_t i = 0; i < function.blocks.size(); ++i) {
+            if (dead[i])
+                continue;
+            auto& block = function.blocks[i];
+            auto& end = block.end;
+            if (end.kind != Kind::If || end.value.text.starts_with('%'))
+                continue;
+            // A decimal literal only selects an arm when it is a bit.
+            if (end.value.text != "0" && end.value.text != "1")
+                continue;
+            if (!meter.charge())
+                return false;
+            size_t taken = end.value.text == "1" ? end.first : end.second;
+            size_t dropped = end.value.text == "1" ? end.second : end.first;
+            auto& arm = function.blocks[taken];
+            block.bindings.insert(block.bindings.end(), arm.bindings.begin(),
+                                  arm.bindings.end());
+            end = arm.end;
+            dead[taken] = 1;
+            discard(discard, dropped);
+            ++report.branches;
+            changed = true;
+        }
+    }
+    if (!compact(function, meter))
+        return false;
+    size_t traps_after = 0;
+    for (const auto& block : function.blocks)
+        if (block.end.kind == Kind::Trap)
+            ++traps_after;
+    report.traps += traps_before - traps_after;
+    return true;
+}
 Estimate size_of(const Module& module) {
     // Include every copied IR record, vector element and string payload. This
     // estimate is also metered as work before the candidate copy is made.
@@ -1262,6 +1325,7 @@ OptimizeReport optimize_air(Module& air, OptimizeBudget allowance) {
         std::set<string> escaped;
         if (!transform(function, 0, {}, meter, report) ||
             (!allowance.no_cut && !cut_elim(function, report, meter)) ||
+            (!allowance.no_trap && !reduce_constant_ifs(function, report, meter)) ||
             !devirt(report, signatures, function, 0, {}, escaped, meter) ||
             !remove_dead(function, 0, meter, report) ||
             (!allowance.no_sched && !late_schedule(function, meter, report)))
@@ -1277,7 +1341,8 @@ OptimizeReport optimize_air(Module& air, OptimizeBudget allowance) {
     verify(candidate);
     report.changed = report.folded || report.propagated || report.removed || report.reused ||
                      report.reassociated || report.forwarded || report.beta ||
-                     report.joinparams || report.deadjoins || report.scheduled;
+                     report.joinparams || report.deadjoins || report.scheduled ||
+                     report.branches || report.traps;
     if (report.changed)
         air = std::move(candidate);
     return report;

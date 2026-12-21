@@ -181,7 +181,7 @@ conformance/cases/255_mutable_globals.pie	48	48	1	1	2	2	0	0
 conformance/cases/256_union_intersect_nested.pie	3	3	0	0	0	0	0	0
 conformance/cases/257_comptime_stage_generic.pie	5	4	1	1	2	2	0	0
 conformance/cases/258_effect_handler_multi_op.pie	39	34	2	0	2	0	0	0
-conformance/cases/259_hybrid_hose_untyped.pie	669	612	34	4	33	9	0	0
+conformance/cases/259_hybrid_hose_untyped.pie	669	612	34	4	33	8	0	0
 conformance/cases/25_struct_unknown_field.pie	0	0	0	0	0	0	0	0
 conformance/cases/260_lint_self_assign.pie	1	1	0	0	0	0	0	0
 conformance/cases/261_lint_const_condition.pie	1	1	0	0	0	0	0	0
@@ -260,7 +260,7 @@ conformance/cases/99_break_value.pie	10	0	3	2	5	4	0	0
 examples/01_comptime_generic_specialization.pie	171	155	18	11	29	22	0	0
 examples/02_algebraic_effects_state_logger.pie	247	192	21	5	26	10	0	0
 examples/03_hose_prompt_dynamic_wind.pie	130	104	13	3	14	6	0	0
-examples/04_stdlib_collections_crypto.pie	637	592	73	35	93	73	0	0
+examples/04_stdlib_collections_crypto.pie	637	592	73	35	93	72	0	0
 examples/05_modal_stage_checker.pie	433	415	40	17	47	34	0	0
 examples/algebraic_async_io.pie	289	285	4	1	5	2	0	0
 examples/allocator.pie	227	218	19	3	17	6	0	0
@@ -268,14 +268,14 @@ examples/checks_demo.pie	6	4	0	0	0	0	0	0
 examples/effect_demo.pie	37	34	2	0	1	0	0	0
 examples/fib.pie	71	57	13	9	21	18	0	0
 examples/generics_demo.pie	6	6	0	0	0	0	0	0
-examples/hose_async_showcase.pie	445	418	23	11	29	22	0	0
-examples/hybrid_scoped_effects_showcase.pie	40	30	9	4	10	8	0	0
+examples/hose_async_showcase.pie	445	418	23	11	29	21	0	0
+examples/hybrid_scoped_effects_showcase.pie	40	30	9	4	10	6	0	0
 examples/integration.pie	60	55	1	0	1	0	0	0
 examples/irdl_showcase.pie	6	6	0	0	0	0	0	0
 examples/json.pie	65	55	4	0	1	0	0	0
 examples/member_demo.pie	18	17	0	0	0	0	0	0
 examples/micro_c.pie	98	93	12	9	20	18	0	0
-examples/mlcee_contextual_effects_showcase.pie	798	734	37	6	42	14	0	0
+examples/mlcee_contextual_effects_showcase.pie	798	734	37	6	42	12	0	0
 examples/operator_demo.pie	46	45	6	6	12	12	0	0
 examples/pgen_demo.pie	0	0	0	0	0	0	0	0
 examples/pride/template.pie	187	153	25	17	40	34	0	0
@@ -341,7 +341,7 @@ legacy/tests/air3/prog_native/ef05_many_handles_abort.pie	64	60	10	8	18	16	0	0
 legacy/tests/air3/prog_native/ef06_resume_forms.pie	40	35	2	0	2	0	0	0
 legacy/tests/air3/prog_native/ef07_resume_twice_traps.pie	30	28	1	0	1	0	0	0
 legacy/tests/air3/prog_native/ef08_one_shot_behind_answer.pie	40	39	2	1	3	2	0	0
-legacy/tests/air3/prog_native/ep01_epoll_records.pie	332	249	24	6	25	16	0	0
+legacy/tests/air3/prog_native/ep01_epoll_records.pie	332	249	24	6	25	15	0	0
 legacy/tests/air3/prog_native/ep02_uring_records.pie	201	189	14	3	12	6	0	0
 legacy/tests/air3/prog_native/rd01_reduction_split.pie	31	25	10	4	14	8	0	0
 legacy/tests/air3/prog_native/rd02_split_two_accs.pie	20	17	6	2	8	4	0	0
@@ -374,7 +374,7 @@ legacy/tests/lowering/c20_cast_widths.pie	0	0	0	0	0	0	0	0
 legacy/tests/lowering/c21_interface_impl.pie	6	6	0	0	0	0	0	0
 legacy/tests/lowering/c22_generic.pie	1	1	0	0	0	0	0	0
 legacy/tests/lowering/c23_short_circuit.pie	5	0	2	0	2	0	0	0
-legacy/tests/lowering/c24_if_expr.pie	3	0	1	1	2	2	0	0
+legacy/tests/lowering/c24_if_expr.pie	3	0	1	1	2	1	0	0
 legacy/tests/lowering/c25_mut_global.pie	15	15	0	0	0	0	0	0
 legacy/tests/lowering/coerce_pp.pie	6	4	1	0	0	0	0	0
 legacy/tests/lowering/coerce_pt.pie	2	2	1	0	0	0	0	0
@@ -444,7 +444,7 @@ tests/pfront/14_arity.pie	1	1	1	0	0	0	0	0
 tests/pfront/16_cast_trunc.pie	0	0	0	0	0	0	0	0
 tests/pfront/17_recursion.pie	11	11	0	0	0	0	0	0
 tests/pfront/18_flow.pie	10	1	4	2	6	4	0	0
-tests/pfront/20_do_block.pie	5	4	3	2	5	4	0	0
+tests/pfront/20_do_block.pie	5	4	3	2	5	3	0	0
 tests/pfront/21_nested_init_if.pie	8	6	2	2	4	4	0	0
 tests/pfront/22_visibility.pie	1	1	0	0	0	0	0	0
 tests/pfront/23_kw_field_name.pie	13	12	0	0	0	0	0	0
@@ -486,7 +486,7 @@ tests/pfront/64_then_stmt_kw.pie	14	1	6	3	10	7	0	0
 tests/pfront/65_op_continuation.pie	9	9	0	0	0	0	0	0
 tests/pfront/66_inline_let_chain.pie	7	7	0	0	0	0	0	0
 tests/pfront/67_interface_self.pie	0	0	0	0	0	0	0	0
-tests/pfront/68_brace_semi_close.pie	4	2	1	1	3	3	0	0
+tests/pfront/68_brace_semi_close.pie	4	2	1	1	3	2	0	0
 tests/pfront/69_alias_collision.pie	4	4	0	0	0	0	0	0
 tests/pfront/70_comment_in_braces.pie	5	4	0	0	0	0	0	0
 tests/pfront/71_elseif_init.pie	42	24	6	6	18	18	0	0
@@ -496,14 +496,14 @@ tests/pfront/74_hanging_indent_stack.pie	82	61	3	3	6	6	0	0
 tests/pfront/75_local_shadows_module.pie	10	10	0	0	0	0	0	0
 tests/pfront/76_numeric_suffix_hex.pie	0	0	0	0	0	0	0	0
 tests/pfront/77_field_types.pie	10	10	0	0	0	0	0	0
-tests/pfront/78_inline_then_chain_siblings.pie	33	17	1	1	9	9	0	0
+tests/pfront/78_inline_then_chain_siblings.pie	33	13	1	1	9	9	0	0
 tests/pfront/79_constfold.pie	1	1	0	0	0	0	0	0
 tests/pfront/79_trs_scoped.pie	2	2	0	0	0	0	0	0
 tests/pfront/80_trs_guards.pie	4	4	0	0	0	0	0	0
 tests/pfront/81_trs_confluence.pie	6	4	0	0	0	0	0	0
 tests/pfront/83_nbe_normalise.pie	52	45	3	0	1	0	3	0
 tests/pfront/84_eclass_analysis.pie	3	3	0	0	0	0	0	0
-tests/pfront/85_ub_poison.pie	27	4	5	2	6	4	0	0
+tests/pfront/85_ub_poison.pie	27	4	5	0	6	0	0	0
 tests/pfront/86_sct_termination.pie	83	70	13	3	14	6	0	0
 tests/pfront/88_handlers.pie	148	138	13	2	14	4	0	0
 tests/pfront/89_closures.pie	23	22	3	0	0	0	0	0
@@ -515,7 +515,7 @@ tests/pfront/95_schedsink.pie	5	5	0	0	0	0	0	0
 tests/pfront/96_interp.pie	152	135	9	9	20	20	0	0
 tests/pfront/96_session.pie	588	565	34	13	39	26	0	0
 tests/pfront/97_hered.pie	71	60	4	2	6	4	1	0
-tests/pfront/97_modal_fmt.pie	75	55	14	10	22	20	0	0
+tests/pfront/97_modal_fmt.pie	75	55	14	10	22	19	0	0
 tests/pfront/98_dataflow.pie	10	5	3	2	5	4	0	0
 tests/pfront/99_ssa_cfg.pie	4	0	3	2	5	4	0	0
 tests/pfront/air4/add_u32.pie	1	1	0	0	0	0	0	0
@@ -531,7 +531,7 @@ tests/pfront/air4/sub_u32.pie	1	1	0	0	0	0	0	0
 tests/pfront/air4/temp_collision.pie	1	1	0	0	0	0	0	0
 tests/pfront/air4/ult_u32.pie	1	1	0	0	0	0	0	0
 tests/pfront/bug/fixed/layout_elseif_nest.pie	12	6	1	1	9	9	0	0
-tests/pfront/bug/min/char_classify.pie	25	15	0	0	0	0	0	0
+tests/pfront/bug/min/char_classify.pie	25	11	0	0	0	0	0	0
 tests/pfront/bug/min/float_repro.pie	16	9	1	1	4	4	0	0
 tests/pfront/bug/min/if_deep_nest_then.pie	19	8	0	0	0	0	0	0
 tests/pfront/bug/min/if_then_chain.pie	5	5	0	0	0	0	0	0

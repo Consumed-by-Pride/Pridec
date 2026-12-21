@@ -226,7 +226,8 @@ int run(int argc, char** argv) {
     if (ops_command) {
         auto module = air4::read(text);
         air4::verify(module);
-        std::size_t joins = 0, jumps = 0, cuts = 0, callis = 0, blocks = 0, bindings = 0;
+        std::size_t joins = 0, jumps = 0, cuts = 0, callis = 0, blocks = 0, bindings = 0,
+                     traps = 0;
         for (const auto& function : module.functions) {
             if (function.is_extern) continue; // signatures have no instructions
             for (const auto& block : function.blocks) {
@@ -239,13 +240,15 @@ int run(int argc, char** argv) {
                     ++joins;
                 else if (block.end.kind == air4::Kind::Jump)
                     ++jumps;
+                else if (block.end.kind == air4::Kind::Trap)
+                    ++traps;
                 else if (block.end.kind == air4::Kind::Cut && block.end.dest != function.exit)
                     ++cuts; // a cut to ^f.exit is a return, not a transfer to a join
             }
         }
         std::cout << "{\"joins\":" << joins << ",\"jumps\":" << jumps << ",\"cuts\":" << cuts
                   << ",\"callis\":" << callis << ",\"blocks\":" << blocks
-                  << ",\"bindings\":" << bindings
+                  << ",\"bindings\":" << bindings << ",\"traps\":" << traps
                   << ",\"misplaced\":" << air4::misplaced_pure(module) << "}\n";
         return std::cout ? 0 : 2;
     }
