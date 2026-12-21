@@ -34,7 +34,9 @@ struct OptimizeReport {
 OptimizeReport optimize(Module& low, OptimizeBudget allowance = {});
 // Optimize verified AIR while its structured regions are still explicit.
 // The pass folds and propagates pure bindings and reuses dominating pure
-// expressions; calls and control structure are preserved. On exhaustion the
-// original module remains untouched.
+// expressions; direct calls and control structure are preserved, and a
+// `calli` whose code pointer provably comes from a local non-escaping
+// vtable becomes that function's direct call. On exhaustion the original
+// module remains untouched.
 OptimizeReport optimize_air(Module& air, OptimizeBudget allowance = {});
 } // namespace air4
