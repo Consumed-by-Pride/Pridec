@@ -289,6 +289,7 @@ examples/tensor_demo.pie	0	0	0	0	0	0	0	0
 examples/time_calendar_showcase.pie	107	103	7	7	14	14	0	0
 examples/tokei/languages.pie	4788	4669	27	7	24	14	0	0
 examples/tokei/model.pie	2362	2362	16	16	16	16	0	0
+examples/tokei/scanner.pie	4246	4136	46	13	67	26	0	0
 examples/tokei/stress.pie	3856	3506	350	350	700	700	0	0
 examples/typecheck_demo.pie	7	5	0	0	0	0	0	0
 examples/union_intersection_showcase.pie	2	2	0	0	0	0	0	0
@@ -396,8 +397,11 @@ legacy/tests/lowering/m03_comptime_arith.pie	0	0	0	0	0	0	0	0
 legacy/tests/lowering/posttest_marker.pie	4	3	2	1	4	3	0	0
 legacy/tests/lowering/wide_refut.pie	3	3	0	0	0	0	0	0
 legacy/tests/modules/basic/helper.pie	1	1	0	0	0	0	0	0
+legacy/tests/modules/basic/main.pie	64	58	12	9	20	18	0	0
 legacy/tests/modules/nested/geom/util.pie	1	1	0	0	0	0	0	0
+legacy/tests/modules/nested/main.pie	62	56	12	9	20	18	0	0
 legacy/tests/modules/stdlib/main.pie	108	98	20	15	34	30	0	0
+legacy/tests/modules/types/main.pie	85	79	12	9	20	18	0	0
 legacy/tests/modules/types/shapes.pie	16	16	0	0	0	0	0	0
 tests/pfront/01_match_inline.pie	8	6	0	0	0	0	0	0
 tests/pfront/02_bitor_in_arm.pie	20	20	3	3	6	6	0	0

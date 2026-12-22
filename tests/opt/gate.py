@@ -76,24 +76,38 @@ def run(argv: list[str], stdin: bytes | None = None) -> subprocess.CompletedProc
 
 
 def emit_corpus(tmp: Path) -> tuple[list[tuple[str, Path]], int]:
-    """Copy each corpus .pie into tmp, emit .air, return ([(rel, air)], refused)."""
+    """Stage the corpus tree in tmp, emit .air, return ([(rel, air)], refused).
+
+    The whole tree is staged — not one file per run — because sibling
+    modules resolve next to their importers: a lone copy turned every
+    multi-module program into a false refusal. pfrontc writes .air only
+    for the target file, so the shared tree stays race-free.
+    """
     pie_files: list[Path] = []
     for d in EMIT_DIRS:
         pie_files.extend(sorted((ROOT / d).rglob("*.pie")))
     if not pie_files:
         die("corpus produced no .pie files")
 
-    work = tmp / "corpus"
-    work.mkdir()
+    work = tmp / "src"
+    ignore = shutil.ignore_patterns("*.air", "*.o", "*.out", "__pycache__")
+    for d in [*EMIT_DIRS, "stdlib"]:
+        src = ROOT / d
+        if not src.is_dir():
+            continue
+        shutil.copytree(src, work / d, ignore=ignore, dirs_exist_ok=True)
 
     def emit(indexed: tuple[int, Path]) -> tuple[str, Path | None]:
         i, pie = indexed
-        dst = work / f"{i:04d}_{pie.name}"
-        shutil.copy(pie, dst)
-        r = run([str(PFRONTC), "--quiet", str(dst), "-I", str(ROOT / "tests/pfront"),
-                 "-I", str(ROOT / "conformance/cases"), "-I", str(ROOT / "stdlib"),
-                 "-I", str(ROOT)])
-        air = dst.with_suffix(".air")
+        staged = work / pie.relative_to(ROOT)
+        if not staged.is_file():
+            return str(pie.relative_to(ROOT)), None
+        r = run([str(PFRONTC), "--quiet", str(staged),
+                 "-I", str(work / "tests/pfront"),
+                 "-I", str(work / "conformance/cases"),
+                 "-I", str(work / "stdlib"),
+                 "-I", str(work)])
+        air = staged.with_suffix(".air")
         if r.returncode in (0, 1) and air.is_file():
             return str(pie.relative_to(ROOT)), air
         return str(pie.relative_to(ROOT)), None
