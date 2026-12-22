@@ -1253,7 +1253,10 @@ fn void val_str(Val* v, char* out, usz cap)
 // ── tables ──────────────────────────────────────────────────────────────────
 
 const usz MAX_FNS = 1024;
-const int MAX_TPS = 8;
+// Headroom for nested instantiation: the tp table appends an enclosing
+// instantiation's entries before the inner rebinding (6+6 for Six), so a
+// single bound-parameter cap of 8 rejected well-formed nested generics.
+const int MAX_TPS = 64;
 const usz FN_POOL_STRIDE = 96;
 const int MAX_PARAMS = 32;
 
@@ -1268,7 +1271,7 @@ struct FnEnt
     TyInfo[MAX_PARAMS] param_ty;
     char*[MAX_PARAMS] param_src;
     // Monomorphization bindings for a generic declaration.
-    char[MAX_TPS][16] tp_name;
+    char[16][MAX_TPS] tp_name;
     TyInfo[MAX_TPS] tp_ty;
     int tp_n;
     bool ext;         // signature-only `extern def` import
@@ -1414,7 +1417,7 @@ struct Ctx
     char[MAX_FNS * FN_POOL_STRIDE] fn_pool;
     usz fn_pool_n;
     // Active generic bindings while emitting one function body.
-    char[MAX_TPS][16] tp_name;
+    char[16][MAX_TPS] tp_name;
     TyInfo[MAX_TPS] tp_ty;
     int tp_n;
 
@@ -3798,8 +3801,9 @@ fn Val lower_tensor_at(Ctx* c, Node* e, char* preferred, TyInfo* exp)
     bool b2 = ra.f[0].ty.set && ra.f[0].ty.agg != null && ra.f[0].ty.agg.arr;
     long rows = a2 ? la.cnt : 0;
     long inner = a2 ? la.f[0].ty.agg.cnt : la.cnt;
-    long rinner = b2 ? ra.f[0].ty.agg.cnt : ra.cnt;
-    long cols = b2 ? ra.cnt : 0;
+    // b rank 2: rows = outer count, cols = inner count; b rank 1: length.
+    long rinner = ra.cnt;
+    long cols = b2 ? ra.f[0].ty.agg.cnt : 0;
     if (inner <= 0 || rinner != inner)
     {
         fail(c, e, (char*)"tensor @ shape mismatch");
@@ -12682,7 +12686,7 @@ fn FnEnt* instantiate_generic(Ctx* c, Node* call, Node* decl, int arg0, TyInfo* 
     if (nargs < 0) { nargs = 0; }
 
     // Bind each generic parameter from the corresponding argument type.
-    char[MAX_TPS][16] bname;
+    char[16][MAX_TPS] bname;
     TyInfo[MAX_TPS] bty;
     int nb = 0;
     for (int i = 0; i < arity; i++)
@@ -12724,15 +12728,19 @@ fn FnEnt* instantiate_generic(Ctx* c, Node* call, Node* decl, int arg0, TyInfo* 
         TyInfo at;
         if (i < nargs) { at = infer_ty(c, call.children[i + arg0]); }
         else { at = ty_unset(); }
-        if (!at.set)
-        {
-            if (i == 0 && exp != null && exp.set) { at = *exp; }
-            else { at = ty_default(); }
-        }
         int bi = -1;
         for (int k = 0; k < nb; k++)
         {
             if (same(&bname[k][0], tnm)) { bi = k; break; }
+        }
+        if (!at.set)
+        {
+            // An untyped literal in a slot the shape already bound takes the
+            // slot's type (the struct's application decides the width), then
+            // the result annotation, then the i64 default.
+            if (bi >= 0) { at = bty[bi]; }
+            else if (i == 0 && exp != null && exp.set) { at = *exp; }
+            else { at = ty_default(); }
         }
         if (bi >= 0)
         {
