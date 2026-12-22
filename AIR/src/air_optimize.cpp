@@ -549,7 +549,12 @@ void collect_kills(const Scope& scope, const Function& function, size_t block_in
                 escaped.insert(binding.args[1].text);
         } else if (op == "vstore" || op == "free") {
             state.all = true;
-        } else if (op == "call" || op == "calli") {
+        } else if (op == "call" || op == "calli" || op == "asm") {
+            // An asm binding is an opaque memory and control barrier: it
+            // may read or write anything its template reaches, so every
+            // forwarded fact dies and every slot operand escapes.
+            if (op == "asm")
+                state.all = true;
             for (const Value& argument : binding.args) {
                 if (literal(argument))
                     continue;
@@ -628,7 +633,11 @@ bool devirt(OptimizeReport& report, const Signatures& signatures, Function& func
                 escaped.insert(binding.args[1].text);
         } else if (op == "vstore" || op == "free") {
             scope.cells.clear();
-        } else if (op == "call" || op == "calli") {
+        } else if (op == "call" || op == "calli" || op == "asm") {
+            // asm invalidates every forwarded cell before the escape walk
+            // below; the calli fold only fires for an actual `calli`.
+            if (op == "asm")
+                scope.cells.clear();
             if (op == "calli" && binding.args.size() >= 2) {
                 // Prove the target: the code pointer resolves to one
                 // function whose signature accepts exactly these arguments.
@@ -804,7 +813,7 @@ bool remove_dead(Function& function, size_t block_index, Meter& meter, OptimizeR
         if (!meter.charge())
             return false;
         if (!primitive(binding.op) && binding.op != "load" && binding.op != "addr" &&
-            binding.op != "fnptr")
+            binding.op != "fnptr" && binding.op != "gptr")
             continue;
         bool used = used_in_subtree(function, block_index, binding.name, meter);
         if (meter.report.exhausted)

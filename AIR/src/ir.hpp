@@ -27,6 +27,9 @@ struct Binding {
     string name, op; // primitive or @callee
     vector<Value> args;
     unsigned width = 0; // primitive operand width or call result width
+    // Additional result names — asm bindings only (the outputs of a
+    // multi-output inline assembly). Empty for every other operation.
+    vector<string> extras;
     unsigned result() const {
         return op == "eq" || op == "ult" || op == "feq" || op == "flt" || op == "fle"
                    ? 1
@@ -82,14 +85,27 @@ struct Function {
     string name, exit;
     bool exported = false;
     bool is_extern = false; // `extern def @f(...) -> T;` — signature only
+    bool variadic = false;  // trailing `...` — fixed prefix, free tail
     Params params;
     unsigned result = 0;
     vector<Block> blocks; // root/entry first
+};
+// A module-level storage binding: `global @g : T = init;` defines bytes,
+// `extern global @g : T;` names bytes owned by another object file. Bodies
+// take their address with `gptr(@g) : ptr`.
+struct Global {
+    Location at;
+    string name;
+    unsigned width = 0;
+    bool is_extern = false;
+    bool exported = false; // `pub global` — an exported definition
+    Value init;            // defined globals carry a literal initializer
 };
 struct Module {
     bool low = false;
     string name;
     vector<Function> functions;
+    vector<Global> globals;
 };
 Module read(std::string_view text);
 void verify(Module& m);

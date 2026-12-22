@@ -57,6 +57,8 @@ string_view category(Tag tag) {
         return "version";
     case Tag::Type:
         return "type";
+    case Tag::String:
+        return "string";
     case Tag::CutOpen:
         return "cut-open";
     case Tag::CutClose:
@@ -139,7 +141,9 @@ bool memory(Tag tag) {
     }
 }
 
-bool function_start(Tag tag) { return tag == Tag::Public || tag == Tag::Def || tag == Tag::Fn; }
+bool function_start(Tag tag) {
+    return tag == Tag::Public || tag == Tag::Def || tag == Tag::Fn || tag == Tag::GlobalDecl;
+}
 
 bool air_end(Tag tag) {
     return tag == Tag::Join || tag == Tag::If || tag == Tag::Jump || tag == Tag::Trap ||

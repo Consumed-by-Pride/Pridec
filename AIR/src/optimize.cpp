@@ -10,6 +10,8 @@ namespace air4 {
 namespace {
 bool literal(const Value& v) { return !v.text.starts_with('%'); }
 bool pure(const string& op) {
+    // `gptr` and `asm` stay out: gptr is a one-operand constant that
+    // simplify() never folds anyway, and asm is an opaque barrier.
     return op == "add" || op == "sub" || op == "mul" || op == "eq" || op == "ult";
 }
 uint64_t bits(const string& text) {

@@ -55,6 +55,13 @@ template <class Item> void Parser::list(bool params, Item parse_item) {
                 take();
                 return;
             }
+            if (params && at(Tag::Ellipsis)) {
+                // `(a, ...)` — the variadic marker closes the fixed prefix.
+                take();
+                last_variadic = true;
+                expect_close(Tag::RightParen, left);
+                return;
+            }
         } else if (at(Tag::Local) || (!params && at(Tag::Integer))) {
             missing(Tag::Comma, params ? "between parameters" : "between arguments");
         } else
@@ -64,6 +71,7 @@ template <class Item> void Parser::list(bool params, Item parse_item) {
 }
 Params Parser::parameters() {
     Rule scope(*this, "parameters");
+    last_variadic = false;
     Params result;
     list(true, [&] {
         Rule item(*this, "parameter");

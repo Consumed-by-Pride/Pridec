@@ -162,7 +162,13 @@ void Parser::skip_block(size_t start) {
 void Parser::skip_function(size_t start) {
     Rule skipped(*this, "error");
     while (!done()) {
-        if (input.index() > start && function_start(tag()))
+        // Global declarations start with `global`, `pub global` or the
+        // `extern` word — none of which function_start can see (any word
+        // lexes as Tag::Word).
+        if (input.index() > start &&
+            (function_start(tag()) ||
+             (at(Tag::Word) && word() == "extern") ||
+             (at(Tag::Public) && lookahead() == Tag::GlobalDecl)))
             return;
         if (at(Tag::RightBrace) && !braces)
             return;

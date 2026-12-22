@@ -56,9 +56,26 @@ class Scanner {
             return {Mark::Name, start.substr(0, start.size() - input.size()), line};
         }
         if (c == '"') {
-            size_t n = input.find_first_of("\"\r\n");
-            if (n == string_view::npos || input[n] != '"')
-                fault(line, "unterminated terminal");
+            // A quoted terminal may contain `\"` and `\\` so the EBNF can
+            // spell a double quote or a backslash — the string production
+            // needs both as delimiters. The stored value keeps the source
+            // spelling; only which terminals exist is normative.
+            size_t n = 0;
+            for (;;) {
+                if (n >= input.size() || input[n] == '\r' || input[n] == '\n')
+                    fault(line, "unterminated terminal");
+                if (input[n] == '"')
+                    break;
+                if (input[n] == '\\') {
+                    if (n + 1 >= input.size() ||
+                        (input[n + 1] != '"' && input[n + 1] != '\\' &&
+                         input[n + 1] != 'n' && input[n + 1] != 't' && input[n + 1] != 'r'))
+                        fault(line, "unknown EBNF escape; only \\\" \\\\ \\n \\t \\r exist");
+                    n += 2;
+                    continue;
+                }
+                ++n;
+            }
             if (!n)
                 fault(line, "empty terminal");
             auto text = input.substr(0, n);
@@ -256,6 +273,6 @@ const Book& specification(bool low) {
 bool lexical(string_view name) {
     return name == "letter" || name == "digit" || name == "name" || name == "local" ||
            name == "global" || name == "dest" || name == "type" || name == "natural" ||
-           name == "decimal";
+           name == "decimal" || name == "string" || name == "strchar" || name == "escape";
 }
 } // namespace air4::syntax::spec

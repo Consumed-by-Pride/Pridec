@@ -100,6 +100,47 @@ class Builder {
         guarded(0xf0, 0x90, 0xbf, two);
         guarded(0xf4, 0x80, 0x8f, two);
     }
+    void string_pattern(Id a, Id b) {
+        // `"` then any run of bytes that is neither a raw quote, a raw
+        // newline nor a bare backslash (a backslash always pairs with one
+        // of `\" \\ \n \t \r`), then the closing quote. The accepting
+        // state sits after the closer; a rejected byte leaves the start
+        // state to the caller's invalid path.
+        auto open = vertex();
+        byte(a, open, '"');
+        auto body = vertex();
+        link(open, body);
+        // Escaped byte: backslash plus one of the five escape letters.
+        auto esc = vertex();
+        byte(body, esc, '\\');
+        for (char c : {'"', '\\', 'n', 't', 'r'})
+            byte(esc, body, c);
+        // Plain byte: everything except quote, backslash, CR and LF.
+        range(body, body, 1, 9);
+        range(body, body, 11, 12);
+        range(body, body, 14, 33);
+        range(body, body, 35, 91);
+        range(body, body, 93, 126);
+        // UTF-8 scalars ride through untouched.
+        auto one = vertex(), two = vertex(), three = vertex();
+        range(one, body, 128, 191);
+        range(two, one, 128, 191);
+        range(three, two, 128, 191);
+        range(body, one, 0xc2, 0xdf);
+        range(body, two, 0xe1, 0xec);
+        range(body, two, 0xee, 0xef);
+        range(body, three, 0xf1, 0xf3);
+        auto guarded = [&](unsigned lead, unsigned low, unsigned high, Id tail) {
+            auto via = vertex();
+            byte(body, via, lead);
+            range(via, tail, low, high);
+        };
+        guarded(0xe0, 0xa0, 0xbf, one);
+        guarded(0xed, 0x80, 0x9f, one);
+        guarded(0xf0, 0x90, 0xbf, two);
+        guarded(0xf4, 0x80, 0x8f, two);
+        byte(body, b, '"');
+    }
     void pattern(Id a, Id b, const Terminal& t) {
         if (t.literal) {
             word(a, b, t.name);
@@ -107,7 +148,9 @@ class Builder {
                 byte(a, b, '<');
             if (t.name == "⟩")
                 byte(a, b, '>');
-        } else if (lexical(t.name))
+        } else if (t.name == "string")
+            string_pattern(a, b);
+        else if (lexical(t.name))
             rule(a, b, t.name);
         else if (t.name == "space") {
             for (char c : {' ', '\t'}) {

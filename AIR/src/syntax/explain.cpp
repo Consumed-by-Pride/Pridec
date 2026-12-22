@@ -27,6 +27,24 @@ string_view title(RuleId id) {
         return "parameter";
     case RuleId::MoreParams:
         return "additional parameters";
+    case RuleId::ParamTail:
+        return "parameter tail";
+    case RuleId::MoreNames:
+        return "additional binding names";
+    case RuleId::LetNames:
+        return "binding names";
+    case RuleId::AirDeclBody:
+        return "AIR declaration";
+    case RuleId::ExternDeclBody:
+        return "extern declaration";
+    case RuleId::LairDeclBody:
+        return "LAIR declaration";
+    case RuleId::LairExternDeclBody:
+        return "LAIR extern declaration";
+    case RuleId::GInit:
+        return "global initializer";
+    case RuleId::LairGInit:
+        return "LAIR global initializer";
     case RuleId::Primitive:
         return "binary operator";
     case RuleId::Conversion:

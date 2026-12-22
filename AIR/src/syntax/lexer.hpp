@@ -22,6 +22,7 @@ class Lexer {
     void identifier(Tag tag);
     void keyword();
     void non_ascii();
+    void string_literal();
     void punctuation_or_error();
 
   public:

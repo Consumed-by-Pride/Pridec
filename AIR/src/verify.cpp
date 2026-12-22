@@ -6,14 +6,17 @@
 namespace air4 {
 namespace {
 using Signatures = std::unordered_map<string, const Function*>;
+using Globals = std::unordered_map<string, const Global*>;
 struct Checker {
     const Signatures& signatures;
+    const Globals& globals;
     Function& f;
     std::unordered_set<string> declared, labels;
     std::unordered_map<string, unsigned> available;
     std::unordered_map<string, const Params*> targets;
 
-    Checker(const Signatures& signatures, Function& f) : signatures(signatures), f(f) {}
+    Checker(const Signatures& signatures, const Globals& globals, Function& f)
+        : signatures(signatures), globals(globals), f(f) {}
 
     void define(Location at, const string& name, unsigned width) {
         if (!declared.insert(name).second) at.fail("duplicate definition " + name);
@@ -24,7 +27,10 @@ struct Checker {
     }
     void leave(const Params& params, const Block& b) {
         for (const auto& p : params) available.erase(p.name);
-        for (const auto& inst : b.bindings) available.erase(inst.name);
+        for (const auto& inst : b.bindings) {
+            available.erase(inst.name);
+            for (const auto& extra : inst.extras) available.erase(extra);
+        }
     }
     unsigned value(const Value& v, unsigned expected = 0) const {
         unsigned w;
@@ -62,17 +68,28 @@ struct Checker {
             v.at.fail("expected " + width_name(expected) + ", got " + width_name(w));
         return w;
     }
-    void arguments(Location at, const vector<Value>& args, const Params& params) const {
+    void arguments(Location at, const vector<Value>& args, const Params& params,
+                   bool variadic = false) const {
+        if (variadic) {
+            // A variadic callee checks the fixed prefix exactly; trailing
+            // operands are well-typed values of any width (air.md).
+            if (args.size() < params.size()) at.fail("variadic call needs the fixed arguments");
+            for (size_t i = 0; i < params.size(); ++i) value(args[i], params[i].width);
+            for (size_t i = params.size(); i < args.size(); ++i) value(args[i]);
+            return;
+        }
         if (args.size() != params.size()) at.fail("argument count mismatch");
         for (size_t i = 0; i < args.size(); ++i) value(args[i], params[i].width);
     }
     void bindings(Block& b) {
         for (auto& inst : b.bindings) {
+            if (!inst.extras.empty() && inst.op != "asm")
+                inst.at.fail("only asm bindings take multiple results");
             if (inst.op.starts_with('@')) {
                 auto it = signatures.find(inst.op);
                 if (it == signatures.end()) inst.at.fail("unknown function " + inst.op);
                 const auto& callee = *it->second;
-                arguments(inst.at, inst.args, callee.params);
+                arguments(inst.at, inst.args, callee.params, callee.variadic);
                 if (inst.width && inst.width != callee.result) inst.at.fail("wrong call result width");
                 inst.width = callee.result;
             } else if (inst.op == "trunc" || inst.op == "zext" || inst.op == "sext" ||
@@ -136,6 +153,17 @@ struct Checker {
                 if (inst.width && inst.width != kPtrWidth)
                     inst.at.fail("addr result must be ptr");
                 inst.width = kPtrWidth;
+            } else if (inst.op == "gptr") {
+                if (inst.args.size() != 1) inst.at.fail("gptr takes one storage operand");
+                if (!inst.args[0].text.starts_with('@'))
+                    inst.at.fail("gptr operand must be a global");
+                if (!globals.contains(inst.args[0].text))
+                    inst.at.fail("unknown global " + inst.args[0].text);
+                if (inst.width && inst.width != kPtrWidth)
+                    inst.at.fail("gptr result must be ptr");
+                inst.width = kPtrWidth;
+            } else if (inst.op == "asm") {
+                asm_check(inst);
             } else if (inst.op == "fnptr") {
                 if (inst.args.size() != 1) inst.at.fail("fnptr takes one function operand");
                 if (!inst.args[0].text.starts_with('@'))
@@ -177,7 +205,67 @@ struct Checker {
                 value(inst.args[1], inst.width);
             }
             define(inst.at, inst.name, inst.result());
+            for (const auto& extra : inst.extras)
+                define(inst.at, extra, inst.width);
         }
+    }
+    // `asm "template", "constraints", (operands) : T` — the constraint
+    // string is `outputs : inputs [: clobbers]` in GCC operand order. Each
+    // output binding carries a result; a `+` (read-write) output also takes
+    // its incoming value as an operand, so the operand list is the `+`
+    // values in output order followed by the input values.
+    void asm_check(const Binding& inst) const {
+        auto quoted = [](const Value& v) {
+            return v.text.size() >= 2 && v.text.front() == '"' && v.text.back() == '"';
+        };
+        if (inst.args.size() < 2) inst.at.fail("asm needs a template and a constraint string");
+        if (!quoted(inst.args[0])) inst.at.fail("asm template must be a string");
+        if (!quoted(inst.args[1])) inst.at.fail("asm constraints must be a string");
+        if (!inst.width) inst.at.fail("asm needs a result type");
+        string spec = inst.args[1].text.substr(1, inst.args[1].text.size() - 2);
+        auto trim = [](std::string_view t) {
+            size_t b = t.find_first_not_of(" \t");
+            if (b == std::string_view::npos) return string();
+            return string(t.substr(b, t.find_last_not_of(" \t") - b + 1));
+        };
+        vector<string> fields;
+        size_t colon = 0;
+        for (;;) {
+            size_t next = spec.find(':', colon);
+            fields.push_back(trim(std::string_view(spec).substr(colon, next - colon)));
+            if (next == std::string_view::npos) break;
+            colon = next + 1;
+        }
+        if (fields.empty() || fields.size() > 3)
+            inst.at.fail("asm constraints are 'outputs : inputs [: clobbers]'");
+        auto split = [&](const string& field) {
+            vector<string> items;
+            size_t start = 0;
+            for (;;) {
+                size_t comma = field.find(',', start);
+                auto item = trim(std::string_view(field).substr(start, comma - start));
+                if (!item.empty()) items.push_back(std::move(item));
+                if (comma == string::npos) break;
+                start = comma + 1;
+            }
+            return items;
+        };
+        auto outputs = split(fields[0]);
+        auto inputs = fields.size() >= 2 ? split(fields[1]) : vector<string>{};
+        size_t read_write = 0;
+        for (const auto& c : outputs) {
+            if (c.starts_with('+'))
+                ++read_write;
+            else if (!c.starts_with('='))
+                inst.at.fail("unsupported asm output constraint " + c);
+        }
+        if (inst.args.size() != 2 + inputs.size() + read_write)
+            inst.at.fail("asm operand count does not match its constraints");
+        size_t index = 2;
+        for (size_t i = 0; i < read_write; ++i)
+            value(inst.args[index++], inst.width);
+        for (size_t i = 0; i < inputs.size(); ++i)
+            value(inst.args[index++]);
     }
     const Params& target(Location at, const string& label) const {
         auto it = targets.find(label);
@@ -252,9 +340,32 @@ void verify(Module& m) {
     Signatures signatures;
     for (const auto& f : m.functions)
         if (!signatures.emplace(f.name, &f).second) f.at.fail("duplicate function " + f.name);
+    Globals globals;
+    for (const auto& g : m.globals) {
+        if (!globals.emplace(g.name, &g).second) g.at.fail("duplicate global " + g.name);
+        if (signatures.contains(g.name))
+            g.at.fail("global name shadows function " + g.name);
+        if (g.is_extern)
+            continue; // storage lives elsewhere; no initializer to check
+        if (g.init.text.empty()) g.at.fail("global without an initializer");
+        if (g.init.width != g.width)
+            g.at.fail("initializer type does not match global type " + width_name(g.width));
+        // Range-check the literal against the declared width.
+        if (g.init.text.find('.') != std::string_view::npos) {
+            if (!is_float_width(g.width)) g.at.fail("decimal initializer needs a float width");
+        } else {
+            uint64_t bits = 0;
+            auto r = std::from_chars(g.init.text.data(), g.init.text.data() + g.init.text.size(),
+                                     bits);
+            if (r.ec != std::errc{} || r.ptr != g.init.text.data() + g.init.text.size())
+                g.at.fail("initializer is not a decimal");
+            if (is_int_width(g.width) && g.width < 64 && bits >= (uint64_t{1} << g.width))
+                g.at.fail("initializer out of range for " + width_name(g.width));
+        }
+    }
     for (auto& f : m.functions) {
         if (f.is_extern) continue; // signature only — nothing to check
-        Checker checker(signatures, f);
+        Checker checker(signatures, globals, f);
         if (m.low) checker.lair();
         else checker.air(0, f.params);
     }

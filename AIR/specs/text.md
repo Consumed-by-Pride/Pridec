@@ -16,14 +16,18 @@ local   = "%", name ;
 dest    = "^", name ;
 natural = "0" | ("1" … "9"), {digit} ;
 decimal = ("0" … "9"), {digit}, ".", ("0" … "9"), {digit} ;
+string  = "\"", {strchar}, "\"" ;
+strchar = escape | "\t" | " " … "!" | "#" … "~" ;
+escape  = "\\", ("\"" | "\\" | "n" | "t" | "r") ;
 type    = "i1" | "i8" | "i16" | "i32" | "i64" | "ptr" | "f32" | "f64" ;
 param   = local, ":", type ;
-params  = "(", [param, {",", param}], ")" ;
+params  = "(", [param, [paramtail]], ")" ;
+paramtail = ",", (param, paramtail | "...") ;
 ```
 
 A sigil and its name are one token: `@f`, not `@ f`. Scan maximal names. `@a.b` is a single symbol, not a field access. Sigils keep names separate from keywords: `%if` is legal. A single module name is not a callable declaration. Function names must be unique within the module, local and destination names within their respective per-function namespaces. No implicit imports, overload resolution, entry point or reserved `@main`. `pub` exports a function; it does not change evaluation.
 
-Spaces, tabs, CR and LF separate tokens. CRLF counts as one newline, as do lone CR and LF. Reject an initial byte-order mark, malformed UTF-8 and embedded NUL, including malformed bytes or NUL inside comments. `//` starts a comment through end of line or EOF. No block comments, strings, escaped names or implicit semicolons in this slice. Recognize `->` as one token. AIR accepts either `⟨` and `⟩` (U+27E8 and U+27E9) or `<` and `>` as cut punctuation. The corresponding left and right tokens have identical meanings in either spelling. No Unicode normalization or visually similar substitutes. LAIR needs only ASCII outside comments.
+Spaces, tabs, CR and LF separate tokens. CRLF counts as one newline, as do lone CR and LF. Reject an initial byte-order mark, malformed UTF-8 and embedded NUL, including malformed bytes or NUL inside comments. `//` starts a comment through end of line or EOF. No block comments, escaped names or implicit semicolons in this slice. A string is a double-quoted run of bytes that never spans a line; the only escapes are `\"`, `\\`, `\n`, `\t` and `\r`, and any other backslash is rejected. Strings carry asm templates and constraint lists — no other production takes one. `...` is one token, the trailing variadic marker of a parameter list. Recognize `->` as one token. AIR accepts either `⟨` and `⟩` (U+27E8 and U+27E9) or `<` and `>` as cut punctuation. The corresponding left and right tokens have identical meanings in either spelling. No Unicode normalization or visually similar substitutes. LAIR needs only ASCII outside comments.
 
 ### Shared value model
 

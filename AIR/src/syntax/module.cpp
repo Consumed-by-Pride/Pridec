@@ -57,9 +57,15 @@ void Parser::declarations(Module& m) {
         size_t start = input.index();
         braces = 0; // relative to this declaration, excluding the module
         try {
-            auto f = function();
-            if (build_ir)
-                m.functions.push_back(std::move(f));
+            if (at_global_declaration()) {
+                auto g = global_declaration();
+                if (build_ir)
+                    m.globals.push_back(std::move(g));
+            } else {
+                auto f = function();
+                if (build_ir)
+                    m.functions.push_back(std::move(f));
+            }
         } catch (Recover&) {
             skip_function(start);
         }
@@ -86,6 +92,7 @@ Function Parser::function() {
         need(low ? Tag::Fn : Tag::Def);
         f.name = name(Tag::Global, "function name");
         f.params = parameters();
+        f.variadic = last_variadic;
         arrow();
         f.result = type();
         if (ext) {
@@ -108,6 +115,57 @@ Function Parser::function() {
         body(f);
     return f;
 }
+bool Parser::at_global_declaration() {
+    if (at(Tag::GlobalDecl))
+        return true;
+    if (at(Tag::Public) && lookahead() == Tag::GlobalDecl)
+        return true;
+    // `extern global @g : T;` — the extern word selects the shape, the
+    // next token decides between `def` and `global`.
+    return at(Tag::Word) && word() == "extern" && lookahead() == Tag::GlobalDecl;
+}
+
+// `global @g : T = init;` / `extern global @g : T;` — module storage.
+// `pub` names an exported definition; extern storage is never published
+// from this module.
+Global Parser::global_declaration() {
+    Rule declaration(*this, low ? "lair.global" : "air.global");
+    Global g;
+    g.at = position();
+    bool ext = false;
+    if (at(Tag::Word) && word() == "extern") {
+        ext = true;
+        take();
+    } else
+        g.exported = eat(Tag::Public);
+    need(Tag::GlobalDecl);
+    g.name = name(Tag::Global, "global name");
+    separator(Tag::Colon, "before global type");
+    g.width = type();
+    if (ext) {
+        g.is_extern = true;
+        semicolon();
+        return g;
+    }
+    separator(Tag::Equal, "before global initializer");
+    // The initializer is a literal: AIR annotates it, LAIR takes the
+    // width from the declaration (text.md's value model).
+    if (!at(Tag::Integer) && !at(Tag::Version))
+        error("P036", "global initializer must be a literal");
+    Rule literal(*this, "literal");
+    Value init{position(), {}};
+    init.text = take_text();
+    if (!low) {
+        separator(Tag::Colon, "before initializer type");
+        init.width = type();
+    } else
+        init.width = g.width;
+    if (build_ir)
+        g.init = std::move(init);
+    semicolon();
+    return g;
+}
+
 unsigned Parser::type() {
     Rule scope(*this, "integer-type");
     if (!at(Tag::Type))

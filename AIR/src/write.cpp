@@ -7,11 +7,15 @@ struct Writer {
     bool low;
     std::ostringstream out;
 
-    void params(const Params& p) {
+    void params(const Params& p, bool variadic = false) {
         out << '(';
         for (size_t i = 0; i < p.size(); ++i) {
             if (i) out << ", ";
             out << p[i].name << ": " << width_name(p[i].width);
+        }
+        if (variadic) {
+            if (!p.empty()) out << ", ";
+            out << "...";
         }
         out << ')';
     }
@@ -34,21 +38,37 @@ struct Writer {
         const auto& block = f.blocks[i];
         for (const auto& inst : block.bindings) {
             bool call = inst.op.starts_with('@');
-            out << indent << (low ? "" : "let ") << inst.name << " = ";
+            out << indent << (low ? "" : "let ") << inst.name;
+            for (const auto& extra : inst.extras) out << ", " << extra;
+            out << " = ";
             if (call) out << "call ";
             out << inst.op;
-            if (low && !call && inst.op != "calli") out << ' ';
-            args(inst.args, !low || call || inst.op == "calli");
+            // Every non-call op in LAIR and the asm op in both languages
+            // separate their name from the first operand with one space;
+            // AIR's other ops open parentheses directly.
+            if ((low && !call && inst.op != "calli") || inst.op == "asm") out << ' ';
+            if (inst.op == "asm") {
+                // `asm "template", "constraints", (operands)` — the two
+                // strings lead, the operands keep their parentheses in both
+                // languages.
+                value(inst.args[0]);
+                out << ", ";
+                value(inst.args[1]);
+                out << ", ";
+                args(vector<Value>(inst.args.begin() + 2, inst.args.end()), true);
+            } else
+                args(inst.args, !low || call || inst.op == "calli");
             bool cvt = inst.op == "trunc" || inst.op == "zext" || inst.op == "sext" ||
                        inst.op == "fpext" || inst.op == "fptrunc" || inst.op == "sitofp" ||
                        inst.op == "uitofp" || inst.op == "fptosi" || inst.op == "fptoui" ||
                        inst.op == "bitcast";
             // AIR prints a binding annotation only where the grammar has one:
             // every LAIR binding, a conversion, and the annotated bindings
-            // `load`, `stack`, `fnptr` and `calli` (their result types are
-            // not recoverable from the operand).
+            // `load`, `stack`, `fnptr`, `calli`, `gptr` and `asm` (their
+            // result types are not recoverable from the operand).
             if (low || cvt || inst.op == "load" || inst.op == "vload" || inst.op == "stack" ||
-                inst.op == "fnptr" || inst.op == "calli")
+                inst.op == "fnptr" || inst.op == "calli" || inst.op == "gptr" ||
+                inst.op == "asm")
                 out << " : " << width_name(inst.width);
             out << ";\n";
         }
@@ -80,12 +100,12 @@ struct Writer {
     void function(const Function& f) {
         if (f.is_extern) {
             out << "  extern " << (low ? "fn " : "def ") << f.name;
-            params(f.params);
+            params(f.params, f.variadic);
             out << " -> " << width_name(f.result) << ";\n";
             return;
         }
         out << "  " << (f.exported ? "pub " : "") << (low ? "fn " : "def ") << f.name;
-        params(f.params);
+        params(f.params, f.variadic);
         out << " -> " << width_name(f.result);
         if (!low) out << " as " << f.exit;
         out << " {\n";
@@ -105,6 +125,18 @@ string write(const Module& m) {
     Writer w{m.low, {}};
     w.out.exceptions(std::ios::badbit | std::ios::failbit);
     w.out << (m.low ? "lair" : "air") << " 4.0;\nmodule " << m.name << " {\n";
+    for (const auto& g : m.globals) {
+        w.out << "  " << (g.exported ? "pub " : "") << (g.is_extern ? "extern " : "")
+              << "global " << g.name << " : " << width_name(g.width);
+        if (!g.is_extern) {
+            w.out << " = " << g.init.text;
+            // AIR annotates the literal; LAIR takes the width from the
+            // declaration (text.md's value model).
+            if (!m.low) w.out << ":" << width_name(g.init.width);
+        }
+        w.out << ";\n";
+    }
+    if (!m.globals.empty() && !m.functions.empty()) w.out << '\n';
     for (size_t i = 0; i < m.functions.size(); ++i) {
         if (i) w.out << '\n';
         w.function(m.functions[i]);

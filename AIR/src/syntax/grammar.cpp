@@ -19,8 +19,15 @@ void Grammar::common() {
     add(R::Params, {T::LeftParen, R::MaybeParam, T::RightParen});
     add(R::MaybeParam, {R::Param, R::MoreParams});
     add(R::MaybeParam, {});
-    add(R::MoreParams, {T::Comma, R::Param, R::MoreParams});
+    // `(a, b, ...)` — after a comma, `ParamTail` picks either another
+    // parameter (which may continue the list) or the trailing `...`. The
+    // list does not recurse through `ParamTail` itself: that would push
+    // FIRST(MoreParams) into FOLLOW(MoreParams) through the nullable
+    // cycle and collide the empty alternative with the comma.
+    add(R::MoreParams, {T::Comma, R::ParamTail});
     add(R::MoreParams, {});
+    add(R::ParamTail, {R::Param, R::MoreParams});
+    add(R::ParamTail, {T::Ellipsis});
     add(R::Param, {{T::Local, U::Parameter}, T::Colon, T::Type});
     for (auto [word, tag] : keywords) {
         if (primitive(tag))
@@ -31,24 +38,34 @@ void Grammar::common() {
 }
 
 void Grammar::air() {
-    add(R::AirFunctions, {R::Visibility,
-                          T::Def,
-                          R::Signature,
-                          T::As,
-                          {T::Destination, U::Consumer},
-                          R::AirBody,
-                          R::AirFunctions});
-    // `extern def @name(params) -> type;` — signature only, no consumer and
-    // no body (mirrors the `extern` production in specs/air.md).
-    add(R::AirFunctions, {{T::Word, U::Extern},
-                          T::Def,
-                          R::Signature,
-                          T::Semicolon,
-                          R::AirFunctions});
+    // Visibility is consumed before the keyword that selects the
+    // declaration shape, so `pub def` and `pub global` share one token of
+    // lookahead while `pub extern` stays outside the language — exactly
+    // what specs/air.md spells out.
+    add(R::AirFunctions, {R::Visibility, R::AirDeclBody, R::AirFunctions});
+    // `extern def @name(params) -> type;` and `extern global @g : type;` —
+    // signature/storage only, no consumer and no body.
+    add(R::AirFunctions, {{T::Word, U::Extern}, R::ExternDeclBody, R::AirFunctions});
     add(R::AirFunctions, {});
+    add(R::AirDeclBody, {T::Def, R::Signature, T::As, {T::Destination, U::Consumer}, R::AirBody});
+    add(R::AirDeclBody,
+        {T::GlobalDecl, {T::Global, U::Storage}, T::Colon, T::Type, T::Equal, R::GInit,
+         T::Semicolon});
+    add(R::ExternDeclBody, {T::Def, R::Signature, T::Semicolon});
+    add(R::ExternDeclBody,
+        {T::GlobalDecl, {T::Global, U::Storage}, T::Colon, T::Type, T::Semicolon});
+    // A global initializer is a literal with its own annotation; a local
+    // reference never initializes storage.
+    add(R::GInit, {T::Integer, T::Colon, T::Type});
+    add(R::GInit, {{T::Version, U::Decimal}, T::Colon, T::Type});
     add(R::AirBody, {T::LeftBrace, R::AirCommand, T::RightBrace});
     add(R::AirCommand,
-        {T::Let, {T::Local, U::Result}, T::Equal, R::AirOperation, T::Semicolon, R::AirCommand});
+        {T::Let, R::LetNames, T::Equal, R::AirOperation, T::Semicolon, R::AirCommand});
+    // Several result names are an asm-only shape: every other operation
+    // produces exactly one value (specs/air.md).
+    add(R::LetNames, {{T::Local, U::Result}, R::MoreNames});
+    add(R::MoreNames, {T::Comma, {T::Local, U::Result}, R::MoreNames});
+    add(R::MoreNames, {});
     add(R::AirCommand,
         {T::CutOpen, R::AirValue, T::Bar, {T::Destination, U::Receiver}, T::CutClose});
     add(R::AirCommand, {T::If, R::AirValue, R::AirBody, T::Else, R::AirBody});
@@ -77,6 +94,10 @@ void Grammar::air() {
     add(R::AirOperation,
         {T::Addr, T::LeftParen, R::AirValue, T::Comma, R::AirValue, T::RightParen});
     add(R::AirOperation, {T::Call, {T::Global, U::Callee}, R::AirArguments});
+    add(R::AirOperation,
+        {T::Gptr, T::LeftParen, {T::Global, U::Storage}, T::RightParen, T::Colon, T::Type});
+    add(R::AirOperation,
+        {T::Asm, T::String, T::Comma, T::String, T::Comma, R::AirArguments, T::Colon, T::Type});
     add(R::AirValue, {{T::Local, U::Operand}});
     add(R::AirValue, {T::Integer, T::Colon, T::Type});
     add(R::AirValue, {{T::Version, U::Decimal}, T::Colon, T::Type});
@@ -88,11 +109,23 @@ void Grammar::air() {
 }
 
 void Grammar::lair() {
-    add(R::LairFunctions, {R::Visibility, T::Fn, R::Signature, R::LairBody, R::LairFunctions});
-    // `extern fn @name(params) -> type;` — signature only, no body (the
-    // LAIR spelling of air.md's `extern def` production).
-    add(R::LairFunctions, {{T::Word, U::Extern}, T::Fn, R::Signature, T::Semicolon, R::LairFunctions});
+    add(R::LairFunctions, {R::Visibility, R::LairDeclBody, R::LairFunctions});
+    // `extern fn @name(params) -> type;` and `extern global @g : type;` —
+    // signature/storage only, no body (the LAIR spelling of air.md).
+    add(R::LairFunctions,
+        {{T::Word, U::Extern}, R::LairExternDeclBody, R::LairFunctions});
     add(R::LairFunctions, {});
+    add(R::LairDeclBody, {T::Fn, R::Signature, R::LairBody});
+    add(R::LairDeclBody,
+        {T::GlobalDecl, {T::Global, U::Storage}, T::Colon, T::Type, T::Equal, R::LairGInit,
+         T::Semicolon});
+    add(R::LairExternDeclBody, {T::Fn, R::Signature, T::Semicolon});
+    add(R::LairExternDeclBody,
+        {T::GlobalDecl, {T::Global, U::Storage}, T::Colon, T::Type, T::Semicolon});
+    // LAIR literals carry their width from the operand context, so the
+    // initializer is a bare natural or decimal.
+    add(R::LairGInit, {T::Integer});
+    add(R::LairGInit, {{T::Version, U::Decimal}});
     add(R::LairBody, {T::LeftBrace,
                       {T::Destination, U::Entry},
                       T::Colon,
@@ -102,7 +135,7 @@ void Grammar::lair() {
     add(R::LairBlocks,
         {{T::Destination, U::Block}, R::Params, T::Colon, R::LairCommand, R::LairBlocks});
     add(R::LairBlocks, {});
-    add(R::LairCommand, {{T::Local, U::Result},
+    add(R::LairCommand, {R::LetNames,
                          T::Equal,
                          R::LairOperation,
                          T::Colon,
@@ -122,6 +155,8 @@ void Grammar::lair() {
     add(R::LairOperation, {T::VStore, R::LairValue, T::Comma, R::LairValue});
     add(R::LairOperation, {T::Addr, R::LairValue, T::Comma, R::LairValue});
     add(R::LairOperation, {T::Call, {T::Global, U::Callee}, R::LairArguments});
+    add(R::LairOperation, {T::Gptr, {T::Global, U::Storage}});
+    add(R::LairOperation, {T::Asm, T::String, T::Comma, T::String, T::Comma, R::LairArguments});
     add(R::LairValue, {{T::Local, U::Operand}});
     add(R::LairValue, {T::Integer});
     add(R::LairValue, {{T::Version, U::Decimal}});

@@ -6,18 +6,22 @@
 
 ```ebnf
 file     = "air", "4.0", ";", "module", global, "{", {decl}, "}" ;
-decl     = function | extern ;
+decl     = function | extern | gdef | gextern ;
 function = ["pub"], "def", global, params, "->", type, "as", dest, body ;
 extern   = "extern", "def", global, params, "->", type, ";" ;
+gdef     = ["pub"], "global", global, ":", type, "=", (natural | decimal), ":", type, ";" ;
+gextern  = "extern", "global", global, ":", type, ";" ;
 body     = "{", command, "}" ;
 command  = {binding}, end ;
-binding  = "let", local, "=", operation, ";" ;
+binding  = "let", local, {",", local}, "=", operation, ";" ;
 operation = op, "(", value, ",", value, ")" | cvt, "(", value, ")", ":", type
          | "load", "(", value, ")", ":", type
          | "vload", "(", value, ")", ":", type
          | "stack", "(", value, ")", ":", type
          | "fnptr", "(", global, ")", ":", type
+         | "gptr", "(", global, ")", ":", type
          | "calli", args, ":", type
+         | "asm", string, ",", string, ",", args, ":", type
          | mem, "(", value, ",", value, ")" | "call", global, args ;
 op       = "add" | "sub" | "mul" | "eq" | "ult"
          | "fdiv" | "feq" | "flt" | "fle" ;
@@ -38,7 +42,8 @@ A body has exactly one final command. No fallthrough after a cut, implicit retur
 
 ## Binding and control
 
-- Collect all module function signatures before checking bodies. Functions may be recursive. Every call must resolve here and supply exactly the declared argument types in order. The result is the declared return type. All functions return a single value on normal completion.
+- Collect all module function signatures before checking bodies. Functions may be recursive. Every call must resolve here and supply exactly the declared argument types in order. The result is the declared return type. All functions return a single value on normal completion. A callee whose parameter list ends in `...` is variadic: the call must supply at least the fixed prefix with exactly the declared types, and each trailing operand is any well-typed value — the producer owns their interpretation.
+- Module storage is declared at the top level: `global @g : i64 = 5:i64;` defines bytes with a literal initializer whose type matches the declaration, `extern global @g : ptr;` names bytes another object file defines, and `pub global` exports a definition. Global names share the module namespace with functions — a collision is rejected. Bodies take an address with `let %p = gptr(@g) : ptr;`: the operand must name a declared global, the result is always `ptr`, and `gptr` is an ordered binding like `call` — its address is a constant, but AIR keeps the state chain honest and the optimizer may not reorder across it.
 - Function parameters are in scope throughout the body. `as ^done` binds a distinguished return consumer expecting one value of the declared return type. It does not bind a value named `%done`.
 - `let %v = op; C` evaluates `op` once and binds its result only in `C`. Local names do not escape their lexical scopes. Branches inherit the same environment and cannot see each other's new bindings. No shadowing, even in disjoint branches, in this interchange format; rename source binders during elaboration.
 - `if v { A } else { B }` requires `v : i1`. Execute only `A` for 1 or `B` for 0. A trap or nonterminating call in the unselected arm must not execute.
@@ -50,6 +55,7 @@ A body has exactly one final command. No fallthrough after a cut, implicit retur
 - `fnptr` and `calli` carry function values (decision 5). `let %p = fnptr(@f) : ptr;` names a module function's code address; `let %r = calli(%fp, %env, %a) : i64;` calls through a code pointer with an explicit argument list and result type, because the callee's signature is not recoverable from the operand. Both are ordered bindings like `call`: their effects ride the state chain in binding order. The argument convention is the producer's business — AIR checks that the target is a `ptr` and that each argument is a well-typed value, not that they match any signature.
 - `load`, `store`, `addr` and `stack` are ordered bindings: like `call`, their effects ride the state chain in binding order and the optimizer may not reorder across them. `let %v = load(%p) : i64;` names the loaded type; `let %u = store(%p, %v);` returns `%v`; `let %q = addr(%p, %n);` adds a byte offset; `let %s = stack(%n) : ptr;` reserves `%n` bytes of data stack. Their exact meanings are defined in the [shared value model](text.md).
 - `vload` and `vstore` are the volatile forms of `load` and `store`: same operands, same result types (`vload` annotates its loaded type, `vstore` returns the stored value), but both are observable events — the optimizer may neither forward a `vload` from earlier state nor eliminate either operation, and a `vstore` invalidates all forwarded load/store facts. Producers emit them where the source marks a memory access volatile; AIR does not add ordering beyond the binding chain above.
+- `let %r = asm "template", "constraints", (operands) : T;` carries inline assembly as an opaque barrier. The template and the constraint list are strings (the [shared lexer](text.md) defines them). The constraint list is `outputs : inputs [: clobbers]` in GCC operand order: outputs are comma-separated constraint strings, inputs follow after the second colon, clobbers after the third — empty fields are written as empty. Every output names a result local — `let %q, %rem = asm ...;` binds them in order, all of type `T` — and an output constraint starting with `+` also takes its incoming value as an operand, so the operand list is the `+` values in output order followed by the input values. The template's operand numbering follows the constraint order. An asm binding is ordered like `call`: its effects ride the state chain, it may read or write any memory its template reaches (so it kills all forwarded load/store facts and escapes every slot operand), and it is never removed even when its results are unused. Several result names are an asm-only shape; every other operation binds exactly one.
 
 ## How the calculus fits
 

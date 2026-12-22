@@ -30,6 +30,7 @@ Alphabet::Alphabet() {
     add("type", false, "i8");
     add("natural", false, "0");
     add("decimal", false, "1.5");
+    add("string", false, "\"s\"");
     add("space", false, " ");
     add("newline", false, "\n");
     add("comment", false, "//");

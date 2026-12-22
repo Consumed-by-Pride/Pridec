@@ -66,9 +66,15 @@ class Parser {
     void skip_block(size_t start);
     void skip_function(size_t start);
 
+    // Set by parameters() when its list ended in `...`; read by function()
+    // immediately after the call.
+    bool last_variadic = false;
+
     void header();
     void declarations(Module& m);
     Function function();
+    bool at_global_declaration();
+    Global global_declaration();
     unsigned type();
     template <class Item> void list(bool params, Item parse_item);
     Params parameters();

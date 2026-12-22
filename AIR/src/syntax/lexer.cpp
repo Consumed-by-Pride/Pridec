@@ -146,6 +146,59 @@ void Lexer::non_ascii() {
             "; only AIR cut brackets may be non-ASCII outside comments");
 }
 
+// A string is a run of bytes between double quotes. Backslash escapes are
+// limited to `\"`, `\\`, `\n`, `\t` and `\r` — exactly what an asm template
+// or constraint list can carry. Strings never span lines; the writer
+// re-escapes on output so read∘write round-trips byte for byte.
+void Lexer::string_literal() {
+    const size_t begin = offset++;
+    for (;;) {
+        if (offset >= input.size()) {
+            bad(begin, "L016", "unterminated string");
+            return;
+        }
+        char c = peek();
+        if (c == '"') {
+            ++offset;
+            emit(Tag::String, begin);
+            return;
+        }
+        if (line_end(c)) {
+            bad(begin, "L016", "a string does not span lines");
+            return;
+        }
+        if (c == '\0') {
+            bad(begin, "L001", "embedded NUL is not end of input");
+            return;
+        }
+        if (c == '\\') {
+            ++offset;
+            char escape = peek();
+            if (escape == '"' || escape == '\\' || escape == 'n' || escape == 't' ||
+                escape == 'r') {
+                ++offset;
+                continue;
+            }
+            bad(begin, "L017",
+                escape == '\0' ? "unterminated string escape"
+                               : "unknown string escape; expected \\\" \\\\ \\n \\t or \\r");
+            return;
+        }
+        if (static_cast<unsigned char>(c) >= 128) {
+            size_t n = scalar_size(remaining());
+            if (!n) {
+                auto message = utf8_error(remaining()) + " in string";
+                ++offset;
+                bad(begin, "L002", std::move(message));
+                return;
+            }
+            offset += n;
+            continue;
+        }
+        ++offset;
+    }
+}
+
 void Lexer::punctuation_or_error() {
     size_t begin = offset;
     for (auto [word, tag] : punctuation) {
@@ -172,9 +225,8 @@ void Lexer::punctuation_or_error() {
             bad(begin, "L013", "expected '->' with no intervening space");
         }
         break;
-    case '"':
     case '`':
-        bad(begin, "L014", "the core grammar has no strings or quoted identifiers");
+        bad(begin, "L014", "the core grammar has no quoted identifiers");
         break;
     default:
         bad(begin, "L015", "unrecognized byte " + escape_byte(c));
@@ -204,6 +256,8 @@ void Lexer::scan() {
         return identifier(Tag::Global);
     if (c == '^')
         return identifier(Tag::Destination);
+    if (c == '"')
+        return string_literal();
     if (remaining().starts_with("//"))
         return comment();
     if (static_cast<unsigned char>(c) >= 128)

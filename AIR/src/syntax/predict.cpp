@@ -66,6 +66,8 @@ string_view Expectation::label() const {
         return "decimal";
     case Role::Extern:
         return "extern-keyword";
+    case Role::Storage:
+        return "storage-name";
     case Role::Plain:
         return category(tag);
     }

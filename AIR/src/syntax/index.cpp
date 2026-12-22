@@ -11,6 +11,8 @@ string_view global_role(string_view owner) {
         return "function-name";
     if (owner == "call" || owner == "fnptr")
         return "callee";
+    if (owner == "air.global" || owner == "lair.global" || owner == "gptr")
+        return "storage-name";
     throw std::logic_error("unexpected global in syntax tree");
 }
 string_view destination_role(string_view owner) {
@@ -33,6 +35,8 @@ string_view local_role(string_view owner) {
         return "parameter-name";
     if (owner == "air.binding" || owner == "lair.binding")
         return "result-name";
+    if (owner == "air.global" || owner == "lair.global")
+        return "storage-name";
     throw std::logic_error("unexpected local in syntax tree");
 }
 string_view role(Tag tag, string_view owner) {

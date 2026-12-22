@@ -33,6 +33,12 @@ Binding Parser::binding() {
     Binding b;
     b.at = position();
     b.name = name(Tag::Local, "operation result");
+    // A second result name is the asm-only multi-output shape; every other
+    // operation keeps one name (verify rejects the rest).
+    while (at(Tag::Comma) && lookahead() == Tag::Local) {
+        take();
+        b.extras.push_back(name(Tag::Local, "operation result"));
+    }
     separator(Tag::Equal, "before operation");
     operation(b);
     if (low) {
@@ -87,6 +93,59 @@ void Parser::operation(Binding& inst) {
                                       inst.op == "bitcast"
                                   ? "before conversion result type"
                                   : "before " + inst.op + " result type");
+        inst.width = type();
+        return;
+    }
+    if (at(Tag::Gptr)) {
+        // `gptr(@g) : ptr` names a module global's storage address; the
+        // global rides the operand slot so the index can resolve it. LAIR
+        // spells it without the operand parentheses — `gptr @g : ptr` —
+        // and takes the result type from the binding, like every LAIR op.
+        Rule gptr(*this, "gptr");
+        take();
+        inst.op = "gptr";
+        if (low) {
+            Value g{position(), {}};
+            g.text = name(Tag::Global, "storage operand");
+            if (build_ir) inst.args.push_back(std::move(g));
+            return;
+        }
+        auto left = need(Tag::LeftParen);
+        Value g{position(), {}};
+        g.text = name(Tag::Global, "storage operand");
+        if (build_ir) inst.args.push_back(std::move(g));
+        expect_close(Tag::RightParen, left);
+        separator(Tag::Colon, "before gptr result type");
+        inst.width = type();
+        return;
+    }
+    if (at(Tag::Asm)) {
+        // `asm "template", "constraints", (operands) : T` — the template
+        // and constraint strings ride as literal operands (unannotated);
+        // the binding's result type follows the operands. LAIR drops the
+        // annotation and takes it from the binding.
+        Rule asm_rule(*this, "asm");
+        take();
+        inst.op = "asm";
+        auto string_operand = [&](string_view why) {
+            if (!at(Tag::String))
+                error(why == "template" ? "P037" : "P038",
+                      string("expected asm ") + string(why) + " string");
+            Value v{position(), take_text()};
+            if (build_ir)
+                inst.args.push_back(std::move(v));
+        };
+        string_operand("template");
+        separator(Tag::Comma, "between asm template and constraints");
+        string_operand("constraint");
+        separator(Tag::Comma, "before asm operands");
+        auto operands = arguments();
+        if (build_ir)
+            for (auto& v : operands)
+                inst.args.push_back(std::move(v));
+        if (low)
+            return;
+        separator(Tag::Colon, "before asm result type");
         inst.width = type();
         return;
     }

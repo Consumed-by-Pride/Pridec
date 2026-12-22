@@ -23,7 +23,8 @@ enum class Role {
     JumpTarget,
     EdgeTarget,
     Decimal,
-    Extern
+    Extern,
+    Storage
 };
 struct Expectation {
     Tag tag;
@@ -64,6 +65,19 @@ enum class RuleId {
     LairFirst,
     LairMore,
     Edge,
+    // Rung 28: declaration tails factor visibility from the keyword that
+    // follows it (`pub def` vs `pub global` needs one token past `pub`),
+    // asm bindings take several result names, parameters take a trailing
+    // `...`, and a global initializer is a literal in both languages.
+    AirDeclBody,
+    ExternDeclBody,
+    LairDeclBody,
+    LairExternDeclBody,
+    GInit,
+    LairGInit,
+    ParamTail,
+    LetNames,
+    MoreNames,
     Count
 };
 
@@ -76,7 +90,7 @@ struct Symbol {
 };
 
 class Grammar {
-    static constexpr size_t tag_count = static_cast<size_t>(Tag::Bitcast) + 1;
+    static constexpr size_t tag_count = static_cast<size_t>(Tag::GlobalDecl) + 1;
     static constexpr size_t rule_count = static_cast<size_t>(RuleId::Count);
     using Set = std::bitset<tag_count>;
     struct Starts {

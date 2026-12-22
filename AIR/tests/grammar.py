@@ -178,12 +178,14 @@ SAMPLES = {
     'dest': ['^k', '^entry', '^if', '^A.0'],
     'natural': ['0', '1', '10', '255', '18446744073709551616', '9' * 80],
     'decimal': ['0.0', '1.5', '3.14159', '0.30000000000000004', '12345.6789'],
+    'string': ['"nop"', '"=r : r"', '"a\\tb"', '"{rax},{rdx},r"'],
 }
 SCANNER = re.compile(r'(?P<space>[ \r\n\t]+|//[^\r\n]*)|'
+                     r'(?P<string>"(?:[^"\\\r\n]|\\.)*")|'
                      r'(?P<name>[@%^][a-zA-Z_][a-zA-Z_0-9.]*)|'
                      r'(?P<word>[a-zA-Z_][a-zA-Z_0-9]*)|'
                      r'(?P<number>[0-9]+(?:\.[0-9]+)?)(?![a-zA-Z_0-9.])|'
-                     r'(?P<symbol>->|[{}()⟨⟩<>|,:;=])')
+                     r'(?P<symbol>->|[{}()⟨⟩<>|,:;=]|\.\.\.)')
 
 
 def scan(text):
@@ -202,6 +204,8 @@ def scan(text):
         kind = None
         if m.lastgroup == 'name':
             kind = {'@': 'global', '%': 'local', '^': 'dest'}[word[0]]
+        elif m.lastgroup == 'string':
+            kind = 'string'
         elif m.lastgroup == 'number' and re.fullmatch('0|[1-9][0-9]*', word):
             kind = 'natural'
         elif m.lastgroup == 'number' and '.' in word:
@@ -405,7 +409,11 @@ def main():
             totals[expected] += 1
 
         # Keep header selection fixed even when deleting or splicing tokens.
-        for _ in range(1200 if dialect == 'air' else 240):
+        # The LAIR loop needs enough draws that a ten-way choice (the
+        # conversion list) hits every branch: at ~9 visits per 240 modules
+        # a specific branch is missed with probability (9/10)^9 ≈ 0.39, so
+        # 4000 modules push that below 1e-6 while the seed stays fixed.
+        for _ in range(1200 if dialect == 'air' else 4000):
             parts = grammar.generate(rng)
             compare(' '.join(parts), True)
             compare(''.join(w + rng.choice([' ', '\t', '\r', '//π\r\n']) for w in parts), True)

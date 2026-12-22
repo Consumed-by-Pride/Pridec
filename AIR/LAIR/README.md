@@ -10,14 +10,18 @@ A function is a list of named basic blocks. Execution starts in the first block.
 
 ```ebnf
 file     = "lair", "4.0", ";", "module", global, "{", {decl}, "}" ;
-decl     = function | extern ;
+decl     = function | extern | gdef | gextern ;
 function = ["pub"], "fn", global, params, "->", type, "{", entry, {block}, "}" ;
 extern   = "extern", "fn", global, params, "->", type, ";" ;
+gdef     = ["pub"], "global", global, ":", type, "=", (natural | decimal), ";" ;
+gextern  = "extern", "global", global, ":", type, ";" ;
 entry    = "^entry", ":", {binding}, term ;
 block    = dest, params, ":", {binding}, term ;
-binding  = local, "=", instr, ";" ;
+binding  = local, {",", local}, "=", instr, ";" ;
 instr    = op, arg, ",", arg, ":", type | cvt, arg, ":", type
          | "load", arg, ":", type | mem, arg, ",", arg, ":", type
+         | "gptr", global, ":", type
+         | "asm", string, ",", string, ",", args, ":", type
          | "call", global, args, ":", type ;
 op       = "add" | "sub" | "mul" | "eq" | "ult"
          | "fdiv" | "feq" | "flt" | "fle" ;

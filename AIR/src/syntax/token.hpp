@@ -82,7 +82,16 @@ enum class Tag {
     Uitofp,
     Fptosi,
     Fptoui,
-    Bitcast
+    Bitcast,
+    // Rung 28 kernel extensions: quoted strings and `...` carry inline
+    // asm and variadic signatures; `asm`, `global` and `gptr` name the
+    // new declarations and operations. Appended after `Bitcast` so the
+    // predictive table's tag_count grows with the enum.
+    String,
+    Ellipsis,
+    Asm,
+    Gptr,
+    GlobalDecl
 };
 
 struct Token {
@@ -108,13 +117,14 @@ inline constexpr Keyword keywords[] = {
     {"fdiv", Tag::Fdiv}, {"feq", Tag::Feq},    {"flt", Tag::Flt},        {"fle", Tag::Fle},
     {"fpext", Tag::Fpext}, {"fptrunc", Tag::Fptrunc}, {"sitofp", Tag::Sitofp},
     {"uitofp", Tag::Uitofp}, {"fptosi", Tag::Fptosi}, {"fptoui", Tag::Fptoui},
-    {"bitcast", Tag::Bitcast}};
+    {"bitcast", Tag::Bitcast},
+    {"asm", Tag::Asm}, {"global", Tag::GlobalDecl}, {"gptr", Tag::Gptr}};
 
 inline constexpr Keyword punctuation[] = {
     {"{", Tag::LeftBrace}, {"}", Tag::RightBrace}, {"(", Tag::LeftParen}, {")", Tag::RightParen},
     {"⟨", Tag::CutOpen},   {"⟩", Tag::CutClose},   {"<", Tag::CutOpen},   {">", Tag::CutClose},
     {",", Tag::Comma},     {":", Tag::Colon},      {";", Tag::Semicolon}, {"=", Tag::Equal},
-    {"|", Tag::Bar},       {"->", Tag::Arrow}};
+    {"|", Tag::Bar},       {"->", Tag::Arrow},     {"...", Tag::Ellipsis}};
 
 inline constexpr std::pair<string_view, unsigned> widths[] = {
     {"i1", 1}, {"i8", 8}, {"i16", 16}, {"i32", 32}, {"i64", 64},
