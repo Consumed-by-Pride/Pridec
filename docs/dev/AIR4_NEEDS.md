@@ -1257,3 +1257,80 @@ Clearing the freeze audit's must-fix ledger
   Conformance 262/0/29. Spec: `RUNTIME_ABI.md` §4a gains the
   specialization paragraph (frames the walk can see are marked with
   `__pride_get_arm_arg(0)` against their tag list).
+
+## Rung 28 — completeness: every valid `.pie` emits, lowers, optimizes, checks (2026-12-22)
+
+Four commits on this branch: `540b307` (tensor shape, generic binding),
+`87ca31b` (float bitcast fallback, arm rewindow, defer trap model, open
+ranges), `b79ead4` (cross-module type paths, payload enums through
+paths), `874c950` (gate stages the corpus tree).
+
+**Landed fixes**
+
+* `lower_tensor_at`: rank-2 `b` used the outer count for both levels;
+  `rinner`/`cols` now come from the right ranks (`tn01_tensor_shapes`).
+* `instantiate_generic`: the binding tables were declared
+  `char[MAX_TPS][16]` but written flat with stride 16 — C3 lays the
+  first bracket innermost, so lookups read stride 8 and saw phantom
+  empty bindings (gn01's conflict/too-many). Declared `char[16][MAX_TPS]`.
+  `MAX_TPS` 8 → 64: instantiation appends the enclosing tp entries
+  before the inner rebinding (6+6 for `Six`), which tripped the cap
+  inside `ty_from_node`'s applied-generic path. Untyped literal
+  arguments now adopt the shape-bound slot type before the i64 default.
+* No-text floats: format into `char[512]` first (C3's snprintf bounds-
+  trips on the would-be length — DBL_MAX needs 309 digits past
+  `Val.name`'s 96, crashing pfrontc on `stdlib/io.pie` and
+  `stdlib/math/exp.pie`); oversized values emit
+  `bitcast(<bits>:i64) : f64` — AIR has no exponent literal.
+* Handler arms: `arm_rewindow` keeps the last `np+1` binders so fx01's
+  `St.get u k` (dummy binder the front end accepts) dispatches with `k`
+  last; all three arity sites.
+* `defer`: any non-pure deferred body (c17's `defer { x = 7; }`) takes
+  the same trap-in-unreachable-continuation model as deferred calls.
+* Range indices: `agg_access` accepts `child_count >= 1` — open `lo..`
+  takes the container length for the missing bound, `NF_INCLUSIVE` adds
+  1 to `hi` (sl03).
+* `resolve_path_type`: flatten an `N_MODULE_PATH` head
+  (`str.string.String` parses as `[module-path, String]`), walk the
+  bucket when the head collides with a builtin (`str` type vs `str`
+  module), descend intermediate segments with a flat-export probe, and
+  when the head never entered the scope walk the longest module prefix
+  through the loader (locate first, load on demand) with a
+  loaded-`prefix.*` submodule sweep (`vec.Vec` lives in `vec/vec.pie`).
+  A scope-module miss no longer errors E3004 immediately — the loader
+  walk and in-scope fallback still run (erroring here refused
+  75_local_shadows_module and 96_session).
+* `ty_from_node` N_TY_PATH: payload enums through a path lay out via
+  `agg_build_decl` like the plain `N_TY_NAME` branch (tag-only stays
+  i32) — `opt.option.Option` refused here while the identical name
+  worked. All 15 stdlib ty-path refusals now lower (sys, crypto, diag,
+  encoding, str, fs, llvm, net, option, os, pride, target, time, tui,
+  unicode).
+* Gate (`tests/opt/gate.py`): stages the corpus tree instead of one
+  file per run — sibling modules resolve next to their importers, so
+  multi-module programs stopped false-refusing (tokei/scanner,
+  legacy/tests/modules/*/main.pie).
+
+**Gate movement** (opt-gate, `tests/opt/BASELINE.tsv` regenerated only
+when rows moved): emitted 635 → 644, refused 174 → 165.
+Coverage 498/498; conformance 262/0/29; full `make test` green.
+
+**Refusal ledger** (`tests/opt/known.tsv`, 152 rows): every
+front-end-negative fixture in the gate corpus (errors ≥ 1 — fuzz,
+grammar stress, deliberate diagnostics cases) is pinned — if one starts
+emitting, the stale-known check fails the gate. The remaining 165
+refusals = 152 ledgered negatives + **13 air4 gaps**:
+
+| Gap | Sites |
+|---|---|
+| F2 extern/aggregate globals | `eg01_extern_global` (`global without an initializer`), `stdlib/io.pie:528` (`aggregate global write`) |
+| F6 fnptr through globals | `fp01_raw_fnptr` :11246 (`identifier is not a local binding`) |
+| F7 pride clause shape | `examples/pride/make_any_computer_nerd_go_crazy{,_tiny}` :12152 |
+| F8 varargs | `examples/tokei/{main,report,selftest,walker}` :12789 (`ty-infer` parameter type) |
+| F9 asm | `kernel`, `fs02_naked_start`, `mini_os`, `asm01_inline`, `asm02_multi_out` (`expression ... : asm`) — needs air.md + parser + verifier + writer |
+| F12 stdlib lower failures | L005 ×4, L012 ×3, `hash`/`auto_hash` (`expected i64, got i8`) — not in gate `EMIT_DIRS`, tracked here |
+| Type-API standalone stubs | 23 stdlib files (ty-path/ty-infer/aggregate-field classes, `EMIT_DIRS`-external) — inspect before stub-vs-ledger decision |
+
+F9/F2/F8 extend the checked language (air.md forbids asm, extern data,
+varargs today) and need spec answers before emitter work; F6/F7/F12 are
+emitter gaps.
