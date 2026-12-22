@@ -891,17 +891,18 @@ fn int ty_from_node(Node* type, Ctx* c, TyInfo* out)
             }
             if (r.kind == Nk.N_DECL_ENUM)
             {
-                for (usz i = 0; i < r.child_count; i++)
+                // Same shape the plain N_TY_NAME branch lays out: a
+                // tag-only enum is its index, a payload enum is the
+                // record slot (opt.option.Option through a path used to
+                // refuse here while the identical name resolved fine).
+                AggInfo* ai = agg_build_decl(c, r);
+                if (ai == null) { return 2; }
+                if (ai.n == 0)
                 {
-                    Node* v = r.children[i];
-                    if (v == null || v.kind != Nk.N_DECL_VARIANT) { continue; }
-                    for (usz j = 0; j < v.child_count; j++)
-                    {
-                        Node* pc = v.children[j];
-                        if (pc != null && pfront_core::is_type(pc.kind)) { return 2; }
-                    }
+                    *out = ty_make((char*)"i32", 32, true);
+                    return 0;
                 }
-                *out = ty_make((char*)"i32", 32, true);
+                *out = ty_agg(c, ai);
                 return 0;
             }
             if (r.kind == Nk.N_DECL_STRUCT || r.kind == Nk.N_DECL_UNION)

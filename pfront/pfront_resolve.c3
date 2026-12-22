@@ -1518,7 +1518,33 @@ fn void Resolver.resolve_path_type(Resolver* r, Node* path, Node* site)
     }
     Node* head = path.children[0];
     if (head == null) { return; }
-    Sym* hs = r.scopes == null ? null : r.scopes.lookup(head.name_id, pfront_core::NS_TYPE);
+    // `str.string.String` parses as [module-path(str.string), String]: the
+    // head is itself a path node with name_id 0, so flatten the module
+    // segments out of it before the symbol lookup.
+    Node*[8] segs;
+    usz ns = 0;
+    if (head.kind == Nk.N_MODULE_PATH || head.kind == Nk.N_TY_PATH)
+    {
+        for (usz i = 0; i < head.child_count && ns < 8; i++)
+        {
+            if (head.children[i] != null) { segs[ns] = head.children[i]; ns = ns + 1; }
+        }
+    }
+    else { segs[0] = head; ns = 1; }
+    if (ns == 0) { return; }
+    Sym* hs = r.scopes == null ? null : r.scopes.lookup(segs[0].name_id, pfront_core::NS_TYPE);
+    // The head segment can collide with a builtin of the same name (the
+    // `str` type shares the type namespace with the `str` module), so a
+    // miss on kind walks the bucket for the module symbol.
+    if (hs != null && hs.kind != pfront_core::SymKind.SYM_MODULE)
+    {
+        Sym* alt = hs.next;
+        while (alt != null)
+        {
+            if (alt.name_id == segs[0].name_id && alt.kind == pfront_core::SymKind.SYM_MODULE) { hs = alt; break; }
+            alt = alt.next;
+        }
+    }
     if (hs != null && hs.kind == pfront_core::SymKind.SYM_MODULE && path.child_count >= 2)
     {
         Node* last = path.children[path.child_count - 1];
@@ -1540,7 +1566,24 @@ fn void Resolver.resolve_path_type(Resolver* r, Node* path, Node* site)
         {
             if (cand.kind == pfront_core::SymKind.SYM_MODULE && cand.owner != null)
             {
-                Sym* ts = cand.owner.find_export(last.name_id, pfront_core::NS_TYPE);
+                // A path with intermediate segments (str.string.String):
+                // at each level probe the flat export of the FINAL name
+                // first — modules re-export their files' types, which is
+                // how fs.file.File resolves through fs — else descend the
+                // next segment as a submodule.
+                Mod* mod = cand.owner;
+                Sym* ts = null;
+                usz k = 1;
+                while (true)
+                {
+                    ts = mod.find_export(last.name_id, pfront_core::NS_TYPE);
+                    if (ts != null) { break; }
+                    if (k >= ns) { break; }
+                    Sym* sub = mod.find_export(segs[k].name_id, pfront_core::NS_TYPE);
+                    if (sub == null || sub.kind != pfront_core::SymKind.SYM_MODULE || sub.owner == null) { break; }
+                    mod = sub.owner;
+                    k = k + 1;
+                }
                 if (ts != null)
                 {
                     site.resolved = ts.decl;
@@ -1554,10 +1597,75 @@ fn void Resolver.resolve_path_type(Resolver* r, Node* path, Node* site)
             }
             cand = cand.next;
         }
-        r.unresolved_count = r.unresolved_count + 1;
-        r.diags.error(pfront_core::Phase.PH_RESOLVE, 3004, site.line, site.col,
-                      "this module does not export that type", r.cur_file);
-        return;
+        // A miss here is NOT an error: the loader walk and the in-scope
+        // fallback below still get their turn (air4's ty_from_node has a
+        // last-segment scan of its own, and erroring here refused files
+        // that lowered cleanly — 75_local_shadows_module, 96_session).
+    }
+    // The head never entered this scope (`str.string.String` with no
+    // `use str...` in the file): walk the longest module prefix through
+    // the loader — the same longest-prefix walk the value side uses — and
+    // take the type from that module's exports.
+    if (path.child_count >= 2)
+    {
+        Node* last = path.children[path.child_count - 1];
+        char[512] buf;
+        for (usz take = ns; take >= 1; take--)
+        {
+            usz pos = 0;
+            for (usz i = 0; i < take; i++)
+            {
+                if (i > 0 && pos < 511) { buf[pos] = '.'; pos = pos + 1; }
+                char* seg = r.interner.text(segs[i].name_id);
+                usz sl = r.interner.text_len(segs[i].name_id);
+                for (usz j = 0; j < sl && pos < 511; j++) { buf[pos] = seg[j]; pos = pos + 1; }
+            }
+            buf[pos] = 0;
+            uint modname = r.interner.intern(&buf[0], pos);
+            Mod* dep = r.loader.find_module(modname);
+            if (dep == null && r.loader.locate(&buf[0], pos) != null)
+            {
+                // Not loaded yet (`vec.Vec` from str.pie): load on demand,
+                // the same way `use` does — locate first so a wrong prefix
+                // guess stays silent.
+                dep = r.loader.load(modname, site.line, site.col, r.cur_file);
+            }
+            if (dep != null)
+            {
+                Sym* ts = dep.find_export(last.name_id, pfront_core::NS_TYPE);
+                // The name may live in a submodule of the prefix module
+                // (`vec.Vec` — Vec is declared in vec/vec.pie, which the
+                // loader pulled in with vec.pie): sweep the loaded
+                // `prefix.*` modules for it.
+                if (ts == null)
+                {
+                    for (usz m = 0; m < r.loader.module_count && ts == null; m++)
+                    {
+                        Mod* candm = r.loader.modules[m];
+                        if (candm == null || candm == dep) { continue; }
+                        char* dn = r.interner.text(candm.name_id);
+                        usz dl = r.interner.text_len(candm.name_id);
+                        if (dn == null || dl <= pos + 1) { continue; }
+                        bool match = true;
+                        for (usz j = 0; j < pos; j++)
+                        {
+                            if (dn[j] != buf[j]) { match = false; break; }
+                        }
+                        if (!match || dn[pos] != '.') { continue; }
+                        ts = candm.find_export(last.name_id, pfront_core::NS_TYPE);
+                    }
+                }
+                if (ts != null)
+                {
+                    site.resolved = ts.decl;
+                    site.sym = ts;
+                    ts.used = true;
+                    site.flags = site.flags | pfront_core::NF_RESOLVED;
+                    r.resolved_count = r.resolved_count + 1;
+                    return;
+                }
+            }
+        }
     }
     /*
      Fall back to resolving the final segment in the current scope.
