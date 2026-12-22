@@ -156,6 +156,17 @@ fn usz a4_lit_decode(char* s, usz len, char* buf)
     return o;
 }
 
+// Reinterpret a double's bits as an integer (no bitcast intrinsic in C3):
+// the same byte-copy trick theory_term uses.
+fn ulong f64_bits(double v)
+{
+    ulong out = 0;
+    char* src = (char*)&v;
+    char* dst = (char*)&out;
+    for (usz i = 0; i < 8; i++) { dst[i] = src[i]; }
+    return out;
+}
+
 fn void copy_str(char* dst, usz cap, char* src)
 {
     if (cap == 0) { return; }
@@ -3261,16 +3272,42 @@ fn Val agg_access(Ctx* c, Val base, Node* idxn, Node* rhs, bool do_store, char* 
         emit_s(c, ") : i64;\n");
         lenv = val_name(lv, ty_make((char*)"i64", 64, true));
     }
-    // Range index -> subslice (lo..hi exclusive, ..= inclusive).
-    if (idxn.kind == Nk.N_EXPR_RANGE && idxn.child_count >= 2)
+    // Range index -> subslice (lo..hi exclusive, ..= inclusive; an open
+    // upper bound `lo..` runs to the length, and the parser's `..hi` /
+    // `..` spellings carry a literal 0 lower bound already).
+    if (idxn.kind == Nk.N_EXPR_RANGE && idxn.child_count >= 1)
     {
         TyInfo i64t = ty_make((char*)"i64", 64, true);
         Val lo = lower_val(c, idxn.children[0], null, &i64t);
         if (c.err != null) { return val_lit(0, ty_default(), false); }
         if (!coerce(c, &lo, i64t, idxn.children[0])) { return val_lit(0, ty_default(), false); }
-        Val hi = lower_val(c, idxn.children[1], null, &i64t);
-        if (c.err != null) { return val_lit(0, ty_default(), false); }
-        if (!coerce(c, &hi, i64t, idxn.children[1])) { return val_lit(0, ty_default(), false); }
+        Val hi;
+        if (idxn.child_count >= 2)
+        {
+            hi = lower_val(c, idxn.children[1], null, &i64t);
+            if (c.err != null) { return val_lit(0, ty_default(), false); }
+            if (!coerce(c, &hi, i64t, idxn.children[1])) { return val_lit(0, ty_default(), false); }
+            if ((idxn.flags & pfront_core::NF_INCLUSIVE) != 0)
+            {
+                char[160] hs;
+                val_str(&hi, &hs[0], 160);
+                char* in = fresh(c, null);
+                if (c.err != null) { return val_lit(0, ty_default(), false); }
+                emit_indent(c);
+                emit_s(c, "let %");
+                emit_s(c, in);
+                emit_s(c, " = add(");
+                emit_s(c, &hs[0]);
+                emit_s(c, ", 1:i64);\n");
+                hi = val_name(in, i64t);
+            }
+        }
+        else
+        {
+            // `lo..` — the open upper bound is the container's length.
+            hi = lenv;
+            if (!hi.ty.set) { hi.ty = i64t; }
+        }
         AggInfo* sai = slice_agg_of(c);
         if (sai == null) { fail(c, e, (char*)"slice layout is not representable in AIR 4"); return val_lit(0, ty_default(), false); }
         Val sl = emit_stack_slot(c, 16, preferred);
@@ -7631,22 +7668,22 @@ fn void emit_stmt(Ctx* c, Node* e)
             }
             // Anything else: AIR 4 has no scope-exit edge, and refusing the
             // whole function would lose the whole body.  A deferred pure
-            // statement cannot be observed; a deferred call that could
-            // mutate is a trap in the unreachable continuation (the same
-            // model a runtime type error uses) so a non-terminating defer
-            // body can never silently run at the wrong point.  The value logic
-            // is checked where it is; only its placement is unmodelled.
-            if (e.child_count >= 1)
+            // statement cannot be observed; a deferred body that could
+            // mutate (a call, an assignment, a nested block — c17's
+            // `defer { x = 7; }`) is a trap in the unreachable continuation
+            // (the same model a runtime type error uses) so a non-terminating
+            // defer body can never silently run at the wrong point.  The
+            // value logic is checked where it is; only its placement is
+            // unmodelled.
+            if (e.child_count < 1) { return; }
+            Node* b = e.children[0];
+            if (b != null && (b.kind == Nk.N_EXPR_CALL || b.kind == Nk.N_EXPR_METHOD))
             {
-                Node* b = e.children[0];
-                if (b != null && (b.kind == Nk.N_EXPR_CALL || b.kind == Nk.N_EXPR_METHOD))
-                {
-                    open_trap(c, e);
-                    return;
-                }
-                if (b != null && is_pure(b)) { return; }
+                open_trap(c, e);
+                return;
             }
-            fail(c, e, (char*)"only `defer free(...)` is lowered (data-stack slots)");
+            if (b != null && is_pure(b)) { return; }
+            open_trap(c, e);
             return;
         }
         case Nk.N_DECL_LET:
@@ -9370,6 +9407,7 @@ fn Val wire_perform(Ctx* c, Node* e, char* effnm, char* opnm, int arg0,
         if (arm == null) { fail(c, e, (char*)"handler arm lost"); return val_lit(0, ty_default(), false); }
         Node*[MAX_PARAMS + 1] bind;
         int nb = arm_binders(arm, &bind[0], MAX_PARAMS + 1);
+        arm_rewindow(&bind[0], &nb, np);
         if (nb < 0 || (nb != np && nb != np + 1))
         {
             fail(c, arm, (char*)"handler arm arity does not match the operation");
@@ -9557,6 +9595,19 @@ fn int arm_binders(Node* arm, Node** out, int cap)
     return nb;
 }
 
+// An arm may carry extra binders the operation has no slot for (fx01
+// writes `St.get u k` for a parameterless get; the front end accepts
+// it and the body never reads the dummy). Keep the last np+1 binders —
+// the np params immediately before k, then k itself.
+fn void arm_rewindow(Node** bind, int* pnb, int np)
+{
+    int nb = *pnb;
+    if (nb < 0 || nb <= np + 1) { return; }
+    int drop = nb - (np + 1);
+    for (int i = 0; i < np + 1; i++) { bind[i] = bind[i + drop]; }
+    *pnb = np + 1;
+}
+
 // `handle body | arms` — build the frame, rebind `$hp`, lower the body.
 // `| return(x) -> e` — a return arm: its first pattern is the bare
 // `return` marker and it names no effect operation (legacy Low.is_ret_arm).
@@ -9677,6 +9728,7 @@ fn Val lower_handle(Ctx* c, Node* e, char* preferred, TyInfo* exp)
         }
         Node*[MAX_PARAMS + 1] bind;
         int nb = arm_binders(a, &bind[0], MAX_PARAMS + 1);
+        arm_rewindow(&bind[0], &nb, anp);
         if (nb < 0 || (nb != anp && nb != anp + 1))
         {
             fail(c, a, (char*)"handler arm arity does not match the operation");
@@ -9979,6 +10031,7 @@ fn Val lower_handle(Ctx* c, Node* e, char* preferred, TyInfo* exp)
             }
             Node*[MAX_PARAMS + 1] bind;
             int nb = arm_binders(arm, &bind[0], MAX_PARAMS + 1);
+            arm_rewindow(&bind[0], &nb, anp);
             if (nb < 0 || (nb != anp && nb != anp + 1))
             {
                 fail(c, arm, (char*)"handler arm arity does not match the operation");
@@ -10930,6 +10983,30 @@ fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
                 // syntax is UNSIGNED, so a negative value (`~1.5` folds to
                 // fval=-1.5 with no text) emits `sub(0.0:T, |x|.0:T)`.
                 double av = e.p.fval;
+                // Format into a wide buffer first: C3's snprintf bounds-trips
+                // on the would-be length, and DBL_MAX needs 309 integer
+                // digits — past Val.name's 96. When the decimal form cannot
+                // fit, emit the exact bit pattern through bitcast instead
+                // (an f32 value never overflows: 3.4e38 is ~55 chars).
+                char[512] big;
+                int nwb = snprintf(&big[0], 512, "%.15f", av);
+                if (nwb >= 96 && t.width == 64)
+                {
+                    ulong bits = f64_bits(av);
+                    char[80] blit;
+                    snprintf(&blit[0], 80, "%lu:i64", bits);
+                    char* bnm = fresh(c, preferred);
+                    if (c.err != null) { return val_lit(0, t, true); }
+                    emit_indent(c);
+                    emit_s(c, "let %");
+                    emit_s(c, bnm);
+                    emit_s(c, " = bitcast(");
+                    emit_s(c, &blit[0]);
+                    emit_s(c, ") : ");
+                    emit_s(c, &t.air[0]);
+                    emit_s(c, ";\n");
+                    return val_name(bnm, t);
+                }
                 bool neg = av < 0.0;
                 if (neg) { av = -av; }
                 int nw = snprintf(&fv.name[0], 96, "%.15f", av);
