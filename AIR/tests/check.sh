@@ -13,6 +13,27 @@ for f in examples/*.air; do
     "$tool" check "$w/out"
     "$tool" fmt - < "$w/out" | cmp "$w/out" -
 done
+# LAIR-dialect optimizer fixtures: checked-in .lair files whose optimized
+# form must lose the foldable, threadable and dead bindings.
+for f in LAIR/tests/*.lair; do
+    "$tool" check "$f"
+    "$tool" fmt "$f" | diff -u "$f" -
+    "$tool" optimize "$f" | "$tool" check -
+done
+"$tool" optimize LAIR/tests/fold.lair | grep -Fq 'ret 5;'
+if "$tool" optimize LAIR/tests/fold.lair | grep -Fq 'add 2, 3'; then false; fi
+"$tool" optimize LAIR/tests/thread.lair | grep -Fq 'ret %x;'
+if "$tool" optimize LAIR/tests/thread.lair | grep -Fq '^mid'; then false; fi
+if "$tool" optimize LAIR/tests/dead.lair | grep -Fq '%dead'; then false; fi
+# -o writes the named file instead of stdout, byte for byte.
+"$tool" lower examples/tick.air -o "$w/tick.lair"
+"$tool" check "$w/tick.lair"
+"$tool" lower examples/tick.air | cmp - "$w/tick.lair"
+"$tool" optimize LAIR/tests/fold.lair -o "$w/folded.lair"
+"$tool" check "$w/folded.lair"
+grep -Fq 'ret 5;' "$w/folded.lair"
+"$tool" optimize - -o "$w/stdin_opt.lair" < LAIR/tests/thread.lair
+grep -Fq 'ret %x;' "$w/stdin_opt.lair"
 sed 's/⟨/</g;s/⟩/>/g' examples/tick.air | "$tool" fmt - | cmp examples/tick.air -
 
 reject() {

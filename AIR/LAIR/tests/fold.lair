@@ -1,0 +1,8 @@
+lair 4.0;
+module @Fold {
+  fn @fold_constants() -> i8 {
+  ^entry:
+    %v = add 2, 3 : i8;
+    ret %v;
+  }
+}

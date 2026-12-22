@@ -258,7 +258,7 @@ conformance/cases/97_for_range.pie	4	3	2	1	3	2	0	0
 conformance/cases/98_do_while.pie	4	3	2	1	4	3	0	0
 conformance/cases/99_break_value.pie	10	0	3	2	5	4	0	0
 examples/01_comptime_generic_specialization.pie	171	154	18	11	29	22	0	0
-examples/02_algebraic_effects_state_logger.pie	247	192	21	5	26	10	0	0
+examples/02_algebraic_effects_state_logger.pie	248	193	21	5	26	10	0	0
 examples/03_hose_prompt_dynamic_wind.pie	130	104	13	3	14	6	0	0
 examples/04_stdlib_collections_crypto.pie	637	589	73	35	93	71	0	0
 examples/05_modal_stage_checker.pie	433	414	40	17	47	34	0	0
@@ -380,7 +380,7 @@ legacy/tests/lowering/coerce_pp.pie	6	4	1	0	0	0	0	0
 legacy/tests/lowering/coerce_pt.pie	2	2	1	0	0	0	0	0
 legacy/tests/lowering/e01_handle_resume.pie	32	31	1	0	1	0	0	0
 legacy/tests/lowering/e02_handle_abort.pie	21	19	1	0	1	0	0	0
-legacy/tests/lowering/e03_resume_kw.pie	20	18	2	0	2	0	0	0
+legacy/tests/lowering/e03_resume_kw.pie	2	2	2	0	2	0	0	0
 legacy/tests/lowering/e04_two_ops.pie	41	38	1	0	1	0	0	0
 legacy/tests/lowering/e05_nested_handlers.pie	45	43	3	0	3	0	0	0
 legacy/tests/lowering/e06_pure_in_handler.pie	19	17	1	0	1	0	0	0
@@ -420,7 +420,7 @@ tests/pfront/119_field_init_and_repeat.pie	587	583	0	0	0	0	0	0
 tests/pfront/120_lambda_typed.pie	16	16	1	0	0	0	0	0
 tests/pfront/121_oneline_return_checked.pie	4	4	2	0	0	0	0	0
 tests/pfront/122_interp_typed.pie	95	82	7	7	16	16	0	0
-tests/pfront/123_perform_handle_typed.pie	36	33	3	0	2	0	0	0
+tests/pfront/123_perform_handle_typed.pie	8	5	3	0	2	0	0	0
 tests/pfront/124_quote_typed.pie	14	14	1	0	0	0	0	0
 tests/pfront/125_assume_freeze_typed.pie	4	3	0	0	0	0	0	0
 tests/pfront/126_machine_ops_typed.pie	8	8	3	0	0	0	0	0
@@ -450,6 +450,7 @@ tests/pfront/22_visibility.pie	1	1	0	0	0	0	0	0
 tests/pfront/23_kw_field_name.pie	13	12	0	0	0	0	0	0
 tests/pfront/24_kw_module_type.pie	0	0	0	0	0	0	0	0
 tests/pfront/25_qualified_struct_lit.pie	5	4	0	0	0	0	0	0
+tests/pfront/260_handler_dead_frame.pie	26	23	3	0	3	0	0	0
 tests/pfront/26_effects_perform.pie	5	5	0	0	0	0	0	0
 tests/pfront/30_gradual_sort.pie	0	0	1	0	0	0	0	0
 tests/pfront/31_trs_rule.pie	0	0	0	0	0	0	0	0
@@ -471,7 +472,7 @@ tests/pfront/49_kw_tail_binder.pie	22	22	3	3	6	6	0	0
 tests/pfront/50_qualified_call.pie	1	1	0	0	0	0	0	0
 tests/pfront/51_semi_fields.pie	1	1	0	0	0	0	0	0
 tests/pfront/52_kw_handle_arg.pie	1	1	0	0	0	0	0	0
-tests/pfront/53_resume_juxtapose.pie	18	16	2	0	2	0	0	0
+tests/pfront/53_resume_juxtapose.pie	0	0	2	0	2	0	0	0
 tests/pfront/54_upper_binder.pie	9	9	0	0	0	0	0	0
 tests/pfront/55_array_repeat.pie	0	0	0	0	0	0	0	0
 tests/pfront/56_while_then.pie	11	0	4	2	6	4	0	0
@@ -505,7 +506,7 @@ tests/pfront/83_nbe_normalise.pie	52	45	3	0	1	0	3	0
 tests/pfront/84_eclass_analysis.pie	3	3	0	0	0	0	0	0
 tests/pfront/85_ub_poison.pie	27	4	5	0	6	0	0	0
 tests/pfront/86_sct_termination.pie	83	67	13	3	14	6	0	0
-tests/pfront/88_handlers.pie	148	138	13	2	14	4	0	0
+tests/pfront/88_handlers.pie	116	108	13	2	14	4	0	0
 tests/pfront/89_closures.pie	23	22	3	0	0	0	0	0
 tests/pfront/90_cps.pie	57	43	7	4	10	8	0	0
 tests/pfront/91_matching.pie	72	60	0	0	0	0	0	0
@@ -619,7 +620,7 @@ tests/pfront/modsys/lib.pie	1	1	0	0	0	0	0	0
 tests/pfront/modsys/sub/deep.pie	2	2	0	0	0	0	0	0
 tests/pfront/stress/s01_typealgebra.pie	19	12	1	0	0	0	0	0
 tests/pfront/stress/s02_metaprog.pie	167	166	9	3	7	6	0	0
-tests/pfront/stress/s03_effects_data.pie	201	174	10	0	8	0	0	0
+tests/pfront/stress/s03_effects_data.pie	113	97	10	0	8	0	0	0
 tests/pfront/syntax/x01_precedence_matrix.pie	1971	1835	47	11	22	22	0	0
 tests/pfront/syntax/x02_unicode_ops.pie	27	23	0	0	0	0	0	0
 tests/pfront/syntax/x03_control_flow.pie	46	14	18	7	26	16	0	0

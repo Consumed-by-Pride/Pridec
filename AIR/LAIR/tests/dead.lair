@@ -1,0 +1,8 @@
+lair 4.0;
+module @Dead {
+  fn @drop_unused() -> i8 {
+  ^entry:
+    %dead = add 1, 2 : i8;
+    ret 0;
+  }
+}

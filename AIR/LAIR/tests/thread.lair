@@ -1,0 +1,11 @@
+lair 4.0;
+module @Thread {
+  fn @pass_through(%x: i8) -> i8 {
+  ^entry:
+    jump ^mid(%x);
+  ^mid(%y: i8):
+    jump ^out(%y);
+  ^out(%z: i8):
+    ret %z;
+  }
+}

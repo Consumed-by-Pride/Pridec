@@ -1,6 +1,9 @@
 # Shared text conventions · core draft 0.1
 
-Both languages use UTF-8, are case-sensitive, and have an explicit header. A file is exactly one module. The header is the first non-comment construct. `air 4.0;` and `lair 4.0;` select different grammars. Read `4.0` as an exact version token in that position, never as a floating-point number. Reject `4.00`, `4.1`, `4.0 low`, a second header and trailing non-comment tokens. File extensions are hints, not dispatch authority.
+Both languages use UTF-8, are case-sensitive, and have an explicit header. A file is exactly one module. The header is the first non-comment construct. `air 4.0;` and `lair 4.0;` select different grammars. Read `4.0` as an exact version token in that position, never as a floating-point number. Reject `4.00`, `4.1`, `4.0 low`, a second header and trailing non-comment tokens. Conventionally AIR text lives in files named `.air` and LAIR text in files
+named `.lair`; extensions are hints, not dispatch authority — the header
+selects the grammar, and `air4 lower`/`air4 optimize` write their `-o`
+target under that convention.
 
 In the grammars quoted words are terminals; `|` chooses alternatives, `[X]` means optional and `{X}` means zero or more. Parentheses outside quotes group grammar expressions. Whitespace is permitted between tokens, not inside one. The common lexical definitions are:
 

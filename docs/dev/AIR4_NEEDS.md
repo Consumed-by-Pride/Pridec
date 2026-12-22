@@ -1211,3 +1211,49 @@ Clearing the freeze audit's must-fix ledger
   decreases (LAIR bindings on 8 files, AIR transfers-after on 4,
   two files both), none risen; corpus movement grew
   3075 -> 3124 bindings.
+
+### Rung 27
+
+- **LAIR `.lair` format**: `AIR/specs/text.md` names both `.air` and
+  `.lair` (the file header stays the dispatch authority); `air4 lower`
+  and `air4 optimize` gain `-o <path>`, writing `<name>.lair` at the
+  LAIR stage and `<name>.air` at the IR stage (default output is
+  unchanged). Three checked-in fixtures — `AIR/LAIR/tests/{fold,thread,
+  dead}.lair` — ride the existing `AIR/LAIR/tests/*.lair` glob in
+  `AIR/tests/check.sh`: LAIR passes feed them (fold folds `4+1` to
+  `ret 5`, thread drops the `^mid` splice, dead drops `%dead`), fmt
+  must print them back byte-identical, and optimize must recheck the
+  result. Three `-o` tests pin the written extension and stage.
+- **HOSE handler specialization, phase 2 (emit-time)**: a `handle`
+  whose body statically performs none of its ops skips
+  `__pride_push_handler` (and its producer skips `__pride_complete`) —
+  `decl_may_perform`, a memoized AST walk, marks effectful calls whose
+  callee can perform, so elision never fires across a call that reaches
+  an op (in-progress callees count as performing). A zero-arity
+  `perform` lexically inside its innermost catching handle — no
+  intervening handle, no adapter/lambda body between (`gen_depth == 0`),
+  not itself inside direct dispatch — inlines the arm in place and skips
+  the `__pride_perform` chain walk; deeper frames and cross-function
+  performs keep the runtime walk. The `pfront_effectinfer`/`purity`
+  bitmasks are unusable (the parser sets no effect bit on
+  `N_EXPR_PERFORM) and `decl_eff` misses inferred callees — both were
+  tried; `decl_may_perform` is the authority.
+- **Gate**: witness `260_handler_dead_frame.pie` pins the corpus file
+  at one push, one perform and one complete (pre-specialization:
+  3/2/3 — one dead frame elided, one direct perform dispatched);
+  `direct_perform` lowers to a bare `mul(42:i64, 2:i64)` with no frame
+  traffic while `via_callee` keeps the full push/eq/dispatch/complete
+  machinery. Corpus counts on the gate's rglob emission (809 pies,
+  635 emitted): pushes 62 -> 50, performs 134 -> 123 — both bounded
+  away from zero (live frames remain) and below the pre-specialization
+  numbers. Elision alone found zero sites on the existing corpus — the
+  witness carries the gate number, by design.
+- **Baseline**: `BASELINE.tsv` re-recorded — 635 rows, 174 refused.
+  Large drops where the machinery collapsed (`e03_resume_kw` 20 -> 2,
+  `123_perform_handle_typed` 36 -> 8), the new witness row, and one
+  honest rise (`02_algebraic_effects_state_logger` 247 -> 248): the
+  direct dispatch inlines an arm that costs one more static binding
+  than the `perform` call it replaces while removing the runtime walk.
+  Conformance 262/0/29. Spec: `RUNTIME_ABI.md` §4a gains the
+  specialization paragraph (frames the walk can see are marked with
+  `__pride_get_arm_arg(0)` against their tag list).

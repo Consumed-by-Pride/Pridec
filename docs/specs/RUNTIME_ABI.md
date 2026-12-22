@@ -158,6 +158,19 @@ void*   __pride_resume(void *payload);
 int64_t __pride_get_arm_arg(int64_t index);
 ```
 
+Run-27 handler specialization may skip `__pride_push_handler` for a
+`handle` whose body statically performs none of its ops (the producer
+then also skips `__pride_complete`), and may inline the arm at a
+`perform` that sits inside its innermost catching frame — a
+`perform` in another function still walks the chain. Emission marks
+every frame the walk can see: `__pride_perform` calls and effectful
+calls whose callee can perform are preceded by
+`__pride_get_arm_arg(0)` against the frame's current tag list — a
+zero-argument no-op the runtime implements as the chain head it
+already keeps in `__thread` slot 0. The opt gate keeps the live-frame
+counts above zero (the rung-27 witness pins one push, one perform and
+one complete).
+
 Mechanics the emitter must honor (all verified against `pride_hose.c`):
 
 - **`push_handler` double return** (getcontext): returns `0` on first

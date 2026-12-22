@@ -210,6 +210,20 @@ def main() -> int:
                     run([str(AIR4), "check", "-"], stdin=probe.stdout).returncode == 0:
                 stale_known.append(rel)
 
+        # Run 27: count the specialized handler machinery while the emitted
+        # corpus still exists on disk (the temp dir dies with this block).
+        hose_push = 0
+        hose_perf = 0
+        witness = None
+        for rel, air in emitted:
+            text = air.read_bytes()
+            hose_push += text.count(b"call @__pride_push_handler(")
+            hose_perf += text.count(b"call @__pride_perform(")
+            if rel.endswith("260_handler_dead_frame.pie"):
+                witness = (text.count(b"call @__pride_push_handler("),
+                           text.count(b"call @__pride_perform("),
+                           text.count(b"call @__pride_complete("))
+
     failures = [r for r in results if isinstance(r, str)]
     current = {r[0]: (r[1], r[2], r[3], r[4]) for r in results if isinstance(r, tuple)}
     traps = {r[0]: (r[5], r[6]) for r in results if isinstance(r, tuple)}
@@ -328,6 +342,31 @@ def main() -> int:
               "(the merging gate needs a number that moves)")
         return 1
 
+    # Run 27 (counts collected above, inside the temp dir): the corpus
+    # must keep some live frames and performs — numbers that move, from
+    # the pre-specialization 62 pushes / 134 performs — and the dead-frame
+    # witness must emit exactly one of each (it started at 3/2/3: one
+    # dead frame elided, one direct perform dispatched). A disabled
+    # specialization fails here.
+    if witness is None:
+        print("opt-gate: FAIL — dead-frame witness missing from the corpus")
+        return 1
+    if witness != (1, 1, 1):
+        print(f"opt-gate: FAIL — dead-frame witness emitted push/perform/complete "
+              f"{witness[0]}/{witness[1]}/{witness[2]}, expected 1/1/1 "
+              "(elision or direct dispatch disabled must fail here)")
+        return 1
+    if not (0 < hose_push < 62):
+        print(f"opt-gate: FAIL — handler pushes {hose_push} outside (0, 62); "
+              "the corpus must keep live frames but fewer than the "
+              "pre-specialization 62")
+        return 1
+    if not (0 < hose_perf < 134):
+        print(f"opt-gate: FAIL — perform walks {hose_perf} outside (0, 134); "
+              "direct dispatch must cut runtime walks below the "
+              "pre-specialization 134")
+        return 1
+
     # Run 25: a trap block may not appear where the lowered form had none,
     # and the corpus total must strictly fall — a disabled proof pass fails
     # here. The AIR stage may only lose traps, never gain them.
@@ -359,7 +398,8 @@ def main() -> int:
           f"callis {callis_before}->{callis_after}, "
           f"misplaced {mis_before}->{mis_after}, "
           f"traps {traps_before}->{traps_after}, "
-          f"mergeable {mer_before}->{mer_after}")
+          f"mergeable {mer_before}->{mer_after}, "
+          f"hose pushes {hose_push} (was 62), performs {hose_perf} (was 134)")
     return 0
 
 

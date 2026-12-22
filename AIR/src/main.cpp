@@ -18,6 +18,15 @@ int run(int argc, char** argv) {
     bool optimize_air_command = command == "optimize-air";
     bool ops_command = command == "ops";
     bool facts_command = command == "facts";
+    // `lower`, `optimize` and `optimize-air` accept `-o OUT`: the emitted text
+    // lands in that file instead of stdout, named `.lair`/`.air` by convention.
+    std::string out_path;
+    bool with_out = argc == 5 && std::string_view(argv[3]) == "-o" &&
+                    (command == "lower" || optimize_command || optimize_air_command);
+    if (with_out) {
+        out_path = argv[4];
+        argc = 3; // the optional pair replaces nothing else in validation
+    }
     bool stream = command == "stream";
     bool audit = command == "audit";
     int action = command == "check"         ? AIR4_CHECK
@@ -61,12 +70,14 @@ int run(int argc, char** argv) {
           !rename_command && !facts_command && !diff_command && !merge_command &&
           !space_command))) {
         std::cerr
-            << "usage: air4 check|fmt|lower|tokens|tree|diagnostics|recover|outline|repair FILE|-\n"
+            << "usage: air4 check|fmt|tokens|tree|diagnostics|recover|outline|repair FILE|-\n"
+               "       air4 lower FILE|- [-o OUT]\n"
                "       air4 complete|lookup|explain FILE|- [BYTE]\n"
                "       air4 summary|metrics|semantic|calls|lint|unresolved FILE|-\n"
                "       air4 select|refs FILE|- BYTE\n"
                "       air4 stream|audit FILE|-\n"
-               "       air4 optimize|optimize-air|ops|facts FILE|-\n"
+               "       air4 optimize|optimize-air FILE|- [-o OUT]\n"
+               "       air4 ops|facts FILE|-\n"
                "       air4 grammar air|lair [STATE]\n"
                "       air4 match FILE|- PRODUCTION PATTERN\n"
                "       air4 rewrite FILE|- PRODUCTION PATTERN REPLACEMENT\n"
@@ -102,6 +113,25 @@ int run(int argc, char** argv) {
         std::cerr << argv[2] << ": read failed\n";
         return 2;
     }
+    // One emit path for every command that can take `-o OUT`: write the file
+    // when asked, otherwise stream to stdout.
+    auto emit_result = [&](std::string_view body) -> int {
+        if (!with_out) {
+            std::cout << body << std::flush;
+            return std::cout ? 0 : 2;
+        }
+        std::ofstream out(out_path, std::ios::binary | std::ios::trunc);
+        if (!out) {
+            std::cerr << out_path << ": cannot open for write\n";
+            return 2;
+        }
+        out << body;
+        if (!out) {
+            std::cerr << out_path << ": write failed\n";
+            return 2;
+        }
+        return 0;
+    };
     if (stream) {
         parser->finish();
         std::cout << parser->report();
@@ -220,8 +250,7 @@ int run(int argc, char** argv) {
         if (module.low)
             throw std::invalid_argument("optimize-air requires AIR input");
         air4::optimize_air(module);
-        std::cout << air4::write(module);
-        return std::cout ? 0 : 2;
+        return emit_result(air4::write(module));
     }
     if (ops_command) {
         auto module = air4::read(text);
@@ -269,8 +298,7 @@ int run(int argc, char** argv) {
             air4::lower(module);
         }
         air4::optimize(module);
-        std::cout << air4::write(module);
-        return std::cout ? 0 : 2;
+        return emit_result(air4::write(module));
     }
     if (fragment)
         code = air4_fragment(argv[3], text.data(), text.size(), &result);
@@ -296,8 +324,14 @@ int run(int argc, char** argv) {
         code = air4_process(action, text.data(), text.size(), &result);
     if (code)
         std::cerr << argv[2] << ':' << (result ? result : "allocation failure") << '\n';
-    else if (result)
+    else if (result) {
+        if (with_out) {
+            int written = emit_result(result);
+            air4_free(result);
+            return written;
+        }
         std::cout << result << std::flush;
+    }
     air4_free(result);
     return std::cout ? code : 2;
 }

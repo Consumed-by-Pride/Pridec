@@ -1369,6 +1369,26 @@ struct Ctx
     int op_n;
     Node* k_pat; // the resume-continuation binder of the arm being lowered
     int arm_n; // generated handler-arm counter
+    // Rung 27 — handler specialization. While a handle body lowers, `hose_n`
+    // active frames record their tags; a perform marks the innermost frame
+    // its walk would consult, and hp_var (every effectful call or closure)
+    // marks all tagged frames. A frame never marked skips push, dispatch
+    // and complete entirely — its tags can never be consulted.
+    int hose_n;
+    int[32] hose_tag_n;
+    int[512] hose_tag;   // frame * 16 + slot -> op id
+    Node*[512] hose_arm; // frame * 16 + slot -> arm node
+    bool[32] hose_seen;
+    // Inside a generated def (lambda/adapter): its performs may run after
+    // the enclosing handle exits, so direct dispatch is off there.
+    int gen_depth;
+    // While an inline (direct) arm lowers: a tail `k(x)` is the value.
+    bool hose_direct;
+    // Memo for decl_may_perform: declaration -> answer (in-progress reads
+    // as true, which only ever refuses an elision).
+    Node*[128] mp_decl;
+    bool[128] mp_val;
+    int mp_n;
     int pe_n;
     // True while emit_end lowers a tail expression: an unknown-field miss
     // may cut the path with `trap` there (the edge is never emitted).
@@ -4756,6 +4776,7 @@ fn Val dyn_dispatch(Ctx* c, Node* e, Node* callee, int arg0, char* preferred, Ty
     emit_s(c, " = load(%");
     emit_s(c, fpa);
     emit_s(c, ") : ptr;\n");
+    hose_mark_tagged(c); // an indirect call may perform against our frames
     char* argz = (char*)calloc(1, 4096);
     if (argz == null) { fail(c, e, (char*)"out of memory"); return val_lit(0, ty_default(), false); }
     argz[0] = 0;
@@ -4998,12 +5019,24 @@ fn Val lower_call_args(Ctx* c, Node* e, Node* callee, int arg0, char* preferred,
         {
             kv = lower_val(c, e.children[arg0], preferred, c.res.set ? &c.res : exp);
             if (c.err != null) { return kv; }
+            // An inline (direct) arm never suspends: the tail resume value
+            // IS the perform's result — hand it straight back.
+            if (c.hose_direct)
+            {
+                if (c.res.set) { (void)coerce(c, &kv, c.res, e.children[arg0]); }
+                return kv;
+            }
             return emit_resume(c, kv, c.res.set ? c.res : kv.ty, e.children[arg0]);
         }
         else
         {
             fail(c, e, (char*)"resume continuation takes exactly one argument");
             return val_lit(0, ty_default(), false);
+        }
+        if (c.hose_direct)
+        {
+            if (c.res.set) { (void)coerce(c, &kv, c.res, e); }
+            return kv;
         }
         return emit_resume(c, kv, c.res.set ? c.res : kv.ty, e);
     }
@@ -5417,6 +5450,7 @@ fn Val lower_call_args(Ctx* c, Node* e, Node* callee, int arg0, char* preferred,
                     emit_s(c, " = load(%");
                     emit_s(c, ean);
                     emit_s(c, ") : ptr;\n");
+                    hose_mark_tagged(c); // an indirect call may perform against our frames
                     char* argz = (char*)calloc(1, 4096);
                     if (argz == null) { fail(c, e, (char*)"out of memory"); return val_lit(0, rt, false); }
                     argz[0] = 0;
@@ -5496,6 +5530,7 @@ fn Val lower_call_args(Ctx* c, Node* e, Node* callee, int arg0, char* preferred,
     // The argument buffer is heap-allocated: a nested call recurses here
     // once per level, and a 4 KiB stack frame per level overflowed before
     // the MAX_NEST bound could report the refusal.
+    if (decl_may_perform(c, fe.decl)) { hose_mark_tagged(c); }
     char* args = (char*)calloc(1, 4096);
     if (args == null) { fail(c, e, (char*)"out of memory"); return val_lit(0, ty_default(), false); }
     args[0] = 0;
@@ -8545,6 +8580,7 @@ fn void emit_adapter(Ctx* c, FnEnt* fe, char* adn)
     c.cur = &lb;
     int sd = c.depth;
     c.depth = 0;
+    c.gen_depth = c.gen_depth + 1; // a generated def: performs may outlive handles
     emit_s(c, "  def @");
     emit_s(c, adn);
     emit_s(c, "(%env: ptr");
@@ -8581,6 +8617,7 @@ fn void emit_adapter(Ctx* c, FnEnt* fe, char* adn)
     emit_s(c, "    \xe2\x9f\xa8 %r | ^done\xe2\x9f\xa9\n");
     c.depth = 0;
     emit_s(c, "  }\n");
+    c.gen_depth = c.gen_depth - 1;
     c.cur = scur;
     c.depth = sd;
     buf_add(&c.gen, lb.data);
@@ -8910,6 +8947,7 @@ fn Val lower_lambda(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
     c.cur = &lb;
     int sd = c.depth;
     c.depth = 0;
+    c.gen_depth = c.gen_depth + 1; // a generated def: performs may outlive handles
     bool sterm = c.terminated;
     TyInfo sres = c.res;
     Node* sfn = c.fn_decl;
@@ -9005,6 +9043,7 @@ fn Val lower_lambda(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
     c.join_n = sjoin;
     c.loop_n = sloop;
     c.region_n = sreg;
+    c.gen_depth = c.gen_depth - 1;
     if (c.err != null) { buf_free(&lb); return val_lit(0, rty, false); }
     buf_add(&c.gen, lb.data);
     buf_free(&lb);
@@ -9305,6 +9344,81 @@ fn Val wire_perform(Ctx* c, Node* e, char* effnm, char* opnm, int arg0,
         fail(c, e, (char*)"effect operation has more than 8 arguments");
         return val_lit(0, ty_default(), false);
     }
+    // Direct dispatch (rung 27): the innermost active frame whose tags
+    // contain this op — lexically inside its body, not inside a generated
+    // def or an arm — inlines the arm at the perform site. No chain walk,
+    // no re-entry: the arm's tail resume IS the perform's value.
+    int dframe = -1;
+    int dslot = -1;
+    if (c.gen_depth == 0 && !c.hose_direct)
+    {
+        for (int i = c.hose_n - 1; i >= 0 && dframe < 0; i--)
+        {
+            for (int k = 0; k < c.hose_tag_n[i]; k++)
+            {
+                if (c.hose_tag[i * 16 + k] == opid) { dframe = i; dslot = k; }
+            }
+        }
+    }
+    if (dframe >= 0)
+    {
+        Node* arm = c.hose_arm[dframe * 16 + dslot];
+        if (arm == null) { fail(c, e, (char*)"handler arm lost"); return val_lit(0, ty_default(), false); }
+        Node*[MAX_PARAMS + 1] bind;
+        int nb = arm_binders(arm, &bind[0], MAX_PARAMS + 1);
+        if (nb < 0 || (nb != np && nb != np + 1))
+        {
+            fail(c, arm, (char*)"handler arm arity does not match the operation");
+            return val_lit(0, ty_default(), false);
+        }
+        Node* abody = arm.child_count > 0 ? arm.children[arm.child_count - 1] : null;
+        if (abody == null)
+        {
+            fail(c, arm, (char*)"handler arm without a body");
+            return val_lit(0, ty_default(), false);
+        }
+        int sarity2 = c.arity;
+        Node* sk2 = c.k_pat;
+        TyInfo sres2 = c.res;
+        bool sd2 = c.hose_direct;
+        c.arity = np;
+        c.k_pat = (nb == np + 1) ? bind[np] : null;
+        c.res = ret;
+        c.hose_direct = true;
+        region_push(c);
+        for (int k = 0; k < np; k++)
+        {
+            Node* b = bind[k];
+            if (b == null || b.kind != Nk.N_PAT_IDENT) { continue; }
+            TyInfo want = ps[k];
+            Val a = lower_val(c, e.children[k + arg0], null, want.set ? &want : null);
+            if (c.err == null && !coerce(c, &a, want, e.children[k + arg0])) { }
+            if (c.err != null) { region_pop(c); c.arity = sarity2; c.k_pat = sk2; c.res = sres2; c.hose_direct = sd2; return val_lit(0, ty_default(), false); }
+            reg_var(c, c.names.text(b.name_id), a);
+            if (c.err != null) { region_pop(c); c.arity = sarity2; c.k_pat = sk2; c.res = sres2; c.hose_direct = sd2; return val_lit(0, ty_default(), false); }
+        }
+        Val av = lower_val(c, abody, preferred, ret.set ? &ret : exp);
+        region_pop(c);
+        c.arity = sarity2;
+        c.k_pat = sk2;
+        c.res = sres2;
+        c.hose_direct = sd2;
+        if (c.err != null) { return val_lit(0, ty_default(), false); }
+        if (ret.set) { (void)coerce(c, &av, ret, abody); }
+        return av;
+    }
+    // Runtime walk: mark exactly the innermost frame whose tags match —
+    // the walk consults that frame and stops; frames it skips (or outer
+    // matches it never reaches) need not exist for this perform.
+    for (int m = c.hose_n - 1; m >= 0; m--)
+    {
+        int k;
+        for (k = 0; k < c.hose_tag_n[m]; k++)
+        {
+            if (c.hose_tag[m * 16 + k] == opid) { break; }
+        }
+        if (k < c.hose_tag_n[m]) { c.hose_seen[m] = true; break; }
+    }
     if (hose_perform_ent(c, e) == null) { return val_lit(0, ty_default(), false); }
     char* pad = emit_hose_box(c, 8);
     if (c.err != null) { return val_lit(0, ty_default(), false); }
@@ -9399,6 +9513,9 @@ fn Val lower_resume(Ctx* c, Node* e, char* preferred, TyInfo* exp)
     else if (c.res.set) { want = c.res; }
     Val v = lower_val(c, e.children[0], preferred, want.set ? &want : null);
     if (c.err != null) { return v; }
+    // An inline (direct) arm never suspends: the resume value IS the
+    // perform's result — hand it straight back.
+    if (c.hose_direct) { return v; }
     return emit_resume(c, v, want, e.children[0]);
 }
 
@@ -9582,6 +9699,24 @@ fn Val lower_handle(Ctx* c, Node* e, char* preferred, TyInfo* exp)
     char* lbl = fresh_prefixed(c, (char*)"air4_hj_", &c.label_n);
     if (c.err != null) { return val_lit(0, ty_default(), false); }
 
+    // Rung 27 — open this handle's body window: performs and effectful
+    // calls inside it decide whether the frame is ever consulted.
+    if (c.hose_n >= 32)
+    {
+        fail(c, e, (char*)"handler nesting too deep");
+        return val_lit(0, ty_default(), false);
+    }
+    int hfi = c.hose_n;
+    c.hose_tag_n[hfi] = narr;
+    for (int i = 0; i < narr; i++)
+    {
+        c.hose_tag[hfi * 16 + i] = opids[i];
+        c.hose_arm[hfi * 16 + i] = arms[i];
+    }
+    c.hose_seen[hfi] = false;
+    c.hose_n = c.hose_n + 1;
+    bool elide = false;
+
     // Pre-lower the body AND everything that consumes its value into one
     // buffer: the post-body code (coerce, complete, return arm, the jump
     // to the value join) must sit inside the K of any join the body opens,
@@ -9618,12 +9753,19 @@ fn Val lower_handle(Ctx* c, Node* e, char* preferred, TyInfo* exp)
         else { ht = ty_default(); }
         if (!coerce(c, &bv, ht, body)) { }
     }
+    // Rung 27 — the body consulted none of the tags: the frame is dead.
+    // No complete pops it (none was pushed), and the join producer below
+    // skips push and dispatch entirely.
+    if (c.err == null) { elide = !c.hose_seen[hfi]; }
     // complete pops the frame before the return arm maps the value —
     // legacy IR_HANDLER_COMPLETE runs the arm outside the handler.
-    if (c.err == null && hose_void_ent(c, e, (char*)"__pride_complete") == null) { }
+    if (c.err == null && !elide && hose_void_ent(c, e, (char*)"__pride_complete") == null) { }
     if (c.err == null)
     {
-        char* cp = emit_hose_call(c, "__pride_complete", "");
+        if (!elide)
+        {
+            char* cp = emit_hose_call(c, "__pride_complete", "");
+        }
         if (c.err == null && retarm != null)
         {
             Node* rp = null;
@@ -9664,6 +9806,7 @@ fn Val lower_handle(Ctx* c, Node* e, char* preferred, TyInfo* exp)
             emit_s(c, "\xe2\x9f\xa9\n");
         }
     }
+    c.hose_n = hfi; // close the body window (the retarm lowers inside it)
     region_pop(c);
     c.cur = scur;
     c.depth = sd;
@@ -9719,6 +9862,20 @@ fn Val lower_handle(Ctx* c, Node* e, char* preferred, TyInfo* exp)
     c.depth = main_depth;
     c.terminated = false;
     region_push(c);
+
+    if (elide)
+    {
+        // Dead frame: the body buffer IS the producer — no push, no
+        // re-entry dispatch, no arm imports.
+        emit_s(c, bb.data);
+        buf_free(&bb);
+        bb.data = null;
+        region_pop(c);
+        c.cur = main_buf;
+        c.depth = main_depth;
+        c.terminated = was_term;
+        return val_name(pn, ht);
+    }
 
     // __pride_push_handler(fid, nops, tags…) — tags are op_id+1: the
     // engine matches a performed op against ops[k] == op_id + 1, and the
@@ -11042,6 +11199,7 @@ fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
                 }
                 if (fe != null && fe.arity == 0)
                 {
+                    if (decl_may_perform(c, fe.decl)) { hose_mark_tagged(c); }
                     char* rname = fresh(c, preferred);
                     if (c.err != null) { return val_lit(0, ty_default(), false); }
                     emit_indent(c);
@@ -12847,10 +13005,70 @@ fn int op_id_of(Ctx* c, char* effnm, char* opnm)
     return c.op_n - 1;
 }
 
+// Rung 27 — an indirect or effectful call may run code whose performs
+// walk the thread-local chain: no active tagged frame can be elided.
+fn void hose_mark_tagged(Ctx* c)
+{
+    for (int i = 0; i < c.hose_n; i++)
+    {
+        if (c.hose_tag_n[i] > 0) { c.hose_seen[i] = true; }
+    }
+}
+
+// Can this declaration's evaluation perform (transitively)? AST scan with
+// a memo: a `perform` anywhere in the body, an indirect or method call
+// (unknown target), or a direct callee that can. In-progress reads as
+// true — that only ever refuses an elision. (Defined after its recursive
+// partner; C3 resolves same-module calls across definitions.)
+fn bool scan_may_perform(Ctx* c, Node* n)
+{
+    if (n == null) { return false; }
+    if (n.kind == Nk.N_EXPR_PERFORM) { return true; }
+    if (n.kind == Nk.N_EXPR_METHOD) { return true; } // lowers to slot calli
+    if (n.kind == Nk.N_EXPR_CALL && n.child_count >= 1)
+    {
+        Node* tgt = n.children[0];
+        if (tgt != null && tgt.resolved != null && tgt.resolved.kind == Nk.N_DECL_FN)
+        {
+            if (decl_may_perform(c, tgt.resolved)) { return true; }
+        }
+        else if (tgt == null || tgt.resolved == null ||
+                 (tgt.kind != Nk.N_EXPR_IDENT && tgt.kind != Nk.N_EXPR_PATH))
+        {
+            return true; // indirect: assume the target can perform
+        }
+    }
+    for (usz i = 0; i < n.child_count; i++)
+    {
+        if (scan_may_perform(c, n.children[i])) { return true; }
+    }
+    return false;
+}
+
+fn bool decl_may_perform(Ctx* c, Node* decl)
+{
+    if (decl == null) { return false; }
+    for (int i = 0; i < c.mp_n; i++)
+    {
+        if (c.mp_decl[i] == decl) { return c.mp_val[i]; }
+    }
+    if (c.mp_n >= 128) { return true; } // memo full: conservative
+    int slot = c.mp_n;
+    c.mp_n = c.mp_n + 1;
+    c.mp_decl[slot] = decl;
+    c.mp_val[slot] = true; // in-progress: conservative
+    bool found = scan_may_perform(c, decl);
+    c.mp_val[slot] = found;
+    return found;
+}
+
 // The current handler-stack pointer: the `$hp` binding when one exists,
 // otherwise a fresh depth-0 root frame (every perform against it traps).
 fn char* hp_var(Ctx* c, Node* at)
 {
+    // Every effectful call and closure creation funnels here, and a
+    // callee's perform walks the thread-local chain.
+    hose_mark_tagged(c);
     Val* v = lookup_var(c, "$hp");
     if (v != null && v.ty.set) { return &v.name[0]; }
     Val root = emit_stack_slot(c, 24, null);

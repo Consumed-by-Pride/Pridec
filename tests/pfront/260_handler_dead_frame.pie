@@ -1,0 +1,34 @@
+-- Rung 27: handler specialization. The dead frame elides its push, the
+-- lexical perform dispatches inline, and a callee perform keeps both the
+-- frame and the runtime walk.
+
+effect Ask
+  op ask : () -> i64
+
+fn pure_double : i64 -> i64
+  | x -> x * 2i64
+
+-- The body neither performs nor reaches effectful code: no frame.
+fn dead_frame : () -> i64
+  | () -> handle pure_double(21i64)
+    | Ask.ask() -> resume(0i64)
+
+-- A lexical perform inlines the arm: no __pride_perform call.
+fn direct_perform : () -> i64
+  | () -> handle perform Ask.ask() * 2i64
+    | Ask.ask() -> resume(42i64)
+
+fn does_perform : () -> i64
+  | () -> perform Ask.ask()
+
+-- The callee performs, so the frame stays and the walk stays.
+fn via_callee : () -> i64
+  | () -> handle does_perform()
+    | Ask.ask() -> resume(7i64)
+
+fn main : () -> i32
+  | () ->
+      let a : i64 = dead_frame()
+      let b : i64 = direct_perform()
+      let c : i64 = via_callee()
+      if a + b + c > 0i64 { 0i32 } else { 1i32 }
