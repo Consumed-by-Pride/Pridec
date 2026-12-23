@@ -8,8 +8,15 @@ namespace air4 {
 // The flags disable individual passes so a test can prove that pass
 // is what reduced the graph; production runs leave them false.
 struct OptimizeBudget {
-    size_t work = 2'000'000;
-    size_t space = 1'000'000;
+    // Sized against the corpus: examples/tokei/main.air is a ~1.1 MB
+    // module (estimate ~604k units) whose optimization needs ~12M work
+    // charges. The old 2M/1M defaults exhausted mid-run (or refused the
+    // module at the space/2 gate), so optimize-air silently produced the
+    // input unchanged and left its mergeable ifs untouched. These limits
+    // still bound pathological blowup; they no longer reject the largest
+    // real input.
+    size_t work = 64'000'000;
+    size_t space = 8'000'000;
     bool no_thread = false; // skip jump threading and block merging (LAIR)
     bool no_mem = false;    // skip same-block load forwarding (LAIR)
     bool no_cut = false;    // skip continuation-tree cut elimination (AIR)

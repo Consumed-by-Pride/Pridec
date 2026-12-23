@@ -1288,6 +1288,7 @@ struct FnEnt
     int tp_n;
     bool ext;         // signature-only `extern def` import
     bool ext_line;    // its AIR declaration line has been queued
+    bool variadic;    // `...` after the fixed prefix — extra args are legal
 }
 
 struct VarEnt
@@ -5562,7 +5563,7 @@ fn Val lower_call_args(Ctx* c, Node* e, Node* callee, int arg0, char* preferred,
         return val_lit(0, ty_default(), true);
     }
     int nargs = (int)e.child_count - arg0;
-    if (nargs != fe.arity)
+    if (nargs != fe.arity && !(fe.variadic && nargs >= fe.arity))
     {
         // Calling with the wrong arity is a runtime type error in the
         // untyped model; the frontend already warned.
@@ -7861,7 +7862,78 @@ fn void emit_stmt(Ctx* c, Node* e)
                     if (!global_accessors(c, gs, &gty, &rd[0], &wr[0], &ad[0], 160)) { return; }
                     if (gty.agg != null)
                     {
-                        fail(c, e, (char*)"aggregate global write is not lowered to AIR 4");
+                        // An aggregate assignment copies field by field: the
+                        // RHS is its slot pointer, the cell comes from the
+                        // addr accessor, and `addr` + `load`/`store` name
+                        // each field at its packed offset — the same
+                        // spelling the field read and emit_store_field use.
+                        // wr does not exist for an aggregate (a byte copy has
+                        // no AIR 4 op), and a per-field load before its store
+                        // keeps a self-assignment (`g = f(g)`) a no-op.
+                        Val av = lower_val(c, e.children[1], src, gty.set ? &gty : null);
+                        if (c.err != null) { return; }
+                        AggInfo* ai = gty.agg;
+                        char[160] vs;
+                        val_str(&av, &vs[0], 160);
+                        char* cn = fresh(c, null);
+                        if (c.err != null) { return; }
+                        emit_indent(c);
+                        emit_s(c, "let %");
+                        emit_s(c, cn);
+                        emit_s(c, " = call @");
+                        emit_s(c, &ad[0]);
+                        emit_s(c, "(\n    );\n");
+                        for (int k = 0; k < ai.n; k++)
+                        {
+                            TyInfo fty = ai.f[k].ty;
+                            if (!fty.set)
+                            {
+                                fail(c, e, (char*)"aggregate field type is not representable in AIR 4");
+                                return;
+                            }
+                            char[32] ob;
+                            snprintf(&ob[0], 32, "%d", (int)ai.f[k].off);
+                            char* sv = fresh(c, null);
+                            if (c.err != null) { return; }
+                            emit_indent(c);
+                            emit_s(c, "let %");
+                            emit_s(c, sv);
+                            emit_s(c, " = addr(");
+                            emit_s(c, &vs[0]);
+                            emit_s(c, ", ");
+                            emit_s(c, &ob[0]);
+                            emit_s(c, ":i64);\n");
+                            char* lv = fresh(c, null);
+                            if (c.err != null) { return; }
+                            emit_indent(c);
+                            emit_s(c, "let %");
+                            emit_s(c, lv);
+                            emit_s(c, " = load(%");
+                            emit_s(c, sv);
+                            emit_s(c, ") : ");
+                            emit_s(c, &fty.air[0]);
+                            emit_s(c, ";\n");
+                            char* dp = fresh(c, null);
+                            if (c.err != null) { return; }
+                            emit_indent(c);
+                            emit_s(c, "let %");
+                            emit_s(c, dp);
+                            emit_s(c, " = addr(%");
+                            emit_s(c, cn);
+                            emit_s(c, ", ");
+                            emit_s(c, &ob[0]);
+                            emit_s(c, ":i64);\n");
+                            char* st = fresh(c, null);
+                            if (c.err != null) { return; }
+                            emit_indent(c);
+                            emit_s(c, "let %");
+                            emit_s(c, st);
+                            emit_s(c, " = store(%");
+                            emit_s(c, dp);
+                            emit_s(c, ", %");
+                            emit_s(c, lv);
+                            emit_s(c, ");\n");
+                        }
                         return;
                     }
                     Val v = lower_val(c, e.children[1], src, gty.set ? &gty : null);
@@ -10163,6 +10235,7 @@ fn FnEnt* import_ent(Ctx* c, Node* at, char* sym, int arity, TyInfo* ptys, TyInf
         ne.tp_n = 0;
         ne.ext = true;
         ne.ext_line = false;
+        ne.variadic = false;
         c.fn_n = c.fn_n + 1;
         fe = ne;
     }
@@ -10170,14 +10243,148 @@ fn FnEnt* import_ent(Ctx* c, Node* at, char* sym, int arity, TyInfo* ptys, TyInf
     return fe;
 }
 
-// Emit (once) the three accessor defs for a module global. AIR 4's kernel
-// has no storage declaration, so the cell lives in the runtime: every def
-// calls `pride_gcell_init(id, src, sz)`, which copies the initializer into
-// a freshly allocated cell on first use and returns it (later calls ignore
+// An extern global has no initializer to copy: the C symbol IS the
+// storage. Declare it once as `extern global @sym : T;` and build the
+// accessor family directly on gptr(@sym) — no runtime cell, no init
+// fragment, and the address is the linker's symbol.
+fn bool emit_extern_global(Ctx* c, Node* g, TyInfo gty, char* rd, char* wr, char* ad, char* nm)
+{
+    char[176] sym;
+    copy_str(&sym[0], 176, nm);
+    usz esl = 0;
+    char* esp = pfront_core::ext_sym_of(g, &esl);
+    if (esp == null)
+    {
+        // A leading `#extern("sym")` on a let is recorded in the attribute
+        // side table (grab_attr routes it there), not in the ext registry.
+        for (usz k = 0; ; k++)
+        {
+            char* an = null; usz anl = 0; char* aa = null; usz aal = 0; bool ais = false;
+            if (!pfront_core::attr_at(g, k, &an, &anl, &aa, &aal, &ais)) { break; }
+            if (ais && aa != null && pfront_core::span_eq(an, anl, (char*)"extern", 6))
+            {
+                esp = aa; esl = aal; break;
+            }
+        }
+    }
+    if (esp != null && esl > 0 && esl < 176)
+    {
+        for (usz i = 0; i < esl; i++) { sym[i] = esp[i]; }
+        sym[esl] = 0;
+    }
+    char[176] sann;
+    if (!san_name(&sann[0], 176, &sym[0])) { fail(c, g, (char*)"unsupported global name"); return false; }
+    gdef_mark(c, rd);
+
+    Buf lb;
+    buf_init(&lb);
+    Buf* scur = c.cur;
+    int sdep = c.depth;
+    TyInfo sres = c.res;
+    c.cur = &lb;
+    c.depth = 1;
+
+    emit_s(c, "extern global @");
+    emit_s(c, &sann[0]);
+    emit_s(c, " : ");
+    emit_s(c, &gty.air[0]);
+    emit_s(c, ";\n");
+
+    bool is_agg = gty.agg != null;
+
+    // ── rd ──
+    c.res = gty;
+    emit_s(c, "def @");
+    emit_s(c, rd);
+    emit_s(c, "() -> ");
+    emit_s(c, &gty.air[0]);
+    emit_s(c, " as ^done {\n");
+    char* p1 = fresh(c, (char*)"gadr");
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, p1);
+    emit_s(c, " = gptr(@");
+    emit_s(c, &sann[0]);
+    emit_s(c, ") : ptr;\n");
+    if (is_agg)
+    {
+        emit_edge(c, val_name(p1, gty), dest_done(), g);
+    }
+    else
+    {
+        char* v1 = fresh(c, (char*)"gval");
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, v1);
+        emit_s(c, " = load(%");
+        emit_s(c, p1);
+        emit_s(c, ") : ");
+        emit_s(c, &gty.air[0]);
+        emit_s(c, ";\n");
+        emit_edge(c, val_name(v1, gty), dest_done(), g);
+    }
+    emit_s(c, "}\n");
+
+    // ── wr (scalars only; an aggregate write would need a byte copy AIR 4
+    // has no op for — the write site refuses those) ──
+    if (!is_agg)
+    {
+        c.res = ty_make((char*)"i8", 8, false);
+        emit_s(c, "def @");
+        emit_s(c, wr);
+        emit_s(c, "(%p0: ");
+        emit_s(c, &gty.air[0]);
+        emit_s(c, ") -> i8 as ^done {\n");
+        char* p2 = fresh(c, (char*)"gadr");
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, p2);
+        emit_s(c, " = gptr(@");
+        emit_s(c, &sann[0]);
+        emit_s(c, ") : ptr;\n");
+        char* s1 = fresh(c, (char*)"gstor");
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, s1);
+        emit_s(c, " = store(%");
+        emit_s(c, p2);
+        emit_s(c, ", %p0);\n");
+        emit_edge(c, val_lit(0, ty_make((char*)"i8", 8, false), false), dest_done(), g);
+        emit_s(c, "}\n");
+    }
+
+    // ── addr ──
+    c.res = ty_ptr(c, ty_unset());
+    emit_s(c, "def @");
+    emit_s(c, ad);
+    emit_s(c, "() -> ptr as ^done {\n");
+    char* p3 = fresh(c, (char*)"gadr");
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, p3);
+    emit_s(c, " = gptr(@");
+    emit_s(c, &sann[0]);
+    emit_s(c, ") : ptr;\n");
+    emit_edge(c, val_name(p3, ty_ptr(c, ty_unset())), dest_done(), g);
+    emit_s(c, "}\n");
+
+    c.cur = scur;
+    c.depth = sdep;
+    c.res = sres;
+    buf_add(&c.gen, lb.data);
+    buf_free(&lb);
+    return c.err == null;
+}
+
+// Emit (once) the three accessor defs for a module global. A defined
+// global keeps the runtime-cell design: every def calls
+// `pride_gcell_init(id, src, sz)`, which copies the initializer into a
+// freshly allocated cell on first use and returns it (later calls ignore
 // `src`). rd loads a scalar — or returns the cell itself for an aggregate,
 // because an aggregate value IS its slot pointer. wr stores a scalar; addr
 // returns the cell. The names embed the source global so every reader,
-// writer and address-of shares one symbol family.
+// writer and address-of shares one symbol family. An extern global takes
+// the gptr path in emit_extern_global above.
 fn bool emit_global_defs(Ctx* c, Node* g, TyInfo gty, char* rd, char* wr, char* ad)
 {
     if (gdef_seen(c, rd)) { return true; }
@@ -10191,7 +10398,11 @@ fn bool emit_global_defs(Ctx* c, Node* g, TyInfo gty, char* rd, char* wr, char* 
         Node* ch = g.children[i - 1];
         if (ch != null && pfront_core::is_expr(ch.kind)) { init = ch; break; }
     }
-    if (init == null) { fail(c, g, (char*)"global without an initializer"); return false; }
+    if (init == null)
+    {
+        if (!decl_is_extern(g)) { fail(c, g, (char*)"global without an initializer"); return false; }
+        return emit_extern_global(c, g, gty, rd, wr, ad, nm);
+    }
     long csz = ty_size_of(&gty);
     if (csz < 1) { csz = 8; }
     bool is_agg = gty.agg != null;
@@ -12501,41 +12712,6 @@ fn void emit_fn(Ctx* c, FnEnt* fe)
     if (fe.eff) { reg_var(c, "$hp", val_name(hpn, ty_ptr(c, ty_unset()))); }
     if (c.err != null) { return; }
 
-    // Pride's annotations are advisory. When every clause body disagrees
-    // with the declared result type, the body wins: AIR needs the cut and
-    // the signature to agree, and the frontend already warned.
-    {
-        TyInfo body_ty = ty_unset();
-        bool disagree = false;
-        for (usz ci = 0; ci < fe.decl.child_count && !disagree; ci++)
-        {
-            Node* cl = fe.decl.children[ci];
-            if (cl.kind != Nk.N_CLAUSE || cl.child_count < 1) { continue; }
-            TyInfo t = infer_ty(c, cl.children[cl.child_count - 1]);
-            if (!t.set) { continue; }
-            if (!body_ty.set) { body_ty = t; }
-            else if (!same(&body_ty.air[0], &t.air[0])) { disagree = true; }
-        }
-        Node* fblk = fn_block_body(fe.decl);
-        if (fblk != null && !body_ty.set)
-        {
-            // parameter-list form: the block is the whole body.
-            TyInfo t = infer_ty(c, fblk);
-            if (t.set) { body_ty = t; }
-        }
-        // A folded float expression can arrive as an integer literal
-        // (`~1.5` folds to `int -1i64`); an integer body never overrides a
-        // declared float result — the literal adapts to the float context.
-        bool int_body_float_res = fe.res.set && fe.res.air[0] == 'f' &&
-                                  body_ty.air[0] == 'i';
-        if (body_ty.set && !disagree && fe.res.set &&
-            !same(&body_ty.air[0], &fe.res.air[0]) && !int_body_float_res)
-        {
-            fe.res = body_ty;
-            c.res = body_ty;
-        }
-    }
-
     emit_s(c, "  ");
     if (fe.pub) { emit_s(c, "pub "); }
     emit_s(c, "def @");
@@ -12554,6 +12730,11 @@ fn void emit_fn(Ctx* c, FnEnt* fe)
         emit_s(c, pnames[i]);
         emit_s(c, ": ");
         emit_s(c, &fe.param_ty[i].air[0]);
+    }
+    if (fe.variadic)
+    {
+        if (fe.arity > 0 || fe.eff) { emit_s(c, ", "); }
+        emit_s(c, "...");
     }
     emit_s(c, ") -> ");
     emit_s(c, &fe.res.air[0]);
@@ -12969,6 +13150,7 @@ fn FnEnt* instantiate_generic(Ctx* c, Node* call, Node* decl, int arg0, TyInfo* 
     fe.eff = decl_eff(decl);
     fe.res = res;
     fe.arity = arity;
+    fe.variadic = false;
     for (int k = 0; k < arity; k++)
     {
         fe.param_ty[k] = pty[k];
@@ -13347,6 +13529,7 @@ fn int register_fn(Ctx* c, Node* ch, FnEnt* fns, int count)
         }
         TyInfo res;
         int arity;
+        bool variadic = false;
         TyInfo[MAX_PARAMS] ptys;
         if (param_list)
         {
@@ -13368,8 +13551,10 @@ fn int register_fn(Ctx* c, Node* ch, FnEnt* fns, int count)
                 if (pc == null || pc.kind != Nk.N_DECL_PARAM) { continue; }
                 if ((pc.flags & pfront_core::NF_VARIADIC) != 0)
                 {
-                    fail(c, pc, (char*)"unsupported parameter type list");
-                    return -1;
+                    // `...` is not a parameter: arity counts the fixed
+                    // prefix, and the def/extern line prints it after.
+                    variadic = true;
+                    continue;
                 }
                 if (arity >= MAX_PARAMS) { fail(c, ch, (char*)"too many parameters"); return -1; }
                 Node* pty = pc.type_ann;
@@ -13389,7 +13574,8 @@ fn int register_fn(Ctx* c, Node* ch, FnEnt* fns, int count)
                     char[160] td;
                     char[240] tm;
                     ty_desc(pty, c.names, &td[0], 160);
-                    snprintf(&tm[0], 240, "parameter type is not representable in AIR 4: %s", &td[0]);
+                    char* dnm = c.names.text(ch.name_id);
+                    snprintf(&tm[0], 240, "parameter type is not representable in AIR 4: %s (in %s)", &td[0], dnm != null ? dnm : "?");
                     fail(c, ch, &tm[0]);
                     return -1;
                 }
@@ -13432,6 +13618,12 @@ fn int register_fn(Ctx* c, Node* ch, FnEnt* fns, int count)
         {
             arity = 0;
         }
+        else if (input.kind == Nk.N_TY_INFER)
+        {
+            // `fn f : ... -> R` — a bare trailing ellipsis domain.
+            arity = 0;
+            variadic = true;
+        }
         else if (input.kind == Nk.N_TY_NAME)
         {
             arity = 1;
@@ -13470,7 +13662,11 @@ fn int register_fn(Ctx* c, Node* ch, FnEnt* fns, int count)
                 // nargs == arity at every call site; treating it as one
                 // tuple parameter made every multi-argument extern call a
                 // wrong-arity trap (the call vanished behind a trap join).
-                arity = (int)input.child_count;
+                bool ext_var = input.child_count > 0 &&
+                    input.children[input.child_count - 1] != null &&
+                    input.children[input.child_count - 1].kind == Nk.N_TY_INFER;
+                arity = (int)input.child_count - (ext_var ? 1 : 0);
+                if (ext_var) { variadic = true; }
                 if (arity > MAX_PARAMS) { fail(c, ch, (char*)"too many parameters"); return -1; }
                 for (int k = 0; k < arity; k++)
                 {
@@ -13547,6 +13743,43 @@ fn int register_fn(Ctx* c, Node* ch, FnEnt* fns, int count)
             }
         }
         }
+        // Pride's annotations are advisory. When every clause body
+        // disagrees with the declared result type, the body wins: AIR
+        // needs the cut and the signature to agree, and the frontend
+        // already warned. This runs at REGISTRATION, before any caller or
+        // def is emitted — deciding it during def emission left earlier
+        // call sites typed against the old result.
+        {
+            TyInfo body_ty = ty_unset();
+            bool disagree = false;
+            for (usz ci = 0; ci < ch.child_count && !disagree; ci++)
+            {
+                Node* cl = ch.children[ci];
+                if (cl.kind != Nk.N_CLAUSE || cl.child_count < 1) { continue; }
+                TyInfo t = infer_ty(c, cl.children[cl.child_count - 1]);
+                if (!t.set) { continue; }
+                if (!body_ty.set) { body_ty = t; }
+                else if (!same(&body_ty.air[0], &t.air[0])) { disagree = true; }
+            }
+            Node* fblk = fn_block_body(ch);
+            if (fblk != null && !body_ty.set)
+            {
+                // parameter-list form: the block is the whole body.
+                TyInfo t = infer_ty(c, fblk);
+                if (t.set) { body_ty = t; }
+            }
+            // A folded float expression can arrive as an integer literal
+            // (`~1.5` folds to `int -1i64`); an integer body never
+            // overrides a declared float result — the literal adapts to
+            // the float context.
+            bool int_body_float_res = res.set && res.air[0] == 'f' &&
+                                      body_ty.air[0] == 'i';
+            if (body_ty.set && !disagree && res.set &&
+                !same(&body_ty.air[0], &res.air[0]) && !int_body_float_res)
+            {
+                res = body_ty;
+            }
+        }
         fns[count].decl = ch;
         fns[count].name = nm;
         fns[count].pub = (ch.flags & pfront_core::NF_PUB) != 0;
@@ -13555,6 +13788,7 @@ fn int register_fn(Ctx* c, Node* ch, FnEnt* fns, int count)
         fns[count].eff = decl_eff(ch);
         fns[count].ext = decl_is_extern(ch);
         fns[count].ext_line = false;
+        fns[count].variadic = variadic;
         for (int k = 0; k < arity; k++)
         {
             fns[count].param_ty[k] = ptys[k];
@@ -13624,6 +13858,11 @@ fn void register_extern(Ctx* c, FnEnt* fe)
         snprintf(&pn[0], 16, "%%p%d: ", k);
         buf_add(&c.extb, &pn[0]);
         buf_add(&c.extb, &fe.param_ty[k].air[0]);
+    }
+    if (fe.variadic)
+    {
+        if (fe.arity > 0 || pk > 0) { buf_add(&c.extb, ", "); }
+        buf_add(&c.extb, "...");
     }
     buf_add(&c.extb, ") -> ");
     buf_add(&c.extb, &fe.res.air[0]);
