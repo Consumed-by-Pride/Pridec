@@ -34,6 +34,11 @@ C3C_LIB_LOCAL := $(firstword $(foreach d,$(HOME)/c3lib087 $(HOME)/c3lib086 $(HOM
 C3C_LIB   ?= $(if $(C3C_LIB_LOCAL),$(C3C_LIB_LOCAL),$(HOME)/c3lib087)
 C3_TARBALL := google_drive/c3-binaries.tar.gz
 C3C_VER   := v0.8.7
+# Raised stack-object limit for the big tables in pfront. c3c 0.6.2 (the
+# reachable build behind scripts/c3c-062-shim.py) has no such flag and
+# prints its help instead of compiling; the shim empties this default, and
+# a 0.6.2 run of the test suite passes C3_STACK_FLAG= explicitly.
+C3_STACK_FLAG ?= --max-stack-object-size 262144
 C3C_URL   := https://github.com/c3lang/c3c/releases/download/$(C3C_VER)/c3-linux-static.tar.gz
 
 BINARY    := pfrontc
@@ -100,7 +105,7 @@ all: $(BINARY)
 # .air boundary exists in the compiler binary.
 PFRONT_SRC := $(PFRONT) $(THEORY) $(AIR_CORE) $(AIR4_EMIT)
 $(BINARY): $(PFRONT_SRC) | c3c
-	$(C3_RUNTIME_ENV) $(C3C) compile --stdlib $(C3C_LIB) $(PFRONT_SRC) --max-stack-object-size 262144 -o $(BINARY)
+	$(C3_RUNTIME_ENV) $(C3C) compile --stdlib $(C3C_LIB) $(PFRONT_SRC) $(C3_STACK_FLAG) -o $(BINARY)
 
 # ── Bootstrap c3c if missing ────────────────────────────────────────────
 c3c:
@@ -190,7 +195,15 @@ test-subtype: $(BINARY)
 # Exercise record ownership/index/budget safety at the nbe merge boundary.
 test-type-store: c3c
 	mkdir -p tmp/n3
-	$(C3C) compile --stdlib $(C3C_LIB) $(filter-out pfront/pfront_main.c3,$(SOURCES)) tests/harness/type_store_records.c3 --max-stack-object-size 262144 -o tmp/n3/type-store-records
+	@if $(C3C) --version 2>&1 | grep -q '0\.6\.2'; then \
+	  # c3c 0.6.2 cannot parse the tree as written (alias/dot-call spelling):\
+	  # compile the shimmed copy the 0.6.2 path exists for, harness included.\
+	  python3 scripts/c3c-062-shim.py --dest tmp/shim32 --extra tests/harness/type_store_records.c3 >/dev/null; \
+	  rm -f tmp/shim32/pfront/pfront_main.c3; \
+	  $(C3C) compile --stdlib $(C3C_LIB) tmp/shim32/pfront/*.c3 tmp/shim32/pfront/pear_ir/*.c3 tmp/shim32/tests/harness/type_store_records.c3 $(C3_STACK_FLAG) -o tmp/n3/type-store-records; \
+	else \
+	  $(C3C) compile --stdlib $(C3C_LIB) $(filter-out pfront/pfront_main.c3,$(SOURCES)) tests/harness/type_store_records.c3 $(C3_STACK_FLAG) -o tmp/n3/type-store-records; \
+	fi
 	./tmp/n3/type-store-records
 
 # The documents a program is written from, checked by the rules they teach.

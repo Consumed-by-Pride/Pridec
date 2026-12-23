@@ -1251,7 +1251,11 @@ fn void val_str(Val* v, char* out, usz cap)
             iv = iv & ((1UL << v.ty.width) - 1);
         }
         if (v.ty.set) { snprintf(&tmp[0], 128, "%llu:%s", iv, &v.ty.air[0]); }
-        else { snprintf(&tmp[0], 128, "%llu", iv); }
+        // An untyped Pride integer defaults to i64, and AIR refuses a
+        // literal without a type (P006: "expected ':' before AIR literal
+        // type") -- a bare `store(p, 18446744073709550542)` was the shape
+        // that surfaced it.
+        else { snprintf(&tmp[0], 128, "%llu:i64", iv); }
         copy_str(out, cap, &tmp[0]);
     }
     else
@@ -1440,8 +1444,10 @@ struct Ctx
     int lam_n; // generated lambda counter (unique across the module)
     char[64][128] gen_names; // adapters already generated
     int gen_n;
-    char[96][96] gdef_names; // globals whose air4g_* defs were emitted
-    int gdef_n;
+    char** gdef_names; // globals whose air4g_* defs were emitted; a heap
+    int gdef_n;        // list because a module can hold thousands (linux
+    int gdef_cap;      // has 912) and the old 96-slot array silently
+                       // stopped marking, re-emitting duplicates
     int gcell_n;             // next runtime cell id
 
     // per-function state
@@ -7980,6 +7986,11 @@ fn void emit_stmt(Ctx* c, Node* e)
                     }
                     Val v = lower_val(c, e.children[1], src, gty.set ? &gty : null);
                     if (c.err != null) { return; }
+                    // The RHS may be narrower than the cell (`k[0]` is a u8
+                    // element assigned to a u64 global): the wr import takes
+                    // the global's own type, so widen before the call or the
+                    // checker reports `expected i64, got i8`.
+                    if (gty.set && !coerce(c, &v, gty, e.children[1])) { return; }
                     char[160] vs;
                     val_str(&v, &vs[0], 160);
                     char* un = fresh(c, null);
@@ -8712,15 +8723,25 @@ fn bool gdef_seen(Ctx* c, char* nm)
 {
     for (int i = 0; i < c.gdef_n; i++)
     {
-        if (same(&c.gdef_names[i][0], nm)) { return true; }
+        if (same(c.gdef_names[i], nm)) { return true; }
     }
     return false;
 }
 
 fn void gdef_mark(Ctx* c, char* nm)
 {
-    if (c.gdef_n >= 96) { return; }
-    copy_str(&c.gdef_names[c.gdef_n][0], 96, nm);
+    if (c.gdef_n >= c.gdef_cap)
+    {
+        int ncap = c.gdef_cap == 0 ? 128 : c.gdef_cap * 2;
+        char** nn = (char**)realloc(c.gdef_names, (usz)ncap * char*::size);
+        if (nn == null) { return; } // no room: behave like the old overflow
+        c.gdef_names = nn;
+        c.gdef_cap = ncap;
+    }
+    char* slot = (char*)malloc(96);
+    if (slot == null) { return; }
+    copy_str(slot, 96, nm);
+    c.gdef_names[c.gdef_n] = slot;
     c.gdef_n = c.gdef_n + 1;
 }
 
@@ -11461,7 +11482,8 @@ fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
                 emit_s(c, ");\n");
                 return val_name(nm, t);
             }
-            if (e.p.sptr != null && e.p.slen > 0 && e.p.slen < 95)
+            bool text_ok = e.p.sptr != null && e.p.slen > 0 && e.p.slen < 95;
+            if (text_ok)
             {
                 usz len = e.p.slen;
                 for (usz i = 0; i < len; i++) { fv.name[i] = e.p.sptr[i]; }
@@ -11476,8 +11498,17 @@ fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
                     len = len - 3;
                 }
                 fv.name[len] = 0;
+                // An exponent form (`1.7976931348623157e308`) is not AIR's
+                // spelling: the number lexer reads `x.y` and then refuses the
+                // letter after it (L005, "expected a version"). Format the
+                // value instead; a magnitude too wide for Val.name takes the
+                // bitcast path the no-text branch already uses.
+                for (usz i = 0; i < len; i++)
+                {
+                    if (fv.name[i] == 'e' || fv.name[i] == 'E') { text_ok = false; break; }
+                }
             }
-            else
+            if (!text_ok)
             {
                 // No source text: format the value.  AIR's decimal literal
                 // syntax is UNSIGNED, so a negative value (`~1.5` folds to
@@ -11506,6 +11537,36 @@ fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
                     emit_s(c, &t.air[0]);
                     emit_s(c, ";\n");
                     return val_name(bnm, t);
+                }
+                // Negative zero slips past the sign test (`-0.0 < 0.0` is
+                // false) while "%.15f" still prints the sign, which would put
+                // an inline `-0.0` in the output and trip L012 (AIR literals
+                // are unsigned). `sub(0, 0)` cannot carry the sign either --
+                // 1/-0.0 must stay -inf -- so emit the sign bit directly.
+                if (av == 0.0 && f64_bits(av) != 0)
+                {
+                    char[80] zbits;
+                    if (t.width == 32)
+                    {
+                        uint z32 = 2147483648u;
+                        snprintf(&zbits[0], 80, "%u:i32", z32);
+                    }
+                    else
+                    {
+                        ulong z64 = 0x8000000000000000;
+                        snprintf(&zbits[0], 80, "%lu:i64", z64);
+                    }
+                    char* znm = fresh(c, preferred);
+                    if (c.err != null) { return val_lit(0, t, true); }
+                    emit_indent(c);
+                    emit_s(c, "let %");
+                    emit_s(c, znm);
+                    emit_s(c, " = bitcast(");
+                    emit_s(c, &zbits[0]);
+                    emit_s(c, ") : ");
+                    emit_s(c, &t.air[0]);
+                    emit_s(c, ";\n");
+                    return val_name(znm, t);
                 }
                 bool neg = av < 0.0;
                 if (neg) { av = -av; }
@@ -11920,7 +11981,14 @@ fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
                 Val bv = lower_val(c, e.children[0], null, null);
                 if (c.err != null) { return bv; }
                 AggInfo* ai = null;
-                if (bv.ty.set && !bv.lit)
+                // A literal base is legal here: an integer-to-pointer cast
+                // lowers to a trap join whose continuation carries a null
+                // literal of the TARGET pointer type, and the field read
+                // belongs to that (unreachable) continuation. The pointee
+                // layout rides the literal's type exactly as it rides a
+                // name's; refusing the lit was what kept the stdlib files
+                // that cast `(base as i64 + off) as *T` from emitting at all.
+                if (bv.ty.set)
                 {
                     if (bv.ty.agg != null) { ai = bv.ty.agg; }
                     else if (bv.ty.ptr_elem != null && bv.ty.ptr_elem.agg != null)

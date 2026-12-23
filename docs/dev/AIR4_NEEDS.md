@@ -1318,8 +1318,11 @@ Coverage 498/498; conformance 262/0/29; full `make test` green.
 **Refusal ledger** (`tests/opt/known.tsv`, 152 rows): every
 front-end-negative fixture in the gate corpus (errors ≥ 1 — fuzz,
 grammar stress, deliberate diagnostics cases) is pinned — if one starts
-emitting, the stale-known check fails the gate. The remaining 165
-refusals = 152 ledgered negatives + **13 air4 gaps**:
+emitting, the stale-known check fails the gate. The corpus used to carry
+165 refusals = 152 ledgered negatives + **13 air4 gaps**; phases 1–3
+closed every gap site and `opt-gate` now reports `emitted 657 (152
+refused, 0 ledgered)` — the ledger is the whole refusal set. The gap
+table as it stood:
 
 | Gap | Sites |
 |---|---|
@@ -1331,6 +1334,33 @@ refusals = 152 ledgered negatives + **13 air4 gaps**:
 | F12 stdlib lower failures | L005 ×4, L012 ×3, `hash`/`auto_hash` (`expected i64, got i8`) — not in gate `EMIT_DIRS`, tracked here |
 | Type-API standalone stubs | 23 stdlib files (ty-path/ty-infer/aggregate-field classes, `EMIT_DIRS`-external) — inspect before stub-vs-ledger decision |
 
-F9/F2/F8 extend the checked language (air.md forbids asm, extern data,
-varargs today) and need spec answers before emitter work; F6/F7/F12 are
-emitter gaps.
+F9/F2/F8 extended the checked language (air.md forbids asm, extern data,
+varargs today) and needed spec answers before emitter work; F6/F7/F12
+were emitter gaps. All of them closed on this branch — phase 1
+(`9f1d296`), phase 2 (`feb9424`, `c38c07c`), phase 3 below.
+
+**Phase 3 — F12 stdlib lower failures + the type-API sweep.** L005
+(exponent `e`/`E` text in a no-source literal: `Lexer::number()` stops
+after the fraction — diverted to the `%.15f`+bitcast fallback); L012
+(−0.0 through the same path took `neg = av < 0.0` false and folded to
+`0.0` — now a signbit `bitcast` before `neg`); P006 (`val_str` printed
+the untyped value tuple lowering hands it with no type suffix — bare
+`18446744073709550542` in `fmt/float.air` — defaulted to `:i64`);
+`auto_hash`'s `expected i64, got i8` (a global write took the RHS at
+face value — now `coerce()`d to the global's type, as a local write
+already was); the duplicate `def @NR_KILL` that failed `air4 check` on
+`os/linux.air` (the gdef memo's 96-slot table overflowed on a 915-def
+module — now a heap list); and the six module files that refused with
+`field access is not yet lowered to AIR 4 (aggregates need
+elaboration)` — the base was the trap-join literal an int→ptr cast
+leaves in its continuation, and a literal base now carries its pointee
+layout the way a name's does (the trap still runs first; the field read
+sits in the unreachable continuation, as the name case did).
+
+**Type-API standalone stubs — inspected, no decision owed.** The 23
+files the G2 table pointed at (ty-path/ty-infer/aggregate-field classes)
+are gone with the fixes above plus `b79ead4` (all 15 stdlib ty-path
+refusals lower). Full-stdlib verification, standalone: 261/261 `.pie`
+emit with `errors: 0`, every `.air` passes `air4 check` **and**
+`air4 optimize`, and no file lowers zero functions — nothing to stub,
+nothing to ledger.

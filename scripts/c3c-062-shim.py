@@ -78,6 +78,26 @@ def to_prop(src):
     )
 
 
+# 2b. `T*::size` -> `T*.sizeof`. The rule above only matches a bare dotted
+# name, but a pointer type has stars between the name and `::`
+# (`AirBranch*::size`), and 0.6.2 has no `::` property syntax at all. It does
+# accept `.sizeof` directly on a pointer type (`int*.sizeof` checks clean), so
+# the stars simply ride along. `$sizeof(T)` is NOT the fallback: 0.6.2 only
+# accepts `$sizeof` with an expression argument, and a type argument comes back
+# as a `typeinfo`.
+RE_PROP_PTR = re.compile(
+    r"\b([A-Za-z_][A-Za-z0-9_]*)((?:\.[A-Za-z_][A-Za-z0-9_]*)*)((?:\s*\*+)+)::(size|alignof)\b"
+)
+
+
+def to_ptr_prop(src):
+    def one(m):
+        stars = re.sub(r"\s*", "", m.group(3))
+        return m.group(1) + m.group(2) + stars + (".sizeof" if m.group(4) == "size" else ".alignof")
+
+    return RE_PROP_PTR.sub(one, src)
+
+
 # 3. `def` as an ordinary identifier. This runs AFTER step 1 so the aliases it
 #    just created (`def T = ...` at the start of a line) are protected.
 RE_DEF_IDENT = re.compile(r"(?<![A-Za-z0-9_.])def(?![A-Za-z0-9_])")
@@ -480,8 +500,28 @@ TERNARY_NULL_SITES = [
 ]
 
 
+# 18b. a switch whose cases all return, leaving defensive code after it.
+#      0.6.2 proves such a switch exhaustive (the enum has exactly those
+#      values) and rejects the post-switch fallback as unreachable; 0.8.x
+#      keeps it. A `default: break;` arm makes the path explicit -- the arm
+#      is never taken at runtime, so behavior is unchanged.
+POST_SWITCH_SITES = [
+    ("""            o.deferred = true;
+            return;
+        }
+    }
+    o.fail = ObFail.OB_INTERNAL;""",
+     """            o.deferred = true;
+            return;
+        }
+        default: break;
+    }
+    o.fail = ObFail.OB_INTERNAL;"""),
+]
+
+
 def to_exact_sites(src):
-    for old, new in BOOL_OR_SITES + TERNARY_NULL_SITES:
+    for old, new in BOOL_OR_SITES + TERNARY_NULL_SITES + POST_SWITCH_SITES:
         src = src.replace(old, new)
     return src
 
@@ -526,9 +566,33 @@ def to_codepoint_escapes(src):
     return src
 
 
+# 21. every remaining `\xNN` run with NN >= 0x80. 0.8.x puts the RAW BYTE in
+#     the string; 0.6.2 decodes `\xNN` as CODEPOINT U+00NN and UTF-8-encodes
+#     it, so the AIR join brackets `\xe2\x9f\xa8` (U+27E8) reached the .air
+#     file as six mojibake bytes (c3 a2 c2 9f c2 a8) and air_read refused
+#     every join with L010. A run that decodes as UTF-8 names the SAME
+#     codepoint with `\uXXXX`, which both compilers render as the identical
+#     bytes. A run that is not valid UTF-8 (a comment quoting raw pointer
+#     bytes) is left alone: comments take no escapes.
+RE_HIGH_X_RUN = re.compile(r"(?:\\x[89a-fA-F][0-9a-fA-F])+")
+
+
+def to_unicode_escapes(src):
+    def repl(m):
+        bs = bytes(int(x, 16) for x in re.findall(r"\\x([0-9a-fA-F]{2})", m.group(0)))
+        try:
+            text = bs.decode("utf-8")
+        except UnicodeDecodeError:
+            return m.group(0)
+        return "".join("\\u%04x" % ord(ch) for ch in text)
+
+    return RE_HIGH_X_RUN.sub(repl, src)
+
+
 STEPS = [
     ("alias -> def", to_def),
     ("Type::size -> Type.sizeof", to_prop),
+    ("pointer T*::size -> $sizeof(T*)", to_ptr_prop),
     ("def identifier -> defn", to_defn),
     ("<* *> -> //", to_line_comments),
     ("negated long limit", to_cast_big),
@@ -537,9 +601,10 @@ STEPS = [
     ("dot-call receiver", to_implicit_receiver),
     ("String.ptr -> char[]", to_bare_string),
     ("switch-result-var", to_switch_result_var),
-    ("bool |= / ternary null sites", to_exact_sites),
+    ("bool |= / ternary / switch-fallback sites", to_exact_sites),
     ("printf empty-string ternary", to_printf_empty_ternary),
     ("\\xNN >= 0x80 -> \\uXXXX", to_codepoint_escapes),
+    ("high \\xNN runs -> \\uXXXX", to_unicode_escapes),
 ]
 
 
@@ -547,6 +612,10 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--src", default=".", help="repository root to copy from")
     ap.add_argument("--dest", required=True, help="where to write the shimmed copy")
+    ap.add_argument("--extra", action="append", default=[],
+                    help="additional source file (relative to --src) to copy "
+                         "into the dest tree and rewrite, e.g. the type-store "
+                         "harness the test-type-store target compiles")
     args = ap.parse_args()
 
     src = os.path.abspath(args.src)
@@ -571,8 +640,17 @@ def main():
             os.makedirs(os.path.dirname(d), exist_ok=True)
             shutil.copy2(s, d)
 
+    for rel in args.extra:
+        s_path = os.path.join(src, rel)
+        d_path = os.path.join(dest, rel)
+        if not os.path.isfile(s_path):
+            sys.exit("--extra not found: %s" % s_path)
+        os.makedirs(os.path.dirname(d_path), exist_ok=True)
+        shutil.copy2(s_path, d_path)
+
     files = sorted(glob.glob(os.path.join(dest, "pfront", "**", "*.c3"), recursive=True)
-                     + glob.glob(os.path.join(dest, "tools", "air", "airc.c3")))
+                     + glob.glob(os.path.join(dest, "tools", "air", "airc.c3"))
+                     + [os.path.join(dest, rel) for rel in args.extra])
     if not files:
         sys.exit("no .c3 files under %s/pfront" % dest)
 
@@ -587,6 +665,16 @@ def main():
             with open(path, "w", encoding="utf-8") as f:
                 f.write(text)
             changed += 1
+
+    # c3c 0.6.2 has no --max-stack-object-size: it prints help and exits 1.
+    # The flag is a 0.8.x nicety, so drop it from the copied Makefile only.
+    mk = os.path.join(dest, "Makefile")
+    with open(mk, encoding="utf-8") as f:
+        mk_text = f.read()
+    mk_stripped = mk_text.replace(" --max-stack-object-size 262144", "")
+    if mk_stripped != mk_text:
+        with open(mk, "w", encoding="utf-8") as f:
+            f.write(mk_stripped)
 
     enum_files = to_qualified_enums(files)
     print("qualified enum constants in %d files" % enum_files)
