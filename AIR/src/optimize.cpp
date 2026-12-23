@@ -425,6 +425,21 @@ bool thread_jumps(Function& f, Meter& meter, OptimizeReport& report) {
             // The incoming edge arguments stand in for the parameters.
             const auto in = f.blocks[pred].end.edges[0];
             const auto params = f.blocks[i].params; // copied: the move below empties them
+            // A conversion operand keeps its width in the binding's name
+            // only — a bare edge literal would not survive the text round
+            // trip (the same invariant resolve() and conversion_operand_use
+            // hold for direct substitution). Keep the block unspliced.
+            bool conv_param_use = false;
+            for (const auto& inst : f.blocks[i].bindings) {
+                if (!conversion_op(inst.op))
+                    continue;
+                for (const auto& a : inst.args)
+                    for (const auto& pk : params)
+                        if (a.text == pk.name)
+                            conv_param_use = true;
+            }
+            if (conv_param_use)
+                continue;
             auto replace_param = [&](Value v) {
                 for (size_t k = 0; k < params.size() && k < in.args.size(); ++k)
                     if (v.text == params[k].name)

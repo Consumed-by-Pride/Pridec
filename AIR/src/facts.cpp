@@ -143,6 +143,10 @@ struct Facts::State {
                 widths[p.name] = p.width;
             for (const auto& inst : b.bindings) {
                 widths[inst.name] = inst.result();
+                // Several result names are the asm-only multi-output shape;
+                // every extra is a typed result like the first.
+                for (const auto& extra : inst.extras)
+                    widths[extra] = inst.result();
                 auto test = classify(inst);
                 if (test.usable)
                     tests[inst.name] = std::move(test);

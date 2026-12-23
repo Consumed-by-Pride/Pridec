@@ -14,7 +14,9 @@ struct OptimizeBudget {
     // module at the space/2 gate), so optimize-air silently produced the
     // input unchanged and left its mergeable ifs untouched. These limits
     // still bound pathological blowup; they no longer reject the largest
-    // real input.
+    // real input. The AIR pass alone needs more (see optimize_air's
+    // default): the lowered-LAIR passes re-scan on a different curve and
+    // 1G there runs the pride programs for minutes.
     size_t work = 64'000'000;
     size_t space = 8'000'000;
     bool no_thread = false; // skip jump threading and block merging (LAIR)
@@ -60,7 +62,13 @@ OptimizeReport optimize(Module& low, OptimizeBudget allowance = {});
 // enters from outside their continuation. Each block then sinks its pure
 // bindings to their latest legal position inside the block. On exhaustion
 // the original module remains untouched.
-OptimizeReport optimize_air(Module& air, OptimizeBudget allowance = {});
+// The AIR pass defaults higher than the shared struct: the structured
+// module holds the corpus's worst shapes — legacy/tests/air3/prog_asm/
+// mini_os unrolls three [u8; 4096] global initializers into ~8k-binding
+// accessors whose tree-rewrite rounds alone pass 256M charges — and 1G
+// finishes it in ~8s, draining the misplaced bindings the gate counts.
+OptimizeReport optimize_air(Module& air,
+                            OptimizeBudget allowance = {1'000'000'000, 8'000'000});
 // How many pure bindings in a verified AIR module could still sink inside
 // their block: zero on the output of optimize_air, positive before it.
 size_t misplaced_pure(const Module& air);

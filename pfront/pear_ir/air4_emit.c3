@@ -3043,7 +3043,9 @@ fn Val lower_ref(Ctx* c, Node* e, char* preferred) @noinline
                 emit_s(c, " = call @");
                 emit_s(c, &ad[0]);
                 emit_s(c, "(\n    );\n");
-                return val_name(rname, ty_ptr(c, ty_unset()));
+                // The cell's type is the pointee: `*p = v` infers the store
+                // type from `p = &g` when the annotation is absent.
+                return val_name(rname, ty_ptr(c, gty));
             }
             fail(c, e, (char*)"address-of needs a local binding in AIR 4");
             return val_lit(0, ty_default(), false);
@@ -3070,6 +3072,7 @@ fn Val lower_ref(Ctx* c, Node* e, char* preferred) @noinline
         emit_s(c, ", ");
         emit_s(c, &vstxt[0]);
         emit_s(c, ");\n");
+        slt.ty = ty_ptr(c, bval.ty);
         return slt;
     }
     // Any other operand: lower to a value; a slot pointer is the address,
@@ -3097,6 +3100,7 @@ fn Val lower_ref(Ctx* c, Node* e, char* preferred) @noinline
     emit_s(c, ", ");
     emit_s(c, &vstxt[0]);
     emit_s(c, ");\n");
+    slt.ty = ty_ptr(c, v.ty);
     return slt;
 }
 
@@ -3209,7 +3213,7 @@ fn bool agg_probe(Ctx* c, Node* n, TyInfo* out)
 // Decision-8 element access: a range index builds a subslice; a single
 // index reads (or stores) behind a bounds gate whose other path traps.
 // `rhs` carries the stored value in store mode.
-fn Val agg_access(Ctx* c, Val base, Node* idxn, Node* rhs, bool do_store, char* preferred, Node* e)
+fn Val agg_access(Ctx* c, Val base, Node* idxn, Node* rhs, bool do_store, bool vol, char* preferred, Node* e)
 {
     if (idxn == null) { fail(c, e, (char*)"index needs a target"); return val_lit(0, ty_default(), false); }
     AggInfo* ai = base.ty.set ? base.ty.agg : null;
@@ -3370,7 +3374,7 @@ fn Val agg_access(Ctx* c, Val base, Node* idxn, Node* rhs, bool do_store, char* 
         emit_indent(c);
         emit_s(c, "let %");
         emit_s(c, u0);
-        emit_s(c, " = store(%");
+        emit_s(c, vol ? " = vstore(%" : " = store(%");
         emit_s(c, p0);
         emit_s(c, ", %");
         emit_s(c, aon);
@@ -3398,7 +3402,7 @@ fn Val agg_access(Ctx* c, Val base, Node* idxn, Node* rhs, bool do_store, char* 
         emit_indent(c);
         emit_s(c, "let %");
         emit_s(c, u1);
-        emit_s(c, " = store(%");
+        emit_s(c, vol ? " = vstore(%" : " = store(%");
         emit_s(c, p1);
         emit_s(c, ", %");
         emit_s(c, dn);
@@ -3525,7 +3529,7 @@ fn Val agg_access(Ctx* c, Val base, Node* idxn, Node* rhs, bool do_store, char* 
             emit_indent(c);
             emit_s(c, "let %");
             emit_s(c, un);
-            emit_s(c, " = store(%");
+            emit_s(c, vol ? " = vstore(%" : " = store(%");
             emit_s(c, apn);
             emit_s(c, ", ");
             emit_s(c, &svs[0]);
@@ -3590,7 +3594,7 @@ fn Val lower_index(Ctx* c, Node* e, char* preferred) @noinline
             Val ab = lower_val(c, base, preferred, null);
             if (c.err != null) { return val_lit(0, ty_default(), false); }
             if (ab.ty.set && ab.ty.agg == null && aggty.agg != null && same(&ab.ty.air[0], "ptr")) { ab.ty = aggty; }
-            return agg_access(c, ab, e.children[1], null, false, preferred, e);
+            return agg_access(c, ab, e.children[1], null, false, false, preferred, e);
         }
     }
     if (bty == null && base.kind == Nk.N_EXPR_IDENT)
@@ -4866,12 +4870,24 @@ fn Val lower_dyn_cast(Ctx* c, Node* e, TyInfo to, char* preferred, TyInfo* exp)
     Node* base_e = e.children[0];
     Val b = lower_val(c, base_e, null, null);
     if (c.err != null) { return b; }
-    if (!b.ty.set || b.ty.agg == null || b.ty.agg.decl == null)
+    Node* base = null;
+    if (b.ty.set && b.ty.agg != null && b.ty.agg.decl != null)
+    {
+        base = b.ty.agg.decl;
+    }
+    else if (b.ty.set && b.ty.ptr_elem != null && b.ty.ptr_elem.agg != null &&
+             b.ty.ptr_elem.agg.decl != null)
+    {
+        // A pointer to a typed aggregate (`u as dyn Driver` where
+        // `u : *Uart`): the object rides the pointer itself — the data
+        // field stores the address, and aggregates are pointers in AIR.
+        base = b.ty.ptr_elem.agg.decl;
+    }
+    else
     {
         fail(c, e, (char*)"dyn cast needs a typed aggregate operand");
         return val_lit(0, ty_default(), false);
     }
-    Node* base = b.ty.agg.decl;
     Node* impl = find_impl(c, iface, base);
     if (impl == null)
     {
@@ -7366,6 +7382,14 @@ fn void emit_end(Ctx* c, Node* e, Dest d)
             emit_line(c, "trap;");
             c.terminated = true;
             return;
+        case Nk.N_EXPR_ASM:
+            // Asm in tail position: lower it for its effects, then hand the
+            // block its unit value.
+            (void)lower_val(c, e, null, null);
+            if (c.err != null) { return; }
+            emit_unit_to(c, d, e);
+            c.terminated = true;
+            return;
         default:
             char[200] tm;
             snprintf(&tm[0], 200, "expression is not yet lowered to AIR 4: %s", pfront_core::kind_name(e.kind));
@@ -7416,7 +7440,7 @@ fn void emit_store_deref(Ctx* c, Node* e, bool vol)
 }
 
 // `p[i] = v` is the store at the address `p + i` (scaled like the load).
-fn void emit_store_index(Ctx* c, Node* e)
+fn void emit_store_index(Ctx* c, Node* e, bool vol)
 {
     Node* idx = e.children[0];
     if (idx.child_count < 2)
@@ -7436,7 +7460,7 @@ fn void emit_store_index(Ctx* c, Node* e)
             Val ab = lower_val(c, base, null, null);
             if (c.err != null) { return; }
             if (ab.ty.set && ab.ty.agg == null && aggty.agg != null && same(&ab.ty.air[0], "ptr")) { ab.ty = aggty; }
-            agg_access(c, ab, idx.children[1], e.children[1], true, null, e);
+            agg_access(c, ab, idx.children[1], e.children[1], true, vol, null, e);
             return;
         }
     }
@@ -7506,7 +7530,7 @@ fn void emit_store_index(Ctx* c, Node* e)
         emit_indent(c);
         emit_s(c, "let %");
         emit_s(c, un);
-        emit_s(c, " = store(%");
+        emit_s(c, vol ? " = vstore(%" : " = store(%");
         emit_s(c, anm);
         emit_s(c, ", ");
         emit_s(c, &vs[0]);
@@ -7514,7 +7538,15 @@ fn void emit_store_index(Ctx* c, Node* e)
         return;
     }
     TyInfo pt = ty_unset();
-    if (!pointee_ty(base, c, &pt))
+    if (!pointee_ty(base, c, &pt) && base.kind == Nk.N_EXPR_IDENT)
+    {
+        // No annotation, but the bound pointer may carry its pointee
+        // (`let p = &g` — lower_ref tags the address with the cell type).
+        char* bsrc = c.names.text(base.name_id);
+        Val* bv = bsrc != null ? lookup_var(c, bsrc) : null;
+        if (bv != null) { pt = ty_ptr_elem_of(&bv.ty); }
+    }
+    if (!pt.set)
     {
         fail(c, e, (char*)"store pointee type is not inferable from the source");
         return;
@@ -7532,7 +7564,7 @@ fn void emit_store_index(Ctx* c, Node* e)
     emit_indent(c);
     emit_s(c, "let %");
     emit_s(c, un);
-    emit_s(c, " = store(");
+    emit_s(c, vol ? " = vstore(" : " = store(");
     emit_s(c, &as[0]);
     emit_s(c, ", ");
     emit_s(c, &vs[0]);
@@ -7812,6 +7844,16 @@ fn void emit_stmt(Ctx* c, Node* e)
             {
                 // `volatile *p = v` — an observable write (vstore).
                 Node* vi = e.children[0];
+                if (vi.child_count >= 1 && vi.children[0].kind == Nk.N_EXPR_INDEX)
+                {
+                    // `volatile a[i] = v` — the element store is observable
+                    // too; retarget like the deref case does.
+                    Node* tmpi = e.children[0];
+                    e.children[0] = vi.children[0];
+                    emit_store_index(c, e, true);
+                    e.children[0] = tmpi;
+                    return;
+                }
                 if (vi.child_count < 1 || vi.children[0].kind != Nk.N_EXPR_DEREF)
                 {
                     fail(c, e, (char*)"volatile assignment needs a pointer dereference");
@@ -7832,7 +7874,7 @@ fn void emit_stmt(Ctx* c, Node* e)
             }
             if (e.children[0].kind == Nk.N_EXPR_INDEX)
             {
-                emit_store_index(c, e);
+                emit_store_index(c, e, false);
                 return;
             }
             if (e.children[0].kind == Nk.N_EXPR_FIELD)
@@ -11106,6 +11148,252 @@ fn Val lower_array_lit(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
     return slot;
 }
 
+// The source text of a string literal between its quotes.
+fn usz lit_raw(Node* strn, char* buf, usz cap)
+{
+    buf[0] = 0;
+    if (strn == null || strn.kind != Nk.N_EXPR_STRING || strn.p.sptr == null) { return 0; }
+    char* sp = strn.p.sptr;
+    usz sl = (usz)strn.p.slen;
+    if (sl >= 2 && sp[0] == '"') { sp = sp + 1; sl = sl - 2; }
+    usz n = 0;
+    for (usz i = 0; i < sl && n + 1 < cap; i++) { buf[n] = sp[i]; n = n + 1; }
+    buf[n] = 0;
+    return n;
+}
+
+// `asm { "template" : outputs : inputs : clobbers }` — inline assembly as a
+// statement (N_EXPR_ASM). AIR carries it as one binding:
+//   let %r0, %r1 = asm "template", "outputs : inputs [: clobbers]", (operands) : T;
+// The constraint string is rebuilt from the PIE groups in GCC operand order;
+// an output constraint starting with `+` takes its incoming value as an
+// operand first (output order), inputs follow. Each result rebinds its
+// output local — fresh() suffixes a taken name, so the operand list keeps
+// reading the old binding. A clobber-only asm still needs one result name
+// and a type; the unused i8 result rides the barrier, which never drops it.
+fn Val lower_asm(Ctx* c, Node* e, char* preferred, TyInfo* exp)
+{
+    Node* tpl = null;
+    int ntpl = 0;
+    Node*[32] ocons;
+    Node*[32] oexp;
+    Node*[32] icons;
+    Node*[32] iexp;
+    int no = 0;
+    int ni = 0;
+    int nc = 0;
+    int pending = 0; // 1 = last string was an output, 2 = input, 3 = clobber
+    for (usz i = 0; i < e.child_count; i++)
+    {
+        Node* ch = e.children[i];
+        if (ch == null) { continue; }
+        if (ch.kind == Nk.N_EXPR_STRING)
+        {
+            int g = (int)ch.p.aux;
+            if (g == 0) { tpl = ch; ntpl = ntpl + 1; pending = 0; continue; }
+            if (g == 1 && no < 32) { ocons[no] = ch; oexp[no] = null; no = no + 1; pending = 1; continue; }
+            if (g == 2 && ni < 32) { icons[ni] = ch; iexp[ni] = null; ni = ni + 1; pending = 2; continue; }
+            if (g == 3) { nc = nc + 1; pending = 3; continue; }
+            fail(c, e, (char*)"too many asm operand groups");
+            return val_lit(0, ty_default(), false);
+        }
+        if (pending == 1 && no > 0 && oexp[no - 1] == null) { oexp[no - 1] = ch; pending = 0; continue; }
+        if (pending == 2 && ni > 0 && iexp[ni - 1] == null) { iexp[ni - 1] = ch; pending = 0; continue; }
+        if (pending == 3) { pending = 0; continue; } // a clobber takes no operand
+        fail(c, e, (char*)"malformed asm operands");
+        return val_lit(0, ty_default(), false);
+    }
+    if (tpl == null || ntpl != 1)
+    {
+        fail(c, e, (char*)"asm needs exactly one template string");
+        return val_lit(0, ty_default(), false);
+    }
+
+    // Template: decode the PIE escapes, re-encode for the AIR lexer.
+    char[600] tdec;
+    usz tdl = a4_lit_decode(tpl.p.sptr, (usz)tpl.p.slen, &tdec[0]);
+    if (tdl >= 600)
+    {
+        fail(c, e, (char*)"asm template too long for AIR 4 lowering");
+        return val_lit(0, ty_default(), false);
+    }
+    char[1200] tenc;
+    int tn = 0;
+    for (usz i = 0; i < tdl && tn + 6 < 1199; i++)
+    {
+        char tc = tdec[i];
+        if (tc == '"' || tc == '\\')
+        {
+            tenc[tn] = '\\'; tn = tn + 1;
+            tenc[tn] = tc; tn = tn + 1;
+        }
+        else if (tc == '\n') { tenc[tn] = '\\'; tn = tn + 1; tenc[tn] = 'n'; tn = tn + 1; }
+        else if (tc == '\t') { tenc[tn] = '\\'; tn = tn + 1; tenc[tn] = 't'; tn = tn + 1; }
+        else if (tc == '\r') { tenc[tn] = '\\'; tn = tn + 1; tenc[tn] = 'r'; tn = tn + 1; }
+        else { tenc[tn] = tc; tn = tn + 1; }
+    }
+    tenc[tn] = 0;
+
+    // Constraints: `outs : ins [: clobbers]`, empty fields written empty.
+    char[300] fouts;
+    int fo = 0;
+    fouts[0] = 0;
+    char[300] fins;
+    int fi = 0;
+    fins[0] = 0;
+    char[200] fclo;
+    int fc = 0;
+    fclo[0] = 0;
+    char[320] scratch;
+    for (int i = 0; i < no; i++)
+    {
+        if (i > 0 && fo < 298) { fouts[fo] = ','; fo = fo + 1; }
+        usz nl = lit_raw(ocons[i], &scratch[0], 320);
+        for (usz k = 0; k < nl && fo < 299; k++) { fouts[fo] = scratch[k]; fo = fo + 1; }
+        fouts[fo] = 0;
+    }
+    for (int i = 0; i < ni; i++)
+    {
+        if (i > 0 && fi < 298) { fins[fi] = ','; fi = fi + 1; }
+        usz nl = lit_raw(icons[i], &scratch[0], 320);
+        for (usz k = 0; k < nl && fi < 299; k++) { fins[fi] = scratch[k]; fi = fi + 1; }
+        fins[fi] = 0;
+    }
+    // Clobber entries ride as plain strings (aux 3); collect their text.
+    int ci = 0;
+    for (usz i = 0; i < e.child_count; i++)
+    {
+        Node* ch = e.children[i];
+        if (ch == null || ch.kind != Nk.N_EXPR_STRING || (int)ch.p.aux != 3) { continue; }
+        if (ci > 0 && fc < 198) { fclo[fc] = ','; fc = fc + 1; }
+        usz nl = lit_raw(ch, &scratch[0], 320);
+        for (usz k = 0; k < nl && fc < 199; k++) { fclo[fc] = scratch[k]; fc = fc + 1; }
+        fclo[fc] = 0;
+        ci = ci + 1;
+    }
+    char[800] cons;
+    int cn = 0;
+    cons[0] = 0;
+    {
+        char*[3] parts;
+        int[3] plen;
+        int np = 0;
+        parts[np] = &fouts[0]; plen[np] = fo; np = np + 1;
+        if (ni > 0 || nc > 0) { parts[np] = &fins[0]; plen[np] = fi; np = np + 1; }
+        if (nc > 0) { parts[np] = &fclo[0]; plen[np] = fc; np = np + 1; }
+        for (int pi = 0; pi < np; pi++)
+        {
+            if (pi > 0)
+            {
+                cons[cn] = ' '; cn = cn + 1;
+                cons[cn] = ':'; cn = cn + 1;
+                cons[cn] = ' '; cn = cn + 1;
+            }
+            for (int k = 0; k < plen[pi] && cn < 799; k++) { cons[cn] = parts[pi][k]; cn = cn + 1; }
+            cons[cn] = 0;
+        }
+    }
+
+    // Operands: '+' outputs first (output order), then inputs. The asm's
+    // result type comes from the first typed output (spec: every result
+    // shares T); with no outputs the context type, else unit.
+    char[1024] ops;
+    int on = 0;
+    ops[0] = 0;
+    TyInfo t = ty_unset();
+    char*[32] rsrc;
+    for (int i = 0; i < no; i++)
+    {
+        Node* oe = oexp[i];
+        if (oe == null)
+        {
+            fail(c, e, (char*)"asm output constraint needs an operand");
+            return val_lit(0, ty_default(), false);
+        }
+        if (oe.kind != Nk.N_EXPR_IDENT)
+        {
+            fail(c, e, (char*)"asm output must name a local");
+            return val_lit(0, ty_default(), false);
+        }
+        char* osrc = c.names.text(oe.name_id);
+        rsrc[i] = osrc;
+        Val* ov = osrc != null ? lookup_var(c, osrc) : null;
+        if (ov == null)
+        {
+            fail(c, oe, (char*)"asm output local is not bound");
+            return val_lit(0, ty_default(), false);
+        }
+        if (!t.set && ov.ty.set) { t = ov.ty; }
+        char[20] cbuf;
+        usz cnl = lit_raw(ocons[i], &cbuf[0], 20);
+        if (cnl > 0 && cbuf[0] == '+')
+        {
+            // A read-write output feeds its incoming value as an operand.
+            Val iv = lower_val(c, oe, null, ov.ty.set ? &ov.ty : null);
+            if (c.err != null) { return val_lit(0, ty_default(), false); }
+            char[160] vs;
+            val_str(&iv, &vs[0], 160);
+            if (on > 0 && on < 1022) { ops[on] = ','; on = on + 1; ops[on] = ' '; on = on + 1; }
+            for (char* q = &vs[0]; *q != 0 && on < 1023; q++) { ops[on] = *q; on = on + 1; }
+            ops[on] = 0;
+        }
+    }
+    for (int i = 0; i < ni; i++)
+    {
+        Node* ie = iexp[i];
+        if (ie == null)
+        {
+            fail(c, e, (char*)"asm input constraint needs an operand");
+            return val_lit(0, ty_default(), false);
+        }
+        Val iv = lower_val(c, ie, null, null);
+        if (c.err != null) { return val_lit(0, ty_default(), false); }
+        char[160] vs;
+        val_str(&iv, &vs[0], 160);
+        if (on > 0 && on < 1022) { ops[on] = ','; on = on + 1; ops[on] = ' '; on = on + 1; }
+        for (char* q = &vs[0]; *q != 0 && on < 1023; q++) { ops[on] = *q; on = on + 1; }
+        ops[on] = 0;
+    }
+    if (!t.set && exp != null && exp.set) { t = *exp; }
+    if (!t.set) { t = ty_unit(); }
+
+    // Emit: one binding, one result per output (a clobber-only asm gets a
+    // single unused result — the grammar needs at least one name).
+    int nres = no > 0 ? no : 1;
+    char*[32] rn;
+    for (int i = 0; i < nres; i++)
+    {
+        char* pref = null;
+        if (i < no && rsrc[i] != null) { pref = rsrc[i]; }
+        else if (i == 0) { pref = preferred; }
+        rn[i] = fresh(c, pref);
+        if (c.err != null) { return val_lit(0, ty_default(), false); }
+    }
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, rn[0]);
+    for (int i = 1; i < nres; i++)
+    {
+        emit_s(c, ", %");
+        emit_s(c, rn[i]);
+    }
+    emit_s(c, " = asm \"");
+    emit_s(c, &tenc[0]);
+    emit_s(c, "\", \"");
+    emit_s(c, &cons[0]);
+    emit_s(c, "\", (");
+    emit_s(c, &ops[0]);
+    emit_s(c, ") : ");
+    emit_s(c, &t.air[0]);
+    emit_s(c, ";\n");
+    if (c.err != null) { return val_lit(0, ty_default(), false); }
+    for (int i = 0; i < no; i++)
+    {
+        if (rsrc[i] != null) { reg_var(c, rsrc[i], val_name(rn[i], t)); }
+    }
+    return val_lit(0, ty_unit(), true);
+}
+
 fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
 {
     if (c.err != null || e == null) { return val_lit(0, ty_default(), false); }
@@ -11480,7 +11768,11 @@ fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
                     {
                         if (c.fns[i].decl == rs) { fe = &c.fns[i]; break; }
                     }
-                    if (fe == null && !decl_is_generic(rs) && !decl_is_extern(rs))
+                    // An extern reaches a value site the same way a local
+                    // fn does (`apply(labs, ..)`, `labs as ptr`): register
+                    // it so to_closure can adapt it; F8's extern entry
+                    // carries the symbol and the variadic flag.
+                    if (fe == null && !decl_is_generic(rs))
                     {
                         int nc = register_fn(c, rs, c.fns, c.fn_n);
                         if (nc >= 0) { c.fn_n = nc; }
@@ -11490,6 +11782,10 @@ fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
                         }
                     }
                 }
+                // The adapter or zero-arity call below references the
+                // symbol; make sure its `extern def` header is emitted
+                // (idempotent — call sites set ext_line first).
+                if (fe != null && fe.ext) { register_extern(c, fe); }
                 if (fe != null && fe.arity == 0)
                 {
                     if (decl_may_perform(c, fe.decl)) { hose_mark_tagged(c); }
@@ -12344,6 +12640,8 @@ fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
             if (!t.set) { t = ty_default(); }
             return val_lit(0, t, false);
         }
+        case Nk.N_EXPR_ASM:
+            return lower_asm(c, e, preferred, exp);
         default:
             char[200] tm;
             snprintf(&tm[0], 200, "expression is not yet lowered to AIR 4: %s", pfront_core::kind_name(e.kind));
@@ -12434,7 +12732,8 @@ fn void emit_clauses(Ctx* c, Node* fn_decl, int idx, Dest d)
     if (c.err != null) { return; }
     usz count = fn_decl.child_count;
     while (idx < (int)count && fn_decl.children[idx] != null &&
-           fn_decl.children[idx].kind == Nk.N_DECL_TYPEPARAM)
+           (fn_decl.children[idx].kind == Nk.N_DECL_TYPEPARAM ||
+            fn_decl.children[idx].kind == Nk.N_DOC))
     {
         idx = idx + 1;
     }
@@ -13129,7 +13428,7 @@ fn FnEnt* instantiate_generic(Ctx* c, Node* call, Node* decl, int arg0, TyInfo* 
     for (usz ci = 0; ci < decl.child_count; ci++)
     {
         Node* cl = decl.children[ci];
-        if (cl.kind == Nk.N_DECL_TYPEPARAM) { continue; }
+        if (cl.kind == Nk.N_DECL_TYPEPARAM || cl.kind == Nk.N_DOC) { continue; }
         if (cl.kind != Nk.N_CLAUSE || cl.child_count < 2 || cl.child_count > 3 ||
             (cl.child_count == 3 && cl.children[1].kind != Nk.N_GUARD))
         {
@@ -13735,6 +14034,9 @@ fn int register_fn(Ctx* c, Node* ch, FnEnt* fns, int count)
         for (usz ci = 0; ci < ch.child_count; ci++)
         {
             Node* cl = ch.children[ci];
+            // A `---` doc comment attaches as the decl's first child; it
+            // carries no runtime shape.
+            if (cl.kind == Nk.N_DOC) { continue; }
             if (cl.kind != Nk.N_CLAUSE || !(cl.child_count == 1 || cl.child_count == 2 ||
                 (cl.child_count == 3 && cl.children[1].kind == Nk.N_GUARD)))
             {

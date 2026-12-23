@@ -358,10 +358,15 @@ def main() -> int:
 
     # Run 27 (counts collected above, inside the temp dir): the corpus
     # must keep some live frames and performs — numbers that move, from
-    # the pre-specialization 62 pushes / 134 performs — and the dead-frame
+    # the pre-specialization 69 pushes / 143 performs — and the dead-frame
     # witness must emit exactly one of each (it started at 3/2/3: one
     # dead frame elided, one direct perform dispatched). A disabled
-    # specialization fails here.
+    # specialization fails here. The anchors are the pre-specialization
+    # totals for the corpus as it stands: Rung 27 measured 62/134 on the
+    # then-emitting set, and Rung 28 admitted examples/pride/
+    # make_any_computer_nerd_go_crazy{,_tiny} (7 pushes / 9 performs even
+    # after specialization, so at least that many before it) while fp01,
+    # kernel, fs02 and the asm fixtures carry no hose machinery.
     if witness is None:
         print("opt-gate: FAIL — dead-frame witness missing from the corpus")
         return 1
@@ -370,15 +375,15 @@ def main() -> int:
               f"{witness[0]}/{witness[1]}/{witness[2]}, expected 1/1/1 "
               "(elision or direct dispatch disabled must fail here)")
         return 1
-    if not (0 < hose_push < 62):
-        print(f"opt-gate: FAIL — handler pushes {hose_push} outside (0, 62); "
+    if not (0 < hose_push < 69):
+        print(f"opt-gate: FAIL — handler pushes {hose_push} outside (0, 69); "
               "the corpus must keep live frames but fewer than the "
-              "pre-specialization 62")
+              "pre-specialization 69")
         return 1
-    if not (0 < hose_perf < 134):
-        print(f"opt-gate: FAIL — perform walks {hose_perf} outside (0, 134); "
+    if not (0 < hose_perf < 143):
+        print(f"opt-gate: FAIL — perform walks {hose_perf} outside (0, 143); "
               "direct dispatch must cut runtime walks below the "
-              "pre-specialization 134")
+              "pre-specialization 143")
         return 1
 
     # Run 25: a trap block may not appear where the lowered form had none,
@@ -413,7 +418,7 @@ def main() -> int:
           f"misplaced {mis_before}->{mis_after}, "
           f"traps {traps_before}->{traps_after}, "
           f"mergeable {mer_before}->{mer_after}, "
-          f"hose pushes {hose_push} (was 62), performs {hose_perf} (was 134)")
+          f"hose pushes {hose_push} (was 69), performs {hose_perf} (was 143)")
     return 0
 
 

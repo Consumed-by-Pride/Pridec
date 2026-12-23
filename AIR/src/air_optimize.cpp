@@ -767,6 +767,36 @@ bool devirt(OptimizeReport& report, const Signatures& signatures, Function& func
     }
     return true;
 }
+// Does any conversion in the subtree rooted at `block_index` read `name` as
+// its operand? Such a use cannot take a bare literal: LAIR recovers a
+// literal's width from the operand context, and a conversion's context is
+// its result type, not the source's (the same rule resolve()'s
+// conversion_input flag follows for direct substitution).
+bool converted_in_subtree(const Function& function, size_t block_index,
+                          const string& name, Meter& meter) {
+    const auto& block = function.blocks[block_index];
+    for (const auto& binding : block.bindings) {
+        if (!conversion(binding.op))
+            continue;
+        for (const auto& argument : binding.args) {
+            if (!meter.charge())
+                return false;
+            if (argument.text == name)
+                return true;
+        }
+    }
+    if (meter.report.exhausted)
+        return false;
+    if (block.end.kind == Kind::If || block.end.kind == Kind::Join) {
+        if (converted_in_subtree(function, block.end.first, name, meter))
+            return true;
+        if (meter.report.exhausted)
+            return false;
+        if (converted_in_subtree(function, block.end.second, name, meter))
+            return true;
+    }
+    return false;
+}
 bool used_in_subtree(const Function& function, size_t block_index, const string& name, Meter& meter) {
     const auto& block = function.blocks[block_index];
     auto matches = [&](const Value& value) {
@@ -1001,6 +1031,12 @@ bool fold_params(Function& function, OptimizeReport& report, Meter& meter, size_
             continue;
         }
         const Value* first = site_argument(function.blocks[sites[0]].end, p, params.size());
+        if (first && literal(*first) &&
+            converted_in_subtree(function, join.first, params[p].name, meter)) {
+            if (meter.report.exhausted)
+                return false;
+            continue; // keep the parameter: a conversion reads it
+        }
         if (!first)
             continue;
         bool uniform = true;
@@ -1118,6 +1154,14 @@ bool cut_blocks(Function& function, OptimizeReport& report, Meter& meter, size_t
             if (site_end.edges.empty() || site_end.edges[0].args.size() != end.params.size())
                 return true;
             arguments = site_end.edges[0].args;
+        }
+        for (size_t p = 0; p < end.params.size(); ++p) {
+            if (literal(arguments[p]) &&
+                converted_in_subtree(function, end.first, end.params[p].name, meter)) {
+                if (meter.report.exhausted)
+                    return false;
+                return true; // keep the join: a conversion reads the parameter
+            }
         }
         for (size_t p = 0; p < end.params.size(); ++p) {
             substitute(function, end.first, end.params[p].name, arguments[p], meter);
