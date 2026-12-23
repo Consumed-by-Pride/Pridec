@@ -278,7 +278,7 @@ examples/micro_c.pie	98	93	12	9	20	18	0	0
 examples/mlcee_contextual_effects_showcase.pie	798	734	37	6	42	12	0	0
 examples/operator_demo.pie	46	45	6	6	12	12	0	0
 examples/pgen_demo.pie	0	0	0	0	0	0	0	0
-examples/pride/make_any_computer_nerd_go_crazy.pie	1837	1770	86	52	134	106	17	16
+examples/pride/make_any_computer_nerd_go_crazy.pie	1837	1736	86	52	134	106	17	16
 examples/pride/make_any_computer_nerd_go_crazy_tiny.pie	747	698	32	11	42	22	8	7
 examples/pride/template.pie	187	153	25	17	40	34	0	0
 examples/resolve_demo.pie	30	26	3	0	3	0	0	0

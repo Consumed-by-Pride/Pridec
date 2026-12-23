@@ -118,13 +118,20 @@ bool conversion_operand_use(const Block& b, size_t after, const string& name) {
     }
     return false;
 }
-bool replace_uses(Block& b, size_t after, const string& name, const Value& with, Meter& meter) {
+// Rewrites uses of `name` after instruction `after` in this block (including
+// the terminator). `replaced` receives how many uses actually changed — a
+// caller that keeps a definition alive must not claim progress when the
+// rewrite found nothing to do.
+bool replace_uses(Block& b, size_t after, const string& name, const Value& with,
+                  Meter& meter, size_t* replaced = nullptr) {
     auto substitute = [&](Value& v) -> bool {
         if (!meter.charge())
             return false;
         if (v.text != name)
             return true;
         v = with;
+        if (replaced)
+            ++*replaced;
         return true;
     };
     for (size_t i = after; i < b.bindings.size(); ++i) {
@@ -592,12 +599,22 @@ bool forward_memory(Function& f, size_t index, Meter& meter, OptimizeReport& rep
                     !(literal(s->second.first) && conversion_operand_use(b, i + 1, inst.name))) {
                     if (!meter.charge(3))
                         return false;
-                    if (!replace_uses(b, i + 1, inst.name, s->second.first, meter))
+                    size_t replaced = 0;
+                    if (!replace_uses(b, i + 1, inst.name, s->second.first, meter, &replaced))
                         return false;
-                    report.forwarded++;
                     bool outside = used_outside(f, index, inst.name, meter);
                     if (meter.exhausted())
                         return false;
+                    if (replaced == 0 && outside) {
+                        // Every in-block use was already rewritten on an
+                        // earlier round; the load stays only for its outside
+                        // uses. Claiming progress here would spin the round
+                        // loop until the meter died with the work discarded.
+                        ++i;
+                        continue;
+                    }
+                    if (replaced > 0)
+                        report.forwarded++;
                     if (outside) {
                         ++i; // keep the load for its outside uses
                         continue;
@@ -618,12 +635,20 @@ bool forward_memory(Function& f, size_t index, Meter& meter, OptimizeReport& rep
                     Value reuse = inst.args[0];
                     reuse.text = l->second.first;
                     reuse.width = 0;
-                    if (!replace_uses(b, i + 1, inst.name, reuse, meter))
+                    size_t replaced = 0;
+                    if (!replace_uses(b, i + 1, inst.name, reuse, meter, &replaced))
                         return false;
-                    report.forwarded++;
                     bool outside = used_outside(f, index, inst.name, meter);
                     if (meter.exhausted())
                         return false;
+                    if (replaced == 0 && outside) {
+                        // Same no-progress guard as the store-forwarded
+                        // path: the rewrite found nothing left to do.
+                        ++i;
+                        continue;
+                    }
+                    if (replaced > 0)
+                        report.forwarded++;
                     if (outside) {
                         ++i;
                         continue;

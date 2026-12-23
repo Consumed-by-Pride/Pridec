@@ -1357,6 +1357,23 @@ leaves in its continuation, and a literal base now carries its pointee
 layout the way a name's does (the trap still runs first; the field read
 sits in the unreachable continuation, as the name case did).
 
+**Compile-time tail — the LAIR round loop.** `air4 optimize` spent
+11–16 s on `tests/exec/53_do_while_foreach_str.air` (291 lines, 91
+bindings) and 7.6 s on the pride example — and produced nothing:
+`forward_memory` re-counted a store-forwarded load on every round even
+when its in-block uses were already rewritten (the load is kept for its
+outside uses, so `replace_uses` found nothing to do), `progress` never
+fell false, and the round loop spun until the 64M work meter died —
+exhaustion discards the candidate, so the whole run was a no-op.
+`replace_uses` now reports how many uses it actually rewrote and both
+forwarding paths claim `forwarded` only for real work. do_while:
+11–16 s → 7 ms; pride: 7.6 s → 2.1 s; corpus optimize 47.3 s → 29.9 s
+(−37%); every optimized file still verifies; one baseline row moved
+(pride opt 1770 → 1736). Remaining tail, untouched here: the AIR-pass
+pathologies (`legacy/.../mini_os` and `fs03_own_runtime`, ≈8 s each in
+`optimize-air`) and pride's honest analysis cost (≈11M range-map
+`string` `find`s per run — key interning is the next lever).
+
 **Type-API standalone stubs — inspected, no decision owed.** The 23
 files the G2 table pointed at (ty-path/ty-infer/aggregate-field classes)
 are gone with the fixes above plus `b79ead4` (all 15 stdlib ty-path
