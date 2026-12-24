@@ -18,7 +18,7 @@ after the C0 fix (`143bedc`); every OPT number below is post-fix._
 | C2 | Bounds-check elision via dominance/facts | exp01, exp11 | every indexed access | M | med | open (backend bring-up) |
 | C3 | Native `and/or/xor/shl/sar` ops | exp04, exp05, exp14 | kills helper ladders | M | low | open |
 | C4 | Scaled addressing (`addr` with scale) | all loops (`mul i,8`) | every access | S–M | low | open |
-| C5 | Tail self-recursion → loop jump in emitter | exp12 | recursion-heavy code | S | low | open |
+| C5 | Tail self-recursion → loop jump in emitter | exp12 | recursion-heavy code | S | low | done (join-wrap in `emit_fn`; exp12 rec OPT 0 self-calls, 25 = loop) |
 | C6 | Load GVN/CSE | exp03 | hot loops | M | med (aliasing) | open (maturity) |
 | C7 | Divmod-pair fusion + helper specialization | exp06, exp04 | formatting/indexing | M | low | open (backend bring-up) |
 | C8 | Aggregate/array params: no stack copies | exp08, exp03 | ABI — **decide before freeze!** | M | med | open — decision needed |
@@ -99,12 +99,16 @@ fails on wrong answers; keep new passes covered by it.
   `addr`; literal indices fold, runtime indices pay forever. Add a
   scaled-address form (one op, maps to a single LLVM GEP).
   _Test:_ exp01 naive OPT `mul` count 1→0.
-- **C5 — tail self-recursion is not fused.** Per-element `call` +
+- **C5 — tail self-recursion is not fused.** ~~Per-element `call` +
   join stays through optimization; static size even looks smaller
-  (24 vs 25) — the cost is dynamic. Emitter: self-call in tail position
-  matching the param shape → `jump` to entry with updated args.
-  _Test:_ exp12 rec OPT has 0 `call @sum_from`. Until fixed: prefer
-  `while` (HTP T16).
+  (24 vs 25) — the cost is dynamic.~~ **Done:** `emit_fn` wraps a body
+  that contains a tail-position self-call in a parameter join
+  (`join ^air4_tc_N` + producer `jump`); the call site lowers to
+  `jump ^air4_tc_N(args)` and AIR's loop passes take it from there.
+  Effect-taking and variadic fns keep the call. _Test:_ exp12 rec OPT
+  has 0 `call @sum_from` (25 lines = loop variant); non-tail recursion
+  (fib/fact) untouched; HTP models all equivalent. The "prefer `while`"
+  advice (HTP T16) is retired for tail recursion.
 - **C6 — repeated loads are never CSE'd.** `p.x * p.x` emits two
   loads; hand `let`-binding halves them and the win survives opt.
   Emitter-side hash-cons of `addr`+`load` in straight-line regions
@@ -164,7 +168,7 @@ fails on wrong answers; keep new passes covered by it.
 
 ## Sequencing (from the lab)
 
-1. **Now, pre-backend, cheap:** C5 (tail-call jump), C12 (cost report),
+1. **Now, pre-backend, cheap:** ~~C5~~ (done), C12 (cost report),
    C8 decision (even if implementation waits — *decide*), C1+C3+C4
    kernel additions while the kernel is young, C13 `select` design.
 2. **With backend bring-up:** C2 (emitter-side bounds elision while

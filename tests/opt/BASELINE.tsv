@@ -88,7 +88,7 @@ conformance/cases/13_clean_recursive.pie	4	4	0	0	0	0	0	0
 conformance/cases/140_sorting.pie	45	43	6	3	9	6	0	0
 conformance/cases/141_hash_fns.pie	41	41	7	5	12	10	0	0
 conformance/cases/142_ring_buffer.pie	33	33	3	3	6	6	0	0
-conformance/cases/143_number_theory.pie	58	56	9	7	16	14	0	0
+conformance/cases/143_number_theory.pie	57	55	10	8	18	16	0	0
 conformance/cases/144_utf8.pie	30	30	5	4	9	8	0	0
 conformance/cases/145_struct_methods.pie	170	170	0	0	0	0	0	0
 conformance/cases/146_generic_pair.pie	0	0	0	0	0	0	0	0
@@ -114,7 +114,7 @@ conformance/cases/163_recursive_structs.pie	12	12	0	0	0	0	0	0
 conformance/cases/164_higher_order.pie	12	12	0	0	0	0	2	2
 conformance/cases/165_bit_manipulation.pie	58	57	12	9	21	18	0	0
 conformance/cases/166_string_processing.pie	33	32	8	5	13	10	0	0
-conformance/cases/167_math_ops.pie	60	58	9	8	17	16	0	0
+conformance/cases/167_math_ops.pie	59	57	10	9	19	18	0	0
 conformance/cases/168_effect_io.pie	12	11	1	1	2	2	0	0
 conformance/cases/169_nested_effects.pie	29	27	3	3	6	6	0	0
 conformance/cases/16_effect_declared_ok.pie	1	1	0	0	0	0	0	0
@@ -528,10 +528,10 @@ tests/pfront/81_trs_confluence.pie	6	4	0	0	0	0	0	0
 tests/pfront/83_nbe_normalise.pie	52	45	3	0	1	0	3	0
 tests/pfront/84_eclass_analysis.pie	3	3	0	0	0	0	0	0
 tests/pfront/85_ub_poison.pie	27	4	5	0	6	0	0	0
-tests/pfront/86_sct_termination.pie	83	66	13	3	14	6	0	0
+tests/pfront/86_sct_termination.pie	77	60	18	8	25	17	0	0
 tests/pfront/88_handlers.pie	116	108	13	2	14	4	0	0
 tests/pfront/89_closures.pie	23	22	3	0	0	0	0	0
-tests/pfront/90_cps.pie	57	51	7	4	10	8	0	0
+tests/pfront/90_cps.pie	56	50	8	5	12	10	0	0
 tests/pfront/91_matching.pie	72	60	0	0	0	0	0	0
 tests/pfront/92_quals.pie	29	27	1	0	0	0	0	0
 tests/pfront/93_commute.pie	90	84	16	9	25	18	0	0
@@ -647,7 +647,7 @@ tests/pfront/stress/s03_effects_data.pie	112	95	10	0	8	0	0	0
 tests/pfront/syntax/x01_precedence_matrix.pie	1971	1853	47	11	22	22	0	0
 tests/pfront/syntax/x02_unicode_ops.pie	26	26	0	0	0	0	0	0
 tests/pfront/syntax/x03_control_flow.pie	46	40	18	7	26	16	0	0
-tests/pfront/syntax/x04_clauses_patterns.pie	79	66	3	3	6	6	0	0
+tests/pfront/syntax/x04_clauses_patterns.pie	78	65	4	4	8	8	0	0
 tests/pfront/syntax/x05_lowlevel_ub.pie	34	28	1	0	1	0	0	0
 tests/pfront/syntax/x06_effects_generics.pie	61	58	3	0	3	0	0	0
 tests/pfront/syntax/x07_meta_attrs.pie	41	41	0	0	0	0	0	0

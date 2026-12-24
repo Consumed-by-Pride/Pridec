@@ -1413,6 +1413,15 @@ struct Ctx
     // True while emit_end lowers a tail expression: an unknown-field miss
     // may cut the path with `trap` there (the edge is never emitted).
     bool field_tail;
+    // C5 — tail self-recursion: while emit_fn lowers a parameter-join-
+    // wrapped body, `tc_decl` names the function and `tc_join` its join
+    // label; a direct self-call in tail position then lowers to `jump`
+    // back to the head instead of `call`.
+    bool tc_active;
+    Node* tc_decl;
+    char[96] tc_join;
+    int tc_n;
+    TyInfo[MAX_PARAMS] tc_ty;
     char* src_path;
     Node* fn_decl;
     Buf out;
@@ -7116,6 +7125,112 @@ fn void emit_block(Ctx* c, Node* block, Dest d, bool tail)
     c.terminated = t;
 }
 
+// C5 pre-scan: does `n` (under declaration `decl`) contain a direct
+// self-call in tail position? Tail contexts are a block's last child, if
+// arms, match-arm bodies and `return` operands; patterns, guards, loop
+// bodies, operand positions and nested lambdas/defs are not tail and are
+// not descended into. A false positive only costs a join that AIR's
+// single-entry inlining rewrites away; a false negative keeps the call.
+fn bool tail_self_call(Node* n, Node* decl, bool tail)
+{
+    if (n == null || n.kind == Nk.N_EXPR_LAMBDA) { return false; }
+    if (n.kind == Nk.N_EXPR_CALL)
+    {
+        return tail && n.child_count >= 1 && n.children[0].resolved == decl;
+    }
+    switch (n.kind)
+    {
+        case Nk.N_BLOCK:
+        {
+            int cnt = (int)n.child_count;
+            for (int i = 0; i + 1 < cnt; i++)
+            {
+                if (tail_self_call(n.children[i], decl, false)) { return true; }
+            }
+            return cnt > 0 && tail_self_call(n.children[cnt - 1], decl, tail);
+        }
+        case Nk.N_EXPR_IF:
+        {
+            if (n.child_count < 2) { return false; }
+            if (tail_self_call(n.children[0], decl, false)) { return true; }
+            for (usz i = 1; i < n.child_count; i++)
+            {
+                if (tail_self_call(n.children[i], decl, tail)) { return true; }
+            }
+            return false;
+        }
+        case Nk.N_EXPR_MATCH:
+        {
+            if (n.child_count < 2) { return false; }
+            if (tail_self_call(n.children[0], decl, false)) { return true; }
+            for (usz i = 1; i < n.child_count; i++)
+            {
+                Node* arm = n.children[i];
+                if (arm.kind != Nk.N_MATCH_ARM || arm.child_count < 2) { continue; }
+                if (tail_self_call(arm.children[arm.child_count - 1], decl, tail)) { return true; }
+            }
+            return false;
+        }
+        case Nk.N_STMT_RETURN:
+            return n.child_count >= 1 && tail_self_call(n.children[0], decl, true);
+        case Nk.N_STMT_EXPR:
+            return n.child_count >= 1 && tail_self_call(n.children[0], decl, tail);
+        case Nk.N_CLAUSE:
+        {
+            // `| pat [guard] -> body`: only the body is a tail context.
+            if (n.child_count < 1) { return false; }
+            return tail_self_call(n.children[n.child_count - 1], decl, tail);
+        }
+        case Nk.N_DECL_FN:
+        {
+            for (usz i = 0; i < n.child_count; i++)
+            {
+                Node* ch = n.children[i];
+                if (ch.kind == Nk.N_DECL_TYPEPARAM || ch.kind == Nk.N_DOC) { continue; }
+                if (tail_self_call(ch, decl, true)) { return true; }
+            }
+            return false;
+        }
+        default:
+            return false;
+    }
+}
+
+// C5: lower a direct self-call in tail position to `jump` back to the
+// function's parameter join, turning the recursion into a loop. Returns
+// true when the jump was emitted — the caller then skips the call edge;
+// false falls through to the ordinary call lowering.
+fn bool try_tail_self_jump(Ctx* c, Node* e)
+{
+    if (!c.tc_active || c.err != null || e == null) { return false; }
+    if (e.kind != Nk.N_EXPR_CALL || e.child_count < 1) { return false; }
+    if (c.fn_decl != c.tc_decl || e.children[0].resolved != c.tc_decl) { return false; }
+    int nargs = (int)e.child_count - 1;
+    if (nargs != c.tc_n) { return false; }
+    char[MAX_PARAMS][160] pieces;
+    for (int i = 0; i < nargs; i++)
+    {
+        TyInfo want = c.tc_ty[i];
+        Node* an = e.children[i + 1];
+        Val a = lower_val(c, an, null, want.set ? &want : null);
+        if (c.err != null) { return true; } // lowering failed: err stands
+        if (!coerce(c, &a, want, an)) { return true; }
+        val_str(&a, &pieces[i][0], 160);
+    }
+    emit_indent(c);
+    emit_s(c, "jump ^");
+    emit_s(c, &c.tc_join[0]);
+    emit_s(c, "(");
+    for (int i = 0; i < nargs; i++)
+    {
+        if (i > 0) { emit_s(c, ", "); }
+        emit_s(c, &pieces[i][0]);
+    }
+    emit_s(c, ");\n");
+    c.terminated = true;
+    return true;
+}
+
 // Emit `e` so that its value or termination reaches `d`.
 fn void emit_end(Ctx* c, Node* e, Dest d)
 {
@@ -7152,6 +7267,9 @@ fn void emit_end(Ctx* c, Node* e, Dest d)
         case Nk.N_EXPR_ALLOC:
         case Nk.N_EXPR_FREE:
         {
+            // C5: a self-call reaching the function exit jumps back to
+            // the parameter join instead of calling.
+            if (d.is_done && try_tail_self_jump(c, e)) { return; }
             // A dereference of something positively known not to be a
             // pointer is undefined behaviour (the frontend warns at the
             // source location); AIR cuts the path with `trap`.
@@ -7343,6 +7461,9 @@ fn void emit_end(Ctx* c, Node* e, Dest d)
             return;
         case Nk.N_STMT_RETURN:
         {
+            // C5: `return self(x)` is the same tail jump as a tail-expr call.
+            if (e.child_count >= 1 && try_tail_self_jump(c, e.children[0]))
+            { c.terminated = true; return; }
             if (e.child_count >= 1)
             {
                 TyInfo rt = c.res;
@@ -13012,6 +13133,7 @@ fn void emit_fn(Ctx* c, FnEnt* fe)
     c.label_n = 0;
     c.v_n = 0;
     c.terminated = false;
+    c.tc_active = false;
 
     // Determine the source name of each parameter slot.
     bool[MAX_PARAMS] synth;
@@ -13108,6 +13230,47 @@ fn void emit_fn(Ctx* c, FnEnt* fe)
     emit_s(c, " as ^done {\n");
     c.depth = 1;
 
+    // C5 — tail self-recursion: wrap the body in a join over the
+    // parameters so a direct self tail-call lowers to `jump` back to the
+    // head (a loop) instead of `call` (re-entrant stack growth). An
+    // effect-taking fn threads an implicit env parameter and a variadic
+    // cannot re-enter through a fixed join — both keep the call; so does
+    // a body with no tail self-call (the wrap would be dead).
+    bool tc = !fe.eff && !fe.variadic && tail_self_call(fe.decl, fe.decl, true);
+    char*[MAX_PARAMS] tc_pn;
+    if (tc)
+    {
+        char* lbl = fresh_prefixed(c, (char*)"air4_tc_", &c.label_n);
+        if (c.err != null) { return; }
+        copy_str(&c.tc_join[0], 96, lbl);
+        c.tc_decl = fe.decl;
+        c.tc_n = (int)fe.arity;
+        emit_indent(c);
+        emit_s(c, "join ^");
+        emit_s(c, lbl);
+        emit_s(c, "(");
+        for (int i = 0; i < (int)fe.arity; i++)
+        {
+            if (i > 0) { emit_s(c, ", "); }
+            tc_pn[i] = fresh(c, c.slot_src[i]);
+            if (c.err != null) { return; }
+            c.tc_ty[i] = edge_ty(c, fe.param_ty[i]);
+            emit_s(c, "%");
+            emit_s(c, tc_pn[i]);
+            emit_s(c, ": ");
+            emit_s(c, &c.tc_ty[i].air[0]);
+        }
+        emit_s(c, ") {\n");
+        c.depth = 2;
+        region_push(c);
+        for (int i = 0; i < (int)fe.arity; i++)
+        {
+            reg_var(c, c.slot_src[i], val_name(tc_pn[i], c.tc_ty[i]));
+            if (c.err != null) { region_pop(c); return; }
+        }
+        c.tc_active = true;
+    }
+
     region_push(c);
     {
         Node* fblk = fn_block_body(fe.decl);
@@ -13115,7 +13278,42 @@ fn void emit_fn(Ctx* c, FnEnt* fe)
         else { emit_clauses(c, fe.decl, 0, dest_done()); }
     }
     region_pop(c);
-    if (c.err != null) { return; }
+    if (c.err != null)
+    {
+        if (tc) { c.tc_active = false; region_pop(c); }
+        return;
+    }
+
+    if (tc)
+    {
+        c.tc_active = false;
+        region_pop(c);
+        c.depth = 1;
+        emit_indent(c);
+        emit_s(c, "}\n");
+        emit_indent(c);
+        emit_s(c, "in {\n");
+        c.depth = 2;
+        emit_indent(c);
+        emit_s(c, "jump ^");
+        emit_s(c, &c.tc_join[0]);
+        emit_s(c, "(");
+        for (int i = 0; i < (int)fe.arity; i++)
+        {
+            if (i > 0) { emit_s(c, ", "); }
+            Val* pv = lookup_var(c, c.slot_src[i]);
+            if (pv == null) { fail(c, fe.decl, (char*)"parameter left scope"); return; }
+            Val pvc = *pv;
+            if (!coerce(c, &pvc, c.tc_ty[i], fe.decl)) { return; }
+            char[160] piece;
+            val_str(&pvc, &piece[0], 160);
+            emit_s(c, &piece[0]);
+        }
+        emit_s(c, ");\n");
+        c.depth = 1;
+        emit_indent(c);
+        emit_s(c, "}\n");
+    }
 
     c.depth = 0;
     emit_s(c, "  }\n");
