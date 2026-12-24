@@ -55,6 +55,14 @@ extern fn int   strncmp(char* a, char* b, usz n);
 extern fn void* opendir(char* path);
 extern fn int   closedir(void* dir);
 extern fn int   remove(char* path);
+extern fn long  clock();
+const long STAGE_CLOCKS_PER_MS = 1000;   // clock() ticks per ms (Linux: 1e6/s)
+extern fn int   fork();
+extern fn int   waitpid(int pid, int* status, int options);
+extern fn void  exit(int code);
+extern fn void* fopen(char* path, char* mode);
+extern fn char* fgets(char* buf, int n, void* stream);
+extern fn int   fclose(void* stream);
 
 // Module-scoped consts are not re-exported across modules in this dialect;
 // air_roundtrip.c3 redeclares the same value for the same reason. Keep the two
@@ -357,6 +365,120 @@ fn void add_root_unique(pfront_resolve::Loader* ld, char** roots, usz* n, char* 
     ld.add_root(r);
 }
 
+// Shared, pre-parsed compiler state for --batch: arena, interner,
+// diagnostics bag, loader and source map are created once and inherited by
+// every forked child copy-on-write, so the implicit stdlib chain
+// (prelude -> mem -> os.linux -> os.linux.syscalls) is parsed once per
+// PROCESS instead of once per file. Children mutate only their own copies.
+struct CompileState
+{
+    pfront_core::Arena*       arena;
+    pfront_core::Interner*    it;
+    pfront_core::DiagBag*     diags;
+    pfront_resolve::Loader*   ld;
+    pfront_source::SourceMap* smap;
+}
+
+fn CompileState* cs_create(char*[] roots, usz root_count)
+{
+    CompileState* cs = (CompileState*)malloc(CompileState::size);
+    if (cs == null) { return null; }
+    cs.smap = null;
+    cs.arena = (pfront_core::Arena*)malloc(pfront_core::Arena::size);
+    if (cs.arena == null) { free((void*)cs); return null; }
+    if (!cs.arena.init()) { free((void*)cs.arena); free((void*)cs); return null; }
+    cs.it = (pfront_core::Interner*)malloc(pfront_core::Interner::size);
+    if (cs.it == null)
+    {
+        cs.arena.destroy();
+        free((void*)cs.arena);
+        free((void*)cs);
+        return null;
+    }
+    cs.it.init(cs.arena);
+    cs.diags = (pfront_core::DiagBag*)malloc(pfront_core::DiagBag::size);
+    if (cs.diags == null)
+    {
+        cs.arena.destroy();
+        free((void*)cs.arena);
+        free((void*)cs.it);
+        free((void*)cs);
+        return null;
+    }
+    cs.diags.init();
+    cs.ld = (pfront_resolve::Loader*)malloc(pfront_resolve::Loader::size);
+    if (cs.ld == null)
+    {
+        cs.arena.destroy();
+        free((void*)cs.arena);
+        free((void*)cs.it);
+        free((void*)cs.diags);
+        free((void*)cs);
+        return null;
+    }
+    cs.ld.init(cs.arena, cs.it, cs.diags);
+    cs.smap = (pfront_source::SourceMap*)malloc(pfront_source::SourceMap::size);
+    if (cs.smap != null) { cs.smap.init(cs.arena); cs.ld.attach_source_map(cs.smap); }
+    for (usz i = 0; i < root_count; i++) { cs.ld.add_root(roots[i]); }
+    return cs;
+}
+
+fn void cs_destroy(CompileState* cs)
+{
+    if (cs == null) { return; }
+    free((void*)cs.ld);
+    free((void*)cs.diags);
+    free((void*)cs.it);
+    cs.arena.destroy();
+    free((void*)cs.arena);
+    free((void*)cs);
+}
+
+// Parse the implicit stdlib chain once, before any fork. Only the roots the
+// invocation shares (user -I plus the conventional ". stdlib" pair) are
+// installed here; each child still adds its own file-directory and exe roots
+// in the original order, so single-file resolution semantics are unchanged.
+fn CompileState* cs_prewarm(char*[] roots, usz root_count)
+{
+    CompileState* cs = cs_create(roots, root_count);
+    if (cs == null) { return null; }
+    uint prelude_id = cs.it.intern((char*)"prelude", 7);
+    pfront_core::Module* m = cs.ld.load(prelude_id, 0, 0, (char*)"batch prewarm");
+    if (m == null || cs.diags.error_count > 0)
+    {
+        printf("batch: cannot pre-load the stdlib chain from the given roots\n");
+        printf("batch: run from the repository root or pass -I <stdlib dir>\n");
+        cs_destroy(cs);
+        return null;
+    }
+    return cs;
+}
+
+// Post-compile summary + exit code, shared by the single-file path and each
+// --batch child so both report identically.
+fn int finish_run(RunResult rr, char* input, bool fmt_out, bool quiet)
+{
+    if (!fmt_out)
+    {
+        if (!quiet)
+        {
+            printf("=== summary ===\n");
+            printf("  modules   : %d\n", (int)rr.modules);
+            printf("  errors    : %d\n", (int)rr.errors);
+            printf("  warnings  : %d\n", (int)rr.warnings);
+        }
+        else
+        {
+            printf("%s: errors=%d warnings=%d modules=%d\n",
+                   input, (int)rr.errors, (int)rr.warnings, (int)rr.modules);
+        }
+    }
+    if (rr.errors > 0) { return 2; }
+    if (g_air_failed) { return 3; }
+    if (rr.warnings > 0) { return 1; }
+    return 0;
+}
+
 fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_dir,
                          bool dump_ast, bool dump_mods, bool verify, bool quiet,
                          bool rich, int context_lines, bool strict_types,
@@ -365,23 +487,28 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
                          bool emit_ast, bool emit_sexp, bool time_passes,
                          bool dump_cfg, bool emit_air4, bool emit_cps, bool emit_dtree,
                          bool fmt_out, bool print_src, char* out_path,
-                         bool deny_leaks)
+                         bool deny_leaks, CompileState* pre)
 {
     RunResult rr;
     rr.errors = 0; rr.warnings = 0; rr.modules = 0;
     rr.nodes = 0; rr.resolved = 0; rr.unresolved = 0; rr.ok = false;
+    // --time-passes: coarse stage wall clock, printed as each stage ends.
+    long stg_t = time_passes ? clock() : 0;
+    if (time_passes) { printf("=== stage timing (ms) ===\n"); }
 
-    pfront_core::Arena* arena = (pfront_core::Arena*)malloc(pfront_core::Arena::size);
-    if (arena == null) { return rr; }
-    if (!arena.init()) { free((void*)arena); return rr; }
-
-    pfront_core::Interner* it = (pfront_core::Interner*)malloc(pfront_core::Interner::size);
-    if (it == null) { arena.destroy(); free((void*)arena); return rr; }
-    it.init(arena);
-
-    pfront_core::DiagBag* diags = (pfront_core::DiagBag*)malloc(pfront_core::DiagBag::size);
-    if (diags == null) { arena.destroy(); free((void*)arena); free((void*)it); return rr; }
-    diags.init();
+    CompileState* cs = pre;
+    bool owns_state = false;
+    if (cs == null)
+    {
+        cs = cs_create(roots, root_count);
+        if (cs == null) { return rr; }
+        owns_state = true;
+    }
+    pfront_core::Arena* arena = cs.arena;
+    pfront_core::Interner* it = cs.it;
+    pfront_core::DiagBag* diags = cs.diags;
+    pfront_resolve::Loader* ld = cs.ld;
+    pfront_source::SourceMap* smap = cs.smap;
     // Pride is untyped. Type/mutability advice is OFF unless `--lint` asks.
     diags.advisories = lint;
 
@@ -394,19 +521,8 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
     theory_gate::GateVerdict tgv = theory_gate::GateVerdict.GATE_QUIET;
     bool tg_promoted = false;
 
-    pfront_resolve::Loader* ld = (pfront_resolve::Loader*)malloc(pfront_resolve::Loader::size);
-    if (ld == null) { arena.destroy(); free((void*)arena); free((void*)it); free((void*)diags); return rr; }
-    ld.init(arena, it, diags);
-
-    // Source map: registers every file the loader reads so diagnostics can be
-    // rendered with a snippet and a caret instead of a bare line:col.
-    pfront_source::SourceMap* smap =
-        (pfront_source::SourceMap*)malloc(pfront_source::SourceMap::size);
-    if (smap != null) { smap.init(arena); ld.attach_source_map(smap); }
-    // Search order: the roots the user asked for (or the conventional pair),
-    // then the input file's own directory, then the compiler's own prefix so a
-    // shipped `stdlib/prelude.pie` is found no matter where the process runs.
-    for (usz i = 0; i < root_count; i++) { ld.add_root(roots[i]); }
+    // Shared roots were installed by cs_create; the per-file roots below are
+    // added on top in the original order.
     char*[16] extra; usz extra_n = 0;
     add_root_unique(ld, &extra[0], &extra_n, dir_of(path));
     // The entry's PARENT directory, last of the source roots: a multi-file
@@ -433,6 +549,11 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
     }
 
     pfront_core::Module* entry = ld.load_entry(path);
+    if (time_passes)
+    {
+        printf("  %-16s %5d ms\n", "load", (int)((clock() - stg_t) / STAGE_CLOCKS_PER_MS));
+        stg_t = clock();
+    }
 
     // --fmt: canonical source printing. Runs BEFORE resolution so the printed
     // form keeps source sugar (generic instantiation, pgen rules, rewrite
@@ -652,6 +773,11 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
             cf_killed = cf.branches_killed;
         }
 
+        if (time_passes)
+        {
+            printf("  %-16s %5d ms\n", "sema", (int)((clock() - stg_t) / STAGE_CLOCKS_PER_MS));
+            stg_t = clock();
+        }
         // ---- theory layer: MSP/CMTT, TRS, IRDL, PGL, effects, UB, sorts ----
         theory_check::TheoryPipeline* tp =
             (theory_check::TheoryPipeline*)malloc(theory_check::TheoryPipeline::size);
@@ -693,6 +819,11 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
                 entry.ast = dtab.elaborate(entry.ast);
                 free((void*)dtab);
             }
+        }
+        if (time_passes)
+        {
+            printf("  %-16s %5d ms\n", "theory", (int)((clock() - stg_t) / STAGE_CLOCKS_PER_MS));
+            stg_t = clock();
         }
         // ---- SCCP (sparse conditional constant propagation) — real rewrites ----
         // Sccp is heap-allocated: its l_key/l_val/worklist arrays exceed C3's
@@ -801,13 +932,27 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
         // stale binary then gets run by whatever called the compiler. Air/AST
         // dumps below stay unconditional: they are diagnostics, and they are
         // most useful on input that failed.
+        if (time_passes)
+        {
+            printf("  %-16s %5d ms\n", "opt", (int)((clock() - stg_t) / STAGE_CLOCKS_PER_MS));
+            stg_t = clock();
+        }
         bool emit_ok = (diags.error_count == 0);
         if (emit_air4)
         {
             if (emit_ok)
             {
                 // AIR 4 text is THE .air artifact: one writer, one extension,
-                // no frozen predecessor to protect.
+                // no frozen predecessor to protect. An explicit -o (and each
+                // --batch line's destination) wins over the default path
+                // beside the source.
+                if (out_path != null)
+                {
+                    int a4e2 = air4_emit::emit(entry.ast, it, path, out_path);
+                    if (a4e2 != 0) { g_air_failed = true; }
+                }
+                else
+                {
                 char[4096] air4p;
                 usz pl = 0; usz dot = 0; bool has_dot = false;
                 while (path[pl] != 0 && pl < 4000)
@@ -832,10 +977,16 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
                     int a4errs = air4_emit::emit(entry.ast, it, path, &air4p[0]);
                     if (a4errs != 0) { g_air_failed = true; }
                 }
+                }
             }
             else
             {
-                if (remove_stale_artifact(path, (char*)".air"))
+                if (out_path != null)
+                {
+                    if (remove(out_path) == 0)
+                        { printf("air4: removed the stale .air left by an earlier run\n"); }
+                }
+                else if (remove_stale_artifact(path, (char*)".air"))
                     { printf("air4: removed the stale .air left by an earlier run\n"); }
                 printf("air4: %d error(s) -- refusing to emit AIR 4; no .air written\n", (int)diags.error_count);
                 g_air_failed = true;
@@ -930,13 +1081,104 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
         rs.report();
     }
 
+    if (time_passes)
+    {
+        printf("  %-16s %5d ms\n", "emit+report", (int)((clock() - stg_t) / STAGE_CLOCKS_PER_MS));
+    }
     if (rs != null) { free((void*)rs); }
-    free((void*)ld);
-    free((void*)diags);
-    free((void*)it);
-    arena.destroy();
-    free((void*)arena);
+    if (owns_state) { cs_destroy(cs); }
     return rr;
+}
+
+// --batch <list>: compile every source in <list> inside ONE process. The
+// stdlib chain is pre-parsed once (cs_prewarm) and each file runs in a
+// fork()ed child that inherits that state copy-on-write, so the ~20 ms
+// per-file chain parse is paid once instead of N times. List lines are
+// "src.pie" or "src.pie<TAB>out.air"; a missing destination uses the
+// single-file default. --jobs N runs up to N children at a time.
+fn int run_batch(char* list_path, int jobs, char*[] roots, usz root_count,
+                 char* exe_dir, bool dump_ast, bool dump_mods, bool verify,
+                 bool quiet, bool rich, int context_lines, bool strict_types,
+                 bool report_dead, bool strict_vis, bool run_theory, bool lint,
+                 bool optimize, int opt_level, bool emit_ast, bool emit_sexp,
+                 bool time_passes, bool dump_cfg, bool emit_air4, bool emit_cps,
+                 bool emit_dtree, bool fmt_out, bool print_src, char* out_path,
+                 bool deny_leaks)
+{
+    void* f = fopen(list_path, (char*)"r");
+    if (f == null) { printf("batch: cannot open %s\n", list_path); return 2; }
+    CompileState* cs = cs_prewarm(roots, root_count);
+    if (cs == null) { fclose(f); return 2; }
+    if (jobs < 1) { jobs = 1; }
+    char[4096] line;
+    int running = 0;
+    int worst = 0;
+    int count = 0;
+    while (fgets(&line[0], 4096, f) != null)
+    {
+        usz n = 0;
+        while (line[n] != 0) { n = n + 1; }
+        while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r'))
+        {
+            line[n - 1] = 0;
+            n = n - 1;
+        }
+        if (n == 0 || line[0] == '#') { continue; }
+        char* src = &line[0];
+        char* dst = null;
+        for (usz i = 0; i < n; i++)
+        {
+            if (line[i] == '\t') { line[i] = 0; dst = &line[i + 1]; break; }
+        }
+        while (running >= jobs)
+        {
+            int st = 0;
+            int pid = waitpid(-1, &st, 0);
+            if (pid > 0)
+            {
+                running = running - 1;
+                int rc = (st >> 8) & 0xff;
+                if ((st & 0x7f) != 0) { rc = 2; }
+                if (rc > worst) { worst = rc; }
+            }
+            else { running = 0; }
+        }
+        int pid = fork();
+        if (pid < 0) { printf("batch: fork failed\n"); worst = 2; break; }
+        if (pid == 0)
+        {
+            // The child never reads the list: drop its inherited copy of the
+            // FILE and fd first. glibc's exit-time stdio cleanup on an
+            // inherited read stream seeks the SHARED open-file description
+            // (fork shares the kernel offset), which rewound the parent's
+            // position and made fgets re-serve the previous line.
+            fclose(f);
+            RunResult rr = compile_one(src, roots, root_count, exe_dir,
+                                       dump_ast, dump_mods, verify, quiet, rich,
+                                       context_lines, strict_types, report_dead,
+                                       strict_vis, run_theory, lint, optimize,
+                                       opt_level, emit_ast, emit_sexp, time_passes,
+                                       dump_cfg, emit_air4, emit_cps, emit_dtree,
+                                       fmt_out, print_src, dst, deny_leaks, cs);
+            exit(finish_run(rr, src, fmt_out, quiet));
+        }
+        running = running + 1;
+        count = count + 1;
+    }
+    fclose(f);
+    while (running > 0)
+    {
+        int st = 0;
+        int pid = waitpid(-1, &st, 0);
+        if (pid < 0) { break; }
+        running = running - 1;
+        int rc = (st >> 8) & 0xff;
+        if ((st & 0x7f) != 0) { rc = 2; }
+        if (rc > worst) { worst = rc; }
+    }
+    cs_destroy(cs);
+    if (count == 0) { printf("batch: no inputs in %s\n", list_path); return 2; }
+    return worst;
 }
 
 // print_usage — the flag list, in one place. It used to be a blob inside the
@@ -972,6 +1214,11 @@ fn void print_usage()
     printf("  --no-verify       skip AST verification\n");
     printf("  --lint            surface advisory notes (purity, reductions, read-only params, ...)\n");
     printf("  --time-passes     report wall time per pass\n");
+    printf("  --batch <list>    compile every line of <list> in one process:\n");
+    printf("                    \"src.pie\" or \"src.pie<TAB>out.air\" per line; the\n");
+    printf("                    stdlib chain is parsed once, then fork() per file\n");
+    printf("                    (no -o; batch exit = max per-file code)\n");
+    printf("  --jobs <n>        batch only: up to n children in flight (default 1)\n");
     printf("  --subtype-selftest  run the semantic-subtyping spec and exit with the failure count\n");
     printf("  --quiet           summary only\n");
     printf("  --help            this message\n");
@@ -1045,6 +1292,8 @@ fn int main(String[] args)
     bool emit_air4 = true;   // FILE.air (AIR 4) is written by default
     bool fmt_out = false;
     bool time_passes = false;
+    char* batch_list = null;
+    int batch_jobs = 1;
     bool subtype_selftest = false;
     bool theory_metadata_selftest = false;
     bool dump_cfg = false;
@@ -1099,6 +1348,30 @@ fn int main(String[] args)
         {
             if (i + 1 < args.len) { out_path = (char*)args[i + 1].ptr; i = i + 1; }
             else { printf("error: -o requires a path\n"); return 2; }
+        }
+        else if (streq(a, "--batch"))
+        {
+            if (i + 1 < args.len) { batch_list = (char*)args[i + 1].ptr; i = i + 1; }
+            else { printf("error: --batch requires a list file\n"); return 2; }
+        }
+        else if (streq(a, "--jobs"))
+        {
+            if (i + 1 >= args.len) { printf("error: --jobs requires a number\n"); return 2; }
+            char* jv = (char*)args[i + 1].ptr;
+            int jn = 0;
+            usz ji = 0;
+            while (jv[ji] >= '0' && jv[ji] <= '9')
+            {
+                jn = jn * 10 + ((int)jv[ji] - 48);
+                ji = ji + 1;
+            }
+            if (ji == 0 || jn < 1 || jn > 256)
+            {
+                printf("error: --jobs expects a number in 1..256\n");
+                return 2;
+            }
+            batch_jobs = jn;
+            i = i + 1;
         }
         else if (streq(a, "--emit-air4"))    { emit_air4 = true; }
         else if (streq(a, "--fmt"))          { fmt_out = true; quiet = true; }
@@ -1176,13 +1449,16 @@ fn int main(String[] args)
                fails == 0 ? "PASS" : "FAIL", fails);
         return fails;
     }
-    if (input == null) { printf("error: no input file\n"); return 2; }
-    void* input_dir = opendir(input);
-    if (input_dir != null)
+    if (input == null && batch_list == null) { printf("error: no input file\n"); return 2; }
+    if (input != null)
     {
-        (void)closedir(input_dir);
-        printf("error: input is a directory; pass a source file and use -I for module roots\n");
-        return 2;
+        void* input_dir = opendir(input);
+        if (input_dir != null)
+        {
+            (void)closedir(input_dir);
+            printf("error: input is a directory; pass a source file and use -I for module roots\n");
+            return 2;
+        }
     }
 
     if (root_count == 0)
@@ -1199,32 +1475,28 @@ fn int main(String[] args)
     // default roots already cover.
     char* exe_dir = dir_of(args.len > 0 ? (char*)args[0].ptr : null);
 
+    if (batch_list != null)
+    {
+        if (out_path != null)
+        {
+            printf("error: -o is per-file; put a TAB then the destination on each --batch line\n");
+            return 2;
+        }
+        return run_batch(batch_list, batch_jobs, roots[..], root_count, exe_dir,
+                         dump_ast, dump_mods, verify, quiet, rich,
+                         context_lines, strict_types, report_dead, strict_vis,
+                         run_theory, lint, optimize, opt_level, emit_ast,
+                         emit_sexp, time_passes, dump_cfg, emit_air4, emit_cps,
+                         emit_dtree, fmt_out, print_src, out_path, deny_leaks);
+    }
+
     RunResult rr = compile_one(input, roots[..], root_count, exe_dir,
                                dump_ast, dump_mods, verify, quiet,
                                rich, context_lines, strict_types, report_dead, strict_vis, run_theory,
                                lint, optimize, opt_level, emit_ast, emit_sexp, time_passes, dump_cfg, emit_air4, emit_cps, emit_dtree, fmt_out, print_src, out_path,
-                               deny_leaks);
+                               deny_leaks, null);
 
-    if (!fmt_out)
-    {
-        if (!quiet)
-        {
-            printf("=== summary ===\n");
-            printf("  modules   : %d\n", (int)rr.modules);
-            printf("  errors    : %d\n", (int)rr.errors);
-            printf("  warnings  : %d\n", (int)rr.warnings);
-        }
-        else
-        {
-            printf("%s: errors=%d warnings=%d modules=%d\n",
-                   input, (int)rr.errors, (int)rr.warnings, (int)rr.modules);
-        }
-    }
-
-    if (rr.errors > 0) { return 2; }
-    if (g_air_failed) { return 3; }
-    if (rr.warnings > 0) { return 1; }
-    return 0;
+    return finish_run(rr, input, fmt_out, quiet);
 }
 
 // Collect the names a module declares, so suggestions come from real symbols

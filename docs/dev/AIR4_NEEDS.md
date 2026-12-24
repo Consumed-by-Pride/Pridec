@@ -1374,6 +1374,25 @@ pathologies (`legacy/.../mini_os` and `fs03_own_runtime`, ≈8 s each in
 `optimize-air`) and pride's honest analysis cost (≈11M range-map
 `string` `find`s per run — key interning is the next lever).
 
+**EMIT batch mode — `--batch <list> [--jobs N]`.** The per-file EMIT
+floor (≈42 ms: the implicit ~173 KB stdlib chain re-parsed every run,
+plus theory init/sema) × 1,367 corpus files ≈ the 84 s EMIT stage.
+`--batch` parses that chain **once** in the parent (`cs_prewarm` +
+copy-on-write `fork` per file) and takes a TAB `src\tdst` list, so the
+corpus is never written in place. Verified byte-identical to per-file
+mode on **all 1,367** files (`.air` bytes + refusal/no-`.air` agreement)
+plus a 17-file single-file spot check; `make test` green. Wall:
+84.3 s serial-per-file → 59.0 s batch-serial (1.43×) → **29.7 s at
+`--jobs 8` (2.84×, dual-core bound: 59/2 ≈ 29.5)**. Two traps the
+implementation routed around: (1) `--emit-air4` silently ignored `-o`
+before this work — output always landed beside the source — so the
+emitter now honours `out_path` (single-file `-o` and batch dsts); (2) a
+`fork`ed child inherits the parent's list `FILE`, and glibc's exit-time
+stdio cleanup seeks the **shared** kernel offset, rewinding the parent's
+`fgets` (children re-read lines → runaway spawning); children now
+`fclose` the list on entry. Batch exit code = max per-file code
+(`finish_run`: 2 errors, 3 air-stage failure, 1 warning).
+
 **Type-API standalone stubs — inspected, no decision owed.** The 23
 files the G2 table pointed at (ty-path/ty-infer/aggregate-field classes)
 are gone with the fixes above plus `b79ead4` (all 15 stdlib ty-path
