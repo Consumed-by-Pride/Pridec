@@ -51,7 +51,7 @@ for f in $(find $CORPUS_DIRS -name '*.pie' 2>/dev/null | sort); do
   # A source that did not compile in the first place has no meaningful
   # round trip (the tree is partial), so it is skipped rather than counted
   # against the printer. This is the "input must be valid" precondition.
-  orig_out=$("$BIN" "$f" -I . -I stdlib --plain --quiet 2>&1)
+  orig_out=$("$BIN" "$f" -I . -I stdlib --plain --quiet -o "$tmp/orig1.air" 2>&1)
   orig=$(printf '%s\n' "$orig_out" | grep -oE 'errors=[0-9]+' | head -1 | cut -d= -f2)
   if [ "${orig:-1}" != "0" ]; then
     rm -f "$SIDE_FILE"
@@ -72,14 +72,17 @@ for f in $(find $CORPUS_DIRS -name '*.pie' 2>/dev/null | sort); do
     # Captured, not piped: `set -o pipefail` makes a pipeline's status the
     # rightmost non-zero one, which here is pfrontc's own 2 -- so `grep -q`
     # matching was invisible and every refused file still counted as a skip.
-    orig_full=$("$BIN" "$f" -I . -I stdlib --plain 2>&1)
+    orig_full=$("$BIN" "$f" -I . -I stdlib --plain -o "$tmp/orig2.air" 2>&1)
     if printf '%s\n' "$orig_full" | grep -q 'theory-gate      : reject'; then
       gate_skipped=$((gate_skipped + 1))
       gate_files="$gate_files $(basename "$f")"
     fi
     continue
   fi
-  out=$("$BIN" "$SIDE_FILE" -I . -I stdlib --plain --quiet 2>&1)
+  # -o into $tmp: default emission (run 14b) would leave .roundtrip_tmp.air
+  # and FILE.air beside every source — the trap only ever removed the .pie,
+  # so a local run dirtied the tree this script promises to keep clean.
+  out=$("$BIN" "$SIDE_FILE" -I . -I stdlib --plain --quiet -o "$tmp/reparse.air" 2>&1)
   rm -f "$SIDE_FILE"
   errs=$(printf '%s\n' "$out" | grep -oE 'errors=[0-9]+' | head -1 | cut -d= -f2)
   if [ "${errs:-1}" = "0" ]; then

@@ -1,12 +1,12 @@
 mod tokei.selftest
 
+use c
 use os.linux
 use str.string
 use tokei.model
 use tokei.languages
 use tokei.scanner
 
-fn printf : (ptr, ...) -> i32 #extern("printf") #cc(c)
 
 fn selftest_check : (bool, ptr, *i64, *i64) -> ()
   | (ok, name, passed, failed) ->
@@ -14,7 +14,7 @@ fn selftest_check : (bool, ptr, *i64, *i64) -> ()
         passed[0i64] = passed[0i64] + 1i64
       else
         failed[0i64] = failed[0i64] + 1i64
-        printf("FAIL %s\n" as ptr, name)
+        c.printf("FAIL %s\n" as ptr, name)
 
 fn selftest_count : (i64, ptr) -> FileCount
   | (lang, source) -> scanner_count_buffer(lang, source, os.linux.strlen(source) as i64)

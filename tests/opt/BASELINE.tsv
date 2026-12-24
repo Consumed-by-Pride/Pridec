@@ -289,8 +289,9 @@ examples/sigils.pie	51	49	1	0	0	0	0	0
 examples/ssi_demo.pie	13	5	4	3	8	7	0	0
 examples/tensor_demo.pie	0	0	0	0	0	0	0	0
 examples/time_calendar_showcase.pie	107	103	7	7	14	14	0	0
+examples/tokei/c.pie	0	0	0	0	0	0	0	0
 examples/tokei/languages.pie	4788	4669	27	7	24	14	0	0
-examples/tokei/main.pie	14015	13351	515	396	918	799	0	0
+examples/tokei/main.pie	14018	13354	515	396	918	799	0	0
 examples/tokei/model.pie	2362	2362	16	0	16	0	0	0
 examples/tokei/report.pie	1755	1620	41	12	53	24	0	0
 examples/tokei/scanner.pie	4246	4136	46	13	67	26	0	0
@@ -311,7 +312,7 @@ legacy/tests/air3/prog/ar03_long_array_literal.pie	315	304	3	0	3	0	0	0
 legacy/tests/air3/prog/at01_atomics.pie	29	29	0	0	0	0	0	0
 legacy/tests/air3/prog/at02_decl_attrs.pie	32	30	1	0	1	0	0	0
 legacy/tests/air3/prog/cc01_fn_value.pie	34	34	1	0	0	0	1	1
-legacy/tests/air3/prog/cl01_escaping_closure.pie	207	201	2	0	2	0	5	5
+legacy/tests/air3/prog/cl01_escaping_closure.pie	207	199	2	0	2	0	5	5
 legacy/tests/air3/prog/dy01_static_vtable.pie	200	198	1	0	1	0	3	3
 legacy/tests/air3/prog/dy02_dyn_trait_objects.pie	109	106	4	1	5	2	4	4
 legacy/tests/air3/prog/fe01_for_each.pie	81	33	11	6	18	13	0	0
@@ -364,7 +365,7 @@ legacy/tests/air3/prog_native/si01_string_interp.pie	102	94	10	9	21	20	0	0
 legacy/tests/air3/prog_native/si02_interp_str.pie	60	55	6	5	11	10	0	0
 legacy/tests/air3/prog_native/tls01_thread_local.pie	28	28	0	0	0	0	0	0
 legacy/tests/air3/prog_os/mini_os.pie	17830	17774	35	23	55	45	2	1
-legacy/tests/air3/prog_x86/asm01_inline.pie	7	7	0	0	0	0	0	0
+legacy/tests/air3/prog_x86/asm01_inline.pie	7	5	0	0	0	0	0	0
 legacy/tests/air3/prog_x86/asm02_multi_out.pie	4	4	0	0	0	0	0	0
 legacy/tests/lowering/alias_value.pie	1	1	0	0	0	0	0	0
 legacy/tests/lowering/alloc_scalar.pie	5	5	0	0	0	0	0	0
@@ -527,7 +528,7 @@ tests/pfront/81_trs_confluence.pie	6	4	0	0	0	0	0	0
 tests/pfront/83_nbe_normalise.pie	52	45	3	0	1	0	3	0
 tests/pfront/84_eclass_analysis.pie	3	3	0	0	0	0	0	0
 tests/pfront/85_ub_poison.pie	27	4	5	0	6	0	0	0
-tests/pfront/86_sct_termination.pie	83	67	13	3	14	6	0	0
+tests/pfront/86_sct_termination.pie	83	65	13	3	14	6	0	0
 tests/pfront/88_handlers.pie	116	108	13	2	14	4	0	0
 tests/pfront/89_closures.pie	23	22	3	0	0	0	0	0
 tests/pfront/90_cps.pie	57	43	7	4	10	8	0	0

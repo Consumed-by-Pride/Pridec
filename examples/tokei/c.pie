@@ -1,0 +1,5 @@
+mod c
+
+-- C stdlib bindings shared by the tokei workload: declared once here,
+-- every consumer `use c` instead of copy-pasting `fn printf ... #extern`.
+fn printf : (ptr, ...) -> i32 #extern("printf") #cc(c)

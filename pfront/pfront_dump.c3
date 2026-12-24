@@ -42,6 +42,7 @@ alias Tk    = pfront_lex::TokenType;
 
 extern fn int printf(char* fmt, ...);
 extern fn int snprintf(char* buf, usz n, char* fmt, ...);
+extern fn int strcmp(char* a, char* b);
 
 const int DUMP_MAX_DEPTH = 200;
 
@@ -1372,11 +1373,16 @@ fn void sp_expr(Node* n, pfront_core::Interner* it, int min_prec, SrcOut* o)
         case N_EXPR_EVAL:   { o.tok("eval ");   sp_expr(n.children[0], it, 0, o); }
         case N_EXPR_UNSAFE: { o.tok("unsafe "); sp_expr(n.children[0], it, 0, o); }
         case N_EXPR_UNCHECKED: { o.tok("unchecked "); sp_expr(n.children[0], it, 0, o); }
-        case N_EXPR_ASSERT: { o.tok("assert "); sp_expr(n.children[0], it, 0, o); }
+        // Both are NULLARY when written bare: `ub!` only takes a child when
+        // a message string follows, `assert` when the parenthesised form is
+        // used. Reading children[0] unconditionally walked off the end of a
+        // zero-child node — C3's bounds trap, SIGILL — which is what made
+        // roundtrip silently skip 85_ub_poison.pie.
+        case N_EXPR_ASSERT: { o.tok("assert"); if (n.child_count > 0) { o.tok(" "); sp_expr(n.children[0], it, 0, o); } }
         case N_EXPR_ASSUME: { o.tok("assume "); sp_expr(n.children[0], it, 0, o); }
         case N_EXPR_UNREACHABLE: { o.tok("unreachable"); }
         case N_EXPR_TRAP:   { o.tok("trap"); }
-        case N_EXPR_UB:     { o.tok("ub! "); sp_expr(n.children[0], it, 0, o); }
+        case N_EXPR_UB:     { o.tok("ub!"); if (n.child_count > 0) { o.tok(" "); sp_expr(n.children[0], it, 0, o); } }
         case N_EXPR_POISON: { o.tok("poison"); }
         case N_EXPR_SIZEOF:
         {
@@ -1631,13 +1637,22 @@ fn void sp_type(Node* n, pfront_core::Interner* it, SrcOut* o)
         }
         case N_TY_TUPLE:
         {
+            // A C-style variadic tail `(A, ...)` is a tuple stamped
+            // NF_VARIADIC whose last element is the `...` marker (a
+            // ty-infer child). Printing that child as `_` — the generic
+            // infer spelling — DROPPED the variadic on round-trip:
+            // `(ptr, ...)` re-parsed as a fixed 2-tuple.
+            bool variadic = (n.flags & pfront_core::NF_VARIADIC) != 0
+                && n.child_count > 0
+                && n.children[n.child_count - 1].kind == Nk.N_TY_INFER;
             o.tok("(");
             for (usz i = 0; i < n.child_count; i++)
             {
                 if (i > 0) { o.tok(", "); }
-                sp_type(n.children[i], it, o);
+                if (variadic && i + 1 == n.child_count) { o.tok("..."); }
+                else { sp_type(n.children[i], it, o); }
             }
-            if (n.child_count == 1) { o.tok(","); }
+            if (n.child_count == 1 && !variadic) { o.tok(","); }
             o.tok(")");
         }
         case N_TY_FN:
@@ -2535,6 +2550,125 @@ fn void sp_fn_decl(Node* n, pfront_core::Interner* it, SrcOut* o)
     o.newline();
 }
 
+// --emit-api mode: while set, sp_decl prints function SIGNATURES only
+// (sp_fn_api instead of sp_fn_decl). Module-level like g_print_out: one
+// printer runs at a time.
+bool g_api_mode;
+
+// Trailing attributes live in the parse-time attribute TABLE keyed by the
+// declaration node, not as children — the source printer never emitted
+// them, so a print-src round-trip of `fn printf ... #extern("printf")
+// #cc(c)` lost the linkage. The API view must carry them: for a
+// header-only binding module the attribute IS the contract.
+fn void sp_attrs_of(Node* n, SrcOut* o)
+{
+    // A trailing `#extern("sym")` never reaches the attribute table —
+    // skip_trailing_attrs routes it to the ext-sym side channel and
+    // attach_ext stores it there. Reconstruct it first so the contract
+    // carries the linkage (the leading `#extern("sym")` form does land
+    // in the table and comes out of the loop below).
+    usz el = 0;
+    char* esym = pfront_core::ext_sym_of(n, &el);
+    if (esym != null && el > 0)
+    {
+        o.tok(" #extern(\"");
+        o.putn(esym, el);
+        o.tok("\")");
+    }
+    char* nm = null; usz nl = 0;
+    char* arg = null; usz al = 0;
+    bool isstr = false;
+    usz k = 0;
+    while (pfront_core::attr_at(n, k, &nm, &nl, &arg, &al, &isstr))
+    {
+        o.tok(" #");
+        o.putn(nm, nl);
+        if (al > 0 || isstr)
+        {
+            o.tok("(");
+            if (isstr) { o.tok("\""); }
+            if (al > 0) { o.putn(arg, al); }
+            if (isstr) { o.tok("\""); }
+            o.tok(")");
+        }
+        k = k + 1;
+    }
+}
+
+// The API view of one function: visibility, name, generics, signature,
+// effect row, attributes — and NO body. Rewrite blocks (N_DECL_FN +
+// NF_SYNTHETIC with no signature) are the exception: their lhs ↦ rhs
+// rules ARE the contract, so they print in full via sp_fn_decl.
+fn void sp_fn_api(Node* n, pfront_core::Interner* it, SrcOut* o)
+{
+    if ((n.flags & pfront_core::NF_SYNTHETIC) != 0 && n.type_ann == null)
+    {
+        sp_fn_decl(n, it, o);
+        return;
+    }
+    if (n.kind == Nk.N_DECL_EXTERN_FN)
+    {
+        // The brace spelling `extern fn putchar(c: i64) -> i64` is already
+        // signature-only; append the attributes sp_fn_decl drops.
+        sp_visibility(n, o);
+        o.tok("extern fn ");
+        char* enm = sp_name(n, it);
+        o.tok(enm != null ? enm : "_ext");
+        sp_param_list(n, it, o);
+        o.tok(" -> ");
+        if (n.type_ann != null) { sp_type(n.type_ann, it, o); }
+        else { o.tok("()"); }
+        sp_attrs_of(n, o);
+        o.newline();
+        return;
+    }
+
+    sp_visibility(n, o);
+    o.tok("fn ");
+    char* nm = sp_name(n, it);
+    o.tok(nm != null ? nm : "_fn");
+    sp_generic_params(n, it, o);
+
+    // Same two-spelling rule as sp_fn_decl: clauses mean clause form,
+    // a trailing block means brace form, neither means clause form with
+    // no clauses (a bodyless declaration — print the signature only).
+    bool brace_style = false;
+    for (usz i = 0; i < n.child_count; i++)
+    {
+        Node* c = n.children[i];
+        if (c.kind == Nk.N_CLAUSE) { brace_style = false; break; }
+        if (c.kind == Nk.N_BLOCK) { brace_style = true; }
+    }
+    if (brace_style)
+    {
+        sp_param_list(n, it, o);
+        o.tok(" -> ");
+        if (n.type_ann != null) { sp_type(n.type_ann, it, o); }
+        else { o.tok("()"); }
+    }
+    else
+    {
+        o.tok(" : ");
+        sp_fn_signature_type(n, it, o);
+    }
+    // The effect row is a suffix of the signature (same rule as sp_fn_decl).
+    if (n.type_ann != null && n.type_ann.kind == Nk.N_TY_FN)
+    {
+        for (usz i = 0; i < n.type_ann.child_count; i++)
+        {
+            if (n.type_ann.children[i].kind == Nk.N_TY_EFFECT_ROW)
+            {
+                o.tok(" ");
+                sp_effect_row(n.type_ann.children[i], it, o);
+                break;
+            }
+        }
+    }
+    sp_attrs_of(n, o);
+    o.newline();
+    // Deliberately no clauses and no body: those are implementation.
+}
+
 fn void sp_fields(Node* n, pfront_core::Interner* it, SrcOut* o)
 {
     o.tok("{");
@@ -2641,7 +2775,8 @@ fn void sp_decl(Node* n, pfront_core::Interner* it, SrcOut* o)
         case N_DECL_FN:
         case N_DECL_EXTERN_FN:
         {
-            sp_fn_decl(n, it, o);
+            if (g_api_mode) { sp_fn_api(n, it, o); }
+            else { sp_fn_decl(n, it, o); }
         }
         case N_DECL_STRUCT:
         {
@@ -2934,6 +3069,10 @@ fn void sp_decl(Node* n, pfront_core::Interner* it, SrcOut* o)
         case N_DECL_CONST:
         case N_DECL_STATIC:
         {
+            // `pub const`/`pub static`/`pub let` carry NF_PUB from parse_decl;
+            // without this the printer dropped the modifier and a round-trip
+            // turned an export into a private binding.
+            sp_visibility(n, o);
             sp_stmt(n, it, o);
         }
         case N_DOC:
@@ -3029,5 +3168,59 @@ fn usz print_source(Node* root, pfront_core::Interner* it)
         if ((d.flags & pfront_core::NF_SYNTHETIC) != 0) { continue; }
         sp_decl(d, it, out);
     }
+    return out.len;
+}
+
+// --emit-api: the module's contract surface, printed into g_print_out.
+// Runs on the PARSED tree (before resolution, like --fmt): NF_PUB and the
+// attribute table are parse-time facts, and the contract must show what
+// the SOURCE promises — not what a later pass kept. Function bodies are
+// omitted; structs, enums, consts and rewrite rules print in full because
+// their contents are part of the contract. An unmarked declaration is
+// module-private (the parser's default); `pub` marks exports.
+fn usz emit_api(Node* root, pfront_core::Interner* it, char* path)
+{
+    SrcOut* out = &g_print_out;
+    out.init();
+    if (root == null) { return 0; }
+
+    usz npub = 0;
+    usz npriv = 0;
+    for (usz i = 0; i < root.child_count; i++)
+    {
+        Node* d = root.children[i];
+        if (d == null || (d.flags & pfront_core::NF_SYNTHETIC) != 0) { continue; }
+        if (!pfront_core::is_decl(d.kind)) { continue; }
+        if ((d.flags & pfront_core::NF_PUB) != 0) { npub = npub + 1; }
+        else { npriv = npriv + 1; }
+    }
+
+    out.tok("-- api ");
+    if (path != null)
+    {
+        char* base = path;
+        for (usz i = 0; path[i] != 0; i++) { if (path[i] == '/') { base = path + i + 1; } }
+        out.tok(base);
+    }
+    out.tok(" — ");
+    out.put_int((long)npub);
+    out.tok(" exported / ");
+    out.put_int((long)npriv);
+    out.tok(" private — bodies omitted\n");
+
+    g_api_mode = true;
+    for (usz i = 0; i < root.child_count; i++)
+    {
+        Node* d = root.children[i];
+        if (d == null || (d.flags & pfront_core::NF_SYNTHETIC) != 0) { continue; }
+        if (d.kind == Nk.N_USE)
+        {
+            // The implicit `use prelude` the loader injects is wiring, not API.
+            char* nm = it.text(d.name_id);
+            if (nm != null && strcmp(nm, "prelude") == 0) { continue; }
+        }
+        sp_decl(d, it, out);
+    }
+    g_api_mode = false;
     return out.len;
 }

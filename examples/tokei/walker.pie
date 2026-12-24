@@ -1,5 +1,6 @@
 mod tokei.walker
 
+use c
 use os.linux
 use str.string
 use fs.dir_iter
@@ -9,7 +10,6 @@ use tokei.model
 use tokei.languages
 use tokei.scanner
 
-fn printf : (ptr, ...) -> i32 #extern("printf") #cc(c)
 
 fn path_is_hidden : ptr -> bool
   | path ->
@@ -49,7 +49,7 @@ fn walker_add_file : (*Totals, *Options, ptr) -> ()
         if count.status == 0i64
           totals_add_file(totals, &count)
           if options.show_files && !options.summary_only
-            printf("%9ld %9ld %9ld %9ld %9ld %9ld  %s\n" as ptr,
+            c.printf("%9ld %9ld %9ld %9ld %9ld %9ld  %s\n" as ptr,
                    count.lines, count.code, count.comments, count.blanks,
                    count.todos, path)
         else
@@ -109,7 +109,7 @@ fn walker_scan_root : (*Totals, *Options, ptr) -> ()
       options.roots_seen = options.roots_seen + 1i64
       let (metadata, stat_error) = fs.meta.meta_from_path(root)
       if stat_error != 0i64
-        printf("tokei-pride: cannot stat %s\n" as ptr, root)
+        c.printf("tokei-pride: cannot stat %s\n" as ptr, root)
         totals.total_failed = totals.total_failed + 1i64
       else
         if fs.meta.meta_is_dir(&metadata)
@@ -120,6 +120,6 @@ fn walker_scan_root : (*Totals, *Options, ptr) -> ()
           else
             totals.skipped_files = totals.skipped_files + 1i64
         else
-          printf("tokei-pride: not a regular file or directory: %s\n" as ptr, root)
+          c.printf("tokei-pride: not a regular file or directory: %s\n" as ptr, root)
           totals.skipped_files = totals.skipped_files + 1i64
         fs.meta.meta_destroy(&metadata)

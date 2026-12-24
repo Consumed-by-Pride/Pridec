@@ -458,7 +458,9 @@ fn CompileState* cs_prewarm(char*[] roots, usz root_count)
 // --batch child so both report identically.
 fn int finish_run(RunResult rr, char* input, bool fmt_out, bool quiet)
 {
-    if (!fmt_out)
+    // --fmt and --emit-api are views: their output IS the result, so neither
+    // gets a summary trailer.
+    if (!fmt_out && !g_emit_api)
     {
         if (!quiet)
         {
@@ -581,6 +583,22 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
             return rr;
         }
         // errors>0: fall through -- the pipeline below reports them, rc=2.
+    }
+
+    // --emit-api: the contract view. Like --fmt it runs on the parsed tree
+    // before resolution: NF_PUB and the attribute table are parse-time facts,
+    // and the contract must show what the SOURCE promises. Parse errors fall
+    // through to the normal reporting path (rc=2) with no partial contract.
+    if (g_emit_api)
+    {
+        if (diags.error_count == 0 && entry != null && entry.ast != null)
+        {
+            pfront_dump::emit_api(entry.ast, it, path);
+            printf("%s", pfront_dump::print_buffer());
+            rr.ok = true;
+            return rr;
+        }
+        // errors>0: fall through
     }
 
     pfront_resolve::Resolver* rs =
@@ -938,7 +956,13 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
             stg_t = clock();
         }
         bool emit_ok = (diags.error_count == 0);
-        if (emit_air4)
+        // --print-src is a VIEW: its output (stdout, or -o FILE) IS the
+        // result. Since run 14b an explicit -o is also the AIR destination,
+        // so emitting here would overwrite the printed source with AIR —
+        // which is exactly what broke tests/pfront/roundtrip.sh after
+        // d8ba11b. Views don't publish artifacts (--fmt and --emit-api
+        // return even earlier for the same reason).
+        if (emit_air4 && !print_src)
         {
             if (emit_ok)
             {
@@ -1185,6 +1209,10 @@ fn int run_batch(char* list_path, int jobs, char*[] roots, usz root_count,
 // "no arguments" branch, which meant `--help` printed "error: no input file",
 // and the list had drifted out of date (--emit-exe, --emit-air, -O0..-O3,
 // --subtype-selftest and friends were missing).
+// --emit-api: set by the flag, read by the per-file compile path (same
+// module-level pattern as pfront_core's pending-attribute table).
+bool g_emit_api;
+
 fn void print_usage()
 {
     printf("pfront — Pride front end (parse + resolve + module load + AIR 4 emission)\n");
@@ -1197,6 +1225,7 @@ fn void print_usage()
     printf("  --emit-air4       accepted alias: AIR 4 text is written to FILE.air by default; unsupported constructs are refused\n");
     printf("  --emit-ast        print the annotated AST with pass flags (pure, readonly, reduction, indep, ...)\n");
     printf("  --print-src       re-emit the tree as .pie SOURCE (-o FILE writes it)\n");
+    printf("  --emit-api        print the module contract: signatures, no bodies; `pub` = exported\n");
     printf("  --emit-sexp       print the AST as s-expressions\n");
     printf("  --emit-cps        print every function's CPS term after eta/beta contraction\n");
     printf("  --emit-dtree      print the decision DAG compiled for every match / clause set\n");
@@ -1375,6 +1404,7 @@ fn int main(String[] args)
         }
         else if (streq(a, "--emit-air4"))    { emit_air4 = true; }
         else if (streq(a, "--fmt"))          { fmt_out = true; quiet = true; }
+        else if (streq(a, "--emit-api"))     { g_emit_api = true; quiet = true; }
         else if (streq(a, "--emit-air") || streq(a, "--emit-air-low") || streq(a, "--emit-air-pretty") || streq(a, "--air-audit") || streq(a, "--air-roundtrip"))
         {
             // The 2.0/3.1 writers retired to legacy/; AIR 4 writes FILE.air by

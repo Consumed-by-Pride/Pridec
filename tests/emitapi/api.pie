@@ -1,0 +1,17 @@
+mod api
+
+use str.string
+
+pub fn add2 : i64 -> i64
+  | x -> x + 2i64
+
+fn hidden : i64 -> i64
+  | x -> x * 2i64
+
+pub const MAGIC : u64 = 42u64
+
+struct Handle
+  raw : ptr
+  len : usz
+
+fn printf : (ptr, ...) -> i32 #extern("printf") #cc(c)

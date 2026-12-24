@@ -6226,6 +6226,7 @@ fn void Parser.grab_attr(Parser* p)
             if (al >= 2 && ap[0] == '"') { ap = ap + 1; al = al - 2; }
         }
         else if (p.check(Tk.TOKEN_LIT_INT)) { Tok it = p.cur(); ap = it.start; al = it.len; }
+        else if (p.check(Tk.TOKEN_IDENT)) { Tok ct = p.cur(); ap = ct.start; al = ct.len; }  // `#cc(c)` — identifier argument (calling convention, ...)
         int depth = 1;
         while (depth > 0 && !p.at_end())
         {
