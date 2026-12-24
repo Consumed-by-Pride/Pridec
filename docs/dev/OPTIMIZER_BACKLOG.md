@@ -1,0 +1,193 @@
+# Optimizer backlog — C0…C17
+
+_Evidence-based compiler backlog distilled from the HTP hand-tuning lab
+(`HTP/COMPILER_NOTES.md` in the lab workspace: 24 kernels written naive vs
+hand-tuned, compiled `pfrontc → AIR 4 → LAIR → optimized LAIR` on this
+branch, emissions + diffs in `HTP/results/`, source equivalence proven in
+`HTP/models.py` with 2,000 randomized cases per kernel). Line counts are
+LAIR-level proxies — there is no native backend yet, so "cost" means
+instruction/block/trap/call counts, not cycles. Re-measured 2026-12-24
+after the C0 fix (`143bedc`); every OPT number below is post-fix._
+
+## Priority matrix
+
+| # | Change | Evidence | Impact | Effort | Risk | Status |
+|---|--------|----------|--------|--------|------|--------|
+| **C0** | Optimizer deleted runtime-bound loops | exp18, exp24 | correctness | S | — | **DONE — `143bedc`** |
+| C1 | Native signed compares (`slt`) | exp01/11/15 bias adds | every loop header | M | low | open |
+| C2 | Bounds-check elision via dominance/facts | exp01, exp11 | every indexed access | M | med | open (backend bring-up) |
+| C3 | Native `and/or/xor/shl/sar` ops | exp04, exp05, exp14 | kills helper ladders | M | low | open |
+| C4 | Scaled addressing (`addr` with scale) | all loops (`mul i,8`) | every access | S–M | low | open |
+| C5 | Tail self-recursion → loop jump in emitter | exp12 | recursion-heavy code | S | low | open |
+| C6 | Load GVN/CSE | exp03 | hot loops | M | med (aliasing) | open (maturity) |
+| C7 | Divmod-pair fusion + helper specialization | exp06, exp04 | formatting/indexing | M | low | open (backend bring-up) |
+| C8 | Aggregate/array params: no stack copies | exp08, exp03 | ABI — **decide before freeze!** | M | med | open — decision needed |
+| C9 | Match emission as range tree / switch | exp02, exp17 | dispatch | M | low | open (backend bring-up) |
+| C10 | Loop-invariant code motion (LAIR opt) | exp15 | loops | M | low | open (maturity) |
+| C11 | Integer reassociation (depth reduction) | exp16, exp01 | ILP | S–M | low (mod 2⁶⁴) | open (maturity) |
+| C12 | `assume` honesty + emission cost report | exp11 | dev UX | S | none | open |
+| C13 | `select` kernel op (branchless data flow) | exp13, exp19, exp20 | hot branches | M | low | open |
+| C14 | Inline small pure fns in loops | exp22 | helper calls in loops | M | low | open |
+| C15 | Factoring (distributive) in optimizer/e-graph | exp23 | arithmetic | M | med (overflow) | open |
+| C16 | Clean do-while rotation (no phase flag) | exp24 | loop entry | S | low | open |
+| C17 | Loop unroll/dual-acc for runtime counts | exp18 | latency-bound loops | L | med | open — sequence last |
+
+## C0 — done: the optimizer deleted runtime-bound loops
+
+`air4 optimize` turned `while i < count` (count a parameter) into `ret 0`;
+literal-bound and do-while loops survived; `air4 check` passed on the broken
+output. Root cause was not the fold itself: `reassociate()` in
+`AIR/src/air_optimize.cpp` looked up the nested operand's definition among
+prior bindings, and a **failed** scan landed on index 0 while the not-found
+test checked `== previous.size()` — so every miss matched `previous[0]` and
+rewrote the binding against an unrelated definition:
+
+```
+add(%n, 2^63) → (wrong-matched against add(%i_1, 2^63)) → add(%i_1, 0)
+→ simplify → %i_1 → ult(i+2^63, i) ≡ false → whole loop deleted
+```
+
+Fixed in `143bedc`; the optimize-test oracle that should have caught it was
+itself revived in the same commit (it returned nullopt for every
+observation since the vendor commit — see `AIR/tests/optimize.cpp`). The
+exp18-shaped regression case executes both sides and fails with the fix
+reverted.
+
+Post-fix lab re-run (OPT line counts, recorded → fixed):
+
+| Variant | before | after | note |
+|---|---:|---:|---|
+| exp18 naive | 7 | **26** | loop restored |
+| exp18 tuned | 7 | **53** | dual-acc loop restored (statically bigger, dynamically half the depth) |
+| exp24 while | 7 | **26** | loop restored |
+| exp24 dowhile | 27 | 28 | survived C0 all along (body-first) |
+| exp04 ring naive/tuned | 48 / 60 | 70 / 81 | wrong-match folds elsewhere in the header arithmetic |
+| exp06 divmod naive/tuned | 96 / 56 | 98 / 57 | reconstruction win unchanged |
+| exp14 div/shift | 52 / 52 | 53 / 53 | unchanged conclusion |
+
+Corpus-wide: 128 sources had optimized output partly or wholly deleted
+(`115_for_range`, `116_nested_loops`, `117_alloc_array`, … sat at opt 0).
+Baseline movement re-recorded **4667 → 3406** — the old figure was
+inflated by code the bug deleted. `HTP/models.py`: ALL EQUIVALENT after
+the fix.
+
+**Rule learned:** structural gates certify shape, not behavior. The
+execution-based oracle in `AIR/tests/optimize.cpp` is now the gate that
+fails on wrong answers; keep new passes covered by it.
+
+## Detail (condensed from COMPILER_NOTES)
+
+- **C1 — signed compares tax every loop.** `i < 16` emits
+  `add i, 2⁶³; add 16, 2⁶³; ult`; the RHS folds when constant, the LHS
+  bias add runs per iteration forever. Add `slt` to AIR 4 + LAIR (verifier
+  rule trivial, backend maps 1:1 to `icmp slt`). _Test:_ exp01 naive OPT
+  drops 2 `add`s from the header.
+- **C2 — bounds traps are emitted unconditionally.** The loop header
+  proves `i < 16` yet the body still traps per iteration; literal indices
+  are discharged (16 traps → 0), runtime ones are not, and `assume` is
+  stripped (exp11). The frontend's abstract-interpretation facts already
+  exist — emit the check only when unproven (emitter-side), or
+  dominance-based elision in LAIR opt. Keep the trap whenever the fact is
+  unknown. _Test:_ exp01 naive OPT traps 1→0; exp11 converges with 0 traps.
+- **C3 — missing bitwise/shift ops become software loops.** `&` →
+  `call @air4_and_i64`, a bit-serial helper whose closure pulls in
+  umod/udiv (one `&` in a ring buffer dragged three helpers). `>>` on
+  constants canonicalizes to `sdiv` — pin down `>>` on negatives
+  explicitly (arithmetic shift is floor division; truncating `/` differs).
+  _Test:_ exp04 tuned emits one `and`, zero helpers; exp14 one `sar`.
+- **C4 — every access pays a scaling `mul`.** `xs[i]` → `mul i, 8` +
+  `addr`; literal indices fold, runtime indices pay forever. Add a
+  scaled-address form (one op, maps to a single LLVM GEP).
+  _Test:_ exp01 naive OPT `mul` count 1→0.
+- **C5 — tail self-recursion is not fused.** Per-element `call` +
+  join stays through optimization; static size even looks smaller
+  (24 vs 25) — the cost is dynamic. Emitter: self-call in tail position
+  matching the param shape → `jump` to entry with updated args.
+  _Test:_ exp12 rec OPT has 0 `call @sum_from`. Until fixed: prefer
+  `while` (HTP T16).
+- **C6 — repeated loads are never CSE'd.** `p.x * p.x` emits two
+  loads; hand `let`-binding halves them and the win survives opt.
+  Emitter-side hash-cons of `addr`+`load` in straight-line regions
+  (conservative on store/call/trap) or full GVN later.
+  _Test:_ exp03 AoS OPT loads 7→4 without source changes.
+- **C7 — divmod pairs run two software ladders.** Same-divisor
+  `sdiv`/`smod` → `r = x − q*d` fusion in LAIR opt (backend `divrem`
+  later). _Test:_ exp06 naive OPT ≈ tuned (57).
+- **C8 — aggregates/arrays copied at boundaries (ABI decision).**
+  Struct params arrive as stack copies (24 vs 12 lines for a dot
+  product). Decide *before the backend ABI freezes*: read-only
+  array/struct params pass pointer+extent; small structs scalarize or
+  get explicit copy semantics. Cheapest now; flag day later.
+- **C9 — match emits a linear equality chain.** Literal `match` ≡
+  if-chain (8×`eq`), while the frontend already built decision trees.
+  Emit a balanced range tree (`ult` splits, ≤ ⌈log₂n⌉ compares) or add a
+  switch op. _Test:_ exp02 match OPT compares ≤3 worst-case.
+- **C10 — no loop-invariant motion.** `k*k` stays in the body through
+  optimization; static counts identical, dynamic 16× vs 1× — which is
+  why count-based gates miss it (block placement is the metric).
+  Arithmetic-only LICM to the preheader.
+  _Test:_ exp15 naive OPT matches tuned placement.
+- **C11 — sequential chains are not reassociated.** Left-deep depth-7
+  stays; balanced tree (depth 3) is hand-written. Reassociate pure
+  `add`/`mul` to balanced depth (wrapping i64 is sound; if overflow
+  traps, gate on absint facts). Note: the LAIR e-graph exists but did
+  not fire on exp16/exp23 shapes — debug why.
+  _Test:_ exp16 seq OPT depth ≤3.
+- **C12 — honesty tooling.** `assume` silently does nothing; one `&`
+  silently pulls a 3-helper stack. Add `pfrontc --emit-cost` /
+  `air4 stats` (per-function ops/loads/calls/traps/helpers — automates
+  the HTP grep tables) and lint warnings (helper calls in loops,
+  duplicate loads, tail-recursive self-calls, no-effect `assume`).
+- **C13 — no `select`.** Three hand-rolled branchless idioms
+  (arithmetic select, flag-mul filter, sign-flag abs) work around the
+  missing op, each correct only under range contracts. Add
+  `select(cond, a, b)` → LLVM `select`; define bool's canonical LAIR
+  form (i1 vs i64) first. Retires T17/T23/T24 contortions by
+  construction.
+- **C14 — no inlining.** `sq(xs[i])` keeps `call @sq` per iteration
+  (61 vs 26 OPT hand-inlined). Inline small pure single-purpose
+  same-module helpers, loops first; watch `pub`/separate-compilation.
+  Pair with a C12 "call inside loop" warning.
+  _Test:_ exp22 call OPT converges to 26.
+- **C15 — distributivity not applied.** `a*k+b*k` stays two muls
+  (exp23). Add factoring rewrites to the e-graph set, gated on overflow
+  semantics. _Test:_ exp23 distributed OPT mul 2→1.
+- **C16 — do-while via phase flag, not rotation.** `%ph: i1` header
+  pays a branch per iteration to save one block (9 vs 7 blocks). Emit
+  true rotation (entry → body → latch compare → body). Judge after C0 —
+  now valid: exp24 while 26 vs dowhile 28.
+- **C17 — runtime-count loops get no unroll help.** Humans
+  dual-accumulate stride-2 by hand (exp18 tuned: 53 OPT vs naive 26 —
+  statically larger, dynamically half the dependency depth). Unroll-by-2/4
+  with scalar tail in the LAIR optimizer, sequenced last and gated
+  behind C12's cost report.
+
+## Sequencing (from the lab)
+
+1. **Now, pre-backend, cheap:** C5 (tail-call jump), C12 (cost report),
+   C8 decision (even if implementation waits — *decide*), C1+C3+C4
+   kernel additions while the kernel is young, C13 `select` design.
+2. **With backend bring-up:** C2 (emitter-side bounds elision while
+   facts are in hand), C7 (or backend `divrem`), C9 (range tree).
+3. **Optimizer maturity:** C6, C10, C11 — each validated by its HTP
+   pair converging.
+
+## What is already good (don't break it)
+
+- Pure-arithmetic CSE (exp10), constant folding, static bounds discharge
+  (literal-index traps 16→0).
+- The emitter+verifier contract: every HTP file verified at every stage.
+  When adding kernel ops (C1/C3/C4): verifier rule + optimizer fold +
+  spec line + HTP fixture in the same commit.
+- Determinism: `air4 optimize` is byte-identical across runs.
+
+## Measurement infrastructure
+
+- **Execution gate (in-repo):** `AIR/tests/optimize.cpp` — independent
+  oracle, now live; the C0 regression runs both sides. `make -C AIR test`.
+- **Shape gate (in-repo):** `tests/opt/gate.py` + `tests/opt/BASELINE.tsv`
+  — corpus binding/air-stage counts; catches disabled passes, not wrong
+  answers (movement 3406).
+- **Lab (external):** `HTP/run.sh` regenerates every experiment against a
+  Pridec checkout; `HTP/models.py` proves each naive≡tuned source pair.
+  Re-run after any optimizer change: `PRIDEC_DIR=/path/to/Pridec ./run.sh`.

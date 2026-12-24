@@ -13,6 +13,7 @@ that boundary is built yet.
 | Write a program that runs | [`pride/EXECUTABLE_SUBSET.md`](pride/EXECUTABLE_SUBSET.md), then [`pride/AI_BRIEF.md`](pride/AI_BRIEF.md) |
 | Learn the language | [`reference/v.md`](reference/v.md) — the language spec; [`pride/SYNTAX.md`](pride/SYNTAX.md) — the syntax as implemented |
 | Work on the front end | [`pfront/README.md`](pfront/README.md) |
+| Work on the optimizer | [`dev/OPTIMIZER_BACKLOG.md`](dev/OPTIMIZER_BACKLOG.md) — C0–C17 evidence backlog from the HTP lab |
 | Understand the analyses | [`pfront/THEORY.md`](pfront/THEORY.md) |
 | Read the AIR contracts | [`specs/AIR.md`](specs/AIR.md), [`specs/AIR3.md`](specs/AIR3.md), and the independent AIR 4.0 draft at [`../AIR/specs/air.md`](../AIR/specs/air.md) |
 | Track the frontend campaign | [`design/FRONTEND_150K.md`](design/FRONTEND_150K.md) |
