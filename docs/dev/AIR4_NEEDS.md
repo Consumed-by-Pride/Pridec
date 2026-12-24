@@ -1369,10 +1369,22 @@ exhaustion discards the candidate, so the whole run was a no-op.
 forwarding paths claim `forwarded` only for real work. do_while:
 11–16 s → 7 ms; pride: 7.6 s → 2.1 s; corpus optimize 47.3 s → 29.9 s
 (−37%); every optimized file still verifies; one baseline row moved
-(pride opt 1770 → 1736). Remaining tail, untouched here: the AIR-pass
-pathologies (`legacy/.../mini_os` and `fs03_own_runtime`, ≈8 s each in
-`optimize-air`) and pride's honest analysis cost (≈11M range-map
-`string` `find`s per run — key interning is the next lever).
+(pride opt 1770 → 1736).
+
+**AIR-pass tail — conv-use snapshot.** `optimize-air` spent ≈8 s each on
+`legacy/tests/air3/prog_fs/fs03_own_runtime.pie` and `prog_os/mini_os.pie`
+(~45% of the stage): `transform`'s per-binding `conv_use_reachable` walk
+re-scanned the block's Join/If subtree for every def — fs03 ran 134M
+`conversion()` checks, ≈60% of the wall in `string::compare`. Since the
+binding loop decides against later conversions' **original** arguments
+and children are transformed only after the block finishes, one
+`collect_conv_operands` snapshot at block entry is exactly equivalent
+(and `depth>64`/failed charge still keep every def). Measured: fs03
+7.84 s → 0.55 s, mini_os 7.96 s → 0.58 s, corpus optimize-air stage
+26.5 s → 7.0 s, outputs **byte-identical**, suite 403/100,352 PASS.
+Remaining tail: `used_in_subtree` (16.5K subtree scans in
+`remove_dead`/join-param rebuild), `reassociate`'s linear `previous`
+scan, and pride's ≈11M range-map `string` `find`s (key interning).
 
 **EMIT batch mode — `--batch <list> [--jobs N]`.** The per-file EMIT
 floor (≈42 ms: the implicit ~173 KB stdlib chain re-parsed every run,

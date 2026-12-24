@@ -272,28 +272,41 @@ bool reassociate(const vector<Binding>& previous, Binding& current, Meter& meter
     return false;
 }
 
-// A binding whose reachable uses feed a conversion input must keep its
-// def: the use cannot take a substituted value, so erasing the def would
-// leave an undefined name. Structured AIR reaches every use through the
-// join/if children of this block's end.
-bool conv_use_reachable(const Function& f, size_t block_index, const string& name,
-                        int depth, Meter& meter) {
-    if (depth > 64)
-        return true; // conservative: keep the def
+// Every %-name a conversion consumes in this block and its Join/If
+// subtree, snapshotted once when transform enters the block. transform
+// makes each erase/simplify/CSE decision while later conversions still
+// hold their ORIGINAL arguments and the subtree is untouched (children
+// are transformed only after this block finishes), so the snapshot is
+// exactly what the old per-binding subtree walk would have seen — on
+// fs03 that walk cost 134M conversion() checks, ~60% of optimize-air.
+// A path past depth 64 (or a failed charge) marks the snapshot
+// incomplete and the caller keeps every def, matching the old walk's
+// depth>64 -> "used" conservatism.
+void collect_conv_operands(const Function& f, size_t block_index,
+                           std::set<string>& out, int depth, bool& complete,
+                           Meter& meter) {
+    if (depth > 64) {
+        complete = false;
+        return;
+    }
     const auto& b = f.blocks.at(block_index);
     for (const auto& inst : b.bindings) {
-        if (!meter.charge())
-            return true;
+        if (!meter.charge()) {
+            complete = false;
+            return;
+        }
         if (conversion(inst.op))
             for (const auto& arg : inst.args)
-                if (arg.text == name)
-                    return true;
+                if (arg.text.starts_with('%'))
+                    out.insert(arg.text);
     }
     const auto& e = b.end;
-    if (e.kind == Kind::Join || e.kind == Kind::If)
-        return conv_use_reachable(f, e.first, name, depth + 1, meter) ||
-               conv_use_reachable(f, e.second, name, depth + 1, meter);
-    return false;
+    if (e.kind == Kind::Join || e.kind == Kind::If) {
+        collect_conv_operands(f, e.first, out, depth + 1, complete, meter);
+        if (!complete)
+            return;
+        collect_conv_operands(f, e.second, out, depth + 1, complete, meter);
+    }
 }
 
 bool transform(Function& function, size_t block_index, Scope scope, Meter& meter,
@@ -301,6 +314,10 @@ bool transform(Function& function, size_t block_index, Scope scope, Meter& meter
     if (!meter.charge())
         return false;
     auto& block = function.blocks.at(block_index);
+    std::set<string> conv_operands;
+    bool conv_complete = true;
+    collect_conv_operands(function, block_index, conv_operands, 0, conv_complete,
+                          meter);
     DynamicReservation scope_growth(meter);
     auto binding_scratch = block.bindings.size();
     if (!meter.reserve(binding_scratch))
@@ -320,7 +337,7 @@ bool transform(Function& function, size_t block_index, Scope scope, Meter& meter
             ++report.reassociated;
         if (meter.report.exhausted)
             return false;
-        bool erase_ok = !conv_use_reachable(function, block_index, binding.name, 0, meter);
+        bool erase_ok = conv_complete && !conv_operands.count(binding.name);
         if (meter.report.exhausted)
             return false;
         if (auto replacement = erase_ok ? simplify(binding, meter)
