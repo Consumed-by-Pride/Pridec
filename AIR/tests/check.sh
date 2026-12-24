@@ -25,6 +25,11 @@ if "$tool" optimize LAIR/tests/fold.lair | grep -Fq 'add 2, 3'; then false; fi
 "$tool" optimize LAIR/tests/thread.lair | grep -Fq 'ret %x;'
 if "$tool" optimize LAIR/tests/thread.lair | grep -Fq '^mid'; then false; fi
 if "$tool" optimize LAIR/tests/dead.lair | grep -Fq '%dead'; then false; fi
+# C12 cost report: per-function histogram on both dialects, and the
+# module line must equal the hand-rolled grep table for the file.
+"$tool" stats LAIR/tests/fold.lair | grep -Fq '@fold_constants: ops=1 {add=1}'
+"$tool" stats examples/tick.air | grep -Fq 'module: ops=2 {add=1,eq=1}'
+if "$tool" stats LAIR/tests/fold.lair | grep -Fq 'helpers=1'; then false; fi
 # -o writes the named file instead of stdout, byte for byte.
 "$tool" lower examples/tick.air -o "$w/tick.lair"
 "$tool" check "$w/tick.lair"

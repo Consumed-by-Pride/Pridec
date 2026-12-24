@@ -112,6 +112,15 @@ fn bool ls_same_addr(Node* a, Node* b)
     {
         return a.p.ival == b.p.ival;
     }
+    // The field NAME is not a child: `p.x` and `p.y` share the receiver
+    // structure and must not compare equal (the numeric tuple field
+    // `t.0` carries its index in p.ival instead).
+    if (a.kind == Nk.N_EXPR_FIELD && b.kind == Nk.N_EXPR_FIELD)
+    {
+        if (a.p.aux != b.p.aux) return false;
+        if (a.p.aux == 1) return a.p.ival == b.p.ival;
+        if (a.name_id == 0 || a.name_id != b.name_id) return false;
+    }
     // For compound addresses (field, index) require identical child structure.
     if (a.child_count != b.child_count) return false;
     if (a.kind == Nk.N_EXPR_BINARY && (Tk)a.p.op != (Tk)b.p.op) return false;

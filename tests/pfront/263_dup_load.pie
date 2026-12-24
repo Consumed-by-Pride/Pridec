@@ -1,0 +1,14 @@
+-- C12 positive: duplicate load in one expression (exp03 shape)
+pub struct Vec3
+  x : i64
+  y : i64
+
+pub fn norm2 : [Vec3; 4] -> i64
+  | pts ->
+    let mut acc : i64 = 0i64
+    let mut i : i64 = 0i64
+    while i < 4i64
+      let p = pts[i]
+      acc = acc + p.x * p.x
+      i = i + 1i64
+    acc

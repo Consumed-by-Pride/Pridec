@@ -474,6 +474,10 @@ tests/pfront/23_kw_field_name.pie	13	12	0	0	0	0	0	0
 tests/pfront/24_kw_module_type.pie	0	0	0	0	0	0	0	0
 tests/pfront/25_qualified_struct_lit.pie	5	4	0	0	0	0	0	0
 tests/pfront/260_handler_dead_frame.pie	26	23	3	0	3	0	0	0
+tests/pfront/261_no_effect_assume.pie	12	8	3	1	4	2	0	0
+tests/pfront/262_helper_in_loop.pie	22	22	5	4	9	8	0	0
+tests/pfront/263_dup_load.pie	14	13	3	1	4	2	0	0
+tests/pfront/264_honesty_quiet.pie	34	30	8	5	13	10	0	0
 tests/pfront/26_effects_perform.pie	5	5	0	0	0	0	0	0
 tests/pfront/30_gradual_sort.pie	0	0	1	0	0	0	0	0
 tests/pfront/31_trs_rule.pie	0	0	0	0	0	0	0	0

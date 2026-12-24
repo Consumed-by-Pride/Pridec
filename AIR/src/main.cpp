@@ -2,11 +2,15 @@
 #include "facts.hpp"
 #include "optimize.hpp"
 #include "syntax/witness.hpp"
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <fstream>
 #include <iostream>
+#include <map>
+#include <string>
 #include <string_view>
+#include <vector>
 
 int run(int argc, char** argv) {
     std::string_view command = argc > 1 ? argv[1] : "";
@@ -18,6 +22,7 @@ int run(int argc, char** argv) {
     bool optimize_air_command = command == "optimize-air";
     bool ops_command = command == "ops";
     bool facts_command = command == "facts";
+    bool stats_command = command == "stats";
     // `lower`, `optimize` and `optimize-air` accept `-o OUT`: the emitted text
     // lands in that file instead of stdout, named `.lair`/`.air` by convention.
     std::string out_path;
@@ -66,7 +71,7 @@ int run(int argc, char** argv) {
         ((argc != 3 && !(argc == 4 && (point || fragment || diff_command))) ||
          (fragment && argc != 4) ||
          (action < 0 && query < 0 && !stream && !audit && !fragment && !optimize_command &&
-          !optimize_air_command && !ops_command &&
+          !optimize_air_command && !ops_command && !stats_command &&
           !rename_command && !facts_command && !diff_command && !merge_command &&
           !space_command))) {
         std::cerr
@@ -78,6 +83,7 @@ int run(int argc, char** argv) {
                "       air4 stream|audit FILE|-\n"
                "       air4 optimize|optimize-air FILE|- [-o OUT]\n"
                "       air4 ops|facts FILE|-\n"
+               "       air4 stats FILE|-\n"
                "       air4 grammar air|lair [STATE]\n"
                "       air4 match FILE|- PRODUCTION PATTERN\n"
                "       air4 rewrite FILE|- PRODUCTION PATTERN REPLACEMENT\n"
@@ -288,6 +294,132 @@ int run(int argc, char** argv) {
         if (!module.low)
             air4::lower(module);
         std::cout << air4::facts_report(module);
+        return std::cout ? 0 : 2;
+    }
+    // C12 cost report: the per-function op histogram the HTP lab greps
+    // out of .air/.lair by hand — ops/loads/calls/traps/helpers in one
+    // deterministic line per function, then the module's helper stack
+    // (an `air4_and_i64` in a loop quietly pulls umod/udiv with it).
+    if (stats_command) {
+        auto module = air4::read(text);
+        air4::verify(module);
+        // Function names carry their own '@' (the printer writes f.name
+        // as-is); strip it for prefix tests, comparisons and output.
+        auto bare_name = [](const std::string& n) -> std::string {
+            return (!n.empty() && n[0] == '@') ? n.substr(1) : n;
+        };
+        std::vector<std::string> helper_defs;
+        for (const auto& function : module.functions) {
+            if (!function.is_extern && bare_name(function.name).rfind("air4_", 0) == 0)
+                helper_defs.push_back(bare_name(function.name));
+        }
+        std::sort(helper_defs.begin(), helper_defs.end());
+        // Module totals = the HTP grep loop's output, one line: the
+        // per-function lines sum to exactly these numbers.
+        std::map<std::string, std::size_t> mops;
+        std::size_t mload = 0, mstore = 0, mself = 0, mhelper = 0, mext = 0,
+                    mtrap = 0, mjoin = 0, mjump = 0, mif = 0, mbr = 0,
+                    mcut = 0, mret = 0;
+        for (const auto& function : module.functions) {
+            if (function.is_extern) continue; // signatures have no instructions
+            const std::string fname = bare_name(function.name);
+            std::map<std::string, std::size_t> ops;
+            std::size_t load = 0, store = 0;
+            std::size_t call_self = 0, call_helper = 0, call_ext = 0;
+            std::size_t joins = 0, jumps = 0, ifs = 0, branch = 0, traps = 0,
+                        cuts = 0, rets = 0;
+            std::vector<std::string> helpers;
+            for (const auto& block : function.blocks) {
+                for (const auto& inst : block.bindings) {
+                    if (!inst.op.empty() && inst.op[0] == '@') {
+                        const std::string callee = inst.op.substr(1);
+                        if (callee == fname) {
+                            ++call_self;
+                        } else if (callee.rfind("air4_", 0) == 0) {
+                            ++call_helper;
+                            if (std::find(helpers.begin(), helpers.end(), callee) == helpers.end())
+                                helpers.push_back(callee);
+                        } else {
+                            ++call_ext;
+                        }
+                    } else if (inst.op == "load") {
+                        ++load;
+                    } else if (inst.op == "store") {
+                        ++store;
+                    } else {
+                        ++ops[inst.op];
+                    }
+                }
+                switch (block.end.kind) {
+                    case air4::Kind::Join: ++joins; break;
+                    case air4::Kind::Jump: ++jumps; break;
+                    case air4::Kind::If: ++ifs; break;
+                    case air4::Kind::Branch: ++branch; break;
+                    case air4::Kind::Trap: ++traps; break;
+                    case air4::Kind::Return: ++rets; break;
+                    case air4::Kind::Cut:
+                        // A cut to the exit join is a return, not a
+                        // transfer to an inner join (mirrors `ops`).
+                        if (block.end.dest != function.exit) ++cuts;
+                        else ++rets;
+                        break;
+                }
+            }
+            std::size_t op_total = 0;
+            for (const auto& entry : ops) {
+                op_total += entry.second;
+                mops[entry.first] += entry.second;
+            }
+            mload += load;
+            mstore += store;
+            mself += call_self;
+            mhelper += call_helper;
+            mext += call_ext;
+            mtrap += traps;
+            mjoin += joins;
+            mjump += jumps;
+            mif += ifs;
+            mbr += branch;
+            mcut += cuts;
+            mret += rets;
+            std::cout << '@' << fname << ": ops=" << op_total << " {";
+            bool first = true;
+            for (const auto& entry : ops) {
+                if (!first) std::cout << ',';
+                first = false;
+                std::cout << entry.first << '=' << entry.second;
+            }
+            std::cout << "} load=" << load << " store=" << store
+                      << " calls=" << (call_self + call_helper + call_ext)
+                      << " {self=" << call_self << ",helper=" << call_helper
+                      << ",ext=" << call_ext << '}' << " trap=" << traps
+                      << " ctrl={join=" << joins << ",jump=" << jumps
+                      << ",if=" << ifs << ",br=" << branch << ",cut=" << cuts
+                      << ",ret=" << rets << '}'
+                      << " helpers=" << helpers.size() << '\n';
+        }
+        std::size_t mtotal = 0;
+        for (const auto& entry : mops) mtotal += entry.second;
+        std::cout << "module: ops=" << mtotal << " {";
+        bool mfirst = true;
+        for (const auto& entry : mops) {
+            if (!mfirst) std::cout << ',';
+            mfirst = false;
+            std::cout << entry.first << '=' << entry.second;
+        }
+        std::cout << "} load=" << mload << " store=" << mstore
+                  << " calls=" << (mself + mhelper + mext)
+                  << " {self=" << mself << ",helper=" << mhelper
+                  << ",ext=" << mext << '}' << " trap=" << mtrap
+                  << " ctrl={join=" << mjoin << ",jump=" << mjump
+                  << ",if=" << mif << ",br=" << mbr << ",cut=" << mcut
+                  << ",ret=" << mret << '}'
+                  << " helpers=" << helper_defs.size() << " {";
+        for (std::size_t i = 0; i < helper_defs.size(); ++i) {
+            if (i) std::cout << ',';
+            std::cout << helper_defs[i];
+        }
+        std::cout << "}\n";
         return std::cout ? 0 : 2;
     }
     if (optimize_command) {

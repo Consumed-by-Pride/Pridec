@@ -164,6 +164,9 @@ declare -A ADVISORY=(
   [13_typemismatch]=1        # bool parameter given an i64 argument
   [14_arity]=1               # 2-parameter function called with 1 argument
   [38_immutable_assign]=1    # assigning to a binding not declared `mut`
+  [261_no_effect_assume]=1   # C12: statement-position assume lowers to nothing (W4062)
+  [262_helper_in_loop]=1     # C12: bitwise helper inside a loop (W4063)
+  [263_dup_load]=1           # C12: same address loaded twice in one expression (W4064)
 )
 
 pass=0; fail=0
@@ -222,6 +225,18 @@ for name in "${!ADVISORY[@]}"; do
     fail=$((fail+1)); printf '  FAIL  %-26s untyped: want 0 err/>=%s warn, got %s/%s\n' "$name" "$want" "$errs" "$warns"
   fi
 done
+
+# C12 honesty lints have a negative half: a value-position assume, a
+# literal divisor and distinct fields are all patterns the lints must
+# NOT fire on (264_honesty_quiet). Silence under --lint, or the
+# advisory is noisy enough to be useless.
+hon=$("$BIN" tests/pfront/264_honesty_quiet.pie -I tests/pfront -I stdlib -I . --lint 2>&1)
+hon_bad=$(echo "$hon" | grep -c 'W406[234]')
+if [ "$hon_bad" = "0" ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (no W4062/W4063/W4064 on the quiet fixture)\n' "honesty_quiet"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s %s unexpected honesty lints\n' "honesty_quiet" "$hon_bad"
+fi
 
 # Optimizer: assert each pass actually fires.
 for name in "${!OPT_FIELD[@]}"; do

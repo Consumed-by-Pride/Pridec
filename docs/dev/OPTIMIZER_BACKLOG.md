@@ -25,7 +25,7 @@ after the C0 fix (`143bedc`); every OPT number below is post-fix._
 | C9 | Match emission as range tree / switch | exp02, exp17 | dispatch | M | low | open (backend bring-up) |
 | C10 | Loop-invariant code motion (LAIR opt) | exp15 | loops | M | low | open (maturity) |
 | C11 | Integer reassociation (depth reduction) | exp16, exp01 | ILP | S–M | low (mod 2⁶⁴) | open (maturity) |
-| C12 | `assume` honesty + emission cost report | exp11 | dev UX | S | none | open |
+| C12 | `assume` honesty + emission cost report | exp11 | dev UX | S | none | done (`air4 stats` + W4062-W4064 advisories) |
 | C13 | `select` kernel op (branchless data flow) | exp13, exp19, exp20 | hot branches | M | low | open |
 | C14 | Inline small pure fns in loops | exp22 | helper calls in loops | M | low | open |
 | C15 | Factoring (distributive) in optimizer/e-graph | exp23 | arithmetic | M | med (overflow) | open |
@@ -137,11 +137,18 @@ fails on wrong answers; keep new passes covered by it.
   traps, gate on absint facts). Note: the LAIR e-graph exists but did
   not fire on exp16/exp23 shapes — debug why.
   _Test:_ exp16 seq OPT depth ≤3.
-- **C12 — honesty tooling.** `assume` silently does nothing; one `&`
-  silently pulls a 3-helper stack. Add `pfrontc --emit-cost` /
-  `air4 stats` (per-function ops/loads/calls/traps/helpers — automates
-  the HTP grep tables) and lint warnings (helper calls in loops,
-  duplicate loads, tail-recursive self-calls, no-effect `assume`).
+- **C12 — honesty tooling.** ~~`assume` silently does nothing; one `&`
+  silently pulls a 3-helper stack.~~ **Done:** `air4 stats FILE`
+  prints a per-function op histogram (ops/loads/calls/traps/ctrl/
+  helpers) plus a module line that equals the HTP grep table verbatim
+  (`exp04 tuned: … trap=3 … helpers=3 {air4_and_i64,air4_udiv_i64,
+  air4_umod_i64}`). Three `--lint` advisories: **W4062** no-effect
+  `assume` (statement position — the hint is dropped and no analysis
+  consumes it), **W4063** helper-pulling operator inside a loop
+  (bitwise / non-literal div-mod; i1 and literal divisors exempt),
+  **W4064** duplicate load of one address in an expression. The
+  tail-self-call lint was retired by C5 (the transform removed the
+  shape). Fixtures `tests/pfront/261-264` (positive + quiet negative).
 - **C13 — no `select`.** Three hand-rolled branchless idioms
   (arithmetic select, flag-mul filter, sign-flag abs) work around the
   missing op, each correct only under range contracts. Add
@@ -168,7 +175,7 @@ fails on wrong answers; keep new passes covered by it.
 
 ## Sequencing (from the lab)
 
-1. **Now, pre-backend, cheap:** ~~C5~~ (done), C12 (cost report),
+1. **Now, pre-backend, cheap:** ~~C5~~ (done), ~~C12~~ (done),
    C8 decision (even if implementation waits — *decide*), C1+C3+C4
    kernel additions while the kernel is young, C13 `select` design.
 2. **With backend bring-up:** C2 (emitter-side bounds elision while

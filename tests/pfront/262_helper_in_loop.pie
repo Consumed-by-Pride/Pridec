@@ -1,0 +1,9 @@
+-- C12 positive: bitwise helper inside a loop (exp04 shape)
+pub fn masked : (i64, i64, i64) -> i64
+  | (n, a, b) ->
+    let mut s : i64 = 0i64
+    let mut i : i64 = 0i64
+    while i < n
+      s = s + (a & b)
+      i = i + 1i64
+    s

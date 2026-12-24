@@ -1,0 +1,10 @@
+-- C12 negative: every pattern in a position where it DOES work
+pub fn quiet : ([i64; 4], i64) -> i64
+  | (xs, n) ->
+    let ok = assume n < 16i64
+    let mut s : i64 = 0i64
+    let mut i : i64 = 0i64
+    while i < n
+      s = s + xs[i] / 8i64 + (if ok then 1i64 else 0i64)
+      i = i + 1i64
+    s + xs[0]

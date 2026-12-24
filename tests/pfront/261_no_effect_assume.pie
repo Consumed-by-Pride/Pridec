@@ -1,0 +1,10 @@
+-- C12 positive: statement-position assume (exp11 shape)
+pub fn sum16 : ([i64; 16], i64) -> i64
+  | (xs, seed) ->
+    let mut acc : i64 = seed
+    let mut i : i64 = 0i64
+    while i < 16i64
+      assume i < 16i64
+      acc = acc + xs[i]
+      i = i + 1i64
+    acc

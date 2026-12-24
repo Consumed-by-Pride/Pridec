@@ -18,6 +18,7 @@ module pfront_ext;
 import pfront_lex;
 import pfront_core;
 import pfront_parse;
+import pfront_loadstore;
 
 alias Tk    = pfront_lex::TokenType;
 alias Tok   = pfront_lex::Token;
@@ -1042,6 +1043,17 @@ struct Linter
     usz  self_assigns;
     usz  const_conditions;
     usz  checked;
+    // C12 honesty/cost advisories (W4062-W4064).
+    usz  no_effect_assume;
+    usz  helper_in_loop;
+    usz  dup_loads;
+    // True while the value of the node being visited is thrown away:
+    // non-tail block statements and loop bodies discard, value edges
+    // (operands, RHS, arguments, conditions) consume.
+    bool discarding;
+    // Loop nesting of the node being visited; a lambda body resets it
+    // (it runs when called, not per iteration).
+    int  loop_depth;
 }
 
 fn void Linter.init(Linter* l, pfront_core::DiagBag* d,
@@ -1057,6 +1069,11 @@ fn void Linter.init(Linter* l, pfront_core::DiagBag* d,
     l.self_assigns = 0;
     l.const_conditions = 0;
     l.checked = 0;
+    l.no_effect_assume = 0;
+    l.helper_in_loop = 0;
+    l.dup_loads = 0;
+    l.discarding = false;
+    l.loop_depth = 0;
 }
 
 // A binding whose name starts with '_' is intentionally unused.
@@ -1066,10 +1083,111 @@ fn bool name_is_ignored(Node* n)
     return n.p.sptr[0] == '_';
 }
 
+// ── C12 helpers (W4062-W4064) ───────────────────────────────────────────────
+
+// The load-shaped subtree rooted at `n`, or null: field/index/deref
+// reads whose address chain contains no calls. A call could change what
+// the address denotes, so `xs[f()] + xs[f()]` is not a duplicate load —
+// binding it once would call `f` a different number of times.
+fn bool linter_pure_addr(Node* n)
+{
+    if (n == null) { return true; }
+    if (n.kind == Nk.N_EXPR_CALL || n.kind == Nk.N_EXPR_METHOD
+        || n.kind == Nk.N_EXPR_LAMBDA) { return false; }
+    for (usz i = 0; i < n.child_count; i++)
+    {
+        if (!linter_pure_addr(n.children[i])) { return false; }
+    }
+    return true;
+}
+
+fn Node* linter_load_root(Node* n)
+{
+    if (n == null) { return null; }
+    if (n.kind != Nk.N_EXPR_DEREF && n.kind != Nk.N_EXPR_INDEX
+        && n.kind != Nk.N_EXPR_FIELD) { return null; }
+    return linter_pure_addr(n) ? n : null;
+}
+
+// Obviously an i1 operand: a bool literal, a comparison, `!`, `&&`, `||`.
+// i1 bitwise has closed forms in the kernel (no helper); anything else
+// may be i64 and therefore may pull the bit-serial helper.
+fn bool linter_maybe_i64(Node* n)
+{
+    if (n == null) { return false; }
+    if (n.kind == Nk.N_EXPR_BOOL) { return false; }
+    if (n.kind == Nk.N_EXPR_UNARY && (Tk)n.p.op == Tk.TOKEN_BANG) { return false; }
+    if (n.kind == Nk.N_EXPR_BINARY)
+    {
+        Tk op = (Tk)n.p.op;
+        if (op == Tk.TOKEN_EQEQ || op == Tk.TOKEN_NEQ || op == Tk.TOKEN_LT
+         || op == Tk.TOKEN_GT || op == Tk.TOKEN_LTEQ || op == Tk.TOKEN_GTEQ
+         || op == Tk.TOKEN_AMPAMP || op == Tk.TOKEN_PIPEPIPE) { return false; }
+    }
+    return true;
+}
+
 fn void Linter.walk(Linter* l, Node* n, int depth)
 {
     if (n == null || depth > 200) { return; }
     l.checked = l.checked + 1;
+
+    // C12 honesty (W4062): `assume`/`invariant` whose value is thrown
+    // away lowers to nothing — the compare is dropped and no analysis
+    // consumes the hint, so the promise describes a pipeline that does
+    // not exist (HTP exp11: the trap it should discharge survives).
+    // `freeze` (aux 1) yields a value in its own right and is exempt.
+    if (n.kind == Nk.N_EXPR_ASSUME && n.p.aux != 1 && l.discarding)
+    {
+        l.no_effect_assume = l.no_effect_assume + 1;
+        l.diags.advisory(pfront_core::Phase.PH_RESOLVE, 4062, n.line, n.col,
+                         "no-effect assume: the condition is discarded and no analysis consumes the hint",
+                         l.file);
+    }
+
+    // C12 cost (W4063): bitwise and runtime div/mod lower to software
+    // helpers (the bit-serial stack pulls umod/udiv with it); inside a
+    // loop that cost repeats every iteration. Literal divisors are
+    // exempt — the optimizer strength-reduces them — and i1 operands
+    // take the kernel's closed forms instead of a helper.
+    if (n.kind == Nk.N_EXPR_BINARY && l.loop_depth > 0 && n.child_count >= 2)
+    {
+        Tk op = (Tk)n.p.op;
+        bool helper = false;
+        if (op == Tk.TOKEN_AMP || op == Tk.TOKEN_PIPE || op == Tk.TOKEN_XOR)
+        {
+            helper = linter_maybe_i64(n.children[0])
+                  && linter_maybe_i64(n.children[1]);
+        }
+        else if (op == Tk.TOKEN_SLASH || op == Tk.TOKEN_PERCENT)
+        {
+            Node* r = n.children[1];
+            helper = r == null || r.kind != Nk.N_EXPR_INT;
+        }
+        if (helper)
+        {
+            l.helper_in_loop = l.helper_in_loop + 1;
+            l.diags.advisory(pfront_core::Phase.PH_RESOLVE, 4063, n.line, n.col,
+                             "operator in a loop lowers to a software helper: its cost repeats every iteration",
+                             l.file);
+        }
+    }
+
+    // C12 cost (W4064): the same address read twice in one expression
+    // emits two loads (no load-CSE today, HTP exp03); bind it to a
+    // local once. Both operands must be call-free equal addresses.
+    if (n.kind == Nk.N_EXPR_BINARY && n.child_count >= 2)
+    {
+        Node* a = linter_load_root(n.children[0]);
+        Node* b = linter_load_root(n.children[1]);
+        if (a != null && b != null && pfront_loadstore::ls_same_addr(a, b))
+        {
+            l.dup_loads = l.dup_loads + 1;
+            l.diags.advisory(pfront_core::Phase.PH_RESOLVE, 4064, n.line, n.col,
+                             "duplicate load: the same address is read twice here; bind it to a local once",
+                             l.file);
+        }
+    }
 
     // Unused let-bindings and parameters.
     if (n.kind == Nk.N_PAT_IDENT)
@@ -1174,7 +1292,28 @@ fn void Linter.walk(Linter* l, Node* n, int depth)
         }
     }
 
-    for (usz i = 0; i < n.child_count; i++) { l.walk(n.children[i], depth + 1); }
+    // Descend with the value-discard and loop context each child runs
+    // in. Block statements discard (a non-tail child), a block's tail
+    // inherits, a loop's body discards while its condition consumes,
+    // and every other parent reads its children as values.
+    bool is_block = n.kind == Nk.N_BLOCK;
+    bool is_loop = n.kind == Nk.N_EXPR_WHILE || n.kind == Nk.N_EXPR_FOR
+                || n.kind == Nk.N_EXPR_LOOP;
+    bool outer_discard = l.discarding;
+    int  outer_loop = l.loop_depth;
+    if (is_loop) { l.loop_depth = outer_loop + 1; }
+    if (n.kind == Nk.N_EXPR_LAMBDA) { l.loop_depth = 0; }
+    for (usz i = 0; i < n.child_count; i++)
+    {
+        bool cd;
+        if (is_block) { cd = outer_discard || (i + 1 < n.child_count); }
+        else if (is_loop) { cd = (i + 1 == n.child_count); }
+        else { cd = false; }
+        l.discarding = cd;
+        l.walk(n.children[i], depth + 1);
+    }
+    l.discarding = outer_discard;
+    l.loop_depth = outer_loop;
 }
 
 fn bool stmt_diverges(Node* s)
@@ -1198,6 +1337,8 @@ fn void Linter.report(Linter* l)
     printf("  unused bindings  : %d\n", (int)l.unused_bindings);
     printf("  unreachable stmts: %d\n", (int)l.dead_after_return);
     printf("  empty blocks     : %d\n", (int)l.empty_blocks);
+    printf("  lint honesty     : no-effect-assume=%d helper-in-loop=%d dup-load=%d\n",
+           (int)l.no_effect_assume, (int)l.helper_in_loop, (int)l.dup_loads);
 }
 
 // ════════════════════════════════════════════════════════════════════════════
