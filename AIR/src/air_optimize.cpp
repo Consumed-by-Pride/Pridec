@@ -248,7 +248,11 @@ bool reassociate(const vector<Binding>& previous, Binding& current, Meter& meter
             if (previous[definition].name == nested.text)
                 break;
         }
-        if (definition == previous.size())
+        // C0 fix: a failed scan lands on 0, not on size, so an index check
+        // alone never fires and every miss wrongly matched previous[0] —
+        // reassociating against an unrelated definition (the exp18 loop
+        // deletion: `add(%n, 2^63)` became `add(%i_1, 0)` -> `%i_1`).
+        if (definition >= previous.size() || previous[definition].name != nested.text)
             continue;
         const auto& earlier = previous[definition];
         if (earlier.op != current.op || earlier.width != current.width ||

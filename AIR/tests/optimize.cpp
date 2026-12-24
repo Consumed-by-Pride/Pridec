@@ -22,13 +22,15 @@ Module lower(const std::string& source) {
 struct Oracle {
     const Module& module;
     size_t fuel = 200000;
+    uint64_t next_slot = 1; // per-observation stack() ids
+    std::map<uint64_t, uint64_t> memory; // per-observation store/load cells
     uint64_t run(const Function& f, const vector<uint64_t>& input, unsigned depth) {
         if (depth > 64)
             throw std::runtime_error("recursion budget");
         std::map<std::string, uint64_t> vars;
         auto bind = [&](const Params& p, const vector<uint64_t>& v) {
             for (size_t i = 0; i < p.size(); ++i)
-                vars.at(p[i].name) = v.at(i);
+                vars[p[i].name] = v.at(i);
         };
         bind(f.params, input);
         auto get = [&](const Value& v) {
@@ -58,7 +60,23 @@ struct Oracle {
                 return (a[0] - a[1]) & mask;
             if (b.op == "mul")
                 return (a[0] * a[1]) & mask;
-            throw std::runtime_error("unknown primitive");
+            if (b.op == "trunc")
+                return a[0] & mask;
+            if (b.op == "zext" || b.op == "sext")
+                return a[0]; // values stay pre-masked in vars
+            if (b.op == "stack")
+                return next_slot++;
+            if (b.op == "store") {
+                memory[a[0]] = a[1];
+                return a[1];
+            }
+            if (b.op == "load") {
+                auto found = memory.find(a[0]);
+                return found == memory.end() ? 0 : found->second;
+            }
+            if (b.op == "addr")
+                return (a[0] << 16) ^ (a[1] & 0xFFFF); // deterministic cell key
+            throw std::runtime_error("unknown primitive: " + b.op);
         };
         std::map<std::string, std::pair<size_t, const Params*>> targets;
         if (module.low)
@@ -85,8 +103,11 @@ struct Oracle {
             else if (e.kind == Kind::Join) {
                 targets[e.dest] = {e.first, &e.params};
                 pc = e.second;
-            } else if (e.kind == Kind::Cut && e.dest == f.exit)
-                return get(e.value);
+            } else if (e.kind == Kind::Cut) {
+                if (e.dest == f.exit)
+                    return get(e.value);
+                jump(e.dest, {get(e.value)}); // cut-to-join transfer
+            }
             else if (e.kind == Kind::Return)
                 return get(e.value);
             else if (e.kind == Kind::Trap)
@@ -185,7 +206,14 @@ int main() {
             if (!report.changed || report.exhausted)
                 throw std::runtime_error("AIR optimization did not complete");
             for (uint64_t x = 0; x < 256; ++x) {
-                if (result(original, {x}) != result(optimized, {x}))
+                std::optional<uint64_t> ro, rp;
+                try { ro = result(original, {x}); }
+                catch (const std::exception& e) {
+                    throw std::runtime_error(std::string("ORIGINAL threw: ") + e.what() + "\n" + write(original)); }
+                try { rp = result(optimized, {x}); }
+                catch (const std::exception& e) {
+                    throw std::runtime_error(std::string("OPTIMIZED threw: ") + e.what() + "\n" + write(optimized)); }
+                if (ro != rp)
                     throw std::runtime_error("AIR optimization changed an observation");
                 ++checks;
             }
@@ -264,6 +292,44 @@ int main() {
             for (uint64_t x = 0; x < 256; ++x) {
                 if (result(original, {x}) != result(optimized, {x}))
                     throw std::runtime_error("AIR reassociation changed an observation");
+                ++checks;
+            }
+            ++cases;
+        }
+        {
+            // C0 regression (HTP exp18/exp24): a failed reassociation search
+            // must not match previous[0]. The loop header's rhs
+            // `add(%n, 2^63)` looks up %n among prior bindings, misses, and
+            // — before the fix — rewrote against the unrelated lhs
+            // `add(%i_1, 2^63)`, which simplify then folded to `%i_1`; the
+            // header compare became `ult(i+2^63, i)` (false), and the whole
+            // runtime-bound loop optimized away to `ret 0` — invisible to
+            // structural verify.
+            auto source = function_text(
+                "def @f(%n:i64)->i64 as ^done{join ^j(%acc:i64,%i:i64){<%acc|^done>} in {"
+                "join ^loop(%a:i64,%b:i64){"
+                "let %lhs=add(%b,9223372036854775808:i64);"
+                "let %rhs=add(%n,9223372036854775808:i64);"
+                "let %c=ult(%lhs,%rhs);"
+                "if %c{let %a2=add(%a,%b);let %b2=add(%b,1:i64);jump ^loop(%a2,%b2);}"
+                "else{jump ^j(%a,%b);}}"
+                "in {jump ^loop(0:i64,0:i64);}}}",
+                false);
+            auto original = read(source);
+            verify(original);
+            auto optimized = original;
+            optimize_air(optimized);
+            verify(optimized);
+            auto low = optimized;
+            lower(low);
+            verify(low);
+            optimize(low, {10000000, 1000000});
+            verify(low);
+            for (uint64_t n = 0; n < 64; ++n) {
+                if (result(original, {n}) != result(low, {n}))
+                    throw std::runtime_error(
+                        "C0: runtime-bound loop deleted or corrupted (sum 0..n-1, n=" +
+                        std::to_string(n) + ")\n" + write(low));
                 ++checks;
             }
             ++cases;
