@@ -25,6 +25,7 @@ struct OptimizeBudget {
     bool no_sched = false;  // skip pure-node late scheduling within blocks (AIR)
     bool no_trap = false;   // skip proof-driven trap pruning (both stages)
     bool no_tree = false;   // skip structured tree rewrites (arm merge, test factor)
+    bool no_egraph = false; // skip the per-block e-graph stage (LAIR)
 };
 struct OptimizeReport {
     bool changed = false;
@@ -46,6 +47,7 @@ struct OptimizeReport {
     size_t traps = 0;       // trap blocks deleted because their guard was proven
     size_t merged = 0;      // ifs deleted because their two arms are equal
     size_t factored = 0;    // shared arm test moved above its if
+    size_t egraph = 0;      // class members rewritten to their representative
 };
 // Optimizes a verified or unverified LAIR module. On success the input is
 // replaced by a freshly verified candidate. On budget exhaustion the input

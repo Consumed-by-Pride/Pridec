@@ -5,6 +5,7 @@
 #include <map>
 #include <optional>
 #include <limits>
+#include <tuple>
 
 namespace air4 {
 namespace {
@@ -814,6 +815,436 @@ bool clean_block(Function& f, size_t index, const Facts& facts, Meter& meter,
     }
     return true;
 }
+// ── Per-block e-graph stage ────────────────────────────────────────────────
+// Equality saturation over a block's pure bindings, run as a BACKUP to
+// clean_block's source-order pass. The round loop already iterates, but
+// each rule direction lives in a different early return: cancelling a
+// variable through `sub(add(x,y), z)` needs reassociation, then a fold,
+// then an identity — clean_block finds that only if its single visit
+// happens to land in the right order. The graph keeps every derived form
+// instead: saturation merges equality classes, and extraction is
+// representative substitution — every member of a class is rewritten to
+// its earliest-defined member (a literal ranks first), and the next
+// clean_block pass deletes whatever that strands.
+//
+// Soundness: LAIR integer arithmetic wraps (mask(width)), so associativity,
+// commutativity and the identities are modular-arithmetic exact; floats
+// are excluded exactly as simplify() excludes them. Congruence over
+// canonical argument classes gives CSE for free.
+//
+// Budget: EG_NODES nodes and EG_ITERS rounds are LOCAL to one block — a
+// cap abandons this block's stage with clean_block's result intact, never
+// a partial rewrite. Only the shared work meter (charged per node and per
+// pass) can fail the run, as it can for every other pass.
+
+constexpr size_t EG_NODES = 4096;
+constexpr int EG_ITERS = 30;
+
+struct EGMem {
+    string text;
+    int def; // binding index; -1 = param/cross-block name; -2 = literal
+    Location at;
+};
+struct EGNode {
+    string op;
+    unsigned width;
+    int args[2];
+    int cls;
+};
+struct EG {
+    vector<int> parent;                 // union-find over classes
+    vector<vector<EGMem>> mem;          // members of each root class
+    vector<vector<size_t>> cnodes;      // enodes whose result class is root
+    vector<EGNode> nodes;
+    std::map<string, int> where;        // value text -> class id (find on use)
+    std::map<std::tuple<string, unsigned, int, int>, size_t> bykey;
+    bool capped = false;
+};
+
+int eg_find(EG& g, int c) {
+    while (g.parent[c] != c) {
+        g.parent[c] = g.parent[g.parent[c]]; // path halving
+        c = g.parent[c];
+    }
+    return c;
+}
+
+bool eg_unite(EG& g, int a, int b) {
+    a = eg_find(g, a);
+    b = eg_find(g, b);
+    if (a == b)
+        return false;
+    if (g.mem[a].size() < g.mem[b].size())
+        std::swap(a, b);
+    g.parent[b] = a;
+    g.mem[a].insert(g.mem[a].end(), g.mem[b].begin(), g.mem[b].end());
+    g.mem[b].clear();
+    g.cnodes[a].insert(g.cnodes[a].end(), g.cnodes[b].begin(), g.cnodes[b].end());
+    g.cnodes[b].clear();
+    return true;
+}
+
+// The class of a value text, created on first sight. Literals rank -2 so a
+// class containing one prefers it as the representative.
+int eg_value(EG& g, const string& text, int def, const Location& at) {
+    auto found = g.where.find(text);
+    if (found != g.where.end())
+        return eg_find(g, found->second);
+    int c = (int)g.parent.size();
+    g.parent.push_back(c);
+    g.mem.push_back({EGMem{text, def, at}});
+    g.cnodes.push_back({});
+    g.where[text] = c;
+    return c;
+}
+
+// The literal a class contains, or null. Two different literals in one
+// class would be a contradiction; that is checked before extraction.
+const string* eg_lit(EG& g, int c) {
+    for (const auto& m : g.mem[eg_find(g, c)])
+        if (m.def == -2)
+            return &m.text;
+    return nullptr;
+}
+
+// Wrapping constant fold for the pure ops. Widths outside 1..64 (pointer
+// or unannotated) are left alone rather than masked.
+std::optional<string> eg_fold(const string& op, unsigned width, const string& l,
+                              const string& r) {
+    if (is_float_width(width))
+        return std::nullopt;
+    uint64_t a = 0, b = 0;
+    try {
+        a = bits(l);
+        b = bits(r);
+    } catch (const std::logic_error&) {
+        return std::nullopt; // non-decimal literal: leave it alone
+    }
+    if (op == "eq")
+        return a == b ? string("1") : string("0");
+    if (op == "ult")
+        return a < b ? string("1") : string("0");
+    if (width == 0 || width > 64)
+        return std::nullopt;
+    if (op == "add")
+        return std::to_string((a + b) & mask(width));
+    if (op == "sub")
+        return std::to_string((a - b) & mask(width));
+    if (op == "mul")
+        return std::to_string((a * b) & mask(width));
+    return std::nullopt;
+}
+
+// Insert an enode for (op, width, arg classes); returns the class, or -1
+// when the block's node cap is hit (the caller abandons the stage).
+int eg_node(EG& g, const string& op, unsigned width, int a, int b, bool comm) {
+    if (g.nodes.size() >= EG_NODES) {
+        g.capped = true;
+        return -1;
+    }
+    if (comm && b < a)
+        std::swap(a, b);
+    auto key = std::make_tuple(op, width, a, b);
+    auto found = g.bykey.find(key);
+    if (found != g.bykey.end())
+        return eg_find(g, (int)g.nodes[found->second].cls);
+    int c = (int)g.parent.size();
+    g.parent.push_back(c);
+    g.mem.push_back({});
+    g.cnodes.push_back({(size_t)g.nodes.size()});
+    g.nodes.push_back(EGNode{op, width, {a, b}, c});
+    g.bykey[key] = g.nodes.size() - 1;
+    return c;
+}
+
+// Re-canonicalise every enode after merges and fold duplicates together:
+// this is what keeps congruence incremental (egg's rebuild).
+bool eg_rebuild(EG& g, Meter& meter) {
+    bool again = true;
+    while (again) {
+        again = false;
+        if (!meter.charge(g.nodes.size() + 1))
+            return false;
+        g.bykey.clear();
+        for (size_t n = 0; n < g.nodes.size(); ++n) {
+            EGNode& nd = g.nodes[n];
+            int a = eg_find(g, nd.args[0]);
+            int b = eg_find(g, nd.args[1]);
+            nd.args[0] = a;
+            nd.args[1] = b;
+            bool comm = nd.op == "add" || nd.op == "mul" || nd.op == "eq";
+            if (comm && b < a)
+                std::swap(a, b);
+            auto key = std::make_tuple(nd.op, nd.width, a, b);
+            auto found = g.bykey.find(key);
+            if (found != g.bykey.end()) {
+                if (eg_unite(g, nd.cls, (int)g.nodes[found->second].cls))
+                    again = true; // roots moved; re-key every node
+            } else {
+                g.bykey[key] = n;
+            }
+        }
+    }
+    return true;
+}
+
+// One saturation pass: fire every rule at every enode. Rules only MERGE
+// classes (or add the enode a rule derives); nothing is ever deleted, so
+// the outcome does not depend on the order rules are tried in.
+bool eg_pass(EG& g, Meter& meter) {
+    bool merged = false;
+    const size_t limit = g.nodes.size(); // derived nodes wait for the next pass
+    for (size_t n = 0; n < limit; ++n) {
+        if (g.capped)
+            break;
+        if (!meter.charge())
+            return false;
+        const EGNode nd = g.nodes[n]; // copy: a rule may push_back
+        const int c = eg_find(g, nd.cls);
+        const int a = eg_find(g, nd.args[0]);
+        const int b = eg_find(g, nd.args[1]);
+        const string* la = eg_lit(g, a);
+        const string* lb = eg_lit(g, b);
+        auto fold_both = [&]() -> bool {
+            if (!la || !lb)
+                return false;
+            auto f = eg_fold(nd.op, nd.width, *la, *lb);
+            if (!f)
+                return false;
+            if (eg_unite(g, c, eg_value(g, *f, -2, Location{})))
+                merged = true;
+            return true;
+        };
+        // Right-associate a nested chain on the LEFT argument:
+        //   outer(nested(p,q), r) == derive(p, inner(q,r))
+        // for the five (outer, nested) pairs below. For the commutative
+        // outer ops the nested term may sit on either side.
+        auto associate = [&](const char* nested_op, const char* inner_op,
+                             const char* derive_op, bool outer_comm,
+                             bool inner_comm) -> bool {
+            for (int side = 0; side < (outer_comm ? 2 : 1); ++side) {
+                const int nest_cls = side == 0 ? a : b;
+                const int r = side == 0 ? b : a;
+                for (size_t k : g.cnodes[eg_find(g, nest_cls)]) {
+                    if (g.capped)
+                        return false;
+                    const EGNode& sub = g.nodes[k];
+                    if (sub.op != nested_op)
+                        continue;
+                    if (!meter.charge(2))
+                        return false;
+                    int inner = eg_node(g, inner_op, nd.width, sub.args[1], r, inner_comm);
+                    if (inner < 0)
+                        return false;
+                    int derive = eg_node(g, derive_op, nd.width, sub.args[0], inner, outer_comm);
+                    if (derive < 0)
+                        return false;
+                    if (eg_unite(g, c, derive))
+                        merged = true;
+                    return true; // one derivation per visit; more next pass
+                }
+            }
+            return false;
+        };
+        if (nd.op == "add") {
+            if (fold_both())
+                continue;
+            if (lb && *lb == "0") {
+                if (eg_unite(g, c, a))
+                    merged = true;
+                continue;
+            }
+            if (la && *la == "0") {
+                if (eg_unite(g, c, b))
+                    merged = true;
+                continue;
+            }
+            if (associate("add", "add", "add", true, true)) continue;
+            if (associate("sub", "sub", "sub", true, false)) continue;
+        } else if (nd.op == "sub") {
+            if (fold_both())
+                continue;
+            if (lb && *lb == "0") {
+                if (eg_unite(g, c, a))
+                    merged = true;
+                continue;
+            }
+            if (a == b) {
+                if (eg_unite(g, c, eg_value(g, "0", -2, Location{})))
+                    merged = true;
+                continue;
+            }
+            if (associate("add", "sub", "add", false, false)) continue;
+            if (associate("sub", "add", "sub", false, true)) continue;
+        } else if (nd.op == "mul") {
+            if (fold_both())
+                continue;
+            if (lb && *lb == "1") {
+                if (eg_unite(g, c, a))
+                    merged = true;
+                continue;
+            }
+            if (la && *la == "1") {
+                if (eg_unite(g, c, b))
+                    merged = true;
+                continue;
+            }
+            if ((lb && *lb == "0") || (la && *la == "0")) {
+                if (eg_unite(g, c, eg_value(g, "0", -2, Location{})))
+                    merged = true;
+                continue;
+            }
+            if (associate("mul", "mul", "mul", true, true)) continue;
+        } else if (nd.op == "eq") {
+            if (fold_both())
+                continue;
+            if (a == b) {
+                if (eg_unite(g, c, eg_value(g, "1", -2, Location{})))
+                    merged = true;
+                continue;
+            }
+        } else if (nd.op == "ult") {
+            if (fold_both())
+                continue;
+            if (a == b) {
+                if (eg_unite(g, c, eg_value(g, "0", -2, Location{})))
+                    merged = true;
+                continue;
+            }
+        }
+    }
+    return merged;
+}
+
+bool eg_saturate(EG& g, Meter& meter) {
+    for (int iter = 0; iter < EG_ITERS; ++iter) {
+        if (g.capped)
+            return true;
+        if (!meter.charge(g.nodes.size() + 1))
+            return false;
+        bool merged = eg_pass(g, meter);
+        if (g.capped)
+            return true;
+        if (!eg_rebuild(g, meter))
+            return false;
+        if (!merged)
+            break;
+    }
+    return true;
+}
+
+// Two different literals in one class would make the rules unsound
+// together; abandon instead of extracting (theoretically unreachable —
+// every rule agrees with the constant fold — but cheap insurance).
+bool eg_contradiction(EG& g) {
+    for (size_t i = 0; i < g.parent.size(); ++i) {
+        if (eg_find(g, (int)i) != (int)i)
+            continue;
+        const string* first = nullptr;
+        for (const auto& m : g.mem[i]) {
+            if (m.def != -2)
+                continue;
+            if (!first)
+                first = &m.text;
+            else if (*first != m.text)
+                return true;
+        }
+    }
+    return false;
+}
+
+// A use that carries a width annotation keeps its binding, like
+// conversion_operand_use does in clean_block: the substituted value would
+// not carry the width the reader needs.
+bool width_annotated_use(const Block& b, size_t after, const string& name) {
+    for (size_t i = after; i < b.bindings.size(); ++i)
+        for (const auto& arg : b.bindings[i].args)
+            if (arg.text == name && arg.width != 0)
+                return true;
+    if (b.end.value.text == name && b.end.value.width != 0)
+        return true;
+    return false;
+}
+
+// Representative substitution: rewrite every member of a class to its
+// earliest-defined member (literals rank first). The representative is
+// never later than the member it replaces, so it dominates every use that
+// moves; a param or cross-block name dominates the whole block. Members
+// feeding a conversion or carrying an annotated width keep their binding,
+// and only THIS block's uses move — a member used elsewhere keeps its
+// binding for the other blocks.
+bool eg_extract(EG& g, Block& b, Meter& meter, OptimizeReport& report) {
+    for (size_t root = 0; root < g.parent.size(); ++root) {
+        if (eg_find(g, (int)root) != (int)root)
+            continue;
+        auto& members = g.mem[root];
+        if (members.size() < 2)
+            continue;
+        const EGMem* rep = &members[0];
+        for (const auto& m : members)
+            if (m.def < rep->def || (m.def == rep->def && m.text < rep->text))
+                rep = &m;
+        for (const auto& m : members) {
+            if (&m == rep || m.def < 0)
+                continue; // literals and params are never rewritten
+            if (m.def >= (int)b.bindings.size())
+                continue;
+            if (conversion_operand_use(b, (size_t)m.def + 1, m.text))
+                continue;
+            if (width_annotated_use(b, (size_t)m.def + 1, m.text))
+                continue;
+            Value with;
+            with.at = m.at;
+            with.text = rep->text;
+            with.width = 0;
+            size_t replaced = 0;
+            if (!replace_uses(b, (size_t)m.def + 1, m.text, with, meter, &replaced))
+                return false;
+            if (replaced)
+                report.egraph++;
+        }
+    }
+    return true;
+}
+
+// Run the e-graph stage on one block. Returns false only when the shared
+// work meter fails; a cap or a contradiction abandons the stage with
+// clean_block's result untouched.
+bool egraph_block(Function& f, size_t index, Meter& meter, OptimizeReport& report) {
+    Block& b = f.blocks[index];
+    EG g;
+    for (const auto& p : b.params) // block params dominate every use here
+        (void)eg_value(g, p.name, -1, b.at);
+    for (size_t i = 0; i < b.bindings.size(); ++i) {
+        const auto& inst = b.bindings[i];
+        if (!meter.charge())
+            return false;
+        if (inst.name.empty())
+            continue;
+        if (!pure(inst.op) || inst.args.size() != 2 || is_float_width(inst.width)) {
+            // Opaque: the result is a leaf so later rules can still see it.
+            (void)eg_value(g, inst.name, (int)i, inst.at);
+            continue;
+        }
+        int ca = eg_value(g, inst.args[0].text, literal(inst.args[0]) ? -2 : -1,
+                          inst.args[0].at);
+        int cb = eg_value(g, inst.args[1].text, literal(inst.args[1]) ? -2 : -1,
+                          inst.args[1].at);
+        bool comm = inst.op == "add" || inst.op == "mul" || inst.op == "eq";
+        int rc = eg_node(g, inst.op, inst.width, ca, cb, comm);
+        if (rc < 0)
+            return true; // node cap: abandon with no changes
+        int root = eg_find(g, rc);
+        g.mem[root].push_back(EGMem{inst.name, (int)i, inst.at});
+        g.where[inst.name] = root;
+    }
+    if (!eg_saturate(g, meter))
+        return false;
+    if (g.capped || eg_contradiction(g))
+        return true; // abandon with no changes
+    return eg_extract(g, b, meter, report);
+}
+
 bool optimize_function(Function& f, Meter& meter, OptimizeReport& report) {
     if (meter.exhausted())
         return false;
@@ -853,6 +1284,17 @@ bool optimize_function(Function& f, Meter& meter, OptimizeReport& report) {
                 report.reused + report.reassociated + report.forwarded !=
             before)
             progress = true;
+        // The e-graph stage backs up clean_block's source-order pass: it
+        // only moves uses (representative substitution), so any change it
+        // reports is real progress the next clean_block pass can consume.
+        if (!meter.limit.no_egraph) {
+            const size_t before_eg = report.egraph;
+            for (size_t i = 0; i < f.blocks.size(); ++i)
+                if (!egraph_block(f, i, meter, report))
+                    return false;
+            if (report.egraph != before_eg)
+                progress = true;
+        }
         // A folded branch drops the untaken edge. When that arm loses its
         // last predecessor the block is dead code, but verify's
         // unreachable-block rule still rejects its references to the
@@ -922,7 +1364,7 @@ OptimizeReport optimize(Module& low, OptimizeBudget allowance) {
     verify(candidate);
     report.changed = report.folded || report.propagated || report.removed || report.branches ||
                       report.reused || report.reassociated || report.forwarded ||
-                      report.threaded || report.traps;
+                      report.threaded || report.traps || report.egraph;
     if (report.changed)
         low = std::move(candidate);
     return report;

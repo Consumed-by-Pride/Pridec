@@ -140,7 +140,7 @@ void invariant(const std::string& source) {
                            report.branches || report.reused || report.reassociated ||
                            report.forwarded || report.threaded || report.beta ||
                            report.joinparams || report.deadjoins || report.traps ||
-                           report.merged || report.factored))
+                           report.merged || report.factored || report.egraph))
         throw std::runtime_error("bad optimize report: work=" + std::to_string(report.work) +
                                  " changed=" + std::to_string(report.changed) +
                                  " folded=" + std::to_string(report.folded) +
@@ -157,6 +157,7 @@ void invariant(const std::string& source) {
                                  " traps=" + std::to_string(report.traps) +
                                  " merged=" + std::to_string(report.merged) +
                                  " factored=" + std::to_string(report.factored) +
+                                 " egraph=" + std::to_string(report.egraph) +
                                  " src=" + source);
     ++cases;
 }
@@ -562,6 +563,39 @@ int main() {
             for (uint64_t x = 0; x < 256; ++x)
                 if (result(read(original), {x}) != result(mod, {x}))
                     throw std::runtime_error("addition reassociation changed result");
+            ++cases;
+        }
+        // The e-graph stage cancels a variable through sub(add(x,y),z):
+        // reassociation, then a fold, then an identity — three rule
+        // directions clean_block's single source-order visit does not
+        // chain (reassociate_constants only combines literal terms).
+        // With the stage disabled the sub must survive; with it enabled
+        // the result must still evaluate identically for every input.
+        {
+            auto chain = lower(function_text(
+                "fn @f(%x:i8, %y:i8, %z:i8)->i8{^entry:%a = add %x, %y : i8; "
+                "%b = add %a, %z : i8; %c = sub %b, %z : i8; ret %c;}"));
+            auto original = write(chain);
+            auto plain = lower(original);
+            auto without = optimize(plain, OptimizeBudget{.no_egraph = true});
+            (void)without;
+            if (write(plain).find("%c = sub") == std::string::npos)
+                throw std::runtime_error(
+                    "clean_block unexpectedly cancelled the chain on its own; "
+                    "the e-graph case needs a pass it cannot do\n" + write(plain));
+            auto mod = lower(original);
+            auto report = optimize(mod);
+            auto after = write(mod);
+            if (!report.egraph || after.find("%c = sub") != std::string::npos ||
+                after.find("ret %a") == std::string::npos)
+                throw std::runtime_error("e-graph did not cancel sub(add(x,y),z) (count=" +
+                                         std::to_string(report.egraph) + ")\n" + after);
+            for (uint64_t x = 0; x < 8; ++x)
+                for (uint64_t y = 0; y < 8; ++y)
+                    for (uint64_t z = 0; z < 8; ++z)
+                        if (result(read(original), {x, y, z}, "@f") !=
+                            result(mod, {x, y, z}, "@f"))
+                            throw std::runtime_error("e-graph cancellation changed result");
             ++cases;
         }
         // Multiplication and subtraction chains combine constants with the
@@ -1326,7 +1360,7 @@ int main() {
         std::cout << cases << " programs, " << checks
                   << " oracle observations + budget and call checks: PASS\n";
     } catch (const std::exception& e) {
-        std::cerr << e.what() << '\n';
+        std::cerr << "after " << cases << " cases: " << e.what() << '\n';
         return 1;
     }
 }

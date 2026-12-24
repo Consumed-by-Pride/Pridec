@@ -1417,6 +1417,22 @@ explicit blocks, so assoc/comm/distributivity are modular-arithmetic
 sound — the untyped AST stage could not admit them. Floats gated by
 `is_float_width`. Wiring: new stage in the round loop behind
 `OptimizeBudget::no_egraph`, `OptimizeReport::egraph` counter.
+**Landed.** `egraph_block` runs per block after `clean_block` each round:
+hashcons over `(op, width, canonical arg classes)` + union-find with
+congruence rebuild, saturation (identities, wrapping const-fold, `x-x`,
+`eq/ult` same-class, right-association of nested add/sub/mul chains),
+extraction by representative substitution (literal > param > earliest
+binding; conversion/width-annotated uses keep their binding, as in
+`clean_block`). Cap: 4,096 nodes / 30 rounds per block — a cap
+abandons that block with `clean_block`'s result intact, never a partial
+rewrite. Results: AIR suite **403 programs / 100,352 oracle
+observations PASS**; corpus `air4 optimize` over all 1,187 files —
+**7 improved, 0 worse, wall 26.8 s → 26.9 s (+0.4%)**, every changed
+output re-`check`s; opt-gate movement **4661 → 4667**, baseline still
+ok. The flagship catch in real code (`sct_termination`):
+`%m = add %n,1; %t = sub %m,1; call @shadow(%t)` → `call @shadow(%n)`
+— the reassociate→fold→identity chain clean_block's source-order visit
+cannot make.
 
 **Type-API standalone stubs — inspected, no decision owed.** The 23
 files the G2 table pointed at (ty-path/ty-infer/aggregate-field classes)
