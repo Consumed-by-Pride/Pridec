@@ -1393,6 +1393,31 @@ stdio cleanup seeks the **shared** kernel offset, rewinding the parent's
 `fclose` the list on entry. Batch exit code = max per-file code
 (`finish_run`: 2 errors, 3 air-stage failure, 1 warning).
 
+**E-graph direction — measured split decision.** (1) *PNode-level
+widening* of the theory `Saturator` over ordinary expressions: **not
+taken**, on measurement. Raw `.air` does carry algebraic residue —
+2,636 `add(x,0)`, 155 `mul(x,1)`, 19 `x-x` across 635 of 1,187 files;
+`42_opt_algebraic` itself emits `add(0:i64,0:i64)` (SCCP substitutes
+literals after the fold passes have run) — but `air4 optimize` closes
+**all of it**: 635/635 files → **0** residual identities after the C++
+rewriter (`simplify()`: zero/one/same-operand folds + commutative
+canonicalization + const fold). AST-level saturation would add compile
+time for byte-identical end output. (2) *LAIR-level e-graph* in
+`air4 optimize`: **taken**. `optimize_function`'s round loop
+(`thread_jumps` → `Facts` → `clean_block`) is the destructive-rewriter
+class this project already lost 11–16 s to — `forward_memory` exhaustion
+discards the entire candidate. Design: **per-block** e-graph — hashcons
+over `(op, width, canonical arg classes)`, union-find + congruence
+rebuild (CSE for free), saturation under a builtin rule set, extraction
+by instruction cost, **strict per-function node budget charged to the
+existing `Meter`**; on a budget miss the block falls back to today's
+`clean_block` path (never discards the run). Soundness is *better* here
+than at the AST: LAIR arithmetic wraps via `mask(width)` and traps are
+explicit blocks, so assoc/comm/distributivity are modular-arithmetic
+sound — the untyped AST stage could not admit them. Floats gated by
+`is_float_width`. Wiring: new stage in the round loop behind
+`OptimizeBudget::no_egraph`, `OptimizeReport::egraph` counter.
+
 **Type-API standalone stubs — inspected, no decision owed.** The 23
 files the G2 table pointed at (ty-path/ty-infer/aggregate-field classes)
 are gone with the fixes above plus `b79ead4` (all 15 stdlib ty-path
