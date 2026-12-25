@@ -14,8 +14,13 @@ bool literal(const Value& v) { return !v.text.starts_with('%'); }
 bool pure(const string& op) {
     // `gptr` and `asm` stay out: gptr is a one-operand constant that
     // simplify() never folds anyway, and asm is an opaque barrier.
+    // `addr` is in: pointer arithmetic reads no memory, traps on nothing and
+    // returns the same pointer for the same base and offset, so two identical
+    // address computations are one value and an unused one may disappear
+    // (C6 — the emitter spells `p.x * p.x` with two `addr`s and two loads).
     return op == "add" || op == "sub" || op == "mul" || op == "eq" || op == "ult" || op == "slt" ||
-           op == "and" || op == "or" || op == "xor" || op == "shl" || op == "sar" || op == "shr";
+           op == "and" || op == "or" || op == "xor" || op == "shl" || op == "sar" ||
+           op == "shr" || op == "addr";
 }
 uint64_t bits(const string& text) {
     uint64_t value = 0;
@@ -907,32 +912,55 @@ bool ranges_overlap(long long a, size_t as, long long b, size_t bs) {
 bool forward_memory(Function& f, size_t index, Meter& meter, OptimizeReport& report) {
     auto& b = f.blocks[index];
     std::map<std::string, size_t> defs; // name -> index of its stack/addr binding
-    using Key = std::pair<std::string, long long>;
+    // A canonical address for same-block forwarding. `slot` marks an address
+    // derived straight from a `stack` allocation: distinct slots are distinct
+    // storage, which is what lets a store to one slot keep the evidence for
+    // another (run 24a). Every other base — a parameter, a `gptr`, a loaded
+    // pointer — is opaque: two different names may address the same bytes, so
+    // a store through one of them clears the evidence instead of narrowing it.
+    // `dyn` records the first non-literal offset; SSA makes a name its
+    // identity, so `a[i]` read twice has one key.
+    struct Key {
+        bool slot = false;
+        std::string base;
+        long long off = 0;
+        std::string dyn;
+        auto operator<=>(const Key&) const = default;
+    };
     std::map<Key, std::pair<Value, unsigned>> stored;    // address -> stored value
     std::map<Key, std::pair<std::string, unsigned>> loaded; // address -> earlier load
     std::map<std::string, bool> gone;                   // erased load results
     auto resolve = [&](const Value& start) -> std::optional<Key> {
         Value cur = start;
-        long long off = 0;
+        Key key;
         for (int depth = 0; depth < 8; ++depth) {
             if (literal(cur))
                 return std::nullopt;
             auto it = defs.find(cur.text);
-            if (it == defs.end() || it->second >= b.bindings.size())
-                return std::nullopt;
+            if (it == defs.end() || it->second >= b.bindings.size()) {
+                key.base = cur.text; // opaque base, identity is the name
+                return key;
+            }
             const auto& d = b.bindings[it->second];
-            if (d.op == "stack")
-                return Key{cur.text, off};
+            if (d.op == "stack") {
+                key.slot = true;
+                key.base = cur.text;
+                return key;
+            }
             if (d.op != "addr" || d.args.size() != 2)
                 return std::nullopt;
-            if (!literal(d.args[1]))
-                return std::nullopt; // variable offset: unresolved
-            long long step = 0;
-            auto text = d.args[1].text;
-            auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), step);
-            if (ec != std::errc{} || ptr != text.data() + text.size())
-                return std::nullopt;
-            off += step;
+            if (literal(d.args[1])) {
+                long long step = 0;
+                auto text = d.args[1].text;
+                auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), step);
+                if (ec != std::errc{} || ptr != text.data() + text.size())
+                    return std::nullopt;
+                key.off += step;
+            } else if (key.dyn.empty()) {
+                key.dyn = d.args[1].text;
+            } else {
+                return std::nullopt; // two dynamic offsets: not canonical
+            }
             cur = d.args[0];
         }
         return std::nullopt;
@@ -957,29 +985,31 @@ bool forward_memory(Function& f, size_t index, Meter& meter, OptimizeReport& rep
         }
         if (inst.op == "store" && inst.args.size() >= 2) {
             auto k = resolve(inst.args[0]);
-            if (!k) {
+            if (!k || !k->slot) {
+                // A store through an opaque base may write anything, so it
+                // clears the evidence (this is exactly what the old resolver
+                // did for every non-stack base, by failing to resolve it).
                 stored.clear();
                 loaded.clear();
             } else {
-                // Same base, overlapping bytes: the store kills the fact.
-                // Same base with a disjoint range keeps its evidence —
-                // the store wrote elsewhere in the slot (run 24a). Another
-                // base is a different slot and stays.
+                // Same slot, overlapping bytes: the store kills the fact.
+                // Same slot with a disjoint range keeps its evidence — the
+                // store wrote elsewhere in the slot (run 24a). Another slot is
+                // different storage and stays.
                 auto span = byte_span(inst.width);
-                auto kills = [&](long long off, unsigned fact_width) {
-                    return ranges_overlap(k->second, span, off,
-                                          byte_span(fact_width));
+                auto kills = [&](const Key& fact, unsigned fact_width) {
+                    if (fact.slot != k->slot || fact.base != k->base)
+                        return false;
+                    if (fact.dyn != k->dyn)
+                        return true; // dynamic offsets cannot be compared
+                    return ranges_overlap(k->off, span, fact.off, byte_span(fact_width));
                 };
                 for (auto it = stored.begin(); it != stored.end();)
-                    it = it->first.first == k->first &&
-                                 kills(it->first.second, it->second.second)
-                             ? stored.erase(it)
-                             : std::next(it);
+                    it = kills(it->first, it->second.second) ? stored.erase(it)
+                                                            : std::next(it);
                 for (auto it = loaded.begin(); it != loaded.end();)
-                    it = it->first.first == k->first &&
-                                 kills(it->first.second, it->second.second)
-                             ? loaded.erase(it)
-                             : std::next(it);
+                    it = kills(it->first, it->second.second) ? loaded.erase(it)
+                                                            : std::next(it);
                 stored.emplace(*k, std::pair{inst.args[1], inst.width});
             }
             ++i;

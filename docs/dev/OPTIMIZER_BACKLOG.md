@@ -19,7 +19,7 @@ after the C0 fix (`143bedc`); every OPT number below is post-fix._
 | C3 | Native `and/or/xor/shl/sar/shr` ops | exp04, exp05, exp14 | kills helper ladders | M | low | done 2026-12-25 |
 | C4 | Scaled addressing (`addr` with scale) | all loops (`mul i,8`) | every access | S–M | low | open |
 | C5 | Tail self-recursion → loop jump in emitter | exp12 | recursion-heavy code | S | low | done (join-wrap in `emit_fn`; exp12 rec OPT 0 self-calls, 25 = loop) |
-| C6 | Load GVN/CSE | exp03 | hot loops | M | med (aliasing) | open (maturity) |
+| C6 | Load GVN/CSE | exp03 | hot loops | M | med (aliasing) | **done 2026-12-25** (`forward_memory` opaque-base keys + `pure(addr)`) |
 | C7 | Divmod-pair fusion + helper specialization | exp06, exp04 | formatting/indexing | M | low | open (backend bring-up) |
 | C8 | Aggregate/array params: no stack copies | exp08, exp03 | ABI — **decide before freeze!** | M | med | **decided 2026-12-25** (ptr+extent, elide read-only copies); impl. with backend |
 | C9 | Match emission as range tree / switch | exp02, exp17 | dispatch | M | low | open (backend bring-up) |
@@ -133,6 +133,47 @@ fails on wrong answers; keep new passes covered by it.
   Emitter-side hash-cons of `addr`+`load` in straight-line regions
   (conservative on store/call/trap) or full GVN later.
   _Test:_ exp03 AoS OPT loads 7→4 without source changes.
+  **Done 2026-12-25 in the optimizer, not the emitter.** The rewrite was
+  already written: `forward_memory` keeps `stored`/`loaded` fact maps
+  keyed by `(base, offset)` and its `loaded` map IS load CSE. It never
+  fired outside local slots because `resolve()` accepted only chains
+  bottoming out at a `stack` allocation (or an `addr` with a literal
+  offset), so a pointer PARAMETER — every `p.x` in a struct accessor —
+  resolved to nothing and both the store-forward and the load-reuse path
+  were skipped. The key is now a canonical address: a `slot` flag, a base
+  name, a literal offset and the name of a non-literal offset. A base
+  with no definition in the block (a parameter, a `gptr`, a loaded
+  pointer) is *opaque*: the name is its identity, so two loads at
+  `(p, 0)` and `(p, 8)` are two addresses, and `addr %p, %i` twice is one
+  address because SSA makes `%i` its own identity. Invalidation is the
+  part that must not be relaxed: a store is narrowed only when its
+  address resolves to a `slot`, where disjointness is real (the run-24a
+  byte-range rule, unchanged); a store through an opaque base — which may
+  write anywhere — clears both maps, exactly what the old resolver did to
+  everything by failing. Calls and `vstore`s clear as before. `addr` also
+  joins `pure()`: pointer arithmetic reads no memory and traps on
+  nothing, so two identical addresses are one value and an unused one may
+  disappear (that is where most of the corpus win is).
+  Measured on the real emitted program: the `.pie` dot product
+  `p.x*p.x + p.y*p.y` compiles to `@dot(%p: ptr)` with four `addr`s and
+  four `load`s, and `air4 optimize` now returns two of each with
+  `mul %x,%x` — 4+4 → 2+2, no source change. Corpus (`make
+  test-opt-gate`, baseline untouched): movement **1540 → 2125**
+  bindings, of which the address CSE alone accounts for 2059 (measured by
+  reverting only the opaque-base key) and the load reuse the remaining
+  66; joins, transfers, callis, misplaced, traps, mergeable, hose pushes
+  and performs are all unchanged, i.e. the win is loads and addresses and
+  nothing else moved. Gates: `AIR/tests/optimize.cpp` 585 programs /
+  132,032 oracle observations, and the shape fixtures run against the
+  independent oracle through a caller that allocates the struct, so the
+  loads read real memory on both sides — AoS 4→2 loads (and 4→2 addrs),
+  one dynamic offset twice 2→1, two different dynamic offsets still 2, a
+  store through a SECOND opaque pointer keeps 2 (it may alias), a call
+  keeps 2, and `OptimizeBudget{.no_mem = true}` puts the four loads back.
+  Reverting the resolver to its old `nullopt` makes the suite fail at
+  `C6: repeated loads through a pointer survived`. The W4064 emission
+  advisory still fires on the duplicate-load shape; it is now a hint the
+  optimizer discharges, and retiring it is a separate pfront change.
 - **C7 — divmod pairs run two software ladders.** Same-divisor
   `sdiv`/`smod` → `r = x − q*d` fusion in LAIR opt (backend `divrem`
   later). _Test:_ exp06 naive OPT ≈ tuned (57).
@@ -269,10 +310,13 @@ fails on wrong answers; keep new passes covered by it.
    kernel addition while the kernel is young, C13 `select` design.
 2. **With backend bring-up:** C2 (emitter-side bounds elision while
    facts are in hand), C7 (or backend `divrem`), C9 (range tree).
-3. **Optimizer maturity:** ~~C10~~ and ~~C11~~ done 2026-12-25 — each
-   validated by its HTP pair converging. C6 (load GVN/CSE) is the next one
-   that needs no backend; C9 (match → range tree) is emitter-side and also
-   backend-free, but it rewrites AIR 4 dispatch, so it has to hold the
+3. **Optimizer maturity:** ~~C10~~, ~~C11~~ and ~~C6~~ done 2026-12-25 —
+   each validated by its HTP pair converging (C6 additionally by the
+   corpus movement, 1540 → 2125). What is left without a backend: C4
+   (scaled addressing — it changes `addr`'s arity, so it lands with the
+   C6 key in hand), C13 (`select`), C14 (inline small pure helpers in
+   loops), and C9 (match → range tree), which is emitter-side and also
+   backend-free but rewrites AIR 4 dispatch, so it has to hold the
    497-source corpus and the conformance cases while it moves.
 
 ## What is already good (don't break it)

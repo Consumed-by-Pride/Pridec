@@ -206,6 +206,19 @@ std::vector<std::string> op_blocks(const Module& m, const std::string& fn,
     return labels;
 }
 
+// How many bindings in one function name `op`. Load reuse is invisible to the
+// size gate (a dropped binding is already charged inside the budget), so C6
+// observes the count directly instead of inferring it.
+size_t count_op(const Module& m, const std::string& fn, const std::string& op) {
+    size_t n = 0;
+    for (const auto& f : m.functions)
+        if (f.name == fn)
+            for (const auto& b : f.blocks)
+                for (const auto& inst : b.bindings)
+                    n += inst.op == op ? 1 : 0;
+    return n;
+}
+
 // A literal whose bit pattern stays in range for `width`.
 std::string val_operand(unsigned width) {
     static std::mt19937_64 pick(0x11A1B2);
@@ -729,6 +742,127 @@ int main() {
                     ++checks;
                 }
             ++cases;
+        }
+        // C6: one redundant load is one value, whether its address came from a
+        // `stack` slot or from a pointer the pass cannot resolve. Until C6 the
+        // resolver refused every non-`stack` base, so the emitter's spelling of
+        // `p.x * p.x` — two `addr`s and two `load`s per field — kept all four
+        // loads. The fixtures allocate the object in `@g` and pass its address,
+        // so the oracle reads real memory on both sides of the rewrite.
+        {
+            const std::string aos =
+                "lair 4.0;module @m{"
+                "fn @f(%p:ptr)->i64{^entry:%a0 = addr %p, 0 : ptr; %l0 = load %a0 : i64; "
+                "%a1 = addr %p, 0 : ptr; %l1 = load %a1 : i64; "
+                "%a2 = addr %p, 8 : ptr; %l2 = load %a2 : i64; "
+                "%a3 = addr %p, 8 : ptr; %l3 = load %a3 : i64; "
+                "%m0 = mul %l0, %l1 : i64; %m1 = mul %l2, %l3 : i64; "
+                "%s = add %m0, %m1 : i64; ret %s;}"
+                "fn @g(%x:i64,%y:i64)->i64{^entry:%b = stack 16 : ptr; %z = addr %b, 0 : ptr; "
+                "%q = addr %b, 8 : ptr; %s0 = store %z, %x : i64; %s1 = store %q, %y : i64; %r = call @f(%b) : i64; ret %r;}}";
+            auto plain = lower(aos);
+            auto optimized = lower(aos);
+            auto report = optimize(optimized, {10000000, 1000000});
+            verify(optimized);
+            if (count_op(plain, "@f", "load") != 4)
+                throw std::runtime_error("C6: the fixture does not start with four loads");
+            if (count_op(optimized, "@f", "load") != 2 ||
+                count_op(optimized, "@f", "addr") != 2)
+                throw std::runtime_error("C6: repeated loads through a pointer survived\n" +
+                                         write(optimized));
+            if (!report.forwarded)
+                throw std::runtime_error("C6: no load was reported as reused");
+            for (uint64_t x = 0; x < 16; ++x)
+                for (uint64_t y = 0; y < 16; ++y) {
+                    auto got = result(optimized, {x, y}, "@g");
+                    if (got != result(plain, {x, y}, "@g"))
+                        throw std::runtime_error("C6: load reuse changed an observation\n" +
+                                                 write(optimized));
+                    if (got != std::optional<uint64_t>{x * x + y * y})
+                        throw std::runtime_error("C6: the fixture does not compute x*x+y*y");
+                    ++checks;
+                }
+            // `no_mem` disables the reuse: the four loads come back and the
+            // module still answers the same.
+            auto disabled = lower(aos);
+            optimize(disabled, {10000000, 1000000, false, /*no_mem=*/true});
+            if (count_op(disabled, "@f", "load") != 4)
+                throw std::runtime_error("C6: no_mem did not disable load reuse\n" +
+                                         write(disabled));
+            for (uint64_t x = 0; x < 16; ++x)
+                if (result(disabled, {x, x + 1}, "@g") != std::optional<uint64_t>{x * x + (x + 1) * (x + 1)})
+                    throw std::runtime_error("C6: the disabled pass changed an observation");
+            ++cases;
+        }
+        {
+            // Resolving an unknown base must not make the pass assume that
+            // address did not change. A store through a second opaque pointer
+            // may alias the first and a call may write anywhere, so both keep
+            // the second load. The same shape with the alias removed (the last
+            // entry) reuses it, so the fixtures themselves are the control.
+            auto agrees = [&](const std::string& source, const std::string& entry, size_t nargs,
+                              size_t expect_loads) {
+                auto plain = lower(source);
+                auto optimized = lower(source);
+                optimize(optimized, {10000000, 1000000});
+                verify(optimized);
+                if (count_op(optimized, "@f", "load") != expect_loads)
+                    throw std::runtime_error("C6: expected " + std::to_string(expect_loads) +
+                                             " loads, found " +
+                                             std::to_string(count_op(optimized, "@f", "load")) +
+                                             "\n" + write(optimized));
+                std::mt19937_64 random(0xC6C6C6);
+                for (size_t k = 0; k < 32; ++k) {
+                    std::vector<uint64_t> args;
+                    for (size_t i = 0; i < nargs; ++i)
+                        args.push_back(random() % 16);
+                    auto before = result(plain, args, entry);
+                    auto after = result(optimized, args, entry);
+                    if (before != after)
+                        throw std::runtime_error("C6: a barrier was crossed\n" + write(optimized));
+                    ++checks;
+                }
+                ++cases;
+            };
+            // 1: a store through `%q` may write `%p`'s cell — the second load
+            //    stays, and the pair still sees `x` then `9`.
+            agrees("lair 4.0;module @m{"
+                   "fn @f(%p:ptr,%q:ptr)->i64{^entry:%a0 = addr %p, 0 : ptr; "
+                   "%l0 = load %a0 : i64; %a1 = addr %q, 0 : ptr; %st = store %a1, 9 : i64; "
+                   "%a2 = addr %p, 0 : ptr; %l1 = load %a2 : i64; "
+                   "%s = add %l0, %l1 : i64; ret %s;}"
+                   "fn @g(%x:i64)->i64{^entry:%b = stack 8 : ptr; %z = addr %b, 0 : ptr; "
+                   "%s0 = store %z, %x : i64; %r = call @f(%b, %b) : i64; ret %r;}}",
+                   "@g", 1, 2);
+            // 2: a call may write anywhere, so it clears the evidence too.
+            agrees("lair 4.0;module @m{"
+                   "fn @h(%x:i64)->i64{^entry:ret %x;}"
+                   "fn @f(%p:ptr)->i64{^entry:%a0 = addr %p, 0 : ptr; %l0 = load %a0 : i64; "
+                   "%c = call @h(%l0) : i64; %a1 = addr %p, 0 : ptr; %l1 = load %a1 : i64; "
+                   "%s = add %l0, %l1 : i64; ret %s;}"
+                   "fn @g(%x:i64)->i64{^entry:%b = stack 8 : ptr; %z = addr %b, 0 : ptr; "
+                   "%s0 = store %z, %x : i64; %r = call @f(%b) : i64; ret %r;}}",
+                   "@g", 1, 2);
+            // 3: two different dynamic offsets are two addresses.
+            agrees("lair 4.0;module @m{"
+                   "fn @f(%p:ptr,%i:i64,%j:i64)->i64{^entry:%a0 = addr %p, %i : ptr; "
+                   "%l0 = load %a0 : i64; %a1 = addr %p, %j : ptr; %l1 = load %a1 : i64; "
+                   "%s = add %l0, %l1 : i64; ret %s;}"
+                   "fn @g(%x:i64,%i:i64,%j:i64)->i64{^entry:%b = stack 64 : ptr; "
+                   "%q0 = addr %b, %i : ptr; %s0 = store %q0, %x : i64; "
+                   "%q1 = addr %b, %j : ptr; %s1 = store %q1, 7 : i64; "
+                   "%r = call @f(%b, %i, %j) : i64; ret %r;}}",
+                   "@g", 3, 2);
+            // 4: the same dynamic offset twice is one address — the pass keys
+            //    on the offset's name, and SSA makes that name its identity.
+            agrees("lair 4.0;module @m{"
+                   "fn @f(%p:ptr,%i:i64)->i64{^entry:%a0 = addr %p, %i : ptr; "
+                   "%l0 = load %a0 : i64; %a1 = addr %p, %i : ptr; %l1 = load %a1 : i64; "
+                   "%s = add %l0, %l1 : i64; ret %s;}"
+                   "fn @g(%x:i64,%i:i64)->i64{^entry:%b = stack 64 : ptr; "
+                   "%q0 = addr %b, %i : ptr; %s0 = store %q0, %x : i64; "
+                   "%r = call @f(%b, %i) : i64; ret %r;}}",
+                   "@g", 2, 1);
         }
         // C1/C3 under the same differential oracle. The six native bitwise and
         // shift ops plus the signed compare landed 2026-12-25 with pinned
