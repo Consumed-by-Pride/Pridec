@@ -15,8 +15,8 @@ struct Range {
 Range range_union(Range a, Range b);
 std::optional<Range> range_intersect(Range a, Range b);
 
-// Forward unsigned-interval facts for one verified LAIR function, in the
-// spirit of the branch-local refinements in LAIR/regions.md. Each reachable
+// Forward unsigned-interval facts for one verified LAIR function; see
+// LAIR/analysis.md for the transfer, refinement and widening rules. Each reachable
 // block entry records a sound range for every value available there. A
 // comparison named as branch condition refines its tested operand along the
 // matching edge. Block parameters take the interval hull of incoming edge

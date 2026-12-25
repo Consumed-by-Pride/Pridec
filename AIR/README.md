@@ -1,6 +1,6 @@
 # AIR 4 · a language for describing computation
 
-**Draft 0.2 — standalone C++23 reference core, not frozen.** This directory is the independent development area for AIR 4.0 and [LAIR 4.0](LAIR/README.md). The production compiler still uses frozen AIR 3.1. Its two profiles, tools, tests and CLI are unchanged. Do not pass these examples to the 3.1 reader.
+**Draft 0.2 — standalone C++23 reference core, not frozen.** This directory is the independent development area for AIR 4.0 and [LAIR 4.0](LAIR/README.md). The production compiler's default output is AIR 4.0 text (the AIR 3.1 path is retired under `legacy/`). Do not pass these examples to the archived 3.1 reader.
 
 An intermediate representation (IR) is a language between the one a programmer writes and the one a machine executes. Here there are two because they answer different questions:
 
@@ -11,7 +11,7 @@ An intermediate representation (IR) is a language between the one a programmer w
 
 Pride is the first intended producer, not a required dependency. Someone writing a small language can emit AIR, or emit LAIR directly if they already know the representations and control flow. A handwritten file has exactly the same obligations as compiler output.
 
-**How they optimize:** the opt-in path first folds and reuses safe pure expressions while AIR's structured regions remain explicit; after lowering, LAIR applies dominance-aware cleanup and branch facts. Selected-region e-graphs and regional scheduling remain design proposals, not current behavior. The default path runs neither optimizer. See the [optimization design](specs/optimization.md) and [illustrated LAIR example](LAIR/regions.md).
+**How they optimize:** the opt-in path first folds and reuses safe pure expressions while AIR's structured regions remain explicit (including cut elimination and tree rewrites); after lowering, LAIR applies jump threading, dominance-aware cleanup, a per-block e-graph and branch facts. The default path runs neither optimizer. See the [optimization design](specs/optimization.md), the [LAIR optimizer stages](LAIR/README.md#optimization-stage) and the [range-facts analysis](LAIR/analysis.md).
 
 ## Try it (Linux, from this directory)
 
@@ -44,7 +44,7 @@ make test-c3 C3C=c3c       # optional: C3 compiler on PATH or absolute path
 
 `check` is silent on success. `fmt` and `lower` verify before printing to stdout; `lower` additionally verifies the resulting LAIR graph. `-` reads stdin. Exit 0 means success, 1 invalid input, 2 usage, I/O or internal error. Failures go to stderr. `diagnostics` and `recover` are queries: malformed text returns a successful JSON report on stdout; use `check` as the validation gate. Use a separate output path; shell redirection truncates files before the tool starts.
 
-See [syntax services](SYNTAX.md) for incremental edits, fragments, completions, checked repairs, semantic token and selection projections, call-graph queries, advisory lint and comment-preserving spacing edits; see the [implementation map and C ABI](IMPLEMENTATION.md) for embedding. The reference implements the draft integer/control core, not dialects, e-graphs, SSI analysis or a backend. The bounded evaluator is test-only.
+See [syntax services](SYNTAX.md) for incremental edits, fragments, completions, checked repairs, semantic token and selection projections, call-graph queries, advisory lint and comment-preserving spacing edits; see the [implementation map and C ABI](IMPLEMENTATION.md) for embedding. The reference implements the full draft core — both optimizer stages (including the per-block LAIR e-graph), range-facts analysis, and the syntax services — but no dialects beyond the kernel and no backend. The bounded evaluator is test-only.
 
 ## Read your first pair
 

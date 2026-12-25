@@ -555,7 +555,7 @@ int main() {
         }
         // A duplicated comparison that a dominating branch already decided
         // folds to the proven bit, and its branch collapses to a jump. The
-        // probe graph matches LAIR/regions.md: input 16 must still trap in
+        // probe graph matches LAIR/analysis.md: input 16 must still trap in
         // the original and the optimized program alike.
         {
             std::string text = "lair 4.0;module @m{pub fn @f(%x:i8)->i8{"

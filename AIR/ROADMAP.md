@@ -16,7 +16,7 @@ Next, lower serialized AIR in a separate process and compare behavior against in
 
 ### Optimization checkpoint
 
-Keep the direct route as the comparison baseline. Implement [bounded AIR search](specs/optimization.md) and [LAIR branch facts and regional dependencies](LAIR/regions.md) as independently switchable experiments. Test hostile growth, insufficient fuel and invalidation before evaluating profitability. Do not enable them by default based on a smaller example alone.
+Keep the direct route as the comparison baseline. The bounded AIR search and the LAIR optimizer (including [range facts](LAIR/analysis.md)) are implemented as independently switchable passes; wider program-level search remains an experiment. Test hostile growth, insufficient fuel and invalidation before evaluating profitability. Do not enable new search by default based on a smaller example alone.
 
 ## 3. Expand by semantic dependencies, not by copying an opcode list
 

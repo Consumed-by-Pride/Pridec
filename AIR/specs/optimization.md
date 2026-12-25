@@ -1,6 +1,6 @@
 # Optimization architecture · draft 0.2
 
-**Decision:** two file formats, not a pipeline of graph formats. Each layer owns one program. The optimizer asks for extra views of a particular region when it has a question to answer. Discarding every view must leave a valid program. The e-graph and regional scheduling designs below remain proposals, not implemented features or timing claims. The current opt-in pipeline has two bounded passes: a structured-AIR pass runs before lowering, followed by LAIR cleanup and branch-fact simplification.
+**Decision:** two file formats, not a pipeline of graph formats. Each layer owns one program. The optimizer asks for extra views of a particular region when it has a question to answer. Discarding every view must leave a valid program. The opt-in pipeline is implemented in two bounded stages: a structured-AIR pass runs before lowering (folding, cut elimination, tree rewrites, late scheduling), followed by the LAIR pass (jump threading, dominance-aware cleanup, a per-block e-graph, branch-fact simplification). Wider designs sketched below — selected-region search on the AIR side, richer placement — remain proposals, not implemented features; the implemented passes are described under "Implemented conservative passes" and in [the LAIR analysis note](../LAIR/analysis.md).
 
 | | AIR: which computation? | LAIR: which facts hold here, and what can move? |
 |---|---|---|
@@ -36,7 +36,7 @@ High-level dialect fusion, specialization, handler simplification and equivalent
 
 ## LAIR: specialize facts, not paths
 
-Use [extended SSI and regional dependencies](../LAIR/regions.md) on the concrete graph. Do not serialize the AIR e-graph or depend on its identity maps. If the producer supplies no region hints, a standalone LAIR reader must still work. A downstream analysis reconstructs only what it needs from validated control flow.
+Use the [implemented range-facts analysis](../LAIR/analysis.md) on the concrete graph: branch-refined unsigned intervals with back-edge widening, recomputed from scratch each optimizer round. (An earlier SSI/regional-dependency design for this layer was never implemented as described there; the analysis note records what replaced it.) Do not serialize the AIR e-graph or depend on its identity maps. If the producer supplies no region hints, a standalone LAIR reader must still work. A downstream analysis reconstructs only what it needs from validated control flow.
 
 Borrow the useful idea from Sea of Nodes: a pure node can have more than one legal position. In the first scheduling experiment, move only within a selected block, after all operands and before the first use, without crossing a barrier. Keep control transfers fixed. This requires no third persistent graph and no whole-function rescheduling. More aggressive placement needs a separate justification and measurements.
 
@@ -63,5 +63,5 @@ Compare identical inputs and toolchain settings: direct path, AIR search only, L
 - Ordinary small files with no matching rule: zero e-graph nodes. Fast mode: zero optional views even for a hot candidate.
 - Repeated expressions with many failed matches and cyclic equations: exhaust work predictably, never extract a cycle. Run again with zero and tiny budgets.
 - Thousands of small functions: assert total charged work stays within the module allowance. Grow a chain of diamonds: no complete-path enumeration or automatic block cloning.
-- Changing loop bounds, parallel edges and irreducible control: run the [LAIR counterexamples](../LAIR/regions.md). No branch-local fact may escape its valid context.
+- Changing loop bounds, parallel edges and irreducible control: run the [facts regression probes](../LAIR/analysis.md#soundness-obligations-tested). No branch-local fact may escape its valid context.
 - Reject a default-on proposal without a measured front-end cost distribution and an owner-approved regression budget. Numerical thresholds are intentionally unset until there is a real baseline.

@@ -151,11 +151,14 @@ void Grammar::lair() {
     add(R::LairOperation, {R::Conversion, R::LairValue});
     add(R::LairOperation, {T::Load, R::LairValue});
     add(R::LairOperation, {T::VLoad, R::LairValue});
+    add(R::LairOperation, {T::Stack, R::LairValue});
     add(R::LairOperation, {T::Store, R::LairValue, T::Comma, R::LairValue});
     add(R::LairOperation, {T::VStore, R::LairValue, T::Comma, R::LairValue});
     add(R::LairOperation, {T::Addr, R::LairValue, T::Comma, R::LairValue});
     add(R::LairOperation, {T::Call, {T::Global, U::Callee}, R::LairArguments});
+    add(R::LairOperation, {T::Calli, R::LairArguments});
     add(R::LairOperation, {T::Gptr, {T::Global, U::Storage}});
+    add(R::LairOperation, {T::Fnptr, {T::Global, U::Callee}});
     add(R::LairOperation, {T::Asm, T::String, T::Comma, T::String, T::Comma, R::LairArguments});
     add(R::LairValue, {{T::Local, U::Operand}});
     add(R::LairValue, {T::Integer});

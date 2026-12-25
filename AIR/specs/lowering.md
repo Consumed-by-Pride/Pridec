@@ -24,6 +24,8 @@ The [optional optimizer](optimization.md) may transform verified AIR before this
 | `join ^k(params) { K } in { C }` | Create block `^K(params):`. Translate C **in the current block** and K in the new block with its parameters. Both bodies can jump to K. Declaring a join does not execute it. |
 | `trap;` | Emit `trap;`. No successor or dummy return. |
 
+Every binding not listed above — `vload`, `vstore`, `stack`, `fnptr`, `calli`, `gptr`, `asm`, the float conversions and comparisons — is copied unchanged (lowering moves the binding list wholesale); only its LAIR annotation is re-spelled per the [LAIR rules](../LAIR/README.md#types-and-the-annotation). Extern functions keep their signatures and gain no body; globals copy with bare initializers. Generated block names are `^entry`, then `^b1`, `^b2`, … in allocation order — the hand-named blocks in `LAIR/examples/` are author-chosen equivalents, not lowerer output.
+
 Well-scoped captures dominate their reachable uses: all incoming edges to a join arise within the scope where its captured values already exist. This property would not hold for arbitrary escaping continuations. Do not apply this rule to a future resumable effect without a separate lowering argument.
 
 ## Worked trace: sum(3)
