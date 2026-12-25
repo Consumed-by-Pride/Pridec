@@ -14,7 +14,7 @@ after the C0 fix (`143bedc`); every OPT number below is post-fix._
 | # | Change | Evidence | Impact | Effort | Risk | Status |
 |---|--------|----------|--------|--------|------|--------|
 | **C0** | Optimizer deleted runtime-bound loops | exp18, exp24 | correctness | S | — | **DONE — `143bedc`** |
-| C1 | Native signed compares (`slt`) | exp01/11/15 bias adds | every loop header | M | low | open |
+| C1 | Native signed compares (`slt`) | exp01/11/15 bias adds | every loop header | M | low | **done 2026-12-25** |
 | C2 | Bounds-check elision via dominance/facts | exp01, exp11 | every indexed access | M | med | open (backend bring-up) |
 | C3 | Native `and/or/xor/shl/sar` ops | exp04, exp05, exp14 | kills helper ladders | M | low | open |
 | C4 | Scaled addressing (`addr` with scale) | all loops (`mul i,8`) | every access | S–M | low | open |
@@ -82,6 +82,17 @@ fails on wrong answers; keep new passes covered by it.
   bias add runs per iteration forever. Add `slt` to AIR 4 + LAIR (verifier
   rule trivial, backend maps 1:1 to `icmp slt`). _Test:_ exp01 naive OPT
   drops 2 `add`s from the header.
+  **Done 2026-12-25:** `slt` in AIR 4 + LAIR (token/grammar via
+  `primitive()`, verifier float-rejection, const folds in both
+  optimizers + e-graph, facts signed transfer/refinement, specs);
+  emitter `emit_cmp` emits `slt` for signed ordered compares
+  (`emit_bias` deleted). exp01 naive: bias adds 0 in .air/.opt,
+  opt 25->24 lines. Known limit: facts loses the bias-alias
+  refinement chain (two-interval signed sets are not representable
+  as one unsigned range) — 2 corpus files rose by <=3 bindings
+  (re-recorded in BASELINE.tsv; movement 3415->1540 as `lower`
+  shed the bias adds). Signed-shadow ranges are the follow-up if
+  C2 needs them.
 - **C2 — bounds traps are emitted unconditionally.** The loop header
   proves `i < 16` yet the body still traps per iteration; literal indices
   are discharged (16 traps → 0), runtime ones are not, and `assume` is
@@ -186,7 +197,7 @@ fails on wrong answers; keep new passes covered by it.
 
 1. **Now, pre-backend, cheap:** ~~C5~~ (done), ~~C12~~ (done),
    ~~C8 decision~~ (done 2026-12-25: ptr+extent, elide read-only
-   copies), C1+C3+C4
+   copies), ~~C1~~ done, C3+C4
    kernel additions while the kernel is young, C13 `select` design.
 2. **With backend bring-up:** C2 (emitter-side bounds elision while
    facts are in hand), C7 (or backend `divrem`), C9 (range tree).

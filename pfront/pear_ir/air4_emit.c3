@@ -229,7 +229,7 @@ fn void buf_free(Buf* b)
 // ── types ───────────────────────────────────────────────────────────────────
 
 // AIR 4's kernel is i1|i8|i16|i32|i64. Signedness is a Pfront notion kept
-// alongside the bitvector so signed comparisons can be biased onto ult.
+// alongside the bitvector; signed comparisons emit slt.
 // A pointee a `ptr` remembers: the IR's `ptr` carries none, and an
 // unannotated `let q = p` must still know what a later `*q` loads. Lives in
 // Ctx's pool so TyInfo stays small — it is copied through every Val.
@@ -2144,32 +2144,8 @@ fn Val emit_ne0(Ctx* c, Val v, char* preferred)
     return emit_not_i1(c, val_name(eqn, ty_i1()), preferred);
 }
 
-fn Val emit_bias(Ctx* c, Val v, char* prefix, int* counter)
-{
-    char* nm = fresh_prefixed(c, prefix, counter);
-    if (c.err != null) { return v; }
-    ulong half = 0;
-    if (v.ty.width == 8) { half = 128; }
-    else if (v.ty.width == 16) { half = 32768; }
-    else if (v.ty.width == 32) { half = 2147483648; }
-    else if (v.ty.width == 64) { half = 9223372036854775808; }
-    char[160] vs;
-    val_str(&v, &vs[0], 160);
-    char[80] bias;
-    snprintf(&bias[0], 80, "%llu:%s", half, &v.ty.air[0]);
-    emit_indent(c);
-    emit_s(c, "let %");
-    emit_s(c, nm);
-    emit_s(c, " = add(");
-    emit_s(c, &vs[0]);
-    emit_s(c, ", ");
-    emit_s(c, &bias[0]);
-    emit_s(c, ");\n");
-    return val_name(nm, v.ty);
-}
-
 // eq / ne / lt / le / gt / ge over the unified operand type. Signed ordered
-// comparisons bias both operands by 2^(N-1) and use unsigned ult.
+// comparisons emit slt; unsigned ordered comparisons emit ult.
 fn Val emit_cmp(Ctx* c, int op, Val l, Val r, char* preferred, Node* at)
 {
     TyInfo ot;
@@ -2223,12 +2199,6 @@ fn Val emit_cmp(Ctx* c, int op, Val l, Val r, char* preferred, Node* at)
         emit_s(c, ");\n");
         return val_name(fcmpn, ty_i1());
     }
-    if (signed_cmp)
-    {
-        l = emit_bias(c, l, "air4_lhs_bias_", &c.lhs_n);
-        r = emit_bias(c, r, "air4_rhs_bias_", &c.rhs_n);
-        if (c.err != null) { return val_lit(0, ty_i1(), true); }
-    }
     char[160] ls;
     char[160] rs;
     val_str(&l, &ls[0], 160);
@@ -2259,19 +2229,19 @@ fn Val emit_cmp(Ctx* c, int op, Val l, Val r, char* preferred, Node* at)
     else if (t == Tk.TOKEN_LTEQ) { copy_str(&a[0], 160, &rs[0]); copy_str(&b[0], 160, &ls[0]); negated = true; }
     else { copy_str(&a[0], 160, &ls[0]); copy_str(&b[0], 160, &rs[0]); negated = true; }
 
-    char* ultn = fresh(c, negated ? null : preferred);
+    char* cmpn = fresh(c, negated ? null : preferred);
     if (c.err != null) { return val_lit(0, ty_i1(), true); }
     emit_indent(c);
     emit_s(c, "let %");
-    emit_s(c, ultn);
-    emit_s(c, " = ult(");
+    emit_s(c, cmpn);
+    emit_s(c, signed_cmp ? " = slt(" : " = ult(");
     emit_s(c, &a[0]);
     emit_s(c, ", ");
     emit_s(c, &b[0]);
     emit_s(c, ");\n");
-    Val ultv = val_name(ultn, ty_i1());
-    if (!negated) { return ultv; }
-    return emit_not_i1(c, ultv, preferred);
+    Val cmpv = val_name(cmpn, ty_i1());
+    if (!negated) { return cmpv; }
+    return emit_not_i1(c, cmpv, preferred);
 }
 
 // ── shallow type inference (for unannotated control-flow bindings) ──────────

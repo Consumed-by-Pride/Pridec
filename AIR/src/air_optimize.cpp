@@ -15,7 +15,7 @@ bool conversion(const string& op) {
            op == "fptoui" || op == "bitcast";
 }
 bool primitive(const string& op) {
-    return op == "add" || op == "sub" || op == "mul" || op == "eq" || op == "ult";
+    return op == "add" || op == "sub" || op == "mul" || op == "eq" || op == "ult" || op == "slt";
 }
 uint64_t bits(const Value& value) {
     uint64_t result = 0;
@@ -178,6 +178,16 @@ void resolve(Value& value, const Scope& scope, Meter& meter, bool conversion_inp
     if (auto found = scope.values.find(value.text); found != scope.values.end())
         value = found->second;
 }
+// The signed value of a bit pattern at the given width: sign-extend from
+// bit width-1. Callers gate the width to 1..64.
+int64_t signed_value(uint64_t value, unsigned width) {
+    if (width >= 64)
+        return static_cast<int64_t>(value);
+    value &= mask(width);
+    if (value & (uint64_t{1} << (width - 1)))
+        return static_cast<int64_t>(value) - (static_cast<int64_t>(1) << width);
+    return static_cast<int64_t>(value);
+}
 std::optional<std::pair<Value, bool>> simplify(const Binding& binding, Meter& meter) {
     if (!primitive(binding.op) || binding.args.size() != 2)
         return {};
@@ -200,7 +210,11 @@ std::optional<std::pair<Value, bool>> simplify(const Binding& binding, Meter& me
             result = (a * b) & mask(binding.width);
         else if (binding.op == "eq")
             result = a == b;
-        else
+        else if (binding.op == "slt") {
+            if (binding.width < 1 || binding.width > 64)
+                return {};
+            result = signed_value(a, binding.width) < signed_value(b, binding.width) ? 1 : 0;
+        } else
             result = a < b;
         return std::pair{constant(binding, result), true};
     }

@@ -50,7 +50,7 @@ string quote(std::string_view text) {
     }
     return out + "\"";
 }
-bool comparison(const string& op) { return op == "eq" || op == "ult"; }
+bool comparison(const string& op) { return op == "eq" || op == "ult" || op == "slt"; }
 bool arithmetic(const string& op) { return op == "add" || op == "sub" || op == "mul"; }
 } // namespace
 
@@ -256,6 +256,36 @@ struct Facts::State {
                 return {0, 0};
             return {0, 1};
         }
+        if (inst.op == "slt") {
+            // Signed result range from the unsigned operand intervals:
+            // an interval wholly on one side of the sign bit converts
+            // exactly; one straddling it carries no signed information.
+            if (!is_int_width(width))
+                return {0, 1};
+            uint64_t sign = uint64_t{1} << (width - 1);
+            auto pattern = [&](uint64_t p) -> int64_t {
+                if (width >= 64)
+                    return static_cast<int64_t>(p);
+                if (p & sign)
+                    return static_cast<int64_t>(p - (uint64_t{1} << width));
+                return static_cast<int64_t>(p);
+            };
+            auto signed_range = [&](const Range& r) -> std::optional<std::pair<int64_t, int64_t>> {
+                if (r.hi < sign)
+                    return std::pair{static_cast<int64_t>(r.lo), static_cast<int64_t>(r.hi)};
+                if (r.lo >= sign)
+                    return std::pair{pattern(r.lo), pattern(r.hi)};
+                return std::nullopt;
+            };
+            auto sa = signed_range(l), sb = signed_range(r);
+            if (!sa || !sb)
+                return {0, 1};
+            if (sa->second < sb->first)
+                return {1, 1};
+            if (sa->first >= sb->second)
+                return {0, 0};
+            return {0, 1};
+        }
         uint64_t max = max_of(width);
         if (l.singleton() && r.singleton()) {
             uint64_t value = inst.op == "add"   ? l.lo + r.lo
@@ -301,7 +331,43 @@ struct Facts::State {
         if (t.constant > max)
             throw std::logic_error("range analysis saw an out-of-range comparison");
         std::optional<Range> allowed;
-        if (t.op == "ult") {
+        bool unsigned_order = t.op == "ult";
+        if (t.op == "slt") {
+            // Signed order over bit patterns: within one sign class,
+            // pattern order == signed order, so the unsigned refinement
+            // applies verbatim. Across classes, half the slot/sign cases
+            // are a single pattern interval (refined below); the rest
+            // span two intervals and do not refine.
+            if (!is_int_width(t.width))
+                return;
+            uint64_t sign = uint64_t{1} << (t.width - 1);
+            auto cur = env.find(t.subject);
+            if (cur == env.end())
+                return;
+            bool const_neg = t.constant >= sign;
+            bool same_side = (cur->second.hi < sign && !const_neg) ||
+                             (cur->second.lo >= sign && const_neg);
+            if (same_side) {
+                unsigned_order = true;
+            } else if (t.subject_left) { // subject < K, mixed signs
+                if (slot == 0 && const_neg && t.constant > sign)
+                    allowed = Range{sign, t.constant - 1};
+                else if (slot == 1 && !const_neg)
+                    allowed = Range{t.constant, sign - 1};
+            } else { // K < subject, mixed signs
+                if (slot == 0 && !const_neg && t.constant + 1 < sign)
+                    allowed = Range{t.constant + 1, sign - 1};
+                else if (slot == 1 && const_neg)
+                    allowed = Range{sign, t.constant};
+            }
+            if (!unsigned_order) {
+                // No single interval, or one disjoint from the subject's
+                // range (branch unreachable here): stay sound, no refine.
+                if (!allowed || allowed->lo > cur->second.hi || cur->second.lo > allowed->hi)
+                    return;
+            }
+        }
+        if (unsigned_order) {
             bool select_true = slot == 0;
             if (t.subject_left) { // subject < k
                 if (select_true) {
@@ -316,7 +382,7 @@ struct Facts::State {
                 } else
                     allowed = Range{0, t.constant};
             }
-        } else { // eq
+        } else if (t.op == "eq") { // eq
             if (slot == 0)
                 allowed = Range{t.constant, t.constant};
             else if (t.constant == 0)

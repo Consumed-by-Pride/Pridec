@@ -31,7 +31,7 @@ struct Binding {
     // multi-output inline assembly). Empty for every other operation.
     vector<string> extras;
     unsigned result() const {
-        return op == "eq" || op == "ult" || op == "feq" || op == "flt" || op == "fle"
+        return op == "eq" || op == "ult" || op == "slt" || op == "feq" || op == "flt" || op == "fle"
                    ? 1
                    : width;
     }

@@ -103,6 +103,7 @@ bool primitive(Tag tag) {    switch (tag) {
     case Tag::Mul:
     case Tag::Eq:
     case Tag::Ult:
+    case Tag::Slt:
     case Tag::Fdiv:
     case Tag::Feq:
     case Tag::Flt:

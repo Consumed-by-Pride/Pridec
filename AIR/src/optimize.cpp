@@ -13,7 +13,7 @@ bool literal(const Value& v) { return !v.text.starts_with('%'); }
 bool pure(const string& op) {
     // `gptr` and `asm` stay out: gptr is a one-operand constant that
     // simplify() never folds anyway, and asm is an opaque barrier.
-    return op == "add" || op == "sub" || op == "mul" || op == "eq" || op == "ult";
+    return op == "add" || op == "sub" || op == "mul" || op == "eq" || op == "ult" || op == "slt";
 }
 uint64_t bits(const string& text) {
     uint64_t value = 0;
@@ -29,6 +29,16 @@ uint64_t mask(unsigned width) {
     if (width == 0 || width > 64)
         throw std::logic_error("optimizer saw an unannotated width");
     return (uint64_t{1} << width) - 1;
+}
+// The signed value of a bit pattern at the given width: sign-extend from
+// bit width-1. Callers gate the width to 1..64.
+int64_t signed_value(uint64_t value, unsigned width) {
+    if (width >= 64)
+        return static_cast<int64_t>(value);
+    value &= mask(width);
+    if (value & (uint64_t{1} << (width - 1)))
+        return static_cast<int64_t>(value) - (static_cast<int64_t>(1) << width);
+    return static_cast<int64_t>(value);
 }
 Value constant(const Binding& at, uint64_t value) {
     Value v;
@@ -208,7 +218,11 @@ std::optional<Candidate> simplify(const Binding& inst, Meter& meter) {
             result = (a * b) & mask(width);
         else if (inst.op == "eq")
             result = a == b;
-        else
+        else if (inst.op == "slt") {
+            if (width < 1 || width > 64)
+                return {};
+            result = signed_value(a, width) < signed_value(b, width) ? 1 : 0;
+        } else
             result = a < b;
         Candidate c{constant(inst, result), true};
         return c;
@@ -740,7 +754,7 @@ bool clean_block(Function& f, size_t index, const Facts& facts, Meter& meter,
                 }
                 available.try_emplace(key, inst.name);
             }
-            if (!candidate && (inst.op == "eq" || inst.op == "ult")) {
+            if (!candidate && (inst.op == "eq" || inst.op == "ult" || inst.op == "slt")) {
                 auto range = facts.result_of(index, inst.name);
                 if (range && range->singleton() && range->lo <= 1)
                     candidate = Candidate{constant(inst, range->lo), true};
@@ -924,6 +938,11 @@ std::optional<string> eg_fold(const string& op, unsigned width, const string& l,
         return a == b ? string("1") : string("0");
     if (op == "ult")
         return a < b ? string("1") : string("0");
+    if (op == "slt") {
+        if (width == 0 || width > 64)
+            return std::nullopt;
+        return signed_value(a, width) < signed_value(b, width) ? string("1") : string("0");
+    }
     if (width == 0 || width > 64)
         return std::nullopt;
     if (op == "add")
@@ -1104,6 +1123,14 @@ bool eg_pass(EG& g, Meter& meter) {
                 continue;
             }
         } else if (nd.op == "ult") {
+            if (fold_both())
+                continue;
+            if (a == b) {
+                if (eg_unite(g, c, eg_value(g, "0", -2, Location{})))
+                    merged = true;
+                continue;
+            }
+        } else if (nd.op == "slt") {
             if (fold_both())
                 continue;
             if (a == b) {
