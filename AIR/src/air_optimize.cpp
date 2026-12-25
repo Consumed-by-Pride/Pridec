@@ -15,7 +15,8 @@ bool conversion(const string& op) {
            op == "fptoui" || op == "bitcast";
 }
 bool primitive(const string& op) {
-    return op == "add" || op == "sub" || op == "mul" || op == "eq" || op == "ult" || op == "slt";
+    return op == "add" || op == "sub" || op == "mul" || op == "eq" || op == "ult" || op == "slt" ||
+           op == "and" || op == "or" || op == "xor" || op == "shl" || op == "sar" || op == "shr";
 }
 uint64_t bits(const Value& value) {
     uint64_t result = 0;
@@ -91,7 +92,8 @@ struct Expression {
 Expression key(const Binding& binding) {
     string left = binding.args[0].text;
     string right = binding.args[1].text;
-    if ((binding.op == "add" || binding.op == "mul" || binding.op == "eq") && right < left)
+    if ((binding.op == "add" || binding.op == "mul" || binding.op == "eq" ||
+         binding.op == "and" || binding.op == "or" || binding.op == "xor") && right < left)
         std::swap(left, right);
     return {binding.op, std::move(left), std::move(right), binding.width};
 }
@@ -214,6 +216,26 @@ std::optional<std::pair<Value, bool>> simplify(const Binding& binding, Meter& me
             if (binding.width < 1 || binding.width > 64)
                 return {};
             result = signed_value(a, binding.width) < signed_value(b, binding.width) ? 1 : 0;
+        } else if (binding.op == "and")
+            result = a & b;
+        else if (binding.op == "or")
+            result = a | b;
+        else if (binding.op == "xor")
+            result = a ^ b;
+        else if (binding.op == "shl") {
+            if (binding.width < 1 || binding.width > 64)
+                return {};
+            result = b >= binding.width ? 0 : (a << b) & mask(binding.width);
+        } else if (binding.op == "shr") {
+            if (binding.width < 1 || binding.width > 64)
+                return {};
+            result = b >= binding.width ? 0 : (a & mask(binding.width)) >> b;
+        } else if (binding.op == "sar") {
+            if (binding.width < 1 || binding.width > 64)
+                return {};
+            result = b >= binding.width
+                         ? (signed_value(a, binding.width) < 0 ? mask(binding.width) : 0)
+                         : (uint64_t)(signed_value(a, binding.width) >> b) & mask(binding.width);
         } else
             result = a < b;
         return std::pair{constant(binding, result), true};
@@ -237,7 +259,38 @@ std::optional<std::pair<Value, bool>> simplify(const Binding& binding, Meter& me
             return std::pair{left, false};
         if (one(left))
             return std::pair{right, false};
-    } else if (!literal(left) && !literal(right) && left.text == right.text)
+    } else if (binding.op == "and") {
+        if (zero(left) || zero(right))
+            return std::pair{constant(binding, 0), false};
+        if (left.text == right.text)
+            return std::pair{left, false};
+        if (binding.width >= 1 && binding.width <= 64) {
+            if (literal(right) && bits(right) == mask(binding.width))
+                return std::pair{left, false};
+            if (literal(left) && bits(left) == mask(binding.width))
+                return std::pair{right, false};
+        }
+    } else if (binding.op == "or") {
+        if (zero(right))
+            return std::pair{left, false};
+        if (zero(left))
+            return std::pair{right, false};
+        if (left.text == right.text)
+            return std::pair{left, false};
+    } else if (binding.op == "xor") {
+        if (zero(right))
+            return std::pair{left, false};
+        if (zero(left))
+            return std::pair{right, false};
+        if (!literal(left) && !literal(right) && left.text == right.text)
+            return std::pair{constant(binding, 0), false};
+    } else if (binding.op == "shl" || binding.op == "sar" || binding.op == "shr") {
+        if (zero(right))
+            return std::pair{left, false};
+        if (zero(left))
+            return std::pair{constant(binding, 0), false};
+    } else if ((binding.op == "eq" || binding.op == "ult" || binding.op == "slt") &&
+               !literal(left) && !literal(right) && left.text == right.text)
         return std::pair{constant(binding, binding.op == "eq" ? 1 : 0), false};
     return {};
 }

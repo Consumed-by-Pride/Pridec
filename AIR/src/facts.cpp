@@ -52,6 +52,8 @@ string quote(std::string_view text) {
 }
 bool comparison(const string& op) { return op == "eq" || op == "ult" || op == "slt"; }
 bool arithmetic(const string& op) { return op == "add" || op == "sub" || op == "mul"; }
+bool bitwise(const string& op) { return op == "and" || op == "or" || op == "xor"; }
+bool shift(const string& op) { return op == "shl" || op == "sar" || op == "shr"; }
 } // namespace
 
 Range Range::full(unsigned width) { return {0, max_of(width)}; }
@@ -235,7 +237,8 @@ struct Facts::State {
     Range transfer_instruction(const Binding& inst, const Env& env) {
         if (conversion(inst.op))
             return transfer_conversion(inst, env);
-        if (inst.op.starts_with('@') || (!comparison(inst.op) && !arithmetic(inst.op)))
+        if (inst.op.starts_with('@') ||
+            (!comparison(inst.op) && !arithmetic(inst.op) && !bitwise(inst.op) && !shift(inst.op)))
             return Range::full(inst.result());
         if (inst.args.size() != 2)
             throw std::logic_error("range analysis saw a malformed instruction");
@@ -285,6 +288,51 @@ struct Facts::State {
             if (sa->first >= sb->second)
                 return {0, 0};
             return {0, 1};
+        }
+        if (bitwise(inst.op) || shift(inst.op)) {
+            // Conservative sound ranges for the C3 ops. Singletons fold
+            // exactly (shift amounts saturate at the width); other cases
+            // keep only bounds that hold for every operand pair.
+            if (!is_int_width(width))
+                return Range::full(inst.result());
+            uint64_t wmax = max_of(width);
+            if (l.singleton() && r.singleton()) {
+                uint64_t v = 0;
+                if (inst.op == "and") v = l.lo & r.lo;
+                else if (inst.op == "or") v = l.lo | r.lo;
+                else if (inst.op == "xor") v = l.lo ^ r.lo;
+                else if (inst.op == "shl") v = r.lo >= width ? 0 : (l.lo << r.lo) & wmax;
+                else if (inst.op == "shr") v = r.lo >= width ? 0 : (l.lo & wmax) >> r.lo;
+                else { // sar
+                    auto sv = [&](uint64_t p) -> int64_t {
+                        if (width >= 64) return static_cast<int64_t>(p);
+                        if (p & (uint64_t{1} << (width - 1)))
+                            return static_cast<int64_t>(p - (uint64_t{1} << width));
+                        return static_cast<int64_t>(p);
+                    };
+                    v = r.lo >= width ? (sv(l.lo) < 0 ? wmax : 0)
+                                      : (uint64_t)(sv(l.lo) >> r.lo) & wmax;
+                }
+                return {v, v};
+            }
+            if (inst.op == "and")
+                return {0, std::min(l.hi, r.hi)};
+            if (inst.op == "or")
+                return {std::max(l.lo, r.lo), wmax};
+            if (inst.op == "xor")
+                return {0, wmax};
+            if (inst.op == "shl") {
+                if (r.singleton() && r.lo < width && l.hi <= (wmax >> r.lo))
+                    return {l.lo << r.lo, l.hi << r.lo};
+                return Range::full(inst.result());
+            }
+            if (inst.op == "shr") {
+                if (r.singleton())
+                    return r.lo >= width ? Range{0, 0} : Range{l.lo >> r.lo, l.hi >> r.lo};
+                return Range::full(inst.result());
+            }
+            // sar with a non-singleton amount: no useful bound yet.
+            return Range::full(inst.result());
         }
         uint64_t max = max_of(width);
         if (l.singleton() && r.singleton()) {

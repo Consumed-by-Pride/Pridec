@@ -1,0 +1,20 @@
+lair 4.0;
+module @Bits {
+  fn @bits_and() -> i64 {
+  ^entry:
+    %v = and 12, 10 : i64;
+    ret %v;
+  }
+
+  fn @bits_sar() -> i8 {
+  ^entry:
+    %v = sar 248, 2 : i8;
+    ret %v;
+  }
+
+  fn @bits_shl_sat() -> i64 {
+  ^entry:
+    %v = shl 1, 64 : i64;
+    ret %v;
+  }
+}

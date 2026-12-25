@@ -201,6 +201,10 @@ struct Checker {
             } else {
                 if ((inst.op == "ult" || inst.op == "slt") && is_float_width(inst.width))
                     inst.at.fail("ult/slt order values of integer width, not floats");
+                if ((inst.op == "and" || inst.op == "or" || inst.op == "xor" ||
+                     inst.op == "shl" || inst.op == "sar" || inst.op == "shr") &&
+                    is_float_width(inst.width))
+                    inst.at.fail("bitwise/shift operations need integer widths, not floats");
                 inst.width = value(inst.args[0], inst.width);
                 value(inst.args[1], inst.width);
             }

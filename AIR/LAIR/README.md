@@ -41,7 +41,7 @@ instr    = op, arg, ",", arg
          | "asm", string, ",", string, ",", args
          | "call", global, args
          | "calli", args ;
-op       = "add" | "sub" | "mul" | "eq" | "ult" | "slt"
+op       = "add" | "sub" | "mul" | "eq" | "ult" | "slt" | "and" | "or" | "xor" | "shl" | "sar" | "shr"
          | "fdiv" | "feq" | "flt" | "fle" ;
 cvt      = "trunc" | "zext" | "sext"
          | "fpext" | "fptrunc" | "sitofp" | "uitofp"
@@ -87,6 +87,7 @@ the instruction (verifier, `src/verify.cpp`):
 | Form | Annotation names | Operands | Result bound |
 |---|---|---|---|
 | `%v = add %x, 1 : i32;` (`sub`, `mul`) | the common width | both operands that width | same width, wrapping |
+| `%v = and %x, %y : i32;` (`or`, `xor`, `shl`, `sar`, `shr`) | the common width | both operands that width | same width (shifts saturate at the width) |
 | `%b = ult %x, 8 : i32;` (`eq`, `slt`) | the operand width | both operands that width | `i1` |
 | `%v = fdiv %x, %y : f64;` (`add`/`sub`/`mul` on floats, too) | `f32` or `f64` | both operands that float width | same float width, IEEE-754 total |
 | `%b = flt %x, %y : f64;` (`feq`, `fle`) | `f32` or `f64` | both operands that float width | `i1`, IEEE (NaN → false) |
@@ -106,7 +107,11 @@ unsigned-integer spellings: signedness lives in the choice of operation
 (`zext`/`sext`, `sitofp`/`uitofp`, `fptosi`/`fptoui`), never in a type.
 `eq` compares bit patterns at any one width — including `ptr` (the verifier
 requires only equal widths, and rejects floats for `ult`/`slt`); `ult` is
-unsigned integer order, `slt` signed integer order. Integer arithmetic wraps modulo `2^N` at the instruction
+unsigned integer order, `slt` signed integer order. `and`/`or`/`xor` are
+bitwise on the same patterns; `shl` shifts left, `shr` right logically and
+`sar` right arithmetically (floor division) \u2014 shift amounts saturate at the
+width rather than wrapping, and the verifier rejects floats for all six.
+Integer arithmetic wraps modulo `2^N` at the instruction
 width; there is no overflow flag, poison or trap from arithmetic.
 
 Direct calls may recurse, return once, trap or diverge. Bindings execute in

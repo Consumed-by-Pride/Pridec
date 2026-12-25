@@ -2729,51 +2729,27 @@ fn Val emit_ext_binop(Ctx* c, Tk op, Val l, Val r, char* preferred, TyInfo ot, N
     val_str(&l, &ls[0], 160);
     val_str(&r, &rs[0], 160);
 
-    // i1 bitwise have closed forms in the kernel.
-    if (ot.width == 1 && (op == Tk.TOKEN_AMP || op == Tk.TOKEN_PIPE || op == Tk.TOKEN_XOR))
+    // Bitwise operators and shifts are kernel primitives (C3): & | ^
+    // emit and/or/xor at every width incl. i1, << emits shl, and >> emits
+    // sar on signed operands (arithmetic shift: floor division) or shr
+    // on unsigned ones. Division and remainder still lower to helpers.
+    if ((op == Tk.TOKEN_AMP || op == Tk.TOKEN_PIPE || op == Tk.TOKEN_XOR ||
+         op == Tk.TOKEN_LSHIFT || op == Tk.TOKEN_RSHIFT) &&
+        (ot.width == 1 || hlp_widx(ot) >= 0))
     {
-        if (op == Tk.TOKEN_AMP)
-        {
-            char* nm = fresh(c, preferred);
-            if (c.err != null) { return val_lit(0, ot, true); }
-            emit_indent(c);
-            emit_s(c, "let %");
-            emit_s(c, nm);
-            emit_s(c, " = mul(");
-            emit_s(c, &ls[0]);
-            emit_s(c, ", ");
-            emit_s(c, &rs[0]);
-            emit_s(c, ");\n");
-            return val_name(nm, ot);
-        }
-        if (op == Tk.TOKEN_PIPE)
-        {
-            Val nl = emit_not_i1(c, l, null);
-            Val nr = emit_not_i1(c, r, null);
-            if (c.err != null) { return val_lit(0, ot, true); }
-            char[160] nls;
-            char[160] nrs;
-            val_str(&nl, &nls[0], 160);
-            val_str(&nr, &nrs[0], 160);
-            char* mn = fresh(c, null);
-            if (c.err != null) { return val_lit(0, ot, true); }
-            emit_indent(c);
-            emit_s(c, "let %");
-            emit_s(c, mn);
-            emit_s(c, " = mul(");
-            emit_s(c, &nls[0]);
-            emit_s(c, ", ");
-            emit_s(c, &nrs[0]);
-            emit_s(c, ");\n");
-            return emit_not_i1(c, val_name(mn, ot), preferred);
-        }
-        // xor on i1 is addition modulo 2.
+        char* opn = (char*)"and";
+        if (op == Tk.TOKEN_PIPE) { opn = (char*)"or"; }
+        else if (op == Tk.TOKEN_XOR) { opn = (char*)"xor"; }
+        else if (op == Tk.TOKEN_LSHIFT) { opn = (char*)"shl"; }
+        else if (op == Tk.TOKEN_RSHIFT) { opn = ot.sg ? (char*)"sar" : (char*)"shr"; }
         char* nm = fresh(c, preferred);
         if (c.err != null) { return val_lit(0, ot, true); }
         emit_indent(c);
         emit_s(c, "let %");
         emit_s(c, nm);
-        emit_s(c, " = add(");
+        emit_s(c, " = ");
+        emit_s(c, opn);
+        emit_s(c, "(");
         emit_s(c, &ls[0]);
         emit_s(c, ", ");
         emit_s(c, &rs[0]);
@@ -2781,73 +2757,11 @@ fn Val emit_ext_binop(Ctx* c, Tk op, Val l, Val r, char* preferred, TyInfo ot, N
         return val_name(nm, ot);
     }
 
-    // A literal shift amount folds to a multiply (left) or a division by a
-    // power of two (right).
-    if ((op == Tk.TOKEN_LSHIFT || op == Tk.TOKEN_RSHIFT) &&
-        e.children[1].kind == Nk.N_EXPR_INT)
-    {
-        ulong k = e.children[1].p.ival;
-        if (k >= (ulong)ot.width)
-        {
-            char* nm = fresh(c, preferred);
-            if (c.err != null) { return val_lit(0, ot, true); }
-            char[48] z;
-            snprintf(&z[0], 48, "0:%s", &ot.air[0]);
-            emit_indent(c);
-            emit_s(c, "let %");
-            emit_s(c, nm);
-            emit_s(c, " = mul(");
-            emit_s(c, &ls[0]);
-            emit_s(c, ", ");
-            emit_s(c, &z[0]);
-            emit_s(c, ");\n");
-            return val_name(nm, ot);
-        }
-        ulong m = 1UL << k;
-        if (op == Tk.TOKEN_LSHIFT)
-        {
-            char* nm = fresh(c, preferred);
-            if (c.err != null) { return val_lit(0, ot, true); }
-            char[64] mv;
-            snprintf(&mv[0], 64, "%llu:%s", m, &ot.air[0]);
-            emit_indent(c);
-            emit_s(c, "let %");
-            emit_s(c, nm);
-            emit_s(c, " = mul(");
-            emit_s(c, &ls[0]);
-            emit_s(c, ", ");
-            emit_s(c, &mv[0]);
-            emit_s(c, ");\n");
-            return val_name(nm, ot);
-        }
-        int kind = ot.sg ? HLP_SDIV : HLP_UDIV;
-        hlp_use(c, kind, ot, &hname[0], 96);
-        if (c.err != null) { return val_lit(0, ot, true); }
-        char* nm = fresh(c, preferred);
-        if (c.err != null) { return val_lit(0, ot, true); }
-        char[64] mv;
-        snprintf(&mv[0], 64, "%llu:%s", m, &ot.air[0]);
-        emit_indent(c);
-        emit_s(c, "let %");
-        emit_s(c, nm);
-        emit_s(c, " = call @");
-        emit_s(c, &hname[0]);
-        emit_s(c, "(");
-        emit_s(c, &ls[0]);
-        emit_s(c, ", ");
-        emit_s(c, &mv[0]);
-        emit_s(c, ");\n");
-        return val_name(nm, ot);
-    }
 
     int kind = -1;
     if (op == Tk.TOKEN_SLASH) { kind = ot.sg ? HLP_SDIV : HLP_UDIV; }
     else if (op == Tk.TOKEN_PERCENT) { kind = ot.sg ? HLP_SMOD : HLP_UMOD; }
-    else if (op == Tk.TOKEN_AMP) { kind = HLP_AND; }
-    else if (op == Tk.TOKEN_PIPE) { kind = HLP_OR; }
-    else if (op == Tk.TOKEN_XOR) { kind = HLP_XOR; }
-    else if (op == Tk.TOKEN_LSHIFT) { kind = HLP_SHL; }
-    else if (op == Tk.TOKEN_RSHIFT) { kind = ot.sg ? HLP_SHRS : HLP_SHRU; }
+    // & | ^ << >> never reach here: the native block above emits them.
     if (kind < 0 || hlp_widx(ot) < 0)
     {
         char[200] tm;
@@ -14437,22 +14351,15 @@ fn int scan_program(Ctx* c, Node* root, FnEnt* fns)
 }
 
 // ── software helpers for the operations AIR's kernel lacks ─────────────────
-// AIR 4's core has only add/sub/mul/eq/ult. Divisions, remainder, bitwise
-// operations and variable shifts lower to generated helper functions built
-// from that kernel (repeated subtraction / bit iteration), emitted once per
-// width on demand.
+// AIR 4's core is add/sub/mul/eq/ult/slt/and/or/xor/shl/sar/shr. Division
+// and remainder lower to generated helper functions built from that kernel
+// (repeated subtraction), emitted once per width on demand.
 
 const int HLP_UDIV = 0;
 const int HLP_UMOD = 1;
 const int HLP_SDIV = 2;
 const int HLP_SMOD = 3;
-const int HLP_AND  = 4;
-const int HLP_OR   = 5;
-const int HLP_XOR  = 6;
-const int HLP_SHL  = 7;
-const int HLP_SHRU = 8;
-const int HLP_SHRS = 9;
-const int HLP_KINDS = 10;
+const int HLP_KINDS = 4;
 
 const int ITM_ITOA = 0;
 const int ITM_SCOP = 1;
@@ -14475,12 +14382,7 @@ fn char* hlp_kind_name(int kind)
         case HLP_UMOD: return (char*)"umod";
         case HLP_SDIV: return (char*)"sdiv";
         case HLP_SMOD: return (char*)"smod";
-        case HLP_AND:  return (char*)"and";
-        case HLP_OR:   return (char*)"or";
-        case HLP_XOR:  return (char*)"xor";
-        case HLP_SHL:  return (char*)"shl";
-        case HLP_SHRU: return (char*)"shru";
-        default:       return (char*)"shrs";
+        default:       return (char*)"udiv";
     }
 }
 
@@ -14502,24 +14404,13 @@ fn char* hlp_use(Ctx* c, int kind, TyInfo t, char* out, usz cap)
     // Helpers whose generated bodies call other helpers textually.
     if (kind == HLP_SDIV) { c.hlp_mask = c.hlp_mask | (1UL << (HLP_UDIV * 4 + w)); }
     if (kind == HLP_SMOD) { c.hlp_mask = c.hlp_mask | (1UL << (HLP_UMOD * 4 + w)); }
-    // `>>` halves through udiv/sdiv each step (see emit_helper_def).
-    if (kind == HLP_SHRU) { c.hlp_mask = c.hlp_mask | (1UL << (HLP_UDIV * 4 + w)); }
-    if (kind == HLP_SHRS)
-    {
-        c.hlp_mask = c.hlp_mask | (1UL << (HLP_SDIV * 4 + w));
-        c.hlp_mask = c.hlp_mask | (1UL << (HLP_UDIV * 4 + w));
-    }
-    if (kind == HLP_AND || kind == HLP_OR || kind == HLP_XOR)
-    {
-        c.hlp_mask = c.hlp_mask | (1UL << (HLP_UMOD * 4 + w));
-        c.hlp_mask = c.hlp_mask | (1UL << (HLP_UDIV * 4 + w));
-    }
     hlp_name(out, cap, kind, w);
     return out;
 }
 
 // Request an interpolation helper for emission; itoa also needs the
-// integer helpers its generated body calls (shrs -> sdiv -> udiv).
+// integer helpers its generated body calls (umod/udiv; the sign test
+// is a native sar since C3).
 fn void itm_use(Ctx* c, int kind)
 {
     c.itm_mask = c.itm_mask | (1 << kind);
@@ -14527,7 +14418,6 @@ fn void itm_use(Ctx* c, int kind)
     {
         TyInfo i64t = ty_make((char*)"i64", 64, true);
         char[96] tmp;
-        hlp_use(c, HLP_SHRS, i64t, &tmp[0], 96);
         hlp_use(c, HLP_UMOD, i64t, &tmp[0], 96);
         hlp_use(c, HLP_UDIV, i64t, &tmp[0], 96);
     }
@@ -14682,83 +14572,6 @@ fn void emit_helper_def(Ctx* c, int kind, int widx)
         return;
     }
 
-    if (kind == HLP_AND || kind == HLP_OR || kind == HLP_XOR)
-    {
-        snprintf(&b[0], 160, "    join ^k(%%x: %s, %%y: %s, %%acc: %s, %%p: %s) {", &ty_s[0], &ty_s[0], &ty_s[0], &ty_s[0]);
-        hlps(c, &b[0]);
-        snprintf(&b[0], 160, "      let %%pz = eq(%%p, %s);", &zero_s[0]);
-        hlps(c, &b[0]);
-        hlps(c, "      if %pz {");
-        hlps(c, "        \xe2\x9f\xa8 %acc | ^done\xe2\x9f\xa9");
-        hlps(c, "      } else {");
-        snprintf(&b[0], 160, "        let %%xm = call @%s(%%x, %s);", &umodn[0], &two_s[0]);
-        hlps(c, &b[0]);
-        snprintf(&b[0], 160, "        let %%ym = call @%s(%%y, %s);", &umodn[0], &two_s[0]);
-        hlps(c, &b[0]);
-        snprintf(&b[0], 160, "        let %%xd = call @%s(%%x, %s);", &udivn[0], &two_s[0]);
-        hlps(c, &b[0]);
-        snprintf(&b[0], 160, "        let %%yd = call @%s(%%y, %s);", &udivn[0], &two_s[0]);
-        hlps(c, &b[0]);
-        if (kind == HLP_AND)
-        {
-            hlps(c, "        let %bit = mul(%xm, %ym);");
-        }
-        else if (kind == HLP_OR)
-        {
-            hlps(c, "        let %xy = mul(%xm, %ym);");
-            snprintf(&b[0], 160, "        let %%xr = add(%%xm, %%ym);\n        let %%bit = sub(%%xr, %%xy);"); hlps(c, &b[0]);
-        }
-        else
-        {
-            hlps(c, "        let %xy = mul(%xm, %ym);");
-            snprintf(&b[0], 160, "        let %%xy2 = mul(%%xy, %s);", &two_s[0]);
-            hlps(c, &b[0]);
-            snprintf(&b[0], 160, "        let %%xr = add(%%xm, %%ym);\n        let %%bit = sub(%%xr, %%xy2);"); hlps(c, &b[0]);
-        }
-        hlps(c, "        let %bp = mul(%bit, %p);");
-        hlps(c, "        let %na = add(%acc, %bp);");
-        snprintf(&b[0], 160, "        let %%np = mul(%%p, %s);", &two_s[0]);
-        hlps(c, &b[0]);
-        hlps(c, "        jump ^k(%xd, %yd, %na, %np);");
-        hlps(c, "      }");
-        hlps(c, "    } in {");
-        snprintf(&b[0], 160, "      jump ^k(%%a, %%b, %s, %s);", &zero_s[0], &one_s[0]);
-        hlps(c, &b[0]);
-        hlps(c, "    }");
-        hlps(c, "}");
-        return;
-    }
-
-    if (kind == HLP_SHL || kind == HLP_SHRU || kind == HLP_SHRS)
-    {
-        snprintf(&b[0], 160, "    join ^k(%%r: %s, %%i: %s) {", &ty_s[0], &ty_s[0]);
-        hlps(c, &b[0]);
-        hlps(c, "      let %lt = ult(%i, %b);");
-        hlps(c, "      if %lt {");
-        if (kind == HLP_SHL)
-        {
-            hlps(c, "        let %nr = add(%r, %r);");
-        }
-        else
-        {
-            char[64] dvn;
-            hlp_name(&dvn[0], 64, kind == HLP_SHRU ? HLP_UDIV : HLP_SDIV, widx);
-            snprintf(&b[0], 160, "        let %%nr = call @%s(%%r, %s);", &dvn[0], &two_s[0]);
-            hlps(c, &b[0]);
-        }
-        snprintf(&b[0], 160, "        let %%ni = add(%%i, %s);", &one_s[0]);
-        hlps(c, &b[0]);
-        hlps(c, "        jump ^k(%nr, %ni);");
-        hlps(c, "      } else {");
-        hlps(c, "        \xe2\x9f\xa8 %r | ^done\xe2\x9f\xa9");
-        hlps(c, "      }");
-        hlps(c, "    } in {");
-        snprintf(&b[0], 160, "      jump ^k(%%a, %s);", &zero_s[0]);
-        hlps(c, &b[0]);
-        hlps(c, "    }");
-        hlps(c, "}");
-        return;
-    }
 }
 
 fn void emit_itoa_def(Ctx* c)
@@ -14766,7 +14579,7 @@ fn void emit_itoa_def(Ctx* c)
     hlps(c, (char*)"");
     hlps(c, (char*)"def @air4_itoa(%v: i64, %buf: ptr, %at: i64) -> i64 as ^done {");
     hlps(c, (char*)"  let %sc = stack(24:i64) : ptr;");
-    hlps(c, (char*)"  let %s63 = call @air4_shrs_i64(%v, 63:i64);");
+    hlps(c, (char*)"  let %s63 = sar(%v, 63:i64);");
     hlps(c, (char*)"  let %neg = eq(%s63, 18446744073709551615:i64);");
     hlps(c, (char*)"  let %mag = sub(0:i64, %v);");
     hlps(c, (char*)"  let %dst = addr(%buf, %at);");

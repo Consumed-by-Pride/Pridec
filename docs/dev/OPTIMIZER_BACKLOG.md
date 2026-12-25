@@ -16,7 +16,7 @@ after the C0 fix (`143bedc`); every OPT number below is post-fix._
 | **C0** | Optimizer deleted runtime-bound loops | exp18, exp24 | correctness | S | — | **DONE — `143bedc`** |
 | C1 | Native signed compares (`slt`) | exp01/11/15 bias adds | every loop header | M | low | **done 2026-12-25** |
 | C2 | Bounds-check elision via dominance/facts | exp01, exp11 | every indexed access | M | med | open (backend bring-up) |
-| C3 | Native `and/or/xor/shl/sar` ops | exp04, exp05, exp14 | kills helper ladders | M | low | open |
+| C3 | Native `and/or/xor/shl/sar/shr` ops | exp04, exp05, exp14 | kills helper ladders | M | low | done 2026-12-25 |
 | C4 | Scaled addressing (`addr` with scale) | all loops (`mul i,8`) | every access | S–M | low | open |
 | C5 | Tail self-recursion → loop jump in emitter | exp12 | recursion-heavy code | S | low | done (join-wrap in `emit_fn`; exp12 rec OPT 0 self-calls, 25 = loop) |
 | C6 | Load GVN/CSE | exp03 | hot loops | M | med (aliasing) | open (maturity) |
@@ -106,6 +106,14 @@ fails on wrong answers; keep new passes covered by it.
   constants canonicalizes to `sdiv` — pin down `>>` on negatives
   explicitly (arithmetic shift is floor division; truncating `/` differs).
   _Test:_ exp04 tuned emits one `and`, zero helpers; exp14 one `sar`.
+  **Done 2026-12-25:** six native ops (`and/or/xor/shl/sar/shr`) in
+  syntax, verifier, both optimizers (literal folds + commutative CSE
+  for and/or/xor) and facts (conservative sound ranges). The emitter
+  drops the bit-serial and/or/xor helpers, the iterated-shift helpers
+  and the const-shift fast path; itoa's sign test is a native `sar`.
+  Pinned semantics: signed `>>` is `sar` (floor division) \u2014 the old
+  truncating-`sdiv` canonicalization is replaced; shift amounts
+  saturate at the width (unsigned \u2192 0, `sar` \u2192 sign fill).
 - **C4 — every access pays a scaling `mul`.** `xs[i]` → `mul i, 8` +
   `addr`; literal indices fold, runtime indices pay forever. Add a
   scaled-address form (one op, maps to a single LLVM GEP).
@@ -197,8 +205,8 @@ fails on wrong answers; keep new passes covered by it.
 
 1. **Now, pre-backend, cheap:** ~~C5~~ (done), ~~C12~~ (done),
    ~~C8 decision~~ (done 2026-12-25: ptr+extent, elide read-only
-   copies), ~~C1~~ done, C3+C4
-   kernel additions while the kernel is young, C13 `select` design.
+   copies), ~~C1~~ done, ~~C3~~ done, C4
+   kernel addition while the kernel is young, C13 `select` design.
 2. **With backend bring-up:** C2 (emitter-side bounds elision while
    facts are in hand), C7 (or backend `divrem`), C9 (range tree).
 3. **Optimizer maturity:** C6, C10, C11 — each validated by its HTP

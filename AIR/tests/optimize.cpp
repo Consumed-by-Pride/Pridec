@@ -62,6 +62,22 @@ struct Oracle {
                 return uint64_t(a[0] < a[1]);
             if (b.op == "slt")
                 return uint64_t(signed_value(a[0], b.width) < signed_value(a[1], b.width));
+            if (b.op == "and")
+                return a[0] & a[1];
+            if (b.op == "or")
+                return a[0] | a[1];
+            if (b.op == "xor")
+                return a[0] ^ a[1];
+            if (b.op == "shl" || b.op == "sar" || b.op == "shr") {
+                uint64_t m = b.width >= 64 ? ~uint64_t{0} : ((uint64_t{1} << b.width) - 1);
+                uint64_t n = a[1] & m;
+                if (b.op == "shl")
+                    return n >= b.width ? 0 : (a[0] << n) & m;
+                if (b.op == "shr")
+                    return n >= b.width ? 0 : (a[0] & m) >> n;
+                return n >= b.width ? (signed_value(a[0], b.width) < 0 ? m : 0)
+                                    : (uint64_t)(signed_value(a[0], b.width) >> n) & m;
+            }
             uint64_t w = b.args[0].text.starts_with('%') ? b.width : b.width;
             uint64_t mask = w == 64 ? ~uint64_t{0} : ((uint64_t{1} << w) - 1);
             if (b.op == "add")
@@ -484,7 +500,7 @@ int main() {
         // Random small straight-line programs, fixed seed, compared with the
         // independent oracle at all 256 inputs. Constants use every boundary.
         std::mt19937 rng(712);
-        const char* ops[] = {"add", "sub", "mul", "eq", "ult", "slt"};
+        const char* aops[] = {"add", "sub", "mul", "and", "or", "xor", "shl", "sar", "shr"};
         const char* consts[] = {"0", "1", "2", "3", "127", "128", "255"};
         for (unsigned trial = 0; trial < 300; ++trial) {
             std::string body;
@@ -506,7 +522,7 @@ int main() {
                     unsigned pick = rng() % 3;
                     op = pick == 0 ? "eq" : pick == 1 ? "ult" : "slt";
                 } else
-                    op = ops[rng() % 3];
+                    op = aops[rng() % 9];
                 body += name + " = " + op + " " + arg() + ", " + arg() + " : " +
                         (predicate ? "i1" : "i8") + "; ";
                 pool.push_back(name);

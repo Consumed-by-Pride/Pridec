@@ -38,6 +38,12 @@ string semantic_class(const Snapshot& doc, size_t i) {
     case Tag::Eq:
     case Tag::Ult:
     case Tag::Slt:
+    case Tag::And:
+    case Tag::Or:
+    case Tag::Xor:
+    case Tag::Shl:
+    case Tag::Sar:
+    case Tag::Shr:
     case Tag::Trunc:
     case Tag::Zext:
     case Tag::Sext:

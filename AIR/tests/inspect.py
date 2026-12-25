@@ -65,7 +65,7 @@ assert b'\x1b' not in run('tree', '\x1b[31m', 1)
 
 bad = '''air 4.0; module @A {
  def @f(%x i8,%y:i7,) -> i8 as ^k {
-   let %n = ad(%x,%y);
+   let %n = adx(%x,%y);
    if 1:i1 { ret 0; } else { trpa; }
  }
  def @g() -> i7 as ^r { trap; }

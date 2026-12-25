@@ -25,6 +25,10 @@ if "$tool" optimize LAIR/tests/fold.lair | grep -Fq 'add 2, 3'; then false; fi
 "$tool" optimize LAIR/tests/thread.lair | grep -Fq 'ret %x;'
 if "$tool" optimize LAIR/tests/thread.lair | grep -Fq '^mid'; then false; fi
 if "$tool" optimize LAIR/tests/dead.lair | grep -Fq '%dead'; then false; fi
+"$tool" optimize LAIR/tests/bits.lair | grep -Fq 'ret 8;'
+"$tool" optimize LAIR/tests/bits.lair | grep -Fq 'ret 254;'
+"$tool" optimize LAIR/tests/bits.lair | grep -Fq 'ret 0;'
+if "$tool" optimize LAIR/tests/bits.lair | grep -Fq 'and 12, 10'; then false; fi
 # C12 cost report: per-function histogram on both dialects, and the
 # module line must equal the hand-rolled grep table for the file.
 "$tool" stats LAIR/tests/fold.lair | grep -Fq '@fold_constants: ops=1 {add=1}'

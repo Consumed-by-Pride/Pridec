@@ -13,7 +13,8 @@ bool literal(const Value& v) { return !v.text.starts_with('%'); }
 bool pure(const string& op) {
     // `gptr` and `asm` stay out: gptr is a one-operand constant that
     // simplify() never folds anyway, and asm is an opaque barrier.
-    return op == "add" || op == "sub" || op == "mul" || op == "eq" || op == "ult" || op == "slt";
+    return op == "add" || op == "sub" || op == "mul" || op == "eq" || op == "ult" || op == "slt" ||
+           op == "and" || op == "or" || op == "xor" || op == "shl" || op == "sar" || op == "shr";
 }
 uint64_t bits(const string& text) {
     uint64_t value = 0;
@@ -222,6 +223,26 @@ std::optional<Candidate> simplify(const Binding& inst, Meter& meter) {
             if (width < 1 || width > 64)
                 return {};
             result = signed_value(a, width) < signed_value(b, width) ? 1 : 0;
+        } else if (inst.op == "and")
+            result = a & b;
+        else if (inst.op == "or")
+            result = a | b;
+        else if (inst.op == "xor")
+            result = a ^ b;
+        else if (inst.op == "shl") {
+            if (width < 1 || width > 64)
+                return {};
+            result = b >= width ? 0 : (a << b) & mask(width);
+        } else if (inst.op == "shr") {
+            if (width < 1 || width > 64)
+                return {};
+            result = b >= width ? 0 : (a & mask(width)) >> b;
+        } else if (inst.op == "sar") {
+            if (width < 1 || width > 64)
+                return {};
+            result = b >= width
+                         ? (signed_value(a, width) < 0 ? mask(width) : 0)
+                         : (uint64_t)(signed_value(a, width) >> b) & mask(width);
         } else
             result = a < b;
         Candidate c{constant(inst, result), true};
@@ -246,7 +267,38 @@ std::optional<Candidate> simplify(const Binding& inst, Meter& meter) {
             return Candidate{left, false};
         if (one(left))
             return Candidate{right, false};
-    } else if (!literal(left) && !literal(right) && left.text == right.text) {
+    } else if (inst.op == "and") {
+        if (zero(left) || zero(right))
+            return Candidate{constant(inst, 0), false};
+        if (left.text == right.text)
+            return Candidate{left, false};
+        if (width >= 1 && width <= 64) {
+            if (literal(right) && bits(right.text) == mask(width))
+                return Candidate{left, false};
+            if (literal(left) && bits(left.text) == mask(width))
+                return Candidate{right, false};
+        }
+    } else if (inst.op == "or") {
+        if (zero(right))
+            return Candidate{left, false};
+        if (zero(left))
+            return Candidate{right, false};
+        if (left.text == right.text)
+            return Candidate{left, false};
+    } else if (inst.op == "xor") {
+        if (zero(right))
+            return Candidate{left, false};
+        if (zero(left))
+            return Candidate{right, false};
+        if (!literal(left) && !literal(right) && left.text == right.text)
+            return Candidate{constant(inst, 0), false};
+    } else if (inst.op == "shl" || inst.op == "sar" || inst.op == "shr") {
+        if (zero(right))
+            return Candidate{left, false};
+        if (zero(left))
+            return Candidate{constant(inst, 0), false};
+    } else if ((inst.op == "eq" || inst.op == "ult" || inst.op == "slt") &&
+               !literal(left) && !literal(right) && left.text == right.text) {
         // Two reads of one immutable local have the same bit pattern.
         return Candidate{constant(inst, inst.op == "eq" ? 1 : 0), false};
     }
@@ -272,7 +324,8 @@ struct Expression {
 };
 Expression expression_key(const Binding& inst) {
     string left = inst.args[0].text, right = inst.args[1].text;
-    if ((inst.op == "add" || inst.op == "mul" || inst.op == "eq") && right < left)
+    if ((inst.op == "add" || inst.op == "mul" || inst.op == "eq" ||
+         inst.op == "and" || inst.op == "or" || inst.op == "xor") && right < left)
         std::swap(left, right);
     return {inst.op, std::move(left), std::move(right), inst.width};
 }
@@ -943,6 +996,12 @@ std::optional<string> eg_fold(const string& op, unsigned width, const string& l,
             return std::nullopt;
         return signed_value(a, width) < signed_value(b, width) ? string("1") : string("0");
     }
+    if (op == "and")
+        return std::to_string(a & b);
+    if (op == "or")
+        return std::to_string(a | b);
+    if (op == "xor")
+        return std::to_string(a ^ b);
     if (width == 0 || width > 64)
         return std::nullopt;
     if (op == "add")
@@ -951,6 +1010,13 @@ std::optional<string> eg_fold(const string& op, unsigned width, const string& l,
         return std::to_string((a - b) & mask(width));
     if (op == "mul")
         return std::to_string((a * b) & mask(width));
+    if (op == "shl")
+        return std::to_string(b >= width ? 0 : (a << b) & mask(width));
+    if (op == "shr")
+        return std::to_string(b >= width ? 0 : (a & mask(width)) >> b);
+    if (op == "sar")
+        return std::to_string(b >= width ? (signed_value(a, width) < 0 ? mask(width) : 0)
+                                         : (uint64_t)(signed_value(a, width) >> b) & mask(width));
     return std::nullopt;
 }
 
@@ -991,7 +1057,8 @@ bool eg_rebuild(EG& g, Meter& meter) {
             int b = eg_find(g, nd.args[1]);
             nd.args[0] = a;
             nd.args[1] = b;
-            bool comm = nd.op == "add" || nd.op == "mul" || nd.op == "eq";
+            bool comm = nd.op == "add" || nd.op == "mul" || nd.op == "eq" ||
+                    nd.op == "and" || nd.op == "or" || nd.op == "xor";
             if (comm && b < a)
                 std::swap(a, b);
             auto key = std::make_tuple(nd.op, nd.width, a, b);
@@ -1138,6 +1205,68 @@ bool eg_pass(EG& g, Meter& meter) {
                     merged = true;
                 continue;
             }
+        } else if (nd.op == "and") {
+            if (fold_both())
+                continue;
+            if (a == b) {
+                if (eg_unite(g, c, a))
+                    merged = true;
+                continue;
+            }
+            if ((lb && *lb == "0") || (la && *la == "0")) {
+                if (eg_unite(g, c, eg_value(g, "0", -2, Location{})))
+                    merged = true;
+                continue;
+            }
+        } else if (nd.op == "or") {
+            if (fold_both())
+                continue;
+            if (a == b) {
+                if (eg_unite(g, c, a))
+                    merged = true;
+                continue;
+            }
+            if (lb && *lb == "0") {
+                if (eg_unite(g, c, a))
+                    merged = true;
+                continue;
+            }
+            if (la && *la == "0") {
+                if (eg_unite(g, c, b))
+                    merged = true;
+                continue;
+            }
+        } else if (nd.op == "xor") {
+            if (fold_both())
+                continue;
+            if (a == b) {
+                if (eg_unite(g, c, eg_value(g, "0", -2, Location{})))
+                    merged = true;
+                continue;
+            }
+            if (lb && *lb == "0") {
+                if (eg_unite(g, c, a))
+                    merged = true;
+                continue;
+            }
+            if (la && *la == "0") {
+                if (eg_unite(g, c, b))
+                    merged = true;
+                continue;
+            }
+        } else if (nd.op == "shl" || nd.op == "sar" || nd.op == "shr") {
+            if (fold_both())
+                continue;
+            if (lb && *lb == "0") {
+                if (eg_unite(g, c, a))
+                    merged = true;
+                continue;
+            }
+            if (la && *la == "0") {
+                if (eg_unite(g, c, eg_value(g, "0", -2, Location{})))
+                    merged = true;
+                continue;
+            }
         }
     }
     return merged;
@@ -1257,7 +1386,8 @@ bool egraph_block(Function& f, size_t index, Meter& meter, OptimizeReport& repor
                           inst.args[0].at);
         int cb = eg_value(g, inst.args[1].text, literal(inst.args[1]) ? -2 : -1,
                           inst.args[1].at);
-        bool comm = inst.op == "add" || inst.op == "mul" || inst.op == "eq";
+        bool comm = inst.op == "add" || inst.op == "mul" || inst.op == "eq" ||
+                    inst.op == "and" || inst.op == "or" || inst.op == "xor";
         int rc = eg_node(g, inst.op, inst.width, ca, cb, comm);
         if (rc < 0)
             return true; // node cap: abandon with no changes
