@@ -42,20 +42,27 @@ The goal, verbatim:
 
 ## Build and gate (this sandbox)
 
-`make c3c` tries to fetch from GitHub and **fails here** (no network to
-release-assets). Use the cached toolchain:
+There is no network to `release-assets.githubusercontent.com`, so the download
+branch of `make c3c` dies with a TLS error. The *tarball* branch does work:
+put the 0.8.7 bootstrap at `google_drive/c3-binaries.tar.gz` (it comes from the
+owner's Google Drive, file id `1gwbUXPW2Ez58SGp2HST3z9hcIhUkdPeW`, and that
+directory is gitignored), then:
 
 ```bash
-make pfrontc C3C=$HOME/.cache/c3tool/c3c086 C3C_LIB=$HOME/c3lib086
-make test-pfront C3C=$HOME/.cache/c3tool/c3c086 C3C_LIB=$HOME/c3lib086
+make c3c        # installs ~/.cache/c3tool/c3c087 + ~/c3lib087 from the tarball, no network
+make            # ./pfrontc
+make air4-checker   # ./AIR/build/air4 — test-grown and test-opt-gate need it
+make test
 bash tests/pfront/roundtrip.sh
 bash tests/pfront/hardening.sh
-bash tests/pfront/audit.sh
 ```
 
-Current floor: pfront **190/0**, stdlib self-clean **261/261**, roundtrip
-**705 + 5 gate-refused / 32**, hardening 5/0, audit PASS. Treat those as the
-minimum, never lower a floor to make a gate green.
+Measured 2026-12-25 from a clean checkout: `make test` **rc=0**; pfront
+**260/0**, conformance **262/0** (29 advisory skips), fmt **652/0**, stdlib
+self-clean **261/261**, abi-gate PASS, opt-gate PASS; roundtrip **761 pass /
+35 fail** (floor 709), hardening **3/0**. `tests/pfront/audit.sh` now lives at
+`legacy/tests/pfront/audit.sh` (retired with the AIR 3.1 path). Treat those as
+the minimum, never lower a floor to make a gate green.
 
 `gcc 12`, `ld`, and `python3` **are** available in this sandbox. `clang` and LLVM
 are **not**. That matters: a C backend is buildable and testable here today; an

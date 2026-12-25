@@ -100,16 +100,18 @@ and none is planned.
 ## Environment
 
 `/tmp` does not persist between sessions, and neither does `$HOME`. The
-toolchain archive is kept in the workspace:
+toolchain archive is kept in the workspace (`google_drive/`, gitignored):
 
 ```sh
 mkdir -p ~/.cache/c3tool /tmp/c3x
-tar -xzf google_drive/c3-linux-static.tar.gz -C /tmp/c3x
-cp /tmp/c3x/c3/c3c ~/.cache/c3tool/c3c086 && chmod +x ~/.cache/c3tool/c3c086
-cp -r /tmp/c3x/c3/lib ~/c3lib086
+tar -xzf google_drive/c3-binaries.tar.gz -C /tmp/c3x
+cp /tmp/c3x/c3/c3c ~/.cache/c3tool/c3c087 && chmod +x ~/.cache/c3tool/c3c087
+cp -r /tmp/c3x/c3/lib ~/c3lib087
 
-export C3C=$HOME/.cache/c3tool/c3c086 C3C_LIB=$HOME/c3lib086
-make pfrontc airtool
+export C3C=$HOME/.cache/c3tool/c3c087 C3C_LIB=$HOME/c3lib087
+make pfrontc
 ```
+
+`make c3c` does the same two steps for you when the tarball is present.
 
 Workspace snapshots drop the exec bit — `chmod +x pfrontc` after a restore.

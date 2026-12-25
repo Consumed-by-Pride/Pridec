@@ -14,7 +14,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 DEST=google_drive/c3-binaries.tar.gz
-DRIVE_FILE_ID=1ksby81B_3pC3W5xnGo-DLgXH8_msB7p5
+DRIVE_FILE_ID=1gwbUXPW2Ez58SGp2HST3z9hcIhUkdPeW
 C3C_URL=https://github.com/c3lang/c3c/releases/download/v0.8.7/c3-linux-static.tar.gz
 
 mkdir -p google_drive
@@ -100,7 +100,7 @@ could not obtain the c3c 0.8.7 bootstrap. Fix one of:
   a) run once from a machine with gh auth:
        gh release create bootstrap /path/to/c3-binaries.tar.gz \
          -t "c3c 0.8.7 bootstrap" --notes "toolchain tarball for CI"
-  b) in Google Drive, share file 1ksby81B_3pC3W5xnGo-DLgXH8_msB7p5 with
+  b) in Google Drive, share file 1gwbUXPW2Ez58SGp2HST3z9hcIhUkdPeW with
      "anyone who has the link" (General access -> Anyone with the link)
   c) place the file manually at google_drive/c3-binaries.tar.gz (it is
      ~49 MB and stays gitignored; the Makefile also falls back to a plain

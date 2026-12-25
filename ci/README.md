@@ -27,7 +27,7 @@ ci/README.md                    # this file
      (upload the ~49 MB file you already have; name the asset
      `c3-binaries.tar.gz`)
    - *Or* make the Google Drive copy shared as **Anyone with the link**
-     (file id `1ksby81B_3pC3W5xnGo-DLgXH8_msB7p5`) — the script falls back
+     (file id `1gwbUXPW2Ez58SGp2HST3z9hcIhUkdPeW`) — the script falls back
      to it.
    - *Or do nothing*: the script's default path downloads the official
      `c3lang/c3c v0.8.7` release from GitHub and normalizes its layout.
