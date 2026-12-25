@@ -382,6 +382,174 @@ bool reassociate_constants(const Block& block, Binding& inst, size_t current,
     return false;
 }
 
+// ── C11: depth reduction for wrapping add/mul chains ──────────────────────
+// Lowering spells `a + b + c + d` left-deep, so the dependency depth of a flat
+// sum grows with its term count even though the arithmetic is one sum. LAIR
+// integer add/mul wrap modulo 2^width, so associativity and commutativity are
+// exact and every tree shape computes the same bits; only the critical path
+// changes.
+//
+// The per-block e-graph below cannot do this on its own: its associativity
+// rules derive NEW enodes and unite them with existing classes, but extraction
+// only substitutes name-for-name among existing bindings, params and literals.
+// A balanced shape no binding spells is therefore unreachable — the recorded
+// reason exp16/exp23 saw no movement. This pass materialises it.
+//
+// Narrow on purpose: one block, one opcode and width, every intermediate used
+// exactly once (by the next link) and nowhere outside the block, at least four
+// terms, and only when the balanced tree is strictly shallower. Leaves keep
+// their left-to-right order, the root keeps its name and location, the
+// intermediates are renamed in place, and the links the rewrite strands are
+// ordinary unused pure results, so dead-result cleanup removes them.
+bool chain_link(const Binding& inst) {
+    return (inst.op == "add" || inst.op == "mul") && inst.args.size() == 2 &&
+           !is_float_width(inst.width) && inst.width >= 1 && inst.width <= 64;
+}
+
+// Depth in bindings of the balanced tree over `n` terms: ceil(log2 n).
+size_t balanced_depth(size_t n) {
+    size_t depth = 0;
+    while (n > 1) {
+        n = (n + 1) / 2;
+        ++depth;
+    }
+    return depth;
+}
+
+// Uses of `name` at or after `after` in this block, including the block's own
+// terminator and edges. Returns false only when the meter fails.
+bool count_uses(const Block& b, size_t after, const string& name, size_t& count,
+                Meter& meter) {
+    count = 0;
+    for (size_t i = after; i < b.bindings.size(); ++i)
+        for (const auto& arg : b.bindings[i].args) {
+            if (!meter.charge())
+                return false;
+            if (arg.text == name)
+                ++count;
+        }
+    if (b.end.value.text == name)
+        ++count;
+    for (const auto& edge : b.end.edges)
+        for (const auto& arg : edge.args) {
+            if (!meter.charge())
+                return false;
+            if (arg.text == name)
+                ++count;
+        }
+    return true;
+}
+
+bool rebalance_chain(Function& f, size_t index, Meter& meter, OptimizeReport& report) {
+    Block& b = f.blocks[index];
+    if (b.bindings.size() < 4)
+        return true;
+    for (size_t root = 0; root < b.bindings.size(); ++root) {
+        if (!meter.charge())
+            return false;
+        if (!chain_link(b.bindings[root]))
+            continue;
+        const Binding head = b.bindings[root];
+        std::map<string, size_t> defs;
+        for (size_t i = 0; i < root; ++i)
+            defs.emplace(b.bindings[i].name, i);
+        if (!defs.contains(head.args[0].text) && !defs.contains(head.args[1].text))
+            continue; // nothing of this block to flatten
+        vector<size_t> links;
+        vector<Value> terms;
+        bool complete = true;
+        // Returns the dependency depth of `v` in bindings (0 for a leaf, which
+        // is also pushed to `terms`) so the caller compares DEPTH, not the
+        // number of links: a balanced tree of n terms is n-1 bindings but only
+        // ceil(log2 n) deep, and comparing counts would rewrite it forever.
+        auto walk = [&](auto&& self, const Value& v) -> size_t {
+            if (!meter.charge()) {
+                complete = false;
+                return 0;
+            }
+            auto found = defs.find(v.text);
+            if (found != defs.end()) {
+                const Binding& inst = b.bindings[found->second];
+                if (chain_link(inst) && inst.op == head.op && inst.width == head.width) {
+                    size_t count = 0;
+                    if (!count_uses(b, found->second + 1, inst.name, count, meter)) {
+                        complete = false;
+                        return 0;
+                    }
+                    if (count == 1 && !used_outside(f, index, inst.name, meter) &&
+                        !meter.exhausted()) {
+                        links.push_back(found->second);
+                        const size_t left = self(self, inst.args[0]);
+                        const size_t right = self(self, inst.args[1]);
+                        return 1 + std::max(left, right);
+                    }
+                    if (meter.exhausted()) {
+                        complete = false;
+                        return 0;
+                    }
+                }
+            }
+            terms.push_back(v);
+            return 0;
+        };
+        const size_t depth = 1 + std::max(walk(walk, head.args[0]), walk(walk, head.args[1]));
+        if (meter.exhausted())
+            return false;
+        if (!complete || links.empty() || terms.size() < 4)
+            continue;
+        // Only when the balanced tree is strictly shallower than today's
+        // shape: that keeps the rewrite a one-shot improvement, so re-running
+        // the optimizer cannot churn between equally deep spellings.
+        if (depth <= balanced_depth(terms.size()))
+            continue;
+        for (const auto& term : terms)
+            if (term.width != 0 && term.text.starts_with('%'))
+                return true; // a width-annotated use keeps its own spelling
+        // The links being replaced are about to become dead, so their names are
+        // the free pool for the tree's interior nodes; the root keeps its own.
+        vector<string> spare;
+        spare.reserve(links.size());
+        for (size_t link : links)
+            spare.push_back(b.bindings[link].name);
+        vector<Binding> fresh;
+        fresh.reserve(terms.size() - 1);
+        size_t spare_next = 0;
+        auto build = [&](auto&& self, size_t lo, size_t hi) -> Value {
+            if (hi - lo == 1)
+                return terms[lo];
+            const size_t mid = lo + (hi - lo) / 2;
+            Value left = self(self, lo, mid);
+            Value right = self(self, mid, hi);
+            const bool is_root = lo == 0 && hi == terms.size();
+            Binding node{head.at, is_root ? head.name : spare.at(spare_next++), head.op,
+                         {std::move(left), std::move(right)}, head.width, {}};
+            const string name = node.name;
+            fresh.push_back(std::move(node));
+            Value out;
+            out.at = head.at;
+            out.text = name;
+            return out;
+        };
+        build(build, 0, terms.size());
+        if (fresh.size() != terms.size() - 1 || spare_next > spare.size())
+            return true; // defensive: leave the chain alone rather than emit a hole
+        vector<Binding> kept;
+        kept.reserve(b.bindings.size() - links.size());
+        for (size_t i = 0; i < b.bindings.size(); ++i) {
+            if (i == root)
+                for (auto& node : fresh)
+                    kept.push_back(std::move(node));
+            if (i == root || std::ranges::find(links, i) != links.end())
+                continue;
+            kept.push_back(b.bindings[i]);
+        }
+        b.bindings = std::move(kept);
+        ++report.reassociated;
+        return true; // one chain per block per round; the loop comes back
+    }
+    return true;
+}
+
 // Run 18a: CFG threading. Lowering leaves blocks whose whole body is a
 // jump (a forwarding shell) and blocks with a single predecessor reached
 // only by an unconditional jump. Both are rewritten away: predecessor
@@ -1414,12 +1582,20 @@ bool optimize_function(Function& f, Meter& meter, OptimizeReport& report) {
     bool progress = true;
     while (progress) {
         progress = false;
+        // Set by any stage that rewrites values, folds or blocks this round.
+        // C11's rebalancing runs only when this stays false: the constant and
+        // cancellation ladders must settle first, or the balanced shape can
+        // hide a `(x + k) - k` cancellation and leave MORE bindings behind
+        // (measured: legacy/tests/air3/prog/cl01_escaping_closure.pie 199->201).
+        bool moved = false;
         if (!meter.limit.no_thread) {
             const size_t before = report.threaded;
             if (!thread_jumps(f, meter, report))
                 return false;
-            if (report.threaded != before)
+            if (report.threaded != before) {
                 progress = true;
+                moved = true;
+            }
         }
         size_t remaining = meter.limit.work - report.work;
         Facts facts(f, remaining, !meter.limit.no_trap);
@@ -1439,8 +1615,10 @@ bool optimize_function(Function& f, Meter& meter, OptimizeReport& report) {
                 return false;
         if (report.folded + report.propagated + report.removed + report.branches +
                 report.reused + report.reassociated + report.forwarded !=
-            before)
+            before) {
             progress = true;
+            moved = true;
+        }
         // The e-graph stage backs up clean_block's source-order pass: it
         // only moves uses (representative substitution), so any change it
         // reports is real progress the next clean_block pass can consume.
@@ -1449,8 +1627,10 @@ bool optimize_function(Function& f, Meter& meter, OptimizeReport& report) {
             for (size_t i = 0; i < f.blocks.size(); ++i)
                 if (!egraph_block(f, i, meter, report))
                     return false;
-            if (report.egraph != before_eg)
+            if (report.egraph != before_eg) {
                 progress = true;
+                moved = true;
+            }
         }
         // A folded branch drops the untaken edge. When that arm loses its
         // last predecessor the block is dead code, but verify's
@@ -1476,7 +1656,20 @@ bool optimize_function(Function& f, Meter& meter, OptimizeReport& report) {
                 }
                 f.blocks = std::move(kept);
                 progress = true;
+                moved = true;
             }
+        }
+        // C11: materialise the balanced shape of a wrapping add/mul chain that
+        // is deeper than ceil(log2 terms). Last, and only on a round where
+        // nothing else moved, so it rewrites the settled shape instead of a
+        // shape the fold ladders were still collapsing.
+        if (!moved) {
+            const size_t before_chain = report.reassociated;
+            for (size_t i = 0; i < f.blocks.size(); ++i)
+                if (!rebalance_chain(f, i, meter, report))
+                    return false;
+            if (report.reassociated != before_chain)
+                progress = true;
         }
     }
     return true;

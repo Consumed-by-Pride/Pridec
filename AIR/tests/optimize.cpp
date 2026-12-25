@@ -165,6 +165,73 @@ std::string function_text(const std::string& f, bool low = true) {
     return "air 4.0;module @m{" + f + "}";
 }
 size_t cases = 0, checks = 0;
+
+// Dependency depth in bindings, measured on the optimized module itself: no
+// optimizer internals are consulted, so a pass that "reports" rebalancing
+// without doing it cannot pass.
+size_t max_depth(const Module& m, const std::string& fn) {
+    std::map<std::string, size_t> depth;
+    size_t worst = 0;
+    for (const auto& f : m.functions) {
+        if (f.name != fn)
+            continue;
+        for (const auto& block : f.blocks)
+            for (const auto& inst : block.bindings) {
+                size_t d = 1;
+                for (const auto& arg : inst.args) {
+                    auto found = depth.find(arg.text);
+                    if (found != depth.end())
+                        d = std::max(d, found->second + 1);
+                }
+                depth[inst.name] = d;
+                worst = std::max(worst, d);
+            }
+    }
+    return worst;
+}
+
+// A literal whose bit pattern stays in range for `width`.
+std::string val_operand(unsigned width) {
+    static std::mt19937_64 pick(0x11A1B2);
+    if (width >= 64)
+        return std::to_string(pick());
+    return std::to_string(pick() % (uint64_t{1} << width));
+}
+
+// invariant() observes an i8 program at all 256 inputs; this one observes any
+// width at random full-range inputs and optionally pins the result depth.
+void invariant_width(const std::string& source, unsigned width, size_t expect_depth = 0) {
+    auto baseline = lower(source);
+    auto optimized = baseline;
+    auto report = optimize(optimized, {10000000, 1000000});
+    auto again = write(optimized);
+    auto round = read(again);
+    verify(round);
+    if (write(round) != again)
+        throw std::runtime_error("unstable optimized print: " + again);
+    if (expect_depth && max_depth(optimized, "@f") > expect_depth)
+        throw std::runtime_error("depth " + std::to_string(max_depth(optimized, "@f")) +
+                                 " exceeds " + std::to_string(expect_depth) + "\n" + again);
+    std::mt19937_64 random(0x1CE1CE + width);
+    for (size_t k = 0; k < 64; ++k) {
+        std::vector<uint64_t> args;
+        for (size_t i = 0; i < 2; ++i) {
+            uint64_t v = random();
+            if (width < 64)
+                v %= (uint64_t{1} << width);
+            args.push_back(v);
+        }
+        if (result(baseline, args) != result(optimized, args))
+            throw std::runtime_error("optimizer changed a result at width " +
+                                     std::to_string(width) + "\n" + again);
+        ++checks;
+    }
+    if (report.work > 10000000)
+        throw std::runtime_error("default budget exhausted at width " +
+                                 std::to_string(width));
+    ++cases;
+}
+
 void invariant(const std::string& source) {
     auto optimized = lower(source);
     auto baseline = optimized;
@@ -397,6 +464,170 @@ int main() {
                 write(untouched) != original)
                 throw std::runtime_error("AIR optimizer space exhaustion was not atomic");
             ++cases;
+        }
+        // C11: a flat chain of wrapping add/mul terms is spelled left-deep by
+        // lowering, so its dependency depth grows with the term count while the
+        // arithmetic stays one sum. Depth is measured on the OUTPUT (no
+        // optimizer internals consulted) and every observation goes through the
+        // same oracle as the rest of this file.
+        {
+            // 7 terms: 6 deep when written left-deep, 3 after (ceil(log2 7)).
+            auto source =
+                "lair 4.0;module @m{fn @f(%a:i64,%b:i64,%c:i64,%d:i64,%e:i64,%f:i64,%g:i64)"
+                "->i64{^entry:%v0 = add %a, %b : i64; %v1 = add %v0, %c : i64; "
+                "%v2 = add %v1, %d : i64; %v3 = add %v2, %e : i64; %v4 = add %v3, %f : i64; "
+                "%v5 = add %v4, %g : i64; ret %v5;}}";
+            auto original = read(source);
+            verify(original);
+            auto optimized = original;
+            auto report = optimize(optimized, {10000000, 1000000});
+            verify(optimized);
+            if (!report.reassociated)
+                throw std::runtime_error("C11: a 7-term add chain was not rebalanced");
+            if (max_depth(optimized, "@f") > 3)
+                throw std::runtime_error("C11: balanced depth is " +
+                                         std::to_string(max_depth(optimized, "@f")) +
+                                         ", expected <= 3\n" + write(optimized));
+            std::mt19937_64 random(0xC11C11);
+            for (size_t k = 0; k < 64; ++k) {
+                vector<uint64_t> args;
+                for (size_t i = 0; i < 7; ++i)
+                    args.push_back(random());
+                if (result(original, args) != result(optimized, args))
+                    throw std::runtime_error("C11: rebalancing changed an observation\n" +
+                                             write(optimized));
+                ++checks;
+            }
+            // A balanced shape is left alone: no churn between equally deep
+            // spellings (the first version of the pass looped forever here).
+            auto balanced = read(
+                "lair 4.0;module @m{fn @f(%a:i64,%b:i64,%c:i64,%d:i64)->i64{^entry:"
+                "%l = add %a, %b : i64; %r = add %c, %d : i64; %t = add %l, %r : i64; "
+                "ret %t;}}");
+            verify(balanced);
+            auto settled = balanced;
+            auto settled_report = optimize(settled, {10000000, 1000000});
+            if (write(settled) != write(balanced) || settled_report.reassociated)
+                throw std::runtime_error("C11: an already-balanced chain was rewritten");
+            ++cases;
+        }
+        {
+            // Rebalancing must not hide a `(x + k) - k` cancellation, which is
+            // how the fold ladders remove literals: it runs only on a round
+            // where nothing else moved. Gating it early left
+            // legacy/tests/air3/prog/cl01_escaping_closure.pie at 199 -> 201
+            // bindings, because the balanced shape separated the pair.
+            auto source =
+                "lair 4.0;module @m{fn @f(%a:i64,%b:i64,%c:i64)->i64{^entry:"
+                "%v0 = add %a, %b : i64; %v1 = add %v0, %c : i64; "
+                "%v2 = add %v1, 2 : i64; %v3 = sub %v2, 2 : i64; ret %v3;}}";
+            auto original = read(source);
+            verify(original);
+            auto optimized = original;
+            optimize(optimized, {10000000, 1000000});
+            verify(optimized);
+            if (write(optimized).find("sub") != std::string::npos)
+                throw std::runtime_error("C11: the rebalance hid a cancellation\n" +
+                                         write(optimized));
+            std::mt19937_64 random(0xCA3CE1);
+            for (size_t k = 0; k < 32; ++k) {
+                vector<uint64_t> args = {random(), random(), random()};
+                if (result(original, args) != result(optimized, args))
+                    throw std::runtime_error("C11: cancellation regression changed an observation");
+                ++checks;
+            }
+            ++cases;
+        }
+        // The same rewrite under the oracle at every width, with the term count
+        // and opcode varying, plus the extra-use shape it must not touch.
+        for (unsigned width : {8u, 16u, 32u, 64u}) {
+            std::string w = std::to_string(width);
+            for (size_t sample = 0; sample < 16; ++sample) {
+                std::string body;
+                for (size_t i = 0; i < 6; ++i) {
+                    std::string op = (sample % 3 == 2) ? "mul" : "add";
+                    body += "%v" + std::to_string(i) + " = " + op + " " +
+                            (i == 0 ? std::string("%x, %y") : "%v" + std::to_string(i - 1) + ", " +
+                                                                  val_operand(width)) +
+                            " : i" + w + "; ";
+                }
+                body += "ret %v5;";
+                invariant_width("lair 4.0;module @m{fn @f(%x:i" + w + ",%y:i" + w + ")->i" + w +
+                                "{^entry:" + body + "}}", width, 3);
+            }
+        }
+        {
+            // An intermediate with a second use is a leaf: the pass may not
+            // rewrite a chain through it (that would move a live definition).
+            auto source =
+                "lair 4.0;module @m{fn @f(%a:i64,%b:i64,%c:i64,%d:i64)->i64{^entry:"
+                "%v0 = add %a, %b : i64; %v1 = add %v0, %c : i64; %keep = add %v1, 1 : i64; "
+                "%v2 = add %v1, %d : i64; %v3 = add %v2, %keep : i64; ret %v3;}}";
+            auto original = read(source);
+            verify(original);
+            auto optimized = original;
+            optimize(optimized, {10000000, 1000000});
+            verify(optimized);
+            std::mt19937_64 random(0x5AFE11);
+            for (size_t k = 0; k < 32; ++k) {
+                vector<uint64_t> args = {random(), random(), random(), random()};
+                if (result(original, args) != result(optimized, args))
+                    throw std::runtime_error("C11: a chain through a multiply-used value "
+                                             "changed an observation\n" + write(optimized));
+                ++checks;
+            }
+            ++cases;
+        }
+        // C1/C3 under the same differential oracle. The six native bitwise and
+        // shift ops plus the signed compare landed 2026-12-25 with pinned
+        // semantics (signed `>>` is `sar`/floor division, a shift amount at or
+        // past the width saturates to 0 or the sign fill); their folds are
+        // exactly where the optimizer and the interpreter could disagree.
+        {
+            std::mt19937_64 random(0x03C1C3);
+            const std::array<std::string, 8> operations = {"add", "sub", "mul", "and",
+                                                           "or",  "xor", "shl", "sar"};
+            for (size_t sample = 0; sample < 96; ++sample) {
+                std::string body;
+                for (size_t i = 0; i < 8; ++i) {
+                    auto operand = [&]() {
+                        auto choice = random() % (i + 2);
+                        if (choice == 0)
+                            return std::string("%x");
+                        if (choice <= i)
+                            return "%v" + std::to_string(choice - 1);
+                        return std::to_string(random() & 255);
+                    };
+                    const auto& op = operations[random() % operations.size()];
+                    std::string lhs = operand();
+                    // 0..10 spans shift-by-0, by-width-1 and past the width.
+                    std::string rhs = op == "shl" || op == "sar" || op == "shr"
+                                              ? std::to_string(random() % 11)
+                                              : operand();
+                    body += "%v" + std::to_string(i) + " = " + op + " " + lhs + ", " + rhs +
+                            " : i8; ";
+                }
+                body += "ret %v7;";
+                invariant(module_text(body));
+            }
+            // Signed vs unsigned compare at the sign boundary, and the i1 they
+            // produce feeding a chain (both orders, so the bias adds cannot
+            // hide a disagreement).
+            for (const char* cmp : {"slt", "ult"}) {
+                invariant(module_text(std::string("%c = ") + cmp +
+                                      " %x, 128 : i8; %v = add %x, 1 : i8; ret %v;"));
+                invariant(module_text(std::string("%c = ") + cmp +
+                                      " %x, 0 : i8; %v = sub %x, 1 : i8; ret %v;"));
+                invariant(module_text(std::string("%c = ") + cmp +
+                                      " %x, 255 : i8; %v = mul %x, 3 : i8; ret %v;"));
+            }
+            // Shift saturation past the width, and bitwise ops on the high bit.
+            invariant("lair 4.0;module @m{fn @f(%x:i16)->i16{^entry:%a = sar %x, 20 : i16; "
+                      "%b = shl %a, 20 : i16; ret %b;}}");
+            invariant("lair 4.0;module @m{fn @f(%x:i64)->i64{^entry:%a = sar %x, 64 : i64; "
+                      "%b = shr %a, 64 : i64; ret %b;}}");
+            invariant("lair 4.0;module @m{fn @f(%x:i64)->i64{^entry:%a = and %x, 4294967295 : "
+                      "i64; %b = xor %a, 9223372036854775808 : i64; ret %b;}}");
         }
         // Exact folds, algebraic identities, repeated operands and dead pure
         // instructions. Every input is observed at all 256 i8 values.

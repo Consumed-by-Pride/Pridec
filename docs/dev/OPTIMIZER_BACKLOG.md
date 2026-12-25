@@ -24,7 +24,7 @@ after the C0 fix (`143bedc`); every OPT number below is post-fix._
 | C8 | Aggregate/array params: no stack copies | exp08, exp03 | ABI — **decide before freeze!** | M | med | **decided 2026-12-25** (ptr+extent, elide read-only copies); impl. with backend |
 | C9 | Match emission as range tree / switch | exp02, exp17 | dispatch | M | low | open (backend bring-up) |
 | C10 | Loop-invariant code motion (LAIR opt) | exp15 | loops | M | low | open (maturity) |
-| C11 | Integer reassociation (depth reduction) | exp16, exp01 | ILP | S–M | low (mod 2⁶⁴) | open (maturity) |
+| C11 | Integer reassociation (depth reduction) | exp16, exp01 | ILP | S–M | low (mod 2⁶⁴) | **done 2026-12-25** (`rebalance_chain`) |
 | C12 | `assume` honesty + emission cost report | exp11 | dev UX | S | none | done (`air4 stats` + W4062-W4064 advisories) |
 | C13 | `select` kernel op (branchless data flow) | exp13, exp19, exp20 | hot branches | M | low | open |
 | C14 | Inline small pure fns in loops | exp22 | helper calls in loops | M | low | open |
@@ -165,6 +165,37 @@ fails on wrong answers; keep new passes covered by it.
   traps, gate on absint facts). Note: the LAIR e-graph exists but did
   not fire on exp16/exp23 shapes — debug why.
   _Test:_ exp16 seq OPT depth ≤3.
+  **Done 2026-12-25: the e-graph was never the right tool.** Its
+  associativity rules do derive the balanced shape and unite it into the
+  chain's class, but `eg_extract` substitutes NAME for NAME among the
+  block's existing bindings, params and literals, and derived enodes have
+  no name. A shape no binding spells can therefore never be extracted —
+  the stage only pays off when a derivation lands on a literal or on an
+  existing earlier binding (its cancellation cases), which is exactly the
+  movement exp16/exp23 never showed. `rebalance_chain`
+  (`AIR/src/optimize.cpp`) materialises the tree instead: one block, one
+  opcode and width, every intermediate used exactly once and nothing
+  outside the block, ≥4 terms, and only when the balanced tree is
+  strictly shallower. Terms keep their left-to-right order, the root
+  keeps its name and location, the interior nodes take the names of the
+  links they replace (all dead afterwards), and the stranded links are
+  ordinary unused pure results that dead-result cleanup removes.
+  Measured: a 7-term add chain is 6 bindings deep before and **3**
+  after (ceil(log2 7)); an already-balanced tree is untouched (the first
+  cut compared BINDING COUNT instead of depth and looped forever);
+  `sub` is left alone (it is not associative without sign flips).
+  **Ordering defect, fixed in the same pass:** run before the fold
+  ladders, the rewrite hides `(x + k) - k` and the corpus gains
+  bindings — measured `legacy/tests/air3/prog/cl01_escaping_closure.pie`
+  199 → **201**. The pass now runs last and only on a round where no
+  other stage moved, so constants and cancellations settle first; the
+  same file is back at 199 and `tests/opt` movement is unchanged
+  (1540), i.e. the win is on exp16-shaped kernels (HTP), not in this
+  corpus. Gates: `AIR/tests/optimize.cpp` 576 programs / 131,520 oracle
+  observations (new: depth ≤3 assertion, all-widths chain fuzz,
+  balanced-tree no-churn control, extra-use control, cancellation
+  regression — each verified to fail with the hook reverted);
+  `make -C AIR test`, `make test-opt-gate` PASS.
 - **C12 — honesty tooling.** ~~`assume` silently does nothing; one `&`
   silently pulls a 3-helper stack.~~ **Done:** `air4 stats FILE`
   prints a per-function op histogram (ops/loads/calls/traps/ctrl/
@@ -209,8 +240,9 @@ fails on wrong answers; keep new passes covered by it.
    kernel addition while the kernel is young, C13 `select` design.
 2. **With backend bring-up:** C2 (emitter-side bounds elision while
    facts are in hand), C7 (or backend `divrem`), C9 (range tree).
-3. **Optimizer maturity:** C6, C10, C11 — each validated by its HTP
-   pair converging.
+3. **Optimizer maturity:** C6, C10, ~~C11~~ (done 2026-12-25) — each
+   validated by its HTP pair converging. C10 (LICM) is the next one that
+   needs no backend: exp15's `k*k` is a placement question, not a codegen one.
 
 ## What is already good (don't break it)
 
