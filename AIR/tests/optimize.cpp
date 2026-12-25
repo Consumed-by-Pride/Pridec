@@ -190,6 +190,22 @@ size_t max_depth(const Module& m, const std::string& fn) {
     return worst;
 }
 
+// Which blocks hold a binding for `op`, in program order. Placement is the
+// metric for loop-invariant motion: the count is identical either way.
+std::vector<std::string> op_blocks(const Module& m, const std::string& fn,
+                                   const std::string& op) {
+    std::vector<std::string> labels;
+    for (const auto& f : m.functions) {
+        if (f.name != fn)
+            continue;
+        for (const auto& b : f.blocks)
+            for (const auto& inst : b.bindings)
+                if (inst.op == op)
+                    labels.push_back(b.label);
+    }
+    return labels;
+}
+
 // A literal whose bit pattern stays in range for `width`.
 std::string val_operand(unsigned width) {
     static std::mt19937_64 pick(0x11A1B2);
@@ -254,7 +270,8 @@ void invariant(const std::string& source) {
                            report.branches || report.reused || report.reassociated ||
                            report.forwarded || report.threaded || report.beta ||
                            report.joinparams || report.deadjoins || report.traps ||
-                           report.merged || report.factored || report.egraph))
+                           report.merged || report.factored || report.egraph ||
+                           report.hoisted))
         throw std::runtime_error("bad optimize report: work=" + std::to_string(report.work) +
                                  " changed=" + std::to_string(report.changed) +
                                  " folded=" + std::to_string(report.folded) +
@@ -272,6 +289,7 @@ void invariant(const std::string& source) {
                                  " merged=" + std::to_string(report.merged) +
                                  " factored=" + std::to_string(report.factored) +
                                  " egraph=" + std::to_string(report.egraph) +
+                                 " hoisted=" + std::to_string(report.hoisted) +
                                  " src=" + source);
     ++cases;
 }
@@ -576,6 +594,140 @@ int main() {
                                              "changed an observation\n" + write(optimized));
                 ++checks;
             }
+            ++cases;
+        }
+        // C10: loop-invariant motion. Size gates cannot see this (the bindings
+        // are the same before and after; only the block changes), so these
+        // tests ask which block holds the value and let the oracle cover the
+        // results. `n` stays small: the oracle interprets one step per
+        // iteration, so a negative bound would be a harness failure.
+        {
+            auto source =
+                "lair 4.0;module @m{fn @f(%n:i32,%k:i32)->i32{^entry:jump ^loop(%n, 0);"
+                "^loop(%i:i32,%acc:i32):%stop = eq %i, 0 : i32; br %stop, ^done(), ^step();"
+                "^done(): ret %acc;"
+                "^step():%sq = mul %k, %k : i32;%next = sub %i, 1 : i32;"
+                "%total = add %acc, %sq : i32;jump ^loop(%next, %total);}}";
+            auto original = read(source);
+            verify(original);
+            auto optimized = original;
+            auto report = optimize(optimized, {10000000, 1000000});
+            verify(optimized);
+            if (!report.hoisted)
+                throw std::runtime_error("C10: an invariant mul was not hoisted");
+            if (op_blocks(optimized, "@f", "mul") != std::vector<std::string>{"^entry"})
+                throw std::runtime_error("C10: the mul did not land in the preheader\n" +
+                                         write(optimized));
+            for (const char* op : {"sub", "add"})
+                if (op_blocks(optimized, "@f", op) != std::vector<std::string>{"^step"})
+                    throw std::runtime_error(std::string("C10: the counter-dependent ") + op +
+                                             " left the loop\n" + write(optimized));
+            for (uint64_t n = 0; n <= 10; ++n)
+                for (uint64_t k : {0u, 1u, 2u, 3u, 255u}) {
+                    if (result(original, {n, k}) != result(optimized, {n, k}))
+                        throw std::runtime_error("C10: hoisting changed an observation\n" +
+                                                 write(optimized));
+                    ++checks;
+                }
+            // The flag proves this pass is what moved the binding, so a later
+            // change cannot quietly take the credit.
+            auto plain = read(source);
+            auto without = optimize(plain, OptimizeBudget{.no_hoist = true});
+            if (without.hoisted ||
+                op_blocks(plain, "@f", "mul") != std::vector<std::string>{"^step"})
+                throw std::runtime_error("C10: no_hoist did not disable the pass\n" +
+                                         write(plain));
+            if (result(plain, {6, 3}) != result(optimized, {6, 3}))
+                throw std::runtime_error("C10: the disabled pass changed a result");
+            // Hoisting is not a fixpoint oscillator: the second run is a no-op.
+            auto twice = optimized;
+            auto second = optimize(twice, {10000000, 1000000});
+            if (second.hoisted || write(twice) != write(optimized))
+                throw std::runtime_error("C10: a second run moved something again");
+            ++cases;
+        }
+        {
+            // No unique preheader (two edges enter the header from outside), so
+            // nothing may move: appending to either predecessor would execute
+            // the value on a path that never reaches the loop.
+            auto source =
+                "lair 4.0;module @m{fn @f(%c:i32,%k:i32)->i32{^entry:%cond = eq %c, 0 : i32; "
+                "br %cond, ^p1(), ^p2(); ^p1(): jump ^loop(%k, 3, 0); "
+                "^p2(): jump ^loop(%k, 5, 0); "
+                "^loop(%kk:i32,%i:i32,%acc:i32):%stop = eq %i, 0 : i32; "
+                "br %stop, ^done(), ^step(); "
+                "^done(): ret %acc; ^step():%sq = mul %kk, %kk : i32;%next = sub %i, 1 : i32; "
+                "%total = add %acc, %sq : i32; jump ^loop(%kk, %next, %total);}}";
+            auto original = read(source);
+            verify(original);
+            auto optimized = original;
+            auto report = optimize(optimized, {10000000, 1000000});
+            verify(optimized);
+            if (report.hoisted || op_blocks(optimized, "@f", "mul") !=
+                                       std::vector<std::string>{"^step"})
+                throw std::runtime_error("C10: hoisted without a unique preheader\n" +
+                                         write(optimized));
+            for (uint64_t c = 0; c < 2; ++c)
+                for (uint64_t k = 0; k < 4; ++k) {
+                    if (result(original, {c, k}) != result(optimized, {c, k}))
+                        throw std::runtime_error("C10: two-predecessor loop changed a result");
+                    ++checks;
+                }
+            ++cases;
+        }
+        {
+            // A call is never hoisted (it may trap or diverge), and neither is
+            // a value that depends on the counter.
+            auto source =
+                "lair 4.0;module @m{fn @g(%y:i32)->i32{^entry:ret %y;} "
+                "fn @f(%n:i32,%k:i32)->i32{^entry:jump ^loop(%n, 0);"
+                "^loop(%i:i32,%acc:i32):%stop = eq %i, 0 : i32; br %stop, ^done(), ^step();"
+                "^done(): ret %acc; ^step(): %c = call @g(%k) : i32; %sq = mul %i, %i : i32; "
+                "%next = sub %i, 1 : i32; %total = add %acc, %c : i32; jump ^loop(%next, %total);}}";
+            auto original = read(source);
+            verify(original);
+            auto optimized = original;
+            auto report = optimize(optimized, {10000000, 1000000});
+            verify(optimized);
+            if (report.hoisted)
+                throw std::runtime_error("C10: hoisted a call or a counter-dependent value\n" +
+                                         write(optimized));
+            if (op_blocks(optimized, "@f", "@g") != std::vector<std::string>{"^step"})
+                throw std::runtime_error("C10: the call left the loop\n" + write(optimized));
+            for (uint64_t n = 0; n <= 6; ++n)
+                for (uint64_t k = 0; k < 3; ++k) {
+                    if (result(original, {n, k}, "@f") != result(optimized, {n, k}, "@f"))
+                        throw std::runtime_error("C10: call loop changed a result");
+                    ++checks;
+                }
+            ++cases;
+        }
+        {
+            // The hoisted value is consumed by the back edge itself, i.e. it
+            // becomes an argument of the preheader's jump into the loop. That
+            // use is dominated by the preheader, so this shape is the one that
+            // proves the append point (bindings go in before the terminator).
+            auto source =
+                "lair 4.0;module @m{fn @f(%n:i32,%k:i32)->i32{^entry:jump ^loop(%n, %k);"
+                "^loop(%i:i32,%acc:i32):%stop = eq %i, 0 : i32; br %stop, ^done(), ^step();"
+                "^done(): ret %acc; ^step():%sq = mul %k, %k : i32;%next = sub %i, 1 : i32;"
+                "jump ^loop(%next, %sq);}}";
+            auto original = read(source);
+            verify(original);
+            auto optimized = original;
+            auto report = optimize(optimized, {10000000, 1000000});
+            verify(optimized);
+            if (!report.hoisted ||
+                op_blocks(optimized, "@f", "mul") != std::vector<std::string>{"^entry"})
+                throw std::runtime_error("C10: a back-edge operand was not hoisted\n" +
+                                         write(optimized));
+            for (uint64_t n = 0; n <= 10; ++n)
+                for (uint64_t k : {0u, 1u, 7u, 255u}) {
+                    if (result(original, {n, k}) != result(optimized, {n, k}))
+                        throw std::runtime_error("C10: back-edge hoist changed a result\n" +
+                                                 write(optimized));
+                    ++checks;
+                }
             ++cases;
         }
         // C1/C3 under the same differential oracle. The six native bitwise and

@@ -4,6 +4,7 @@
 #include <charconv>
 #include <map>
 #include <optional>
+#include <set>
 #include <limits>
 #include <tuple>
 
@@ -546,6 +547,163 @@ bool rebalance_chain(Function& f, size_t index, Meter& meter, OptimizeReport& re
         b.bindings = std::move(kept);
         ++report.reassociated;
         return true; // one chain per block per round; the loop comes back
+    }
+    return true;
+}
+
+// ── C10: loop-invariant code motion ────────────────────────────────────────
+// exp15's `k*k` sits in a loop body and is recomputed per iteration for a value
+// that cannot change. Size-based gates cannot see this — the code has the same
+// bindings before and after, only their BLOCK changes — so this pass is judged
+// by placement (AIR/tests/optimize.cpp measures the block a binding lands in,
+// not the count).
+//
+// Shape: a natural loop is a header `H` with a back edge from a block H
+// dominates; the loop body is H plus everything that reaches a back-edge source
+// without passing H. The pass needs a unique PREHEADER — the only predecessor
+// of H from outside the loop — and appends the hoisted bindings there: it
+// dominates H, hence every use inside the loop and every use after it.
+//
+// Only total, side-effect-free primitives move: `pure()` (add/sub/mul,
+// comparisons, bitwise, shifts), all integer and all trapping-free, so
+// speculating one on a path where the loop body runs zero times is harmless.
+// Division and modulo trap, loads read memory, `gptr`/`asm`/calls are not pure,
+// and conversions stay put because a folded constant cannot carry a
+// conversion's input width (see conversion_operand_use) — each is its own
+// question, not this pass's. Float arithmetic is outside `pure()` too, so no
+// rounding question arises.
+bool dominates(const vector<size_t>& idom, size_t a, size_t b) {
+    for (;;) {
+        if (a == b)
+            return true;
+        if (b == 0)
+            return false;
+        b = idom[b];
+    }
+}
+
+bool hoist_invariants(Function& f, Meter& meter, OptimizeReport& report) {
+    if (f.blocks.size() < 3)
+        return true;
+    Flow flow(f);
+    if (!meter.charge(flow.order.size() + f.blocks.size() + 1))
+        return false;
+    // Immediate dominators from the tree: a child's idom is its tree parent.
+    const vector<vector<size_t>> children = flow.dominator_tree();
+    vector<size_t> idom(f.blocks.size(), 0);
+    {
+        vector<size_t> stack{0};
+        while (!stack.empty()) {
+            const size_t block = stack.back();
+            stack.pop_back();
+            if (!meter.charge())
+                return false;
+            for (size_t child : children[block]) {
+                idom[child] = block;
+                stack.push_back(child);
+            }
+        }
+    }
+    vector<bool> reachable(f.blocks.size(), false);
+    for (size_t i : flow.order)
+        reachable[i] = true;
+    vector<size_t> header_of;   // reused per header
+    for (size_t header = 1; header < f.blocks.size(); ++header) {
+        if (!reachable[header] || !meter.charge())
+            continue;
+        vector<bool> inside(f.blocks.size(), false);
+        vector<size_t> back;
+        for (size_t pred : flow.predecessors[header]) {
+            if (!meter.charge())
+                return false;
+            if (reachable[pred] && dominates(idom, header, pred))
+                back.push_back(pred);
+        }
+        if (back.empty())
+            continue;
+        // Natural loop: the header plus everything that reaches a back-edge
+        // source without passing through the header.
+        inside[header] = true;
+        vector<size_t> work = back;
+        while (!work.empty()) {
+            const size_t block = work.back();
+            work.pop_back();
+            if (!meter.charge())
+                return false;
+            if (inside[block])
+                continue;
+            inside[block] = true;
+            for (size_t pred : flow.predecessors[block])
+                if (reachable[pred] && !inside[pred])
+                    work.push_back(pred);
+        }
+        // Unique preheader, or nothing moves.
+        size_t preheader = f.blocks.size();
+        size_t outside = 0;
+        for (size_t pred : flow.predecessors[header]) {
+            if (!meter.charge())
+                return false;
+            if (!reachable[pred] || inside[pred])
+                continue;
+            ++outside;
+            preheader = pred;
+        }
+        if (outside != 1)
+            continue;
+        std::set<string> invariant;
+        for (const auto& p : f.params)
+            invariant.insert(p.name);
+        for (size_t i = 0; i < f.blocks.size(); ++i)
+            if (!inside[i]) {
+                for (const auto& p : f.blocks[i].params)
+                    invariant.insert(p.name);
+                for (const auto& inst : f.blocks[i].bindings)
+                    invariant.insert(inst.name);
+            }
+        // RPO order means a binding is visited after everything it reads, so a
+        // value hoisted a moment ago is already in `invariant` for its users.
+        vector<Binding> moved;
+        std::set<string> moved_names;
+        for (size_t index : flow.order) {
+            if (!inside[index])
+                continue;
+            for (const auto& inst : f.blocks[index].bindings) {
+                if (!meter.charge())
+                    return false;
+                if (inst.name.empty() || !pure(inst.op) || inst.args.size() != 2)
+                    continue;
+                bool all_invariant = true;
+                for (const auto& arg : inst.args) {
+                    if (literal(arg))
+                        continue;
+                    if (!invariant.contains(arg.text)) {
+                        all_invariant = false;
+                        break;
+                    }
+                }
+                if (!all_invariant)
+                    continue;
+                invariant.insert(inst.name);
+                moved_names.insert(inst.name);
+                moved.push_back(inst);
+                ++report.hoisted;
+            }
+        }
+        if (moved.empty())
+            continue;
+        for (size_t i = 0; i < f.blocks.size(); ++i) {
+            if (!inside[i])
+                continue;
+            auto& bindings = f.blocks[i].bindings;
+            bindings.erase(std::remove_if(bindings.begin(), bindings.end(),
+                                          [&](const Binding& inst) {
+                                              return moved_names.contains(inst.name);
+                                          }),
+                           bindings.end());
+        }
+        auto& pre = f.blocks[preheader].bindings;
+        pre.insert(pre.end(), moved.begin(), moved.end());
+        return true; // one loop per call; the driver loop comes back
     }
     return true;
 }
@@ -1588,6 +1746,17 @@ bool optimize_function(Function& f, Meter& meter, OptimizeReport& report) {
         // hide a `(x + k) - k` cancellation and leave MORE bindings behind
         // (measured: legacy/tests/air3/prog/cl01_escaping_closure.pie 199->201).
         bool moved = false;
+        // C10: loop-invariant motion runs first, so the fold pass below sees
+        // one copy of a hoisted value instead of one per iteration.
+        if (!meter.limit.no_hoist) {
+            const size_t before_hoist = report.hoisted;
+            if (!hoist_invariants(f, meter, report))
+                return false;
+            if (report.hoisted != before_hoist) {
+                progress = true;
+                moved = true;
+            }
+        }
         if (!meter.limit.no_thread) {
             const size_t before = report.threaded;
             if (!thread_jumps(f, meter, report))
@@ -1714,7 +1883,7 @@ OptimizeReport optimize(Module& low, OptimizeBudget allowance) {
     verify(candidate);
     report.changed = report.folded || report.propagated || report.removed || report.branches ||
                       report.reused || report.reassociated || report.forwarded ||
-                      report.threaded || report.traps || report.egraph;
+                      report.threaded || report.traps || report.egraph || report.hoisted;
     if (report.changed)
         low = std::move(candidate);
     return report;

@@ -23,7 +23,7 @@ after the C0 fix (`143bedc`); every OPT number below is post-fix._
 | C7 | Divmod-pair fusion + helper specialization | exp06, exp04 | formatting/indexing | M | low | open (backend bring-up) |
 | C8 | Aggregate/array params: no stack copies | exp08, exp03 | ABI — **decide before freeze!** | M | med | **decided 2026-12-25** (ptr+extent, elide read-only copies); impl. with backend |
 | C9 | Match emission as range tree / switch | exp02, exp17 | dispatch | M | low | open (backend bring-up) |
-| C10 | Loop-invariant code motion (LAIR opt) | exp15 | loops | M | low | open (maturity) |
+| C10 | Loop-invariant code motion (LAIR opt) | exp15 | loops | M | low | **done 2026-12-25** (`hoist_invariants`) |
 | C11 | Integer reassociation (depth reduction) | exp16, exp01 | ILP | S–M | low (mod 2⁶⁴) | **done 2026-12-25** (`rebalance_chain`) |
 | C12 | `assume` honesty + emission cost report | exp11 | dev UX | S | none | done (`air4 stats` + W4062-W4064 advisories) |
 | C13 | `select` kernel op (branchless data flow) | exp13, exp19, exp20 | hot branches | M | low | open |
@@ -159,6 +159,35 @@ fails on wrong answers; keep new passes covered by it.
   why count-based gates miss it (block placement is the metric).
   Arithmetic-only LICM to the preheader.
   _Test:_ exp15 naive OPT matches tuned placement.
+  **Done 2026-12-25:** `hoist_invariants` (`AIR/src/optimize.cpp`). A
+  natural loop is a header `H` with a back edge from a block `H`
+  dominates; the body is `H` plus everything reaching a back-edge source
+  without passing `H`. The pass needs a UNIQUE PREHEADER (the only
+  predecessor of `H` from outside the loop) and appends the hoisted
+  bindings there, so the preheader dominates every use inside the loop
+  and every use after it. Only total, effect-free primitives move —
+  `pure()`: add/sub/mul, comparisons, bitwise, shifts, all integer and
+  all trapping-free, so speculating one on a path where the body runs
+  zero times is harmless. Division/modulo (they trap), loads (they read
+  memory), `gptr`/`asm`/calls (not pure) and conversions (a folded
+  constant cannot carry a conversion's input width) all stay put. Blocks
+  are visited in RPO, so a value hoisted a moment ago is already
+  invariant for its users, and one loop is done per call — the round
+  loop drives the rest, which is also how a value keeps climbing through
+  nested loops.
+  Measured: the exp15 shape (`%sq = mul %k,%k` in `^step`) lands in
+  `^entry` with the loop body keeping only the counter-dependent
+  `sub`/`add`; binding COUNTS do not move at all (this pass is invisible
+  to `tests/opt`, which still reports movement 1540 — placement is
+  asserted in `AIR/tests/optimize.cpp` instead, which asks WHICH BLOCK
+  holds the opcode). Controls, each a real rule of the pass: a header
+  with two outside predecessors moves nothing (appending to either
+  predecessor would compute the value on a path that never enters the
+  loop), a call never moves, a counter-dependent value never moves, the
+  second run is a no-op, and `OptimizeBudget{.no_hoist = true}` proves
+  this pass is what moved the binding. Preheader append order matches
+  the jump terminator even when the hoisted value is the back edge's own
+  argument.
 - **C11 — sequential chains are not reassociated.** Left-deep depth-7
   stays; balanced tree (depth 3) is hand-written. Reassociate pure
   `add`/`mul` to balanced depth (wrapping i64 is sound; if overflow
@@ -240,9 +269,11 @@ fails on wrong answers; keep new passes covered by it.
    kernel addition while the kernel is young, C13 `select` design.
 2. **With backend bring-up:** C2 (emitter-side bounds elision while
    facts are in hand), C7 (or backend `divrem`), C9 (range tree).
-3. **Optimizer maturity:** C6, C10, ~~C11~~ (done 2026-12-25) — each
-   validated by its HTP pair converging. C10 (LICM) is the next one that
-   needs no backend: exp15's `k*k` is a placement question, not a codegen one.
+3. **Optimizer maturity:** ~~C10~~ and ~~C11~~ done 2026-12-25 — each
+   validated by its HTP pair converging. C6 (load GVN/CSE) is the next one
+   that needs no backend; C9 (match → range tree) is emitter-side and also
+   backend-free, but it rewrites AIR 4 dispatch, so it has to hold the
+   497-source corpus and the conformance cases while it moves.
 
 ## What is already good (don't break it)
 
