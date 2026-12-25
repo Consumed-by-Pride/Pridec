@@ -21,7 +21,7 @@ after the C0 fix (`143bedc`); every OPT number below is post-fix._
 | C5 | Tail self-recursion → loop jump in emitter | exp12 | recursion-heavy code | S | low | done (join-wrap in `emit_fn`; exp12 rec OPT 0 self-calls, 25 = loop) |
 | C6 | Load GVN/CSE | exp03 | hot loops | M | med (aliasing) | open (maturity) |
 | C7 | Divmod-pair fusion + helper specialization | exp06, exp04 | formatting/indexing | M | low | open (backend bring-up) |
-| C8 | Aggregate/array params: no stack copies | exp08, exp03 | ABI — **decide before freeze!** | M | med | open — decision needed |
+| C8 | Aggregate/array params: no stack copies | exp08, exp03 | ABI — **decide before freeze!** | M | med | **decided 2026-12-25** (ptr+extent, elide read-only copies); impl. with backend |
 | C9 | Match emission as range tree / switch | exp02, exp17 | dispatch | M | low | open (backend bring-up) |
 | C10 | Loop-invariant code motion (LAIR opt) | exp15 | loops | M | low | open (maturity) |
 | C11 | Integer reassociation (depth reduction) | exp16, exp01 | ILP | S–M | low (mod 2⁶⁴) | open (maturity) |
@@ -122,6 +122,15 @@ fails on wrong answers; keep new passes covered by it.
   product). Decide *before the backend ABI freezes*: read-only
   array/struct params pass pointer+extent; small structs scalarize or
   get explicit copy semantics. Cheapest now; flag day later.
+  **Decided 2026-12-25:** aggregates pass as `ptr` (freeze the
+  current IR shape); arrays/slices pass `ptr` + explicit extent
+  (today bare `ptr`, extent implicit); the emitter elides the
+  caller stack-copy for read-only, non-escaping aggregates.
+  Small-struct scalarization is not an ABI rule — deferred as a
+  future emitter optimization. Implementation lands with backend
+  bring-up; the decision is frozen now so the backend ABI can be
+  designed against it. Evidence re-verified 2026-12-25: exp08
+  struct = 24 lines (addr=6, load=6) vs scalars = 12 (load=0).
 - **C9 — match emits a linear equality chain.** Literal `match` ≡
   if-chain (8×`eq`), while the frontend already built decision trees.
   Emit a balanced range tree (`ult` splits, ≤ ⌈log₂n⌉ compares) or add a
@@ -176,7 +185,8 @@ fails on wrong answers; keep new passes covered by it.
 ## Sequencing (from the lab)
 
 1. **Now, pre-backend, cheap:** ~~C5~~ (done), ~~C12~~ (done),
-   C8 decision (even if implementation waits — *decide*), C1+C3+C4
+   ~~C8 decision~~ (done 2026-12-25: ptr+extent, elide read-only
+   copies), C1+C3+C4
    kernel additions while the kernel is young, C13 `select` design.
 2. **With backend bring-up:** C2 (emitter-side bounds elision while
    facts are in hand), C7 (or backend `divrem`), C9 (range tree).

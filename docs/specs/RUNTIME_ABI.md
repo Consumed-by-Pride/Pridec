@@ -116,6 +116,30 @@ atomic_cmpxchg_<e>(%p0: ptr, %p1: <e>, %p2: <e>, %p3: i64) -> <e>  -- previous v
 - `i1`/`bool` are one byte in memory; the provider uses `uint8_t` storage.
 - These symbols are **not** libc — hence the dedicated provider file.
 
+## 2a. Aggregate and array parameters
+
+Decided 2026-12-25 (backlog C8); implementation lands with backend
+bring-up, the ABI shape is frozen now:
+
+- **Aggregates** (structs) pass as `ptr` to the value — the shape
+  AIR 4 / LAIR already emit. The callee loads fields from memory;
+  there is no register-scalarization rule in the ABI.
+- **Arrays/slices** pass `ptr` + explicit extent (`i64` element
+  count). Today they pass bare `ptr` with implicit extent (literal
+  bounds); the extent parameter is part of the frozen ABI.
+- **Copy elision:** the emitter may pass `ptr` to the original
+  aggregate instead of a caller-made stack copy when the parameter
+  is read-only and neither the aggregate nor the pointer escapes.
+  Value semantics are preserved by construction (the callee cannot
+  mutate, observe, or retain the value beyond the call).
+- Small-struct scalarization into per-field scalar parameters is
+  **not** an ABI rule. A future emitter optimization may apply it
+  to non-exported functions only; `pub` signatures keep `ptr`.
+
+Evidence: exp08 (struct dot = 24 LAIR lines, 6 `addr` + 6 `load`;
+scalar twin = 12 lines, 0 loads) — see
+`docs/dev/OPTIMIZER_BACKLOG.md`.
+
 ## 3. Memory and libc symbols
 
 These resolve from the system C library; they are on the gate's allowlist
