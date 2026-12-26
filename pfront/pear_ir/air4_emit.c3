@@ -1333,7 +1333,12 @@ struct LoopEnt
     char*[64] p_src;    // source names, in parameter order
     TyInfo[64] p_ty;    // parameter types, in parameter order
     bool has_binder;
-    bool posttest;      // do-while: the join carries a phase bit (see emit_while)
+    // do-while rotation (C16): `continue` targets the latch join that re-tests
+    // the condition, instead of a phase bit carried through the loop. The latch
+    // takes the same carried values as the head, so `continue` goes through the
+    // join-edge path and passes the current ones.
+    int latch_join;
+    bool has_latch;
 }
 
 struct Region
@@ -1897,7 +1902,16 @@ fn void emit_edge(Ctx* c, Val v, Dest d, Node* at)
     if (d.loop_idx >= 0)
     {
         if (d.loop_idx >= c.loop_n) { fail(c, at, (char*)"continue outside a loop"); return; }
-        emit_head_jump(c, &c.loops[d.loop_idx], at, c.loops[d.loop_idx].posttest ? 0 : -1);
+        LoopEnt* lp = &c.loops[d.loop_idx];
+        // A rotated do-while re-tests its condition in a latch join, so
+        // `continue` jumps there rather than back to the head — through the
+        // join-edge path, which passes the latch's carried values.
+        if (lp.has_latch)
+        {
+            emit_edge(c, v, dest_join(lp.latch_join), at);
+            return;
+        }
+        emit_head_jump(c, lp, at, -1);
         return;
     }
     if (d.join_idx < 0 || d.join_idx >= c.join_n) { fail(c, at, (char*)"dangling continuation"); return; }
@@ -1977,6 +1991,14 @@ fn TyInfo edge_ty(Ctx* c, TyInfo t)
 
 fn int open_join(Ctx* c, Node* producer, char* pri_src, bool has_pri, TyInfo pri_ty)
 {
+    return open_join_prefixed(c, producer, pri_src, has_pri, pri_ty, (char*)"air4_j_");
+}
+
+// Same join, with a say in its label. C16's do-while latch uses
+// `air4_latch_` so the emitted text says what the block is for.
+fn int open_join_prefixed(Ctx* c, Node* producer, char* pri_src, bool has_pri, TyInfo pri_ty,
+                          char* prefix)
+{
     if (c.err != null) { return -1; }
     if (c.join_n >= MAX_JOINS) { fail(c, c.fn_decl, (char*)"too many joins in function"); return -1; }
     int idx = c.join_n;
@@ -1990,7 +2012,7 @@ fn int open_join(Ctx* c, Node* producer, char* pri_src, bool has_pri, TyInfo pri
     j.pri_ty = pri_ty;
     if (pri_src != null) { copy_str(&j.pri_src[0], 96, pri_src); }
 
-    char* lbl = fresh_prefixed(c, "air4_j_", &c.label_n);
+    char* lbl = fresh_prefixed(c, prefix, &c.label_n);
     if (c.err != null) { c.join_n--; return -1; }
     copy_str(&j.label[0], 96, lbl);
 
@@ -6357,13 +6379,15 @@ fn void emit_while(Ctx* c, Node* e, Dest d)
         pnames[i] = fresh(c, carry[i]);
         if (c.err != null) { return; }
     }
-    // do-while adds one phase bit to the join: 1 = body, 0 = condition.
-    char* phname = null;
-    if (posttest)
-    {
-        phname = fresh(c, (char*)"ph");
-        if (c.err != null) { return; }
-    }
+    // C16: a do-while is emitted ROTATED. Its head block runs the body and
+    // ends in a latch join that re-tests the condition and jumps back to the
+    // head, so an iteration pays one branch (the condition). The old shape
+    // carried a phase bit through the loop and paid two branches per
+    // iteration — the phase test, then the condition — to save one block.
+    // The latch is entered by the body's fall-through and by `continue`,
+    // which is exactly what the phase bit meant (re-test before the next
+    // iteration). A latch with a single entry is threaded away by the
+    // optimizer's cut elimination, which leaves the canonical rotated loop.
 
     emit_indent(c);
     emit_s(c, "join ^");
@@ -6376,13 +6400,6 @@ fn void emit_while(Ctx* c, Node* e, Dest d)
         emit_s(c, pnames[i]);
         emit_s(c, ": ");
         emit_s(c, &ptys[i].air[0]);
-    }
-    if (posttest)
-    {
-        if (carry_n > 0) { emit_s(c, ", "); }
-        emit_s(c, "%");
-        emit_s(c, phname);
-        emit_s(c, ": i1");
     }
     emit_s(c, ") {\n");
     c.depth++;
@@ -6400,7 +6417,7 @@ fn void emit_while(Ctx* c, Node* e, Dest d)
     lp.exit = d;
     lp.nparams = carry_n;
     lp.has_binder = false;
-    lp.posttest = posttest;
+    lp.has_latch = false; // set below, once the latch join has an index
     for (int i = 0; i < carry_n; i++)
     {
         lp.p_src[i] = carry[i];
@@ -6439,43 +6456,28 @@ fn void emit_while(Ctx* c, Node* e, Dest d)
     }
     else
     {
-        // do-while: the join carries a phase bit — phase 1 runs the body,
-        // phase 0 runs the condition. Entry and the back-edge arrive at
-        // phase 1 (body first); `continue` arrives at phase 0, so it
-        // re-tests the condition before the next iteration.
-        emit_indent(c);
-        emit_s(c, "if ");
-        emit_s(c, "%");
-        emit_s(c, phname);
-        emit_s(c, " {\n");
-        c.depth++;
+        // Rotated do-while: the head block holds one command, the latch join.
+        // Its entry block is the body; its body is the condition, which jumps
+        // back to the head or leaves. `continue` targets the same latch
+        // (lp.has_latch) — that is what the phase bit used to encode, minus
+        // the extra branch every iteration paid for it.
+        //
+        // The latch carries the values the body assigns, and open_join rebinds
+        // them for the continuation: a condition that read the head's
+        // parameters instead would test the value from BEFORE the body ran
+        // (`do { x = x - 1 } while x > 0` is not `while x > 0` over the old x).
+        // open_join claims c.join_n as its index, so it is known in advance.
+        lp.has_latch = true;
+        lp.latch_join = c.join_n;
+        if (open_join_prefixed(c, body, null, false, ty_unset(), (char*)"air4_latch_") !=
+            lp.latch_join)
         {
-            int rn_b = c.region_n;
-            region_push(c);
-            // The body's tail edge falls into the condition: phase 0.
-            if (body.kind == Nk.N_BLOCK) { emit_block(c, body, dest_loop(lidx), true); }
-            else
-            {
-                int k = classify(body);
-                if (k == 2) { emit_end(c, body, dest_done()); }
-                else if (k == 1)
-                {
-                    open_join(c, body, null, false, ty_unset());
-                    emit_unit_to(c, dest_loop(lidx), body);
-                }
-                else
-                {
-                    emit_stmt(c, body);
-                    emit_unit_to(c, dest_loop(lidx), body);
-                }
-            }
-            if (c.region_n > rn_b) { region_pop(c); }
+            if (c.err == null) { fail(c, e, (char*)"latch join went missing"); }
+            lp.has_latch = false;
+            c.depth--;
+            region_pop(c);
+            return;
         }
-        c.depth--;
-        if (c.err != null) { c.depth--; region_pop(c); return; }
-        emit_indent(c);
-        emit_s(c, "} else {\n");
-        c.depth++;
         {
             Val cv = lower_val(c, cond, peek_prefixed(c, "air4_cond_", &c.cond_n), null);
             if (c.err != null) { c.depth--; region_pop(c); return; }
@@ -6489,7 +6491,7 @@ fn void emit_while(Ctx* c, Node* e, Dest d)
             emit_s(c, &cs[0]);
             emit_s(c, " {\n");
             c.depth++;
-            emit_head_jump(c, lp, e, 1);
+            emit_head_jump(c, lp, e, -1);
             c.depth--;
             emit_indent(c);
             emit_s(c, "} else {\n");
@@ -6500,8 +6502,6 @@ fn void emit_while(Ctx* c, Node* e, Dest d)
             emit_s(c, "}\n");
         }
         c.depth--;
-        emit_indent(c);
-        emit_s(c, "}\n");
     }
 
     region_pop(c);
@@ -6511,9 +6511,10 @@ fn void emit_while(Ctx* c, Node* e, Dest d)
     emit_indent(c);
     emit_s(c, "in {\n");
     c.depth++;
-    // Initial edge: current outer values of the carried variables; a
-    // do-while enters at phase 1 (the body runs before the condition).
-    emit_loop_args(c, lp, e, posttest ? 1 : -1);
+    // Initial edge: current outer values of the carried variables. A
+    // do-while enters its head like any other loop — the body runs first
+    // because the head block IS the body.
+    emit_loop_args(c, lp, e, -1);
     c.depth--;
     emit_indent(c);
     emit_s(c, "}\n");
@@ -6759,10 +6760,10 @@ fn void emit_for(Ctx* c, Node* e, Dest d)
     lp.nparams = carry_n + 1;
     lp.has_binder = true;
     // The loop table is flat in Ctx and reused across functions: a `for`
-    // carries no phase bit, but a previous do-while's entry at the same
-    // index would otherwise leak `posttest` here and make back-edges push
-    // a phase argument the join does not declare.
-    lp.posttest = false;
+    // carries no latch, but a previous do-while's entry at the same index
+    // would otherwise leak `has_latch` here and send `continue` to a join
+    // this header does not declare.
+    lp.has_latch = false;
     lp.p_ty[0] = edge_ty(c, it);
     lp.p_src[0] = iter_kind == 0 ? binder : bp;
     for (int i = 0; i < carry_n; i++)
@@ -6892,7 +6893,7 @@ fn void emit_loop(Ctx* c, Node* e, Dest d)
     lp.exit = d;
     lp.nparams = carry_n;
     lp.has_binder = false;
-    lp.posttest = false;   // same flat-table reuse as emit_for
+    lp.has_latch = false;   // same flat-table reuse as emit_for
     for (int i = 0; i < carry_n; i++)
     {
         lp.p_src[i] = carry[i];

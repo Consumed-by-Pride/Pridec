@@ -29,7 +29,7 @@ after the C0 fix (`143bedc`); every OPT number below is post-fix._
 | C13 | `select` kernel op (branchless data flow) | exp13, exp19, exp20 | hot branches | M | low | **done 2026-12-25** (`select` in both surfaces + opt-in `if_convert`) |
 | C14 | Inline small pure fns in loops | exp22 | helper calls in loops | M | low | **done 2026-12-25** (`inline_calls`, size-safe; emitter advisory open) |
 | C15 | Factoring (distributive) in optimizer/e-graph | exp23 | arithmetic | M | med (overflow) | **done 2026-12-25** (`factor_terms`, distributive; ring identity, no overflow contract) |
-| C16 | Clean do-while rotation (no phase flag) | exp24 | loop entry | S | low | open |
+| C16 | Clean do-while rotation (no phase flag) | exp24 | loop entry | S | low | **done 2026-12-25** (body in the head block, condition in a latch join) |
 | C17 | Loop unroll/dual-acc for runtime counts | exp18 | latency-bound loops | L | med | open — sequence last |
 
 ## C0 — done: the optimizer deleted runtime-bound loops
@@ -541,10 +541,71 @@ fails on wrong answers; keep new passes covered by it.
   _Test:_ exp23 distributed OPT mul 2→1 — the unit fixture is the same
   shape at 2 muls → 1; exp23 lives in the external lab and needs
   `HTP/run.sh` re-run.
-- **C16 — do-while via phase flag, not rotation.** `%ph: i1` header
+- **C16 — do-while via phase flag, not rotation.** ~~`%ph: i1` header
   pays a branch per iteration to save one block (9 vs 7 blocks). Emit
-  true rotation (entry → body → latch compare → body). Judge after C0 —
-  now valid: exp24 while 26 vs dowhile 28.
+  true rotation (entry → body → latch compare → body).~~ **Done
+  2026-12-25: rotated in the AIR 4 emitter, and the phase bit is gone.**
+  The old shape carried `%ph: i1` through the loop join and spent a branch
+  per iteration asking "body or condition?", then another on the condition
+  itself. The emitter (`emit_while` in `pfront/pear_ir/air4_emit.c3`) now
+  puts the body in the head block and the condition in a **latch join**
+  that carries the loop's values:
+
+  ```
+  join ^air4_loop_1(%x_1: i32) {
+    join ^air4_latch_2(%x_2: i32) {
+      let %air4_cond_1 = slt(0:i32, %x_2);
+      if %air4_cond_1 { jump ^air4_loop_1(%x_2); }
+      else { jump ^air4_j_0(%x_2); }
+    }
+    in { <body>; jump ^air4_latch_2(<current values>); }
+  }
+  in { jump ^air4_loop_1(%n); }
+  ```
+
+  `continue` jumps to the same latch (through the join-edge path, so it
+  passes the current values), which is exactly what "phase 0" used to
+  mean. Labels say `air4_latch_` so the emitted text is self-describing
+  (`open_join_prefixed`, the same join with a say in its label).
+  **Two things had to be right, and both were wrong first:**
+  (1) AIR wants a *final command* in every block, so the condition cannot
+  simply follow the body — a `join` declaration may not sit after a
+  statement that already terminated (`P052: expected AIR final command`).
+  The latch join *is* the head block's one command, and the body becomes
+  its `in` block. (2) The latch must CARRY values: a condition that reads
+  the head's parameters tests the value from *before* the body ran, which
+  turned `do { x = x - 1 } while x > 0` into `while x > 0` over the old x
+  — silently wrong, and the checker does not catch it. Routing the body
+  through `open_join` gives the latch parameters and rebinds them for the
+  condition, so the post-test reads the updated values.
+  Measured: the corpus has **7** do-while sources (6 plus the new
+  `tests/pfront/air4/do_while.pie` fixture). LAIR binding movement rises
+  **2813 → 2816**, and the big pride example drops
+  **1735 → 1659** optimized bindings (−76). AIR-stage counts after
+  `optimize-air`: joins 2709 → 1511 (was 2700 → 1508) and transfers
+  4057 → 3085 (was 4052 → 3087) — the latch is single-entry in every
+  source that has no `continue`, so cut elimination folds it away and the
+  rotated loop is the *only* thing left; `157_do_while_continue.pie` keeps
+  its latch because `continue` is a second entry, and that is the one row
+  whose join count rises (1 → 2), bought back by one fewer branch per
+  iteration. `tests/opt/BASELINE.tsv` re-records exactly those 7 rows and
+  the new fixture's row, nothing else.
+  Gates: `AIR/tests/optimize.cpp` 604 programs / 132,646 observations →
+  **608 / 132,686** with a C16 group that runs the pre- and post-change
+  LAIR shapes of a plain loop, a `continue` loop and a `break` loop
+  through the oracle (13 inputs each, both shapes agreeing), asserts the
+  rotated shape has one branch and one block fewer, and pins the answers
+  by hand (the body runs at least once; `continue` skips to the
+  condition; `break` leaves with the right value).
+  `tests/pfront/air4/run.sh` gains a `do_while` case that fails if the
+  emitted AIR has no `air4_latch_` join, if anything jumps to it, if a
+  join parameter is `i1`-typed again, or if `%ph` comes back; AIR source
+  coverage 502 → 503/503. Roundtrip 761 pass / 35 fail (floor 709) and
+  hardening 3/0 unchanged.
+  _Test:_ exp24 while 26 vs dowhile 28 — the block and branch counts are
+  now what the item asked for (one fewer of each per loop); the 26/28
+  operation totals live in the external lab and need `HTP/run.sh`.
+
 - **C17 — runtime-count loops get no unroll help.** Humans
   dual-accumulate stride-2 by hand (exp18 tuned: 53 OPT vs naive 26 —
   statically larger, dynamically half the dependency depth). Unroll-by-2/4
@@ -557,15 +618,16 @@ fails on wrong answers; keep new passes covered by it.
    ~~C8 decision~~ (done 2026-12-25: ptr+extent, elide read-only
    copies), ~~C1~~ done, ~~C3~~ done, ~~C4~~ done, ~~C13~~ done
    (`select` in both surfaces; the conversion is opt-in), ~~C14~~ done
-   (`inline_calls`), ~~C15~~ done (`factor_terms`).
+   (`inline_calls`), ~~C15~~ done (`factor_terms`), ~~C16~~ done
+   (rotated do-while, no phase bit).
 2. **With backend bring-up:** C2 (emitter-side bounds elision while
    facts are in hand), C7 (or backend `divrem`), C9 (range tree).
 3. **Optimizer maturity:** ~~C10~~, ~~C11~~, ~~C6~~, ~~C4~~ and ~~C14~~
    done 2026-12-25 — each validated by its HTP pair converging, and the
    last three by corpus movement (2301 → 2813 after C14; the reading
    before the metrics fix was 6847). What is left without a backend:
-   C16 (do-while rotation), C17 (unroll, sequenced last), and C9
-   (match → range tree), which is emitter-side
+   C17 (unroll, sequenced last), and C9 (match → range tree), which is
+   emitter-side
    and also backend-free but rewrites AIR 4 dispatch, so it has to hold
    the 497-source corpus and the conformance cases while it moves.
 
@@ -584,7 +646,8 @@ fails on wrong answers; keep new passes covered by it.
   oracle, now live; the C0 regression runs both sides. `make -C AIR test`.
 - **Shape gate (in-repo):** `tests/opt/gate.py` + `tests/opt/BASELINE.tsv`
   — corpus binding/air-stage counts; catches disabled passes, not wrong
-  answers (movement 2813 after C14; 2301 after the C13 metrics fix).
+  answers (movement 2816 after C16, 2813 after C14, 2301 after the C13
+  metrics fix).
 - **Lab (external):** `HTP/run.sh` regenerates every experiment against a
   Pridec checkout; `HTP/models.py` proves each naive≡tuned source pair.
   Re-run after any optimizer change: `PRIDEC_DIR=/path/to/Pridec ./run.sh`.

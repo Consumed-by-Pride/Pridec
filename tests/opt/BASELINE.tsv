@@ -68,7 +68,7 @@ conformance/cases/126_defer_scope.pie	24	23	5	4	9	8	0	0
 conformance/cases/126_recursive_let.pie	37	37	6	6	12	12	0	0
 conformance/cases/127_labeled_break.pie	13	11	7	4	11	8	0	0
 conformance/cases/127_match_int_ranges.pie	3	3	0	0	0	0	0	0
-conformance/cases/128_do_while_loop.pie	3	3	2	1	4	3	0	0
+conformance/cases/128_do_while_loop.pie	3	3	3	1	4	2	0	0
 conformance/cases/128_nested_closure.pie	24	21	0	0	0	0	2	0
 conformance/cases/129_const_expr.pie	3	3	0	0	0	0	0	0
 conformance/cases/129_effect_compose.pie	8	7	0	0	0	0	0	0
@@ -103,7 +103,7 @@ conformance/cases/153_extern_puts.pie	1	1	0	0	0	0	0	0
 conformance/cases/154_extern_multi.pie	1	1	0	0	0	0	0	0
 conformance/cases/155_alloc_sizes.pie	6	6	0	0	0	0	0	0
 conformance/cases/156_nested_loop_break.pie	20	20	6	4	10	8	0	0
-conformance/cases/157_do_while_continue.pie	8	8	3	1	6	4	0	0
+conformance/cases/157_do_while_continue.pie	8	7	4	2	6	4	0	0
 conformance/cases/158_alloc_struct.pie	16	16	0	0	0	0	0	0
 conformance/cases/159_while_break_val.pie	5	5	3	2	5	4	0	0
 conformance/cases/15_effect_undeclared.pie	10	9	0	0	0	0	0	0
@@ -255,7 +255,7 @@ conformance/cases/94_struct_update.pie	9	9	0	0	0	0	0	0
 conformance/cases/95_nested_struct.pie	4	4	0	0	0	0	0	0
 conformance/cases/96_while_loop.pie	3	3	2	1	3	2	0	0
 conformance/cases/97_for_range.pie	2	2	2	1	3	2	0	0
-conformance/cases/98_do_while.pie	2	2	2	1	4	3	0	0
+conformance/cases/98_do_while.pie	2	2	3	1	4	2	0	0
 conformance/cases/99_break_value.pie	6	6	3	2	5	4	0	0
 examples/01_comptime_generic_specialization.pie	165	150	18	11	29	22	0	0
 examples/02_algebraic_effects_state_logger.pie	234	226	21	5	26	10	0	0
@@ -278,7 +278,7 @@ examples/micro_c.pie	94	93	12	9	20	18	0	0
 examples/mlcee_contextual_effects_showcase.pie	784	724	37	6	42	12	0	0
 examples/operator_demo.pie	46	46	6	6	12	12	0	0
 examples/pgen_demo.pie	0	0	0	0	0	0	0	0
-examples/pride/make_any_computer_nerd_go_crazy.pie	1811	1735	86	52	134	106	17	16
+examples/pride/make_any_computer_nerd_go_crazy.pie	1811	1659	87	52	134	105	17	16
 examples/pride/make_any_computer_nerd_go_crazy_tiny.pie	739	695	32	11	42	22	8	7
 examples/pride/template.pie	175	163	25	17	40	34	0	0
 examples/resolve_demo.pie	26	26	3	0	3	0	0	0
@@ -408,7 +408,7 @@ legacy/tests/lowering/h01_prompt_stdlib.pie	4	4	1	0	0	0	0	0
 legacy/tests/lowering/m01_comptime_fold.pie	0	0	0	0	0	0	0	0
 legacy/tests/lowering/m02_quote_splice.pie	7	7	0	0	0	0	0	0
 legacy/tests/lowering/m03_comptime_arith.pie	0	0	0	0	0	0	0	0
-legacy/tests/lowering/posttest_marker.pie	2	2	2	1	4	3	0	0
+legacy/tests/lowering/posttest_marker.pie	2	0	3	1	4	2	0	0
 legacy/tests/lowering/wide_refut.pie	3	3	0	0	0	0	0	0
 legacy/tests/modules/basic/helper.pie	1	1	0	0	0	0	0	0
 legacy/tests/modules/basic/main.pie	60	58	12	9	20	18	0	0
@@ -549,6 +549,7 @@ tests/pfront/99_ssa_cfg.pie	2	2	3	2	5	4	0	0
 tests/pfront/air4/add_u32.pie	1	1	0	0	0	0	0	0
 tests/pfront/air4/calls.pie	2	2	0	0	0	0	0	0
 tests/pfront/air4/casts.pie	3	3	0	0	0	0	0	0
+tests/pfront/air4/do_while.pie	3	2	3	2	5	3	0	0
 tests/pfront/air4/eq_u32.pie	1	1	0	0	0	0	0	0
 tests/pfront/air4/floats.pie	7	7	0	0	0	0	0	0
 tests/pfront/air4/if_u32.pie	1	1	0	0	0	0	0	0
@@ -650,7 +651,7 @@ tests/pfront/stress/s02_metaprog.pie	167	167	9	3	7	6	0	0
 tests/pfront/stress/s03_effects_data.pie	106	94	10	0	8	0	0	0
 tests/pfront/syntax/x01_precedence_matrix.pie	1683	1629	47	11	22	22	0	0
 tests/pfront/syntax/x02_unicode_ops.pie	18	18	0	0	0	0	0	0
-tests/pfront/syntax/x03_control_flow.pie	22	22	18	7	26	16	0	0
+tests/pfront/syntax/x03_control_flow.pie	22	22	19	7	26	15	0	0
 tests/pfront/syntax/x04_clauses_patterns.pie	70	62	4	4	8	8	0	0
 tests/pfront/syntax/x05_lowlevel_ub.pie	30	27	1	0	1	0	0	0
 tests/pfront/syntax/x06_effects_generics.pie	61	58	3	0	3	0	0	0

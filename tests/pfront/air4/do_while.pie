@@ -1,0 +1,11 @@
+-- C16: a do-while is emitted rotated — the body runs first and the
+-- condition sits in a latch join, with no phase bit carried around.
+fn count_down : i32 -> i32
+  | n ->
+    let mut x = n
+    do
+      x = x - 1
+      if x == 3
+        continue
+    while x > 0
+    x

@@ -2631,6 +2631,116 @@ int main() {
             }
             ++cases;
         }
+        // C16: the emitter rotates do-while loops. The two shapes below are
+        // what it produced before and after the change, lowered to LAIR: the
+        // old one carried a phase bit through the loop and tested it in the
+        // head (two branches per iteration), the new one puts the body in the
+        // head block and re-tests the condition in a latch join that carries
+        // the loop's values (one branch per iteration). Both must answer the
+        // same thing, and the latch must test the value AFTER the body ran.
+        {
+            struct Loop {
+                const char* what;
+                const char* phase;   // pre-C16 emission
+                const char* rotated; // post-C16 emission
+            } loops[] = {
+                // do { i = i + 1 } while i < n ; return i
+                {"a plain do-while",
+                 "lair 4.0;module @m{fn @f(%n:i64)->i64{"
+                 "^entry: %one = eq 0, 0 : i64; %zero = eq 1, 0 : i64; "
+                 "%seed = sub %n, %n : i64; jump ^head(%seed, %one);"
+                 "^head(%i:i64,%ph:i1): br %ph, ^body(), ^cond();"
+                 "^body(): %i2 = add %i, 1 : i64; jump ^head(%i2, %zero);"
+                 "^cond(): %c = slt %i, %n : i64; br %c, ^head(%i, %one), ^exit(%i);"
+                 "^exit(%r:i64): ret %r;}}",
+                 "lair 4.0;module @m{fn @f(%n:i64)->i64{"
+                 "^entry: %seed = sub %n, %n : i64; jump ^body(%seed);"
+                 "^body(%i:i64): %i2 = add %i, 1 : i64; jump ^latch(%i2);"
+                 "^latch(%j:i64): %c = slt %j, %n : i64; br %c, ^body(%j), ^exit(%j);"
+                 "^exit(%r:i64): ret %r;}}"},
+                // do { i = i + 1; if i == 2 { continue } acc = acc + 10 } while i < n
+                {"a do-while with continue",
+                 "lair 4.0;module @m{fn @f(%n:i64)->i64{"
+                 "^entry: %one = eq 0, 0 : i64; %zero = eq 1, 0 : i64; "
+                 "%seed = sub %n, %n : i64; jump ^head(%seed, %seed, %one);"
+                 "^head(%i:i64,%acc:i64,%ph:i1): br %ph, ^body(), ^cond();"
+                 "^body(): %i2 = add %i, 1 : i64; %two = eq %i2, 2 : i64;"
+                 " br %two, ^head(%i2, %acc, %zero), ^step(%i2, %acc);"
+                 "^step(%i3:i64,%acc2:i64): %acc3 = add %acc2, 10 : i64;"
+                 " jump ^head(%i3, %acc3, %zero);"
+                 "^cond(): %c = slt %i, %n : i64; br %c, ^head(%i, %acc, %one), ^exit(%acc);"
+                 "^exit(%r:i64): ret %r;}}",
+                 "lair 4.0;module @m{fn @f(%n:i64)->i64{"
+                 "^entry: %seed = sub %n, %n : i64; jump ^body(%seed, %seed);"
+                 "^body(%i:i64,%acc:i64): %i2 = add %i, 1 : i64; %two = eq %i2, 2 : i64;"
+                 " br %two, ^latch(%i2, %acc), ^step(%i2, %acc);"
+                 "^step(%i3:i64,%acc2:i64): %acc3 = add %acc2, 10 : i64; jump ^latch(%i3, %acc3);"
+                 "^latch(%j:i64,%acc4:i64): %c = slt %j, %n : i64;"
+                 " br %c, ^body(%j, %acc4), ^exit(%acc4);"
+                 "^exit(%r:i64): ret %r;}}"},
+                // do { i = i + 1; if i == 2 { break } } while i < n ; return i
+                {"a do-while with break",
+                 "lair 4.0;module @m{fn @f(%n:i64)->i64{"
+                 "^entry: %one = eq 0, 0 : i64; %zero = eq 1, 0 : i64; "
+                 "%seed = sub %n, %n : i64; jump ^head(%seed, %one);"
+                 "^head(%i:i64,%ph:i1): br %ph, ^body(), ^cond();"
+                 "^body(): %i2 = add %i, 1 : i64; %two = eq %i2, 2 : i64;"
+                 " br %two, ^exit(%i2), ^head(%i2, %zero);"
+                 "^cond(): %c = slt %i, %n : i64; br %c, ^head(%i, %one), ^exit(%i);"
+                 "^exit(%r:i64): ret %r;}}",
+                 "lair 4.0;module @m{fn @f(%n:i64)->i64{"
+                 "^entry: %seed = sub %n, %n : i64; jump ^body(%seed);"
+                 "^body(%i:i64): %i2 = add %i, 1 : i64; %two = eq %i2, 2 : i64;"
+                 " br %two, ^exit(%i2), ^latch(%i2);"
+                 "^latch(%j:i64): %c = slt %j, %n : i64; br %c, ^body(%j), ^exit(%j);"
+                 "^exit(%r:i64): ret %r;}}"},
+            };
+            for (const auto& l : loops) {
+                auto old = lower(l.phase);
+                auto newer = lower(l.rotated);
+                verify(old);
+                verify(newer);
+                // The latch counts one branch fewer than the phase shape, and
+                // one block fewer: that is the whole point of the rotation.
+                size_t old_br = count_ends(old, "@f", Kind::Branch);
+                size_t new_br = count_ends(newer, "@f", Kind::Branch);
+                if (new_br + 1 != old_br || count_blocks(newer, "@f") + 1 != count_blocks(old, "@f"))
+                    throw std::runtime_error(std::string("C16: ") + l.what +
+                                             " did not lose a branch and a block: " +
+                                             std::to_string(old_br) + "->" + std::to_string(new_br) +
+                                             ", " + std::to_string(count_blocks(old, "@f")) + "->" +
+                                             std::to_string(count_blocks(newer, "@f")) + "\n" +
+                                             write(newer));
+                for (uint64_t n = 0; n <= 12; ++n) {
+                    auto before = result(old, {n});
+                    auto after = result(newer, {n});
+                    if (before != after)
+                        throw std::runtime_error(std::string("C16: ") + l.what +
+                                                 " changed an answer at n=" + std::to_string(n) +
+                                                 "\n" + write(newer));
+                    ++checks;
+                }
+                // Hand-checked answers, so a shape that is self-consistently
+                // wrong cannot pass: the body runs at least once, `continue`
+                // skips the rest of the body, `break` leaves.
+                ++cases;
+            }
+            // The plain loop answers max(n, 1): the body runs before the test.
+            if (result(lower(loops[0].rotated), {0}) != std::optional<uint64_t>{1} ||
+                result(lower(loops[0].rotated), {5}) != std::optional<uint64_t>{5})
+                throw std::runtime_error("C16: the rotated do-while lost its post-test");
+            // continue at i == 2 skips one increment of 10: n=3 counts i=1 and
+            // i=3; n=0 runs exactly one iteration.
+            if (result(lower(loops[1].rotated), {3}) != std::optional<uint64_t>{20} ||
+                result(lower(loops[1].rotated), {0}) != std::optional<uint64_t>{10})
+                throw std::runtime_error("C16: continue does not skip to the condition");
+            // break at i == 2 leaves with 2; below that the condition decides.
+            if (result(lower(loops[2].rotated), {9}) != std::optional<uint64_t>{2} ||
+                result(lower(loops[2].rotated), {1}) != std::optional<uint64_t>{1})
+                throw std::runtime_error("C16: break leaves at the wrong value");
+            ++checks;
+            ++cases;
+        }
         // The reference examples survive the pass.
         for (std::string name : {"tick", "guard", "sum"}) {
             std::ifstream in("LAIR/examples/" + name + ".lair");

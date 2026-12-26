@@ -10,7 +10,7 @@ done
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
-for source in add_u32 sub_u32 mul_u32 eq_u32 ult_u32 signed_lt_i32 calls temp_collision if_u32 casts ptrs floats; do
+for source in add_u32 sub_u32 mul_u32 eq_u32 ult_u32 signed_lt_i32 calls temp_collision if_u32 casts ptrs floats do_while; do
   result_name=air4_tmp_0
   case "$source" in
     add_u32) operation='add(' ;;
@@ -25,6 +25,7 @@ for source in add_u32 sub_u32 mul_u32 eq_u32 ult_u32 signed_lt_i32 calls temp_co
     casts) operation='sext(' ;;
     ptrs) operation='load(' ;;
     floats) operation='fdiv(' ;;
+    do_while) operation='slt('; result_name=air4_cond_1 ;;
   esac
   cp "tests/pfront/air4/$source.pie" "$tmp/$source.pie"
   "$PIEPARSER" --quiet --no-theory "$tmp/$source.pie" >"$tmp/$source.log" 2>&1
@@ -61,6 +62,17 @@ for source in add_u32 sub_u32 mul_u32 eq_u32 ult_u32 signed_lt_i32 calls temp_co
     grep -F 'let %air4_tmp_1 = addr(%p, %air4_tmp_0);' "$tmp/$source.air" >/dev/null
     grep -F 'let %air4_tmp_0 = store(%p, %v);' "$tmp/$source.air" >/dev/null
     grep -F 'let %air4_tmp_2 = load(%air4_tmp_1) : i32;' "$tmp/$source.air" >/dev/null
+  fi
+  if [[ "$source" == do_while ]]; then
+    # C16: a do-while is emitted ROTATED. The head block holds the body, and a
+    # latch join holds the condition and carries the loop's values; `continue`
+    # jumps straight to that latch. The old shape carried a phase bit through
+    # the loop and tested it every iteration, so an `i1` join parameter here
+    # means the phase flag came back.
+    grep -F 'join ^air4_latch_' "$tmp/$source.air" >/dev/null
+    grep -F 'jump ^air4_latch_2(' "$tmp/$source.air" >/dev/null
+    ! grep -F ': i1)' "$tmp/$source.air" >/dev/null
+    ! grep -F '%ph' "$tmp/$source.air" >/dev/null
   fi
   "$AIR4" check "$tmp/$source.air"
 done
