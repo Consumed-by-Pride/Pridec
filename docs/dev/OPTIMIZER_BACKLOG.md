@@ -30,7 +30,7 @@ after the C0 fix (`143bedc`); every OPT number below is post-fix._
 | C14 | Inline small pure fns in loops | exp22 | helper calls in loops | M | low | **done 2026-12-25** (`inline_calls`, size-safe; emitter advisory open) |
 | C15 | Factoring (distributive) in optimizer/e-graph | exp23 | arithmetic | M | med (overflow) | **done 2026-12-25** (`factor_terms`, distributive; ring identity, no overflow contract) |
 | C16 | Clean do-while rotation (no phase flag) | exp24 | loop entry | S | low | **done 2026-12-25** (body in the head block, condition in a latch join) |
-| C17 | Loop unroll/dual-acc for runtime counts | exp18 | latency-bound loops | L | med | **built 2026-12-25** (`split_reduction`, opt-in `split_reductions`: two accumulators over an unrolled pair) |
+| C17 | Loop unroll/dual-acc for runtime counts | exp18 | latency-bound loops | L | med | **built 2026-12-25** (`split_reduction`, opt-in `split_reductions`: two accumulators over an unrolled pair, step binding reused; halves the carried chain for +4 rows on a two-row body — 10 of 666 sources still grow, so default-on waits until rows come out of those same files) |
 
 ## C0 — done: the optimizer deleted runtime-bound loops
 
@@ -693,22 +693,60 @@ fails on wrong answers; keep new passes covered by it.
   reduction over 0..7 64 instead of 80. The loop now carries two
   folds, one fold per TWO elements per chain, which is the recurrence
   halving the item asked for.
+  **Second size rule (2026-12-25): the step binding is reused, not
+  duplicated.** The second element's index *is* the first element's step
+  value, so when nothing but the back edge reads that value the pass
+  renames the step in place (`%i.1 = add %i, 1` becomes the pair's second
+  index) instead of emitting a second binding beside it. When the body
+  also folds the step (`s += i + 1` is one `add` doing both jobs) the
+  rename would strand those reads, so there the index still gets its own
+  binding. That one rule took `262_helper_in_loop` from +4 to +0 and the
+  corpus from 11 growing sources to 10.
   **Why it ships opt-in (`OptimizeBudget::split_reductions`, default
   off):** the corpus gate forbids an optimized file that outgrows its own
-  lowering, and with the split on **11 of 666 sources grow** — +1 to +13
-  bindings, widest `conformance/cases/195_matrix_ops.pie` 50 → 63, then
-  `117_alloc_array` 7 → 12, `96_while_loop` 3 → 7, `c04_while` 10 → 13,
-  `18_flow` 6 → 10, `262_helper_in_loop` 4 → 8, `rd01_reduction_split`
-  23 → 29. That is a gate-policy decision (an owner call: either the gate
-  learns a per-row growth allowance for latency-bound loops, or the pass
-  stays a switch), not an optimizer decision — C13's `convert_select` is
-  in exactly the same position. With it off the gate is unchanged: 666
+  lowering, and with the split on **10 of 666 sources grow**, +49
+  bindings in total: `195_matrix_ops` 50 → 63, `rd01_reduction_split`
+  23 → 29, `117_alloc_array` 7 → 12, `162_pointer_ops` 15 → 19,
+  `96_while_loop` 3 → 7, `210_perform_coerce` 7 → 11,
+  `fe04_join_binders` 20 → 24, `18_flow` 6 → 10, `c04_while`
+  10 → 13, `149_alloc_patterns` 23 → 25 — plus
+  `examples/pride/template.pie`, whose optimized size returns to its own
+  lowering, 163 → 173: there the split gives back ten bindings of
+  movement the file had before. The owner's call on 2026-12-25 was
+  neither "allow the growth" nor "leave it off" but *keep upgrading it
+  until none gets bigger* — hence the size work below, and hence this
+  still being a switch until that is true; C13's `convert_select` sits in
+  exactly the same place. With it off the gate is unchanged: 666
   rows, movement 2819, joins 2709→1511, transfers 4057→3085, callis
   72→56. Tests in `AIR/tests/optimize.cpp` turn it on: two folds in the
   loop, one combine block, oracle equality over trip counts 0…40, a
   `mul` identity, idempotence, and four controls that must NOT split (an
   effect in the body, `%acc` read twice, a stride of two, and the
   by-name exit — which must split *and* return the whole sum).
+  **The growth is structural, not slack (`make test-opt-gate` with the
+  switch on, 2026-12-25).** A split loop runs the element work twice —
+  that is what makes it two elements per iteration — so its rows are the
+  second copy of the body, the mid-pair test (+1) and the combine (+1)
+  where the rolled loop had one body and one test. Growth is `body rows
+  + 2` minus one where the step is reused, and the corpus agrees row for
+  row: `@sum_to`'s two-row body grows +4 — `%acc_2`, `%i_1.1` (the reused
+  step), `%i_1.mid`, `%acc_1.b2`, `%i_1.2`, `%acc_1.sum` against
+  `%air4_cond_0`, `%acc_2`, `%i_2` — because the pair needs a test of its
+  own for an odd tail, so the loop's test is not saved. Carrying two
+  indices as header parameters (advance once per pair instead of twice)
+  is the last shave available and buys exactly one binding; inlining the
+  combine into a bare-`ret` exit block removes a *block*, not a binding,
+  so the gate's column does not move. Zero growth is therefore not
+  reachable by tuning the split: the ledger has to be balanced by rows
+  removed from the same ten sources, which is what C2 (emitter-side
+  bounds elision) and the address fold are for — a source that has paid
+  its checks down has slack for a split. The owner's rule stands:
+  default-on only when no source grows.
+  _Note for whoever flips the default:_ the C4 case in
+  `AIR/tests/optimize.cpp` asserts `count_arity(f, "addr", 3) == 1` for a
+  loop that indexes an array, and the split legitimately duplicates that
+  `addr`; that assertion has to become "one per element copy" in the same
+  commit.
 
 ## Sequencing (from the lab)
 
@@ -725,8 +763,9 @@ fails on wrong answers; keep new passes covered by it.
    last three by corpus movement (2301 → 2813 after C14; the reading
    before the metrics fix was 6847). What is left without a backend:
    ~~C17~~ built 2026-12-25 (`split_reduction`, two accumulators over an
-   unrolled pair; opt-in because 11 of 666 sources grow — the gate's size
-   rule needs an owner decision before it can default on). ~~C9~~ done
+   unrolled pair; opt-in because 10 of 666 sources still grow by their
+   second body's worth — it defaults on once paying rows come out of
+   those same files). ~~C9~~ done
    2026-12-25 (emitter-side dispatch search; it held the 815-source
    corpus, the conformance cases and the AIR 4 slice — shape and value —
    while it moved).

@@ -1302,13 +1302,25 @@ bool split_reduction(Function& f, Meter& meter, OptimizeReport& report) {
         //    runs or the loop leaves with what it has.
         {
             auto& bindings = f.blocks[*body].bindings;
-            // The second element's index is a NEW binding, not a rename of the
-            // step: the step's value is often the element itself (`s += i + 1`
-            // folds the same `add`), and renaming it would leave those uses
-            // naming a value that no longer exists.
-            Binding index = step;
-            index.name = join;
-            bindings.push_back(std::move(index));
+            // The second element's index is the step's own value, so when the
+            // step is read by nothing but the back edge this pass replaces
+            // (the common case) it is renamed instead of duplicated: same
+            // binding, new role. When the body also folds the step's value
+            // (`s += i + 1` is one `add` doing both), a rename would leave
+            // those reads naming a value that no longer exists, so the index
+            // gets its own binding there.
+            size_t step_uses = 0;
+            for (const auto& inst : bindings)
+                for (const auto& arg : inst.args)
+                    if (arg.text == step.name)
+                        ++step_uses;
+            if (step_uses == 0) {
+                bindings[*step_at].name = join;
+            } else {
+                Binding index = step;
+                index.name = join;
+                bindings.push_back(std::move(index));
+            }
             Binding mid = cond;
             mid.name = midc;
             mid.args[0] = Value{.at = at, .text = join};
