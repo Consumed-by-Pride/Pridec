@@ -325,7 +325,8 @@ void invariant(const std::string& source) {
                            report.forwarded || report.threaded || report.beta ||
                            report.joinparams || report.deadjoins || report.traps ||
                            report.merged || report.factored || report.egraph ||
-                           report.hoisted || report.scaled || report.selected))
+                           report.hoisted || report.scaled || report.selected ||
+                           report.inlined))
         throw std::runtime_error("bad optimize report: work=" + std::to_string(report.work) +
                                  " changed=" + std::to_string(report.changed) +
                                  " folded=" + std::to_string(report.folded) +
@@ -346,6 +347,7 @@ void invariant(const std::string& source) {
                                  " hoisted=" + std::to_string(report.hoisted) +
                                  " scaled=" + std::to_string(report.scaled) +
                                  " selected=" + std::to_string(report.selected) +
+                                 " inlined=" + std::to_string(report.inlined) +
                                  " src=" + source);
     ++cases;
 }
@@ -733,9 +735,12 @@ int main() {
         }
         {
             // A call is never hoisted (it may trap or diverge), and neither is
-            // a value that depends on the counter.
+            // a value that depends on the counter. The callee has two bindings
+            // on purpose: C14 inlines one-binding callees, and this test is
+            // about the call staying in the loop, not about what it computes.
             auto source =
-                "lair 4.0;module @m{fn @g(%y:i32)->i32{^entry:ret %y;} "
+                "lair 4.0;module @m{fn @g(%y:i32)->i32{^entry:%a = add %y, 1 : i32; "
+                "%b = mul %a, %a : i32; ret %b;} "
                 "fn @f(%n:i32,%k:i32)->i32{^entry:jump ^loop(%n, 0);"
                 "^loop(%i:i32,%acc:i32):%stop = eq %i, 0 : i32; br %stop, ^done(), ^step();"
                 "^done(): ret %acc; ^step(): %c = call @g(%k) : i32; %sq = mul %i, %i : i32; "
@@ -1161,8 +1166,11 @@ int main() {
                    "%s0 = store %z, %x : i64; %r = call @f(%b, %b) : i64; ret %r;}}",
                    "@g", 1, 2);
             // 2: a call may write anywhere, so it clears the evidence too.
+            // The callee has two bindings so C14 leaves the call in place: the
+            // barrier this test exercises is the call, not the body.
             agrees("lair 4.0;module @m{"
-                   "fn @h(%x:i64)->i64{^entry:ret %x;}"
+                   "fn @h(%x:i64)->i64{^entry:%t = add %x, 1 : i64; %u = mul %t, %t : i64; "
+                   "ret %u;}"
                    "fn @f(%p:ptr)->i64{^entry:%a0 = addr %p, 0 : ptr; %l0 = load %a0 : i64; "
                    "%c = call @h(%l0) : i64; %a1 = addr %p, 0 : ptr; %l1 = load %a1 : i64; "
                    "%s = add %l0, %l1 : i64; ret %s;}"
@@ -1272,8 +1280,12 @@ int main() {
             module_text("%c = eq 0, 0 : i8; br %c, ^no(), ^yes(); ^yes(): ret 7; ^no(): trap;"));
         // A call is never deleted, even with an unused result. Its arguments
         // and result feed later code but are not folded across the call.
+        // The callee has two bindings so C14 leaves the call where it is —
+        // this test is about deletion, and a one-binding callee is now
+        // legitimately inlined away.
         auto call_mod =
-            lower(function_text("fn @g(%y:i8)->i8{^entry:ret %y;} fn @f(%x:i8)->i8{^entry:%call = "
+            lower(function_text("fn @g(%y:i8)->i8{^entry:%t = add %y, 1 : i8; %u = mul %t, %t : i8; "
+                                "ret %u;} fn @f(%x:i8)->i8{^entry:%call = "
                                 "call @g(0) : i8; %dead = add %x, 0 : i8; ret %x;}"));
         auto call_before = write(call_mod);
         auto call_report = optimize(call_mod);
@@ -1560,8 +1572,10 @@ int main() {
         // Exact duplicate pure expressions in one block reuse the first
         // result; two calls with identical text are never merged.
         {
+            // Two bindings, so C14 keeps both calls for the CSE pass to refuse.
             auto dup =
-                lower(function_text("fn @g(%a:i8)->i8{^entry:ret %a;} fn @f(%x:i8)->i8{^entry:"
+                lower(function_text("fn @g(%a:i8)->i8{^entry:%t = add %a, 1 : i8; "
+                                    "%u = mul %t, %t : i8; ret %u;} fn @f(%x:i8)->i8{^entry:"
                                     "%a = mul %x, 3 : i8; %b = mul %x, 3 : i8; "
                                     "%c = add %a, %b : i8; %d = call @g(%x) : i8; "
                                     "%e = call @g(%x) : i8; %s = add %c, %e : i8; ret %s;}"));
@@ -2280,6 +2294,218 @@ int main() {
                         throw std::runtime_error("guard program changed an observation");
                     ++checks;
                 }
+                ++cases;
+            }
+        }
+        // C14: inline a call whose callee body is one effect-free binding (or
+        // nothing at all). The count of `call @sq` bindings is the metric a
+        // size gate cannot see — it stays one binding either way — and the
+        // oracle covers the results. The flag proves the pass is what moved
+        // the body, so a later change cannot quietly take the credit.
+        {
+            auto source =
+                "lair 4.0;module @m{"
+                "fn @sq(%n:i32)->i32{^entry:%t = mul %n, %n : i32;ret %t;}"
+                "fn @f(%n:i32,%k:i32)->i32{^entry:jump ^loop(%n, 0);"
+                "^loop(%i:i32,%acc:i32):%stop = eq %i, 0 : i32;br %stop, ^done(), ^step();"
+                "^done():ret %acc;"
+                "^step():%s = call @sq(%k) : i32;%next = sub %i, 1 : i32;"
+                "%total = add %acc, %s : i32;jump ^loop(%next, %total);}}";
+            auto count_bindings = [](const Module& m, const std::string& fn) {
+                size_t n = 0;
+                for (const auto& f : m.functions)
+                    if (f.name == fn)
+                        for (const auto& b : f.blocks)
+                            n += b.bindings.size();
+                return n;
+            };
+            auto original = read(source);
+            verify(original);
+            auto optimized = original;
+            auto report = optimize(optimized, {10000000, 1000000});
+            verify(optimized);
+            if (report.inlined != 1)
+                throw std::runtime_error("C14: the loop's call was not inlined\n" +
+                                         write(optimized));
+            if (count_op(optimized, "@f", "@sq") != 0)
+                throw std::runtime_error("C14: a call to @sq survived\n" + write(optimized));
+            if (count_op(optimized, "@f", "mul") != 1)
+                throw std::runtime_error("C14: the body did not arrive in the caller\n" +
+                                         write(optimized));
+            // The callee stays: inlining rewrites call sites, it never removes
+            // a definition, so `@sq` keeps its entry point in the module.
+            if (write(optimized).find("fn @sq(") == std::string::npos)
+                throw std::runtime_error("C14: the callee was dropped\n" + write(optimized));
+            if (count_bindings(optimized, "@f") > count_bindings(original, "@f"))
+                throw std::runtime_error("C14: inlining grew the caller\n" + write(optimized));
+            for (uint64_t n = 0; n <= 10; ++n)
+                for (uint64_t k : {0u, 1u, 2u, 3u, 255u}) {
+                    if (result(original, {n, k}) != result(optimized, {n, k}))
+                        throw std::runtime_error("C14: inlining changed an observation\n" +
+                                                 write(optimized));
+                    ++checks;
+                }
+            auto plain = read(source);
+            auto without = optimize(plain, OptimizeBudget{.no_inline = true});
+            if (without.inlined != 0 || count_op(plain, "@f", "@sq") != 1)
+                throw std::runtime_error("C14: no_inline did not disable the pass\n" +
+                                         write(plain));
+            for (uint64_t n = 0; n <= 10; ++n)
+                if (result(plain, {n, 3}) != result(optimized, {n, 3}))
+                    throw std::runtime_error("C14: the disabled pass changed a result");
+            // A second run finds nothing to inline: the rewrite is a fixpoint.
+            auto again = write(optimized);
+            auto twice = read(again);
+            auto second = optimize(twice, {10000000, 1000000});
+            if (second.inlined != 0 || write(twice) != again)
+                throw std::runtime_error("C14: inlining is not a fixpoint\n" + write(twice));
+            ++cases;
+            // A callee that only returns its parameter becomes the argument,
+            // a callee that returns a literal becomes that constant: both
+            // shrink the caller, and neither needs a new binding.
+            struct Small {
+                const char* source;
+                const char* fn;
+                const char* callee;
+                const char* keeps;
+            } smalls[] = {
+                {"lair 4.0;module @m{fn @id(%x:i64)->i64{^entry:ret %x;}"
+                 "fn @f(%x:i64)->i64{^entry:%r = call @id(%x) : i64;ret %r;}}",
+                 "@f", "@id", "ret %x;"},
+                {"lair 4.0;module @m{fn @seven()->i8{^entry:ret 7;}"
+                 "fn @f(%x:i8)->i8{^entry:%r = call @seven() : i8;ret %r;}}",
+                 "@f", "@seven", "ret 7;"},
+            };
+            for (const auto& c : smalls) {
+                auto before = read(c.source);
+                verify(before);
+                auto after = before;
+                auto r = optimize(after, {10000000, 1000000});
+                verify(after);
+                if (r.inlined != 1 || count_op(after, c.fn, c.callee) != 0)
+                    throw std::runtime_error(std::string("C14: ") + c.callee +
+                                             " was not inlined\n" + write(after));
+                if (write(after).find(c.keeps) == std::string::npos)
+                    throw std::runtime_error(std::string("C14: ") + c.callee +
+                                             " did not become its value\n" + write(after));
+                if (count_bindings(after, c.fn) >= count_bindings(before, c.fn) &&
+                    count_bindings(before, c.fn) != 0)
+                    throw std::runtime_error(std::string("C14: ") + c.callee +
+                                             " did not shrink the caller\n" + write(after));
+                for (uint64_t x : {0u, 1u, 5u, 200u})
+                    if (result(before, {x}) != result(after, {x}))
+                        throw std::runtime_error(std::string("C14: ") + c.callee +
+                                                 " changed an observation");
+                ++checks;
+            }
+            ++cases;
+            // What must NOT be inlined: a body with two bindings (it would
+            // grow the file — C13's trade, not this pass's), a body that reads
+            // memory, a body with more than one block, and a recursive callee.
+            struct No {
+                const char* source;
+                const char* why;
+            } nos[] = {
+                {"lair 4.0;module @m{fn @big(%a:i32,%b:i32)->i32{^entry:"
+                 "%s = add %a, %b : i32;%d = mul %s, %s : i32;ret %d;}"
+                 "fn @f(%a:i32)->i32{^entry:%r = call @big(%a, %a) : i32;ret %r;}}",
+                 "a two-binding callee"},
+                {"lair 4.0;module @m{fn @peek(%p:ptr)->i8{^entry:%v = load %p : i8;ret %v;}"
+                 "fn @f(%p:ptr)->i8{^entry:%r = call @peek(%p) : i8;ret %r;}}",
+                 "a callee that loads"},
+                {"lair 4.0;module @m{fn @pick(%c:i32)->i32{^entry:%z = eq %c, 0 : i32;"
+                 "br %z, ^yes(), ^no();^yes():ret 1;^no():ret 2;}"
+                 "fn @f(%c:i32)->i32{^entry:%r = call @pick(%c) : i32;ret %r;}}",
+                 "a multi-block callee"},
+            };
+            for (const auto& n : nos) {
+                auto before = read(n.source);
+                verify(before);
+                auto after = before;
+                auto r = optimize(after, {10000000, 1000000});
+                verify(after);
+                if (r.inlined != 0)
+                    throw std::runtime_error(std::string("C14: inlined ") + n.why + "\n" +
+                                             write(after));
+                for (uint64_t x : {0u, 1u, 2u, 9u})
+                    if (result(before, {x}) != result(after, {x}))
+                        throw std::runtime_error(std::string("C14: ") + n.why + " changed a result");
+                ++checks;
+            }
+            ++cases;
+            // A conversion's operand width lives nowhere in the binding, so a
+            // literal in that position prints as `sext 7 : i64` and reads back
+            // as an i64-to-i64 sext — a module the verifier rejects. The pass
+            // must therefore leave the call alone in exactly that shape (the
+            // corpus gate caught this on
+            // examples/pride/make_any_computer_nerd_go_crazy.pie) while still
+            // inlining the same callee called with a name.
+            {
+                const std::string callee =
+                    "fn @ext(%x:i8)->i64{^entry:%t = sext %x : i64; ret %t;}";
+                auto name_call = read("lair 4.0;module @m{" + callee +
+                                      "fn @f(%a:i8)->i64{^entry:%r = call @ext(%a) : i64; ret %r;}}");
+                verify(name_call);
+                auto name_after = name_call;
+                auto name_report = optimize(name_after, {10000000, 1000000});
+                verify(name_after);
+                if (name_report.inlined != 1 || count_op(name_after, "@f", "@ext") != 0)
+                    throw std::runtime_error("C14: a conversion callee with a name argument was "
+                                             "not inlined\n" + write(name_after));
+                for (uint64_t x : {0u, 1u, 127u, 255u})
+                    if (result(name_call, {x}) != result(name_after, {x}))
+                        throw std::runtime_error("C14: the conversion inline changed a result");
+                auto literal_call = read("lair 4.0;module @m{" + callee +
+                                         "fn @f(%a:i64)->i64{^entry:%r = call @ext(7) : i64; ret %r;}}");
+                verify(literal_call);
+                auto literal_after = literal_call;
+                auto literal_report = optimize(literal_after, {10000000, 1000000});
+                verify(literal_after);
+                if (literal_report.inlined != 0 || count_op(literal_after, "@f", "@ext") != 1)
+                    throw std::runtime_error("C14: inlined a literal into a conversion operand\n" +
+                                             write(literal_after));
+                auto reread = read(write(literal_after));
+                verify(reread);
+                if (result(literal_call, {0}) != result(reread, {0}))
+                    throw std::runtime_error("C14: the conversion guard changed a result");
+                // The same hazard from the other side: a callee that returns a
+                // literal, used as a conversion's operand.
+                auto through = read("lair 4.0;module @m{fn @k()->i8{^entry:ret 7;}"
+                                    "fn @f(%a:i8)->i64{^entry:%r = call @k() : i8; "
+                                    "%z = sext %r : i64; ret %z;}}");
+                verify(through);
+                auto through_after = through;
+                auto through_report = optimize(through_after, {10000000, 1000000});
+                verify(through_after);
+                if (through_report.inlined != 0)
+                    throw std::runtime_error("C14: a literal reached a conversion operand\n" +
+                                             write(through_after));
+                auto through_round = read(write(through_after));
+                verify(through_round);
+                ++checks;
+                ++cases;
+            }
+            // `pub` only describes linkage here: the call site is ours to
+            // rewrite, and the definition stays for anyone linking against it.
+            {
+                auto source =
+                    "lair 4.0;module @m{pub fn @pubid(%x:i64)->i64{^entry:ret %x;}"
+                    "fn @f(%x:i64)->i64{^entry:%r = call @pubid(%x) : i64;ret %r;}}";
+                auto before = read(source);
+                verify(before);
+                auto after = before;
+                auto r = optimize(after, {10000000, 1000000});
+                verify(after);
+                if (r.inlined != 1 || count_op(after, "@f", "@pubid") != 0)
+                    throw std::runtime_error("C14: a pub callee's call was not inlined\n" +
+                                             write(after));
+                if (write(after).find("pub fn @pubid(") == std::string::npos)
+                    throw std::runtime_error("C14: inlining dropped a pub definition\n" +
+                                             write(after));
+                for (uint64_t x : {0u, 7u, 123456789u})
+                    if (result(before, {x}) != result(after, {x}))
+                        throw std::runtime_error("C14: inlining a pub callee changed a result");
+                ++checks;
                 ++cases;
             }
         }

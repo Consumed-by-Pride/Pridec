@@ -12,7 +12,10 @@
 //
 // Size metrics are purely syntactic (AST node count of callee body). No
 // transformation happens; the scores feed later passes (perf hints, code
-// layout) and are printed under --time-passes.
+// layout) and are printed under --time-passes. The inlining itself landed
+// in the LAIR optimizer (C14, `inline_calls` in AIR/src/optimize.cpp):
+// one-binding effect-free callees are inlined at every call site, and the
+// buckets here stay advisory for the size-growing cases that pass refuses.
 // ============================================================================
 
 module pfront_inline;

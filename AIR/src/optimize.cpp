@@ -196,6 +196,227 @@ bool used_outside(const Function& f, size_t current, const string& name, Meter& 
     }
     return false;
 }
+// C14: a call to a function whose whole body is one total, effect-free
+// binding (or nothing at all) costs more than the body it wraps. `sq(xs[i])`
+// stays `call @sq` once per iteration; hand-inlined, the same loop is a
+// `mul` in place. The pass below replaces such a call with the callee's body
+// at the call site — the callee itself stays in the module, so `pub`
+// symbols keep their address and ABI, and nothing here removes a definition.
+//
+// It is size-safe by construction, which is what lets it run by default: the
+// call binding leaves and at most one binding arrives, so a file can only
+// stay the same size or shrink. A callee with a larger body would need the
+// gate's permission to grow (see C13); the corpus advertised 545 call sites
+// into empty bodies and 241 into one-binding bodies, and 703 into a
+// four-block helper that this pass deliberately leaves alone.
+struct Tiny {
+    bool ok = false;
+    bool returns_param = false; // `ret <param k>` — the call becomes its argument
+    size_t param = 0;
+    bool returns_local = false; // `ret <the one binding>` — the binding moves here
+    bool returns_literal = false; // `ret <literal>` — the call becomes a constant
+    string literal;
+};
+// The callee's body must be single-block, end in `ret`, hold at most one
+// binding, and that binding must be total, deterministic and effect-free:
+// a pure primitive or a conversion. A load, store, stack, addr-of-global,
+// asm, trap or call in the body disqualifies the callee, so the copy can
+// neither reorder an effect nor multiply a trap.
+Tiny tiny(const Function& callee) {
+    Tiny t;
+    if (callee.is_extern || callee.variadic)
+        return t;
+    if (callee.blocks.size() != 1)
+        return t;
+    const Block& b = callee.blocks[0];
+    if (!b.params.empty() || b.end.kind != Kind::Return)
+        return t;
+    if (callee.params.size() > 4 || b.bindings.size() > 1)
+        return t;
+    if (!b.bindings.empty()) {
+        const Binding& only = b.bindings[0];
+        if (only.op.starts_with('@') || only.op == "asm")
+            return t;
+        if (!pure(only.op) && !conversion_op(only.op))
+            return t;
+        if (!only.extras.empty() || b.end.value.text != only.name)
+            return t;
+        t.returns_local = true;
+        t.ok = true;
+        return t;
+    }
+    const string& value = b.end.value.text;
+    if (value.starts_with('%')) {
+        for (size_t i = 0; i < callee.params.size(); ++i)
+            if (callee.params[i].name == value && callee.params[i].width == callee.result) {
+                t.returns_param = true;
+                t.param = i;
+                t.ok = true;
+                return t;
+            }
+        return t; // a name that is not a parameter is not a value we can copy
+    }
+    if (value.find('.') != string::npos)
+        return t; // a decimal literal carries no width we could re-attach
+    t.returns_literal = true;
+    t.literal = value;
+    t.ok = true;
+    return t;
+}
+// Rewrites every use of `name` in the function — the definition it replaces
+// is at the call site, so it dominated every use already. The meter bounds
+// the scan; running out is a budget event, not a failure.
+bool substitute_all(Function& f, const string& name, const Value& with, Meter& meter) {
+    for (auto& b : f.blocks) {
+        for (auto& inst : b.bindings)
+            for (auto& arg : inst.args) {
+                if (!meter.charge())
+                    return false;
+                if (arg.text == name)
+                    arg = with;
+            }
+        if (!meter.charge())
+            return false;
+        if (b.end.value.text == name)
+            b.end.value = with;
+        for (auto& edge : b.end.edges)
+            for (auto& arg : edge.args) {
+                if (!meter.charge())
+                    return false;
+                if (arg.text == name)
+                    arg = with;
+            }
+    }
+    return true;
+}
+// A conversion's operand width is not part of the binding annotation and
+// LAIR's printer has nowhere to put it: `sext 7 : i64` re-reads as i64 -> i64
+// and fails verification (the same hole `conversion_operand_use` guards for
+// the fold pass). A name carries its width through its own definition, so
+// only a literal is unsafe.
+bool conversion_reads(const Function& f, const string& name) {
+    for (const auto& b : f.blocks)
+        for (const auto& inst : b.bindings)
+            if (conversion_op(inst.op))
+                for (const auto& arg : inst.args)
+                    if (arg.text == name)
+                        return true;
+    return false;
+}
+// Replaces `%r = call @tiny(args)` with the callee's body specialised to
+// `args`. Every argument must already have its parameter's width: LAIR
+// literals take the width from the operand position, so copying a narrower
+// value into the body would produce a module the verifier rejects.
+bool inline_calls(Function& f, const Module& module, Meter& meter, OptimizeReport& report) {
+    std::map<string, unsigned> widths;
+    for (const auto& p : f.params)
+        widths[p.name] = p.width;
+    for (const auto& b : f.blocks) {
+        for (const auto& p : b.params)
+            widths[p.name] = p.width;
+        for (const auto& inst : b.bindings) {
+            if (!inst.extras.empty())
+                continue; // an asm binding's extras are not single values here
+            widths[inst.name] = inst.result();
+        }
+    }
+    size_t serial = 0;
+    for (size_t bi = 0; bi < f.blocks.size(); ++bi) {
+        auto& b = f.blocks[bi];
+        size_t ii = 0;
+        while (ii < b.bindings.size()) {
+            if (!meter.charge())
+                return false;
+            if (!b.bindings[ii].op.starts_with('@')) {
+                ++ii;
+                continue;
+            }
+            const string callee_name = b.bindings[ii].op;
+            const Function* callee = nullptr;
+            for (const auto& g : module.functions)
+                if (g.name == callee_name) {
+                    callee = &g;
+                    break;
+                }
+            if (!callee || callee == &f) {
+                ++ii;
+                continue;
+            }
+            const Tiny t = tiny(*callee);
+            const vector<Value> args = b.bindings[ii].args;
+            bool typed = t.ok && args.size() == callee->params.size() &&
+                         b.bindings[ii].width == callee->result;
+            for (size_t k = 0; typed && k < args.size(); ++k) {
+                const unsigned want = callee->params[k].width;
+                if (!args[k].text.starts_with('%')) {
+                    const unsigned got = args[k].width ? args[k].width : want;
+                    typed = got == want;
+                } else {
+                    auto it = widths.find(args[k].text);
+                    typed = it != widths.end() && it->second == want;
+                }
+            }
+            if (!typed) {
+                ++ii;
+                continue;
+            }
+            const string result_name = b.bindings[ii].name;
+            Value with;
+            std::optional<Binding> body;
+            if (t.returns_local) {
+                body = callee->blocks[0].bindings[0];
+                string fresh = "%air4_inl_" + std::to_string(serial++);
+                while (widths.count(fresh))
+                    fresh = "%air4_inl_" + std::to_string(serial++);
+                body->name = fresh;
+                for (auto& arg : body->args) {
+                    if (!arg.text.starts_with('%'))
+                        continue;
+                    for (size_t k = 0; k < callee->params.size(); ++k)
+                        if (callee->params[k].name == arg.text) {
+                            arg = args[k];
+                            if (arg.width == 0 && !arg.text.starts_with('%'))
+                                arg.width = callee->params[k].width;
+                        }
+                }
+                with.text = fresh;
+                with.at = body->at;
+                with.width = body->result();
+            } else if (t.returns_param) {
+                with = args[t.param];
+                if (with.width == 0 && !with.text.starts_with('%'))
+                    with.width = callee->params[t.param].width;
+            } else {
+                with.text = t.literal;
+                with.at = callee->blocks[0].end.value.at;
+                with.width = callee->result;
+            }
+            // Neither a copied conversion nor a substituted literal may put a
+            // literal where a conversion reads it — the printed module would
+            // not read back. The call stays and the module is unchanged.
+            if (body && conversion_op(body->op) && !args[0].text.starts_with('%')) {
+                ++ii;
+                continue;
+            }
+            if (!with.text.starts_with('%') && conversion_reads(f, result_name)) {
+                ++ii;
+                continue;
+            }
+            if (body) {
+                widths[with.text] = body->result();
+                b.bindings.insert(b.bindings.begin() + static_cast<long>(ii), std::move(*body));
+                b.bindings.erase(b.bindings.begin() + static_cast<long>(ii) + 1);
+            } else {
+                b.bindings.erase(b.bindings.begin() + static_cast<long>(ii));
+            }
+            if (!substitute_all(f, result_name, with, meter))
+                return false;
+            ++report.inlined;
+            ++ii;
+        }
+    }
+    return true;
+}
 struct Candidate {
     Value value;
     bool fold = false;
@@ -2001,7 +2222,8 @@ bool if_convert(Function& f, Meter& meter, OptimizeReport& report) {
     return true;
 }
 
-bool optimize_function(Function& f, Meter& meter, OptimizeReport& report) {
+bool optimize_function(Function& f, const Module& module, Meter& meter,
+                       OptimizeReport& report) {
     if (meter.exhausted())
         return false;
     // Round structure: jump threading exposes single predecessors and
@@ -2019,6 +2241,18 @@ bool optimize_function(Function& f, Meter& meter, OptimizeReport& report) {
         // hide a `(x + k) - k` cancellation and leave MORE bindings behind
         // (measured: legacy/tests/air3/prog/cl01_escaping_closure.pie 199->201).
         bool moved = false;
+        // C14: inlining first, so every later stage works on the body instead
+        // of calling into it. It is monotone (a call site that is rewritten
+        // never comes back) and size-safe, so it needs no growth trade-off.
+        if (!meter.limit.no_inline) {
+            const size_t before_inline = report.inlined;
+            if (!inline_calls(f, module, meter, report))
+                return false;
+            if (report.inlined != before_inline) {
+                progress = true;
+                moved = true;
+            }
+        }
         // C10: loop-invariant motion runs first, so the fold pass below sees
         // one copy of a hoisted value instead of one per iteration.
         if (!meter.limit.no_hoist) {
@@ -2166,7 +2400,7 @@ OptimizeReport optimize(Module& low, OptimizeBudget allowance) {
     Meter meter{allowance, report};
     for (auto& f : candidate.functions) {
         if (f.is_extern) continue; // signature only — nothing to optimize
-        if (!optimize_function(f, meter, report))
+        if (!optimize_function(f, low, meter, report))
             break;
     }
     if (report.exhausted) {
@@ -2182,7 +2416,7 @@ OptimizeReport optimize(Module& low, OptimizeBudget allowance) {
     report.changed = report.folded || report.propagated || report.removed || report.branches ||
                       report.reused || report.reassociated || report.forwarded ||
                       report.threaded || report.traps || report.egraph || report.hoisted ||
-                      report.scaled || report.selected;
+                      report.scaled || report.selected || report.inlined;
     if (report.changed)
         low = std::move(candidate);
     return report;

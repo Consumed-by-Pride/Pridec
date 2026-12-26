@@ -27,7 +27,7 @@ after the C0 fix (`143bedc`); every OPT number below is post-fix._
 | C11 | Integer reassociation (depth reduction) | exp16, exp01 | ILP | S–M | low (mod 2⁶⁴) | **done 2026-12-25** (`rebalance_chain`) |
 | C12 | `assume` honesty + emission cost report | exp11 | dev UX | S | none | done (`air4 stats` + W4062-W4064 advisories) |
 | C13 | `select` kernel op (branchless data flow) | exp13, exp19, exp20 | hot branches | M | low | **done 2026-12-25** (`select` in both surfaces + opt-in `if_convert`) |
-| C14 | Inline small pure fns in loops | exp22 | helper calls in loops | M | low | open |
+| C14 | Inline small pure fns in loops | exp22 | helper calls in loops | M | low | **done 2026-12-25** (`inline_calls`, size-safe; emitter advisory open) |
 | C15 | Factoring (distributive) in optimizer/e-graph | exp23 | arithmetic | M | med (overflow) | open |
 | C16 | Clean do-while rotation (no phase flag) | exp24 | loop entry | S | low | open |
 | C17 | Loop unroll/dual-acc for runtime counts | exp18 | latency-bound loops | L | med | open — sequence last |
@@ -426,11 +426,72 @@ fails on wrong answers; keep new passes covered by it.
   (which would also have to take the same size decision) or an idiom
   recogniser that rewrites the flag-mul/arith-select shapes, which IS
   binding-negative and would pass the gate on its own.
-- **C14 — no inlining.** `sq(xs[i])` keeps `call @sq` per iteration
+- **C14 — no inlining.** ~~`sq(xs[i])` keeps `call @sq` per iteration
   (61 vs 26 OPT hand-inlined). Inline small pure single-purpose
-  same-module helpers, loops first; watch `pub`/separate-compilation.
-  Pair with a C12 "call inside loop" warning.
-  _Test:_ exp22 call OPT converges to 26.
+  same-module helpers, loops first; watch `pub`/separate-compilation.~~
+  **Done 2026-12-25: `inline_calls` (`AIR/src/optimize.cpp`), and it is
+  size-safe, so it runs by default.** Worth recording what "no inlining"
+  actually meant: `pfront/pfront_inline.c3` has *scored* call sites since
+  the lab (`INLINE_ALWAYS`/`INLINE_HOT`/`INLINE_BENIGN`/`INLINE_NEVER`,
+  printed under `--time-passes`), but its own header says "no
+  transformation happens", so nothing was ever inlined anywhere. The
+  pass now does the transform on LAIR, where the widths, the dominator
+  tree and the verifier already live.
+  What qualifies: a same-module, non-extern, non-variadic callee with ONE
+  block, at most four parameters, ending in `ret`, whose body is at most
+  one binding and that binding is total and effect-free — a pure
+  primitive (`pure()`) or a conversion. The call site is rewritten to the
+  callee's body specialised to the arguments (`%air4_inl_N`), or to the
+  argument itself (`ret <param>`) or to a literal (`ret <k>`); the call
+  binding leaves and at most one binding arrives, so a file can only stay
+  the same size or shrink — which is why it needs no gate decision, unlike
+  C13. The callee is never removed, so `pub` keeps its address and ABI
+  (tested: a `pub` callee's call is inlined and the definition stays).
+  Every argument must already carry its parameter's width, so a narrower
+  value cannot leak into the copied body.
+  **A bug it exposed, and the guard that closes it:** a conversion's
+  operand width is not part of the binding annotation, and LAIR's printer
+  has nowhere to put it — `%t = sext %x : i64` inlined with a literal
+  argument prints as `sext 7 : i64`, which re-reads as an i64-to-i64 sext
+  and fails `air4 check`. `air4 optimize` *verified its in-memory output
+  and passed*; only the read-back failed, and the corpus gate caught it on
+  `examples/pride/make_any_computer_nerd_go_crazy.pie` and `_tiny.pie`
+  ("sext result i64 does not differ from operand i64"). The pass now
+  refuses exactly two shapes: a copied conversion whose operand is a
+  literal, and substituting a literal where a conversion reads it
+  (`conversion_reads`). Both are tested, including the read-back.
+  Measured across the 662 emitted sources (A/B against
+  `OptimizeBudget{.no_inline = true}`): **523 call sites inlined**, call
+  bindings 7504 → 6981, total LAIR bindings 100691 → 100209, and **0
+  files grew**. The gate's movement reads **2301 → 2813** bindings with
+  every other counter unchanged (joins 2700→1508, transfers 4052→3087,
+  callis 72→56, misplaced 15→0, traps 831→692, mergeable 85→0) — the
+  inlined bodies then feed the fold, hoist and reuse ladders, so a
+  one-binding callee can still come out ahead of the call it replaced.
+  The corpus advertised 786 candidate sites (545 into empty bodies, 241
+  into one-binding bodies) and leaves 703 sites into a four-block helper
+  alone on purpose: multi-block and multi-binding callees would grow the
+  file, which is C13's gate trade and not this pass's.
+  Gates: `AIR/tests/optimize.cpp` 594 programs / 132,246 observations →
+  **599 / 132,308**, five new groups: the loop call inlined with the
+  oracle over a 11×5 grid plus the `no_inline` control and the fixpoint
+  check; `ret <param>` and `ret <literal>` shrinking to their value; the
+  three refusals (two-binding, loading, multi-block callee); the `pub`
+  callee with its definition kept; and the conversion/literal guard with
+  its read-back. Three existing tests had to change because they used a
+  *one-binding identity callee as a barrier* — `C6`'s "a call may write
+  anywhere" case, `C10`'s "a call is never hoisted" case and the CSE
+  "two calls are never merged" case — each now uses a two-binding callee
+  and says why: a call the optimizer can prove effect-free is no longer a
+  barrier, and a one-binding callee is now legitimately inlined away.
+  ~~Pair with a C12 "call inside loop" warning.~~ Still open, and
+  deliberately so: W4063 already flags the loop-local *operator* cost,
+  and after this pass the calls left in loops are exactly the ones the
+  optimizer refused (multi-block, effectful, or too big) — a call in a
+  loop is normal code, so an advisory there needs the owner's call, not
+  this item's. _Test:_ exp22 call OPT converges to 26 — the corpus half
+  is the 523 sites above; exp22 lives in the external lab and needs a
+  re-run (`HTP/run.sh`).
 - **C15 — distributivity not applied.** `a*k+b*k` stays two muls
   (exp23). Add factoring rewrites to the e-graph set, gated on overflow
   semantics. _Test:_ exp23 distributed OPT mul 2→1.
@@ -452,13 +513,14 @@ fails on wrong answers; keep new passes covered by it.
    (`select` in both surfaces; the conversion is opt-in).
 2. **With backend bring-up:** C2 (emitter-side bounds elision while
    facts are in hand), C7 (or backend `divrem`), C9 (range tree).
-3. **Optimizer maturity:** ~~C10~~, ~~C11~~, ~~C6~~ and ~~C4~~ done
-   2026-12-25 — each validated by its HTP pair converging, and the last
-   three by corpus movement (1540 → 2125 → 6847). What is left without a
-   backend: C14 (inline small pure helpers in loops), and
-   C9 (match → range tree), which is emitter-side and also backend-free
-   but rewrites AIR 4 dispatch, so it has to hold the 497-source corpus
-   and the conformance cases while it moves.
+3. **Optimizer maturity:** ~~C10~~, ~~C11~~, ~~C6~~, ~~C4~~ and ~~C14~~
+   done 2026-12-25 — each validated by its HTP pair converging, and the
+   last three by corpus movement (2301 → 2813 after C14; the reading
+   before the metrics fix was 6847). What is left without a backend:
+   C15 (distributive factoring), C16 (do-while rotation), C17 (unroll,
+   sequenced last), and C9 (match → range tree), which is emitter-side
+   and also backend-free but rewrites AIR 4 dispatch, so it has to hold
+   the 497-source corpus and the conformance cases while it moves.
 
 ## What is already good (don't break it)
 
@@ -475,7 +537,7 @@ fails on wrong answers; keep new passes covered by it.
   oracle, now live; the C0 regression runs both sides. `make -C AIR test`.
 - **Shape gate (in-repo):** `tests/opt/gate.py` + `tests/opt/BASELINE.tsv`
   — corpus binding/air-stage counts; catches disabled passes, not wrong
-  answers (movement 3406).
+  answers (movement 2813 after C14; 2301 after the C13 metrics fix).
 - **Lab (external):** `HTP/run.sh` regenerates every experiment against a
   Pridec checkout; `HTP/models.py` proves each naive≡tuned source pair.
   Re-run after any optimizer change: `PRIDEC_DIR=/path/to/Pridec ./run.sh`.
