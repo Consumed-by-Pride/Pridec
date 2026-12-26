@@ -65,9 +65,16 @@ void Parser::operation(Binding& inst) {
     if (conversion(tag()) || at(Tag::Load) || at(Tag::Stack) || at(Tag::VLoad)) {
         // A conversion, `load`, `stack` and `vload` are the annotated unary
         // bindings: the annotation is the result type, the operand carries
-        // its own width.
-        Rule convert(*this, at(Tag::Load) ? "load" : at(Tag::Stack) ? "stack"
-                                : at(Tag::VLoad) ? "vload" : "conversion");
+        // its own width. The operator's spelling is decided from its TOKEN
+        // here: a syntax-only parse never copies the operator's text, and the
+        // diagnostic below must read the same in both products.
+        const Tag unary = tag();
+        const bool is_conversion = conversion(unary);
+        const string spelled = unary == Tag::Load    ? "load"
+                               : unary == Tag::Stack ? "stack"
+                               : unary == Tag::VLoad ? "vload"
+                                                     : "conversion";
+        Rule convert(*this, spelled);
         inst.op = take_text();
         if (build_ir)
             inst.args.reserve(1);
@@ -85,14 +92,8 @@ void Parser::operation(Binding& inst) {
         auto left = need(Tag::LeftParen);
         operand();
         expect_close(Tag::RightParen, left);
-        separator(Tag::Colon, inst.op == "conversion" || inst.op == "trunc" ||
-                                      inst.op == "zext" || inst.op == "sext" ||
-                                      inst.op == "fpext" || inst.op == "fptrunc" ||
-                                      inst.op == "sitofp" || inst.op == "uitofp" ||
-                                      inst.op == "fptosi" || inst.op == "fptoui" ||
-                                      inst.op == "bitcast"
-                                  ? "before conversion result type"
-                                  : "before " + inst.op + " result type");
+        separator(Tag::Colon, is_conversion ? "before conversion result type"
+                                            : "before " + spelled + " result type");
         inst.width = type();
         return;
     }

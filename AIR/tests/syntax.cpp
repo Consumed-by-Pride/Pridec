@@ -770,5 +770,21 @@ int main() {
         ++cases;
         assert(!query.failed() == ok);
     }
+    // The same product must also SAY the same thing about a missing
+    // annotation: the message names the operator, which that parse never
+    // copies as text.
+    for (auto [text, wanted] :
+         {std::pair{"air 4.0;module @m{def @f(%p:ptr)->i64 as ^k{let %x = vload(%p) i64; <%x | ^k>}}",
+                    "before vload result type"},
+          std::pair{"air 4.0;module @m{def @f(%p:ptr)->i64 as ^k{let %x = load(%p) i64; <%x | ^k>}}",
+                    "before load result type"},
+          std::pair{"air 4.0;module @m{def @f(%x:i32)->i64 as ^k{let %y = sext(%x) i64; <%y | ^k>}}",
+                    "before conversion result type"}}) {
+        Source query(text);
+        Parser(query, Product::SyntaxOnly).module();
+        ++cases;
+        assert(query.failed());
+        assert(query.render().find(wanted) != string::npos);
+    }
     std::cout << cases << " syntax partition, recovery and tree probes: PASS\n";
 }
