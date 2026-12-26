@@ -38,6 +38,7 @@ struct OptimizeBudget {
     // unchanged; `AIR/tests/optimize.cpp` turns it on and proves it.
     bool convert_select = false; // branch-to-select conversion (LAIR, opt-in)
     bool no_inline = false;      // skip inlining of one-binding callees (LAIR, C14)
+    bool no_factor = false;      // skip distributive factoring (LAIR, C15)
 };
 struct OptimizeReport {
     bool changed = false;
@@ -64,6 +65,7 @@ struct OptimizeReport {
     size_t scaled = 0;      // addrs that absorbed a scaling multiply (C4)
     size_t selected = 0;    // branches replaced by a select on their join (C13)
     size_t inlined = 0;     // calls replaced by their callee's body (C14)
+    size_t distributed = 0; // mul(a,k)+mul(b,k) turned into mul(a+b,k) (C15)
 };
 // Optimizes a verified or unverified LAIR module. On success the input is
 // replaced by a freshly verified candidate. On budget exhaustion the input

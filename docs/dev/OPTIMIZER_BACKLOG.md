@@ -28,7 +28,7 @@ after the C0 fix (`143bedc`); every OPT number below is post-fix._
 | C12 | `assume` honesty + emission cost report | exp11 | dev UX | S | none | done (`air4 stats` + W4062-W4064 advisories) |
 | C13 | `select` kernel op (branchless data flow) | exp13, exp19, exp20 | hot branches | M | low | **done 2026-12-25** (`select` in both surfaces + opt-in `if_convert`) |
 | C14 | Inline small pure fns in loops | exp22 | helper calls in loops | M | low | **done 2026-12-25** (`inline_calls`, size-safe; emitter advisory open) |
-| C15 | Factoring (distributive) in optimizer/e-graph | exp23 | arithmetic | M | med (overflow) | open |
+| C15 | Factoring (distributive) in optimizer/e-graph | exp23 | arithmetic | M | med (overflow) | **done 2026-12-25** (`factor_terms`, distributive; ring identity, no overflow contract) |
 | C16 | Clean do-while rotation (no phase flag) | exp24 | loop entry | S | low | open |
 | C17 | Loop unroll/dual-acc for runtime counts | exp18 | latency-bound loops | L | med | open — sequence last |
 
@@ -492,9 +492,55 @@ fails on wrong answers; keep new passes covered by it.
   this item's. _Test:_ exp22 call OPT converges to 26 — the corpus half
   is the 523 sites above; exp22 lives in the external lab and needs a
   re-run (`HTP/run.sh`).
-- **C15 — distributivity not applied.** `a*k+b*k` stays two muls
+- **C15 — distributivity not applied.** ~~`a*k+b*k` stays two muls
   (exp23). Add factoring rewrites to the e-graph set, gated on overflow
-  semantics. _Test:_ exp23 distributed OPT mul 2→1.
+  semantics.~~ **Done 2026-12-25: `factor_terms`, and the overflow gate
+  the item asked for turns out to be unnecessary — but not in the
+  e-graph, and the corpus never asks for it.**
+  `add(mul(a,k), mul(b,k))` is `mul(add(a,b),k)` and the `sub` shape is
+  `mul(sub(a,b),k)`. Wrapping `add`/`sub`/`mul` form a ring mod 2^width,
+  so distribution is an identity at every width: unlike C11 (which needed
+  the same argument for reassociation) and unlike a *narrowing* rewrite,
+  there is no overflow contract to check — bit patterns match exactly.
+  Two muls and an add become one mul and one add: the block shrinks by one
+  binding and the machine does one multiply less.
+  **Why it is not in the e-graph** (which is where the item put it): the
+  stage's extraction only renames existing bindings among themselves
+  (`eg_extract` walks classes with two or more *members* and points the
+  later ones at the representative). It never re-associates a binding's
+  own operator, and a derived node with no member in the block is
+  invisible to it — so `mul(add(a,b),k)` could be *proved* equal to the
+  three-binding form and would still never be materialised. The rewrite
+  has to happen where the names are, so it sits in `clean_block` beside
+  the constant ladder (`factor_terms`).
+  The shape it accepts: `%s = add|sub %x, %y` where `%x` and `%y` are
+  `mul` bindings earlier in the same block, of the add's width, sharing
+  one multiplicand in any operand position on either side, each with
+  exactly one use (this add) and none outside the block. The LATER of the
+  two muls becomes the addend sum, not the earlier one: an addend of the
+  earlier mul may only be defined between the two, so rewriting the
+  earlier one could reference a value that does not dominate it yet.
+  Chains collapse: `(a*k + b*k) + c*k` becomes `mul(add(add(a,b),c),k)`,
+  five bindings to three.
+  **Corpus result: zero.** Measured over the 662 emitted sources, A/B
+  against `OptimizeBudget{.no_factor = true}`: 0 factorings, bindings
+  100209 → 100209, muls 3263 → 3263. No source in the corpus multiplies
+  one factor twice and adds the products; the shape comes from hand
+  written code (the lab's exp23) and from any future emitter that
+  strength-reduces index arithmetic that way. The pass is size-negative
+  by construction and its meter cost is one charge per binding, so it
+  stays on by default; the gate's movement stays at C14's 2813 and the
+  unit fixtures below are what prove it fires.
+  Gates: `AIR/tests/optimize.cpp` 599 programs / 132,308 observations →
+  **604 / 132,646**, two new groups: four positive shapes (`+`, `-`,
+  factor on either side, a literal factor at i8, the three-term chain)
+  each checked for the mul count, the block's binding count, a stable
+  print/re-read and 64 randomized full-range observations; and two
+  refusals (a mul with a second reader, two different factors).
+  `no_factor` is the causality control.
+  _Test:_ exp23 distributed OPT mul 2→1 — the unit fixture is the same
+  shape at 2 muls → 1; exp23 lives in the external lab and needs
+  `HTP/run.sh` re-run.
 - **C16 — do-while via phase flag, not rotation.** `%ph: i1` header
   pays a branch per iteration to save one block (9 vs 7 blocks). Emit
   true rotation (entry → body → latch compare → body). Judge after C0 —
@@ -510,15 +556,16 @@ fails on wrong answers; keep new passes covered by it.
 1. **Now, pre-backend, cheap:** ~~C5~~ (done), ~~C12~~ (done),
    ~~C8 decision~~ (done 2026-12-25: ptr+extent, elide read-only
    copies), ~~C1~~ done, ~~C3~~ done, ~~C4~~ done, ~~C13~~ done
-   (`select` in both surfaces; the conversion is opt-in).
+   (`select` in both surfaces; the conversion is opt-in), ~~C14~~ done
+   (`inline_calls`), ~~C15~~ done (`factor_terms`).
 2. **With backend bring-up:** C2 (emitter-side bounds elision while
    facts are in hand), C7 (or backend `divrem`), C9 (range tree).
 3. **Optimizer maturity:** ~~C10~~, ~~C11~~, ~~C6~~, ~~C4~~ and ~~C14~~
    done 2026-12-25 — each validated by its HTP pair converging, and the
    last three by corpus movement (2301 → 2813 after C14; the reading
    before the metrics fix was 6847). What is left without a backend:
-   C15 (distributive factoring), C16 (do-while rotation), C17 (unroll,
-   sequenced last), and C9 (match → range tree), which is emitter-side
+   C16 (do-while rotation), C17 (unroll, sequenced last), and C9
+   (match → range tree), which is emitter-side
    and also backend-free but rewrites AIR 4 dispatch, so it has to hold
    the 497-source corpus and the conformance cases while it moves.
 

@@ -1430,6 +1430,113 @@ bool forward_memory(Function& f, size_t index, Meter& meter, OptimizeReport& rep
     }
     return true;
 }
+// C15: `add(mul(a,k), mul(b,k))` is `mul(add(a,b),k)`, and the same with
+// `sub`. Wrapping add and mul form a ring mod 2^width, so distribution is an
+// identity there — no overflow contract is needed (the same argument C11
+// used for reassociation). Two muls and an add become one mul and one add:
+// the block shrinks by a binding, and the machine does one multiply less.
+//
+// The e-graph is the obvious home for the equation and cannot hold it:
+// `eg_extract` only renames existing bindings among themselves, it never
+// re-associates a binding's own operator, and a derived node with no member
+// in the block is invisible to it. The rewrite therefore lives where the
+// names are, next to the constant ladder in clean_block.
+//
+// Both muls must have exactly one use (this add) and none outside the block,
+// or erasing one would change another reader. The LATER mul becomes the
+// addend sum, not the earlier one: an addend of the earlier mul may only be
+// defined between the two, so rewriting the earlier one could reference a
+// value that does not dominate it yet.
+std::optional<size_t> def_before(const Block& b, size_t at, const string& name) {
+    for (size_t k = at; k-- > 0;)
+        if (b.bindings[k].name == name)
+            return k;
+    return std::nullopt;
+}
+bool one_use_here(const Function& f, const Block& b, size_t index, size_t at,
+                  const string& name, Meter& meter) {
+    for (size_t k = 0; k < b.bindings.size(); ++k) {
+        if (k == at)
+            continue; // the add itself is the use we expect
+        for (const auto& arg : b.bindings[k].args) {
+            if (!meter.charge())
+                return false;
+            if (arg.text == name)
+                return false;
+        }
+    }
+    for (const auto& edge : b.end.edges)
+        for (const auto& arg : edge.args) {
+            if (!meter.charge())
+                return false;
+            if (arg.text == name)
+                return false;
+        }
+    if (b.end.value.text == name)
+        return false;
+    return !used_outside(f, index, name, meter);
+}
+bool factor_terms(const Function& f, Block& b, size_t index, size_t at, Meter& meter) {
+    const Binding add = b.bindings[at];
+    if ((add.op != "add" && add.op != "sub") || add.args.size() != 2)
+        return false;
+    if (add.width == 0 || is_float_width(add.width))
+        return false;
+    for (const auto& arg : add.args)
+        if (!arg.text.starts_with('%'))
+            return false;
+    auto d0 = def_before(b, at, add.args[0].text);
+    auto d1 = def_before(b, at, add.args[1].text);
+    if (!d0 || !d1 || *d0 == *d1)
+        return false;
+    for (size_t d : {*d0, *d1}) {
+        const Binding& mul = b.bindings[d];
+        if (mul.op != "mul" || mul.args.size() != 2 || mul.width != add.width)
+            return false;
+    }
+    // The shared multiplicand: either operand position on either side.
+    size_t f0 = 2, f1 = 2;
+    for (size_t i = 0; i < 2 && f0 == 2; ++i)
+        for (size_t j = 0; j < 2; ++j)
+            if (b.bindings[*d0].args[i].text == b.bindings[*d1].args[j].text) {
+                f0 = i;
+                f1 = j;
+                break;
+            }
+    if (f0 == 2)
+        return false;
+    for (size_t d : {*d0, *d1})
+        if (!one_use_here(f, b, index, at, b.bindings[d].name, meter))
+            return false;
+    if (meter.exhausted())
+        return false;
+    const Value factor = b.bindings[*d0].args[f0];
+    const Value left = b.bindings[*d0].args[f0 == 0 ? 1 : 0];
+    const Value right = b.bindings[*d1].args[f1 == 0 ? 1 : 0];
+    // The later mul's operands are both available at the later position, so
+    // that is where the sum goes; the add becomes the product and the
+    // earlier mul disappears.
+    const size_t late = std::max(*d0, *d1), early = std::min(*d0, *d1);
+    Binding sum;
+    sum.at = b.bindings[late].at;
+    sum.name = b.bindings[late].name;
+    sum.op = add.op;
+    sum.args = {left, right};
+    sum.width = add.width;
+    Binding product;
+    product.at = add.at;
+    product.name = add.name;
+    product.op = "mul";
+    Value name;
+    name.at = sum.at;
+    name.text = sum.name;
+    product.args = {name, factor};
+    product.width = add.width;
+    b.bindings[late] = sum;
+    b.bindings[at] = product;
+    b.bindings.erase(b.bindings.begin() + static_cast<ptrdiff_t>(early));
+    return true;
+}
 bool clean_block(Function& f, size_t index, const Facts& facts, Meter& meter,
                  OptimizeReport& report) {
     auto& b = f.blocks[index];
@@ -1451,6 +1558,14 @@ bool clean_block(Function& f, size_t index, const Facts& facts, Meter& meter,
                 b.bindings[i].args = inst.args;
                 ++report.reassociated;
                 again = true;
+            }
+            if (meter.exhausted())
+                return false;
+            if (!meter.limit.no_factor && factor_terms(f, b, index, i, meter)) {
+                // The rewrite erased a binding, so the walk restarts.
+                ++report.distributed;
+                again = true;
+                break;
             }
             if (meter.exhausted())
                 return false;
@@ -2416,7 +2531,8 @@ OptimizeReport optimize(Module& low, OptimizeBudget allowance) {
     report.changed = report.folded || report.propagated || report.removed || report.branches ||
                       report.reused || report.reassociated || report.forwarded ||
                       report.threaded || report.traps || report.egraph || report.hoisted ||
-                      report.scaled || report.selected || report.inlined;
+                      report.scaled || report.selected || report.inlined ||
+                      report.distributed;
     if (report.changed)
         low = std::move(candidate);
     return report;

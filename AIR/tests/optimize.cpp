@@ -326,7 +326,7 @@ void invariant(const std::string& source) {
                            report.joinparams || report.deadjoins || report.traps ||
                            report.merged || report.factored || report.egraph ||
                            report.hoisted || report.scaled || report.selected ||
-                           report.inlined))
+                           report.inlined || report.distributed))
         throw std::runtime_error("bad optimize report: work=" + std::to_string(report.work) +
                                  " changed=" + std::to_string(report.changed) +
                                  " folded=" + std::to_string(report.folded) +
@@ -348,6 +348,7 @@ void invariant(const std::string& source) {
                                  " scaled=" + std::to_string(report.scaled) +
                                  " selected=" + std::to_string(report.selected) +
                                  " inlined=" + std::to_string(report.inlined) +
+                                 " distributed=" + std::to_string(report.distributed) +
                                  " src=" + source);
     ++cases;
 }
@@ -2508,6 +2509,127 @@ int main() {
                 ++checks;
                 ++cases;
             }
+        }
+        // C15: `mul(a,k) + mul(b,k)` is `mul(a+b,k)` in a wrapping ring, so
+        // the rewrite is exact at every width — no overflow contract. Two muls
+        // and an add become one mul and one add: the block shrinks by a
+        // binding and the machine does one multiply less.
+        {
+            auto count_bindings = [](const Module& m, const std::string& fn) {
+                size_t n = 0;
+                for (const auto& f : m.functions)
+                    if (f.name == fn)
+                        for (const auto& b : f.blocks)
+                            n += b.bindings.size();
+                return n;
+            };
+            struct Case {
+                const char* source;
+                const char* fn;
+                size_t muls;
+                size_t binds;
+            } cases_[] = {
+                // `a*k + b*k`, factor on the right on both sides.
+                {"lair 4.0;module @m{fn @f(%a:i64,%b:i64,%k:i64)->i64{^entry:"
+                 "%x = mul %a, %k : i64;%y = mul %b, %k : i64;%s = add %x, %y : i64;"
+                 "ret %s;}}",
+                 "@f", 1, 2},
+                // The factor on the left on both sides, with a subtraction.
+                {"lair 4.0;module @m{fn @f(%a:i64,%b:i64,%k:i64)->i64{^entry:"
+                 "%x = mul %k, %a : i64;%y = mul %k, %b : i64;%s = sub %x, %y : i64;"
+                 "ret %s;}}",
+                 "@f", 1, 2},
+                // Three terms chain: the pass runs again on its own output.
+                {"lair 4.0;module @m{fn @f(%a:i64,%b:i64,%c:i64,%k:i64)->i64{^entry:"
+                 "%x = mul %a, %k : i64;%y = mul %b, %k : i64;%s = add %x, %y : i64;"
+                 "%z = mul %c, %k : i64;%t = add %s, %z : i64;ret %t;}}",
+                 "@f", 1, 3},
+                // Literal factor, i8 width: the masking has to agree too.
+                {"lair 4.0;module @m{fn @f(%a:i8,%b:i8)->i8{^entry:"
+                 "%x = mul %a, 7 : i8;%y = mul %b, 7 : i8;%s = add %x, %y : i8;"
+                 "ret %s;}}",
+                 "@f", 1, 2},
+            };
+            std::mt19937_64 random(0xC15C15);
+            for (const auto& c : cases_) {
+                auto before = read(c.source);
+                verify(before);
+                auto after = before;
+                auto report = optimize(after, {10000000, 1000000});
+                verify(after);
+                if (!report.distributed)
+                    throw std::runtime_error("C15: the shared factor was not factored\n" +
+                                             write(after));
+                if (count_op(after, c.fn, "mul") != c.muls)
+                    throw std::runtime_error("C15: expected " + std::to_string(c.muls) +
+                                             " mul, found " +
+                                             std::to_string(count_op(after, c.fn, "mul")) + "\n" +
+                                             write(after));
+                if (count_bindings(after, c.fn) != c.binds ||
+                    count_bindings(after, c.fn) >= count_bindings(before, c.fn))
+                    throw std::runtime_error("C15: the factored block did not shrink\n" +
+                                             write(after));
+                // The printed module must read back, and answer the same.
+                auto round = read(write(after));
+                verify(round);
+                if (write(round) != write(after))
+                    throw std::runtime_error("C15: unstable print\n" + write(after));
+                for (size_t k = 0; k < 64; ++k) {
+                    std::vector<uint64_t> args = {random(), random(), random(), random()};
+                    args.resize(4);
+                    if (result(before, args) != result(after, args))
+                        throw std::runtime_error("C15: factoring changed an observation\n" +
+                                                 write(after));
+                    ++checks;
+                }
+                // Wrapping is the point: the i8 case at its extremes.
+                for (uint64_t a : {0u, 1u, 127u, 128u, 255u})
+                    for (uint64_t b : {0u, 1u, 127u, 255u}) {
+                        std::vector<uint64_t> args = {a, b, 7u, 3u};
+                        if (result(before, args) != result(after, args))
+                            throw std::runtime_error("C15: factoring changed a narrow observation");
+                        ++checks;
+                    }
+                // The flag proves this pass is what rewrote the block.
+                auto plain = read(c.source);
+                auto without = optimize(plain, OptimizeBudget{.no_factor = true});
+                if (without.distributed ||
+                    count_op(plain, c.fn, "mul") != count_op(before, c.fn, "mul"))
+                    throw std::runtime_error("C15: no_factor did not disable the pass\n" +
+                                             write(plain));
+                ++cases;
+            }
+            // What must NOT be factored: a mul with a second reader (erasing it
+            // would change that reader), and two different factors.
+            struct No {
+                const char* source;
+                const char* why;
+            } nos[] = {
+                {"lair 4.0;module @m{fn @f(%a:i64,%b:i64,%k:i64)->i64{^entry:"
+                 "%x = mul %a, %k : i64;%y = mul %b, %k : i64;%s = add %x, %y : i64;"
+                 "%t = add %s, %x : i64;ret %t;}}",
+                 "a mul with a second reader"},
+                {"lair 4.0;module @m{fn @f(%a:i64,%b:i64)->i64{^entry:"
+                 "%x = mul %a, 3 : i64;%y = mul %b, 5 : i64;%s = add %x, %y : i64;"
+                 "ret %s;}}",
+                 "two different factors"},
+            };
+            for (const auto& n : nos) {
+                auto before = read(n.source);
+                verify(before);
+                auto after = before;
+                auto r = optimize(after, {10000000, 1000000});
+                verify(after);
+                if (r.distributed)
+                    throw std::runtime_error(std::string("C15: factored ") + n.why + "\n" +
+                                             write(after));
+                for (uint64_t x : {0u, 1u, 3u, 200u})
+                    if (result(before, {x, x + 1, 9u}) != result(after, {x, x + 1, 9u}))
+                        throw std::runtime_error(std::string("C15: ") + n.why +
+                                                 " changed a result");
+                ++checks;
+            }
+            ++cases;
         }
         // The reference examples survive the pass.
         for (std::string name : {"tick", "guard", "sum"}) {
