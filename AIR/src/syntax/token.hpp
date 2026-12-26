@@ -98,7 +98,10 @@ enum class Tag {
     Ellipsis,
     Asm,
     Gptr,
-    GlobalDecl
+    GlobalDecl,
+    // C13: the branchless value choice. Appended after the last tag so the
+    // predictive table's tag_count grows with the enum.
+    Select
 };
 
 struct Token {
@@ -125,7 +128,8 @@ inline constexpr Keyword keywords[] = {
     {"fpext", Tag::Fpext}, {"fptrunc", Tag::Fptrunc}, {"sitofp", Tag::Sitofp},
     {"uitofp", Tag::Uitofp}, {"fptosi", Tag::Fptosi}, {"fptoui", Tag::Fptoui},
     {"bitcast", Tag::Bitcast},
-    {"asm", Tag::Asm}, {"global", Tag::GlobalDecl}, {"gptr", Tag::Gptr}};
+    {"asm", Tag::Asm}, {"global", Tag::GlobalDecl}, {"gptr", Tag::Gptr},
+    {"select", Tag::Select}};
 
 inline constexpr Keyword punctuation[] = {
     {"{", Tag::LeftBrace}, {"}", Tag::RightBrace}, {"(", Tag::LeftParen}, {")", Tag::RightParen},

@@ -413,7 +413,12 @@ def main():
         # conversion list) hits every branch: at ~9 visits per 240 modules
         # a specific branch is missed with probability (9/10)^9 ≈ 0.39, so
         # 4000 modules push that below 1e-6 while the seed stays fixed.
-        for _ in range(1200 if dialect == 'air' else 4000):
+        # `select` (C13) and the scaled `addr` (C4) widened `instr` and
+        # `operation`, so the per-module chance of any one of those branches
+        # fell again. Both languages now draw the same 4000 modules: coverage
+        # of the operator list is what sets the count, and it is the same list
+        # in both.
+        for _ in range(4000):
             parts = grammar.generate(rng)
             compare(' '.join(parts), True)
             compare(''.join(w + rng.choice([' ', '\t', '\r', '//π\r\n']) for w in parts), True)

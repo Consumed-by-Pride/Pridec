@@ -195,6 +195,11 @@ void Parser::operation(Binding& inst) {
     if (!primitive(tag()) && !memory(tag()))
         unknown_operation();
     Rule binary(*this, "binary");
+    // Arity is decided by the OPERATOR TOKEN, not the operator's text name:
+    // a syntax-only parse (`air4 diagnostics`, the editor queries) never
+    // copies a name out of the buffer, so `take_text()` is empty there and a
+    // comparison against `inst.op` would silently keep every operation binary.
+    const Tag operand_count = tag();
     inst.op = take_text();
     if (build_ir)
         inst.args.reserve(2);
@@ -211,11 +216,20 @@ void Parser::operation(Binding& inst) {
             error("P034", "expected ',' before second operand; annotate the instruction once");
         separator(Tag::Comma, "between binary operands");
         operand();
+        if (operand_count == Tag::Select) {
+            // C13: `select cond, a, b` — the condition first, then the value
+            // taken when it is true and the value taken when it is false.
+            separator(Tag::Comma, "before the select alternative");
+            operand();
+            if (at(Tag::Comma))
+                error("P035", "select takes a condition and two alternatives");
+            return;
+        }
         if (at(Tag::Comma)) {
             // C4: `addr` is the one operation with a third operand — the
             // element scale of a scaled address, `addr base, index, scale`.
             // Every other binary instruction still takes exactly two.
-            if (inst.op != "addr")
+            if (operand_count != Tag::Addr)
                 error("P035", "binary instruction takes exactly two operands");
             separator(Tag::Comma, "before the addr scale");
             operand();
@@ -228,7 +242,10 @@ void Parser::operation(Binding& inst) {
     operand();
     separator(Tag::Comma, "between binary operands");
     operand();
-    if (at(Tag::Comma))
+    if (operand_count == Tag::Select) {
+        separator(Tag::Comma, "before the select alternative");
+        operand();
+    } else if (at(Tag::Comma))
         error("P035", "binary operation takes exactly two operands");
     expect_close(Tag::RightParen, left);
 }

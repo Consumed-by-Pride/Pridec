@@ -64,6 +64,10 @@ enum class RuleId {
     LairArguments,
     LairFirst,
     LairMore,
+    // C4/C13: `addr %p, %i, 8` and `select %c, %a, %b` take a third operand.
+    // Arity cannot be predicted from `Primitive` (all operators share it), so
+    // both spellings factor the tail and `select` sits outside `Primitive`.
+    LairScale,
     Edge,
     // Rung 28: declaration tails factor visibility from the keyword that
     // follows it (`pub def` vs `pub global` needs one token past `pub`),
@@ -90,7 +94,7 @@ struct Symbol {
 };
 
 class Grammar {
-    static constexpr size_t tag_count = static_cast<size_t>(Tag::GlobalDecl) + 1;
+    static constexpr size_t tag_count = static_cast<size_t>(Tag::Select) + 1;
     static constexpr size_t rule_count = static_cast<size_t>(RuleId::Count);
     using Set = std::bitset<tag_count>;
     struct Starts {

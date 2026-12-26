@@ -114,6 +114,10 @@ bool primitive(Tag tag) {    switch (tag) {
     case Tag::Feq:
     case Tag::Flt:
     case Tag::Fle:
+    // C13: `select` is a value operation — it reads no memory and traps on
+    // nothing — but it is the one primitive with three operands, so the
+    // parser's shared binary path takes an extra alternative for it.
+    case Tag::Select:
         return true;
     default:
         return false;

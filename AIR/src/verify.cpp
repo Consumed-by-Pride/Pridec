@@ -206,6 +206,22 @@ struct Checker {
                 if (inst.width && inst.width != kPtrWidth)
                     inst.at.fail("stack result must be ptr");
                 inst.width = kPtrWidth;
+            } else if (inst.op == "select") {
+                // C13: `select cond, a, b` chooses a value, so it is total and
+                // effect-free like any primitive — but nothing is computed that
+                // the branch it replaces would not have computed: both
+                // alternatives are already-computed values. The condition is
+                // i1, the canonical boolean both surfaces already use for `if`
+                // and `br` (`Binding::result()`), and the alternatives share the
+                // binding's width, which LAIR annotates and AIR infers from the
+                // first alternative.
+                if (inst.args.size() != 3)
+                    inst.at.fail("select takes a condition and two alternatives");
+                value(inst.args[0], 1);
+                unsigned w = inst.width ? inst.width : value(inst.args[1]);
+                inst.width = w;
+                value(inst.args[1], w);
+                value(inst.args[2], w);
             } else if (inst.op == "fdiv" || inst.op == "feq" || inst.op == "flt" ||
                        inst.op == "fle") {
                 // AIR binary bindings carry no annotation; LAIR's does. The

@@ -747,5 +747,28 @@ int main() {
     assert(probe(start + "{<" + string(65536, '9') + ":i1|^k>}}"));
     auto owned = read(string("air 4.0; module @m {def @foo()->i8 as ^k {<255:i8|^k>}}"));
     assert(owned.functions[0].blocks[0].end.value.text == "255");
+    // A syntax-only parse never copies an operator's TEXT out of the buffer, so
+    // instruction arity must be decided by the operator TOKEN. It was decided by
+    // the name, which is empty here, so the one three-operand operator per
+    // surface — LAIR's scaled `addr %p, %i, 8` and AIR's `select(%c, %a, %b)` —
+    // parsed as an invalid binary and every query built on this product
+    // (`air4 diagnostics`, `metrics`, `explain`, `complete`) reported an error
+    // for a program `air4 check` accepted.
+    for (auto [text, ok] :
+         {std::pair{"lair 4.0;module @m{fn @f(%p:ptr,%i:i64)->ptr{^entry:%q = addr %p, %i, 8 : ptr; ret %q;}}",
+                    true},
+          std::pair{"lair 4.0;module @m{fn @f(%c:i1,%a:i64)->i64{^entry:%s = select %c, %a, %a : i64; ret %s;}}",
+                    true},
+          std::pair{"air 4.0;module @m{def @f(%c:i1,%a:i32)->i32 as ^k{let %s = select(%c, 0:i32, %a); <%s | ^k>}}",
+                    true},
+          std::pair{"lair 4.0;module @m{fn @f(%p:ptr,%i:i64)->ptr{^entry:%q = addr %p, %i, 8, 2 : ptr; ret %q;}}",
+                    false},
+          std::pair{"air 4.0;module @m{def @f(%c:i1,%a:i32)->i32 as ^k{let %s = select(%c, 0:i32, %a, %a); <%s | ^k>}}",
+                    false}}) {
+        Source query(text);
+        Parser(query, Product::SyntaxOnly).module();
+        ++cases;
+        assert(!query.failed() == ok);
+    }
     std::cout << cases << " syntax partition, recovery and tree probes: PASS\n";
 }

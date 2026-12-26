@@ -18,9 +18,11 @@ bool pure(const string& op) {
     // returns the same pointer for the same base and offset, so two identical
     // address computations are one value and an unused one may disappear
     // (C6 — the emitter spells `p.x * p.x` with two `addr`s and two loads).
+    // `select` is in for C13: it chooses between two already-computed values, so
+    // it reads nothing, writes nothing and traps on nothing.
     return op == "add" || op == "sub" || op == "mul" || op == "eq" || op == "ult" || op == "slt" ||
            op == "and" || op == "or" || op == "xor" || op == "shl" || op == "sar" ||
-           op == "shr" || op == "addr";
+           op == "shr" || op == "addr" || op == "select";
 }
 uint64_t bits(const string& text) {
     uint64_t value = 0;
@@ -203,6 +205,25 @@ struct Candidate {
 std::optional<Candidate> simplify(const Binding& inst, Meter& meter) {
     if (!pure(inst.op))
         return {};
+    if (inst.op == "select") {
+        // C13: two alternatives that spell the same value make the condition
+        // irrelevant, and a literal condition picks its side outright. Both are
+        // substitutions of an existing value, not new arithmetic.
+        const auto& condition = inst.args.at(0);
+        const auto& when_true = inst.args.at(1);
+        const auto& when_false = inst.args.at(2);
+        if (!meter.charge(2))
+            return {};
+        if (when_true.text == when_false.text)
+            return Candidate{when_true, false};
+        if (literal(condition)) {
+            Value chosen = bits(condition.text) ? when_true : when_false;
+            if (literal(chosen) && !chosen.width)
+                chosen.width = inst.width;
+            return Candidate{std::move(chosen), false};
+        }
+        return {};
+    }
     auto& left = inst.args.at(0);
     auto& right = inst.args.at(1);
     unsigned width = inst.width;
@@ -341,7 +362,8 @@ Expression expression_key(const Binding& inst) {
 }
 bool pure_expression(const Binding& inst) {
     return !inst.op.starts_with('@') && pure(inst.op) &&
-           (inst.args.size() == 2 || (inst.op == "addr" && inst.args.size() == 3));
+           (inst.args.size() == 2 ||
+            (inst.args.size() == 3 && (inst.op == "addr" || inst.op == "select")));
 }
 // C4: every indexed access pays a scaling multiply. `xs[i]` lowers to
 // `mul i, 8` + `addr base, product`, so a loop with a runtime index spends one
@@ -1844,6 +1866,141 @@ bool egraph_block(Function& f, size_t index, Meter& meter, OptimizeReport& repor
     return eg_extract(g, b, meter, report);
 }
 
+// C13: a branch whose two edges both go to ONE join block is a value choice
+// wearing a control-flow costume — `br c, ^j(a), ^j(b)`. The lab's kernels
+// hand-rolled branchless arithmetic for exactly this shape (the T17/T23/T24
+// contortions) because the IR could not say "pick one of two values". With
+// `select` it is one binding: the branch becomes a jump, and the join that no
+// longer has two entries is threaded away by the existing block pass.
+//
+// Nothing is evaluated twice. An edge argument is already a computed value or a
+// literal, so choosing eagerly costs what the branch would have paid on either
+// path, minus the branch. Only positions whose two arguments differ need a
+// select, and two edges that agree everywhere are a plain jump — that is the
+// branch pass's job, not this one's.
+// Every conversion costs one binding per position the two edges disagree on, in
+// exchange for removing a branch. tests/opt forbids a file's optimized binding
+// count to exceed its plain lowering, so this trade is opt-in (`convert_select`)
+// and measured rather than silently taken: with it on, 98 of 662 sources end 1-3
+// bindings above their recorded baseline while LAIR branches and AIR joins fall.
+bool if_convert(Function& f, Meter& meter, OptimizeReport& report) {
+    std::map<std::string, size_t> by_label;
+    for (size_t i = 0; i < f.blocks.size(); ++i)
+        by_label.emplace(f.blocks[i].label, i);
+    std::map<std::string, size_t> entries; // label -> number of incoming edges
+    for (const auto& b : f.blocks)
+        for (const auto& edge : b.end.edges)
+            ++entries[edge.label];
+    // A fresh binding name must not collide with anything the function uses.
+    std::set<std::string> used;
+    for (const auto& p : f.params)
+        used.insert(p.name);
+    for (const auto& b : f.blocks) {
+        for (const auto& p : b.params)
+            used.insert(p.name);
+        for (const auto& inst : b.bindings) {
+            used.insert(inst.name);
+            for (const auto& extra : inst.extras)
+                used.insert(extra);
+        }
+    }
+    size_t serial = 0;
+    for (auto& b : f.blocks) {
+        if (!meter.charge())
+            return false;
+        if (b.end.kind != Kind::Branch || b.end.edges.size() != 2)
+            continue;
+        Edge& taken = b.end.edges[0]; // followed when the condition is nonzero
+        Edge& not_taken = b.end.edges[1];
+        if (taken.label != not_taken.label) {
+            // The other shape of the same choice: the arms return. A branch
+            // whose two targets hold no bindings and each end in `ret` is the
+            // function's tail spelling of `if c then a else b`, which the
+            // helper ladders spell as a two-arm branch around the final value
+            // (the signed divide's sign fixup). Both targets must be entered
+            // only from here, or they stay reachable and keep their own rets.
+            auto arm_returns = [&](const Edge& edge, const Value*& out) {
+                auto at = by_label.find(edge.label);
+                if (at == by_label.end())
+                    return false;
+                const Block& arm = f.blocks[at->second];
+                // Block parameters are scoped to their block (they are the
+                // join's incoming values), so an arm that takes any could not
+                // be read from the branching block at all.
+                if (!arm.params.empty() || !arm.bindings.empty() || arm.end.kind != Kind::Return)
+                    return false;
+                if (entries[arm.label] != 1)
+                    return false;
+                out = &arm.end.value;
+                return true;
+            };
+            const Value* when_true = nullptr;
+            const Value* when_false = nullptr;
+            if (!arm_returns(taken, when_true) || !arm_returns(not_taken, when_false) ||
+                when_true->text == when_false->text)
+                continue;
+            if (!meter.charge(2))
+                return false;
+            std::string name;
+            do {
+                name = "%sel_" + std::to_string(serial++);
+            } while (used.contains(name));
+            used.insert(name);
+            Binding choice;
+            choice.at = b.end.at;
+            choice.name = name;
+            choice.op = "select";
+            choice.args = {b.end.value, *when_true, *when_false};
+            choice.width = f.result;
+            b.bindings.push_back(std::move(choice));
+            b.end = End{b.end.at};
+            b.end.kind = Kind::Return;
+            b.end.value = Value{b.end.at, name, 0};
+            ++report.selected;
+            continue;
+        }
+        if (taken.args.size() != not_taken.args.size())
+            continue;
+        auto destination = by_label.find(taken.label);
+        if (destination == by_label.end())
+            continue;
+        const auto& params = f.blocks[destination->second].params;
+        if (params.size() != taken.args.size())
+            continue;
+        bool differs = false;
+        for (size_t i = 0; i < taken.args.size(); ++i)
+            differs = differs || taken.args[i].text != not_taken.args[i].text;
+        if (!differs)
+            continue; // one value either way: a jump, for the branch pass
+        for (size_t i = 0; i < taken.args.size(); ++i) {
+            if (taken.args[i].text == not_taken.args[i].text)
+                continue;
+            if (!meter.charge(2))
+                return false;
+            std::string name;
+            do {
+                name = "%sel_" + std::to_string(serial++);
+            } while (used.contains(name));
+            used.insert(name);
+            Binding choice;
+            choice.at = b.end.at;
+            choice.name = name;
+            choice.op = "select";
+            choice.args = {b.end.value, taken.args[i], not_taken.args[i]};
+            choice.width = params[i].width;
+            b.bindings.push_back(std::move(choice));
+            Value use{b.end.at, name, 0};
+            taken.args[i] = use;
+            not_taken.args[i] = use;
+            ++report.selected;
+        }
+        b.end.kind = Kind::Jump;
+        b.end.edges.pop_back();
+        b.end.value = {};
+    }
+    return true;
+}
+
 bool optimize_function(Function& f, Meter& meter, OptimizeReport& report) {
     if (meter.exhausted())
         return false;
@@ -1903,6 +2060,19 @@ bool optimize_function(Function& f, Meter& meter, OptimizeReport& report) {
             before) {
             progress = true;
             moved = true;
+        }
+        // C13: a branch that only picks a join's arguments becomes a select.
+        // It runs after the fold ladders, so the values it chooses between are
+        // settled, and before the e-graph, which from then on sees the join's
+        // parameter as one value instead of two paths.
+        if (meter.limit.convert_select) {
+            const size_t before_select = report.selected;
+            if (!if_convert(f, meter, report))
+                return false;
+            if (report.selected != before_select) {
+                progress = true;
+                moved = true;
+            }
         }
         // C4: fold the scaling multiply into the address. It runs after the
         // fold and reuse ladders, so the multiply it absorbs is the settled one
@@ -2012,7 +2182,7 @@ OptimizeReport optimize(Module& low, OptimizeBudget allowance) {
     report.changed = report.folded || report.propagated || report.removed || report.branches ||
                       report.reused || report.reassociated || report.forwarded ||
                       report.threaded || report.traps || report.egraph || report.hoisted ||
-                      report.scaled;
+                      report.scaled || report.selected;
     if (report.changed)
         low = std::move(candidate);
     return report;

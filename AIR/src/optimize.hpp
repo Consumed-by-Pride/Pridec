@@ -28,6 +28,15 @@ struct OptimizeBudget {
     bool no_egraph = false; // skip the per-block e-graph stage (LAIR)
     bool no_hoist = false;  // skip loop-invariant motion (LAIR)
     bool no_scale = false;  // skip scaled-address folding (LAIR, C4)
+    // C13's conversion is the one pass here that TRADES size for control flow:
+    // each converted branch adds a `select` binding, and the corpus gate
+    // (tests/opt) forbids an optimized file that outgrows either its own
+    // lowering or its recorded baseline. Measured with it on: 98 of 662 sources
+    // end 1-3 bindings above their baseline while branches and joins fall, so
+    // it stays opt-in until the owner decides that trade in the gate (or a
+    // branch-count floor lands). Off by default, so the default pipeline is
+    // unchanged; `AIR/tests/optimize.cpp` turns it on and proves it.
+    bool convert_select = false; // branch-to-select conversion (LAIR, opt-in)
 };
 struct OptimizeReport {
     bool changed = false;
@@ -52,6 +61,7 @@ struct OptimizeReport {
     size_t egraph = 0;      // class members rewritten to their representative
     size_t hoisted = 0;     // loop-invariant bindings moved into a preheader
     size_t scaled = 0;      // addrs that absorbed a scaling multiply (C4)
+    size_t selected = 0;    // branches replaced by a select on their join (C13)
 };
 // Optimizes a verified or unverified LAIR module. On success the input is
 // replaced by a freshly verified candidate. On budget exhaustion the input

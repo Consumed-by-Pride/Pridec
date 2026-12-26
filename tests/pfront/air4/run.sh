@@ -18,7 +18,7 @@ for source in add_u32 sub_u32 mul_u32 eq_u32 ult_u32 signed_lt_i32 calls temp_co
     mul_u32) operation='mul(' ;;
     eq_u32) operation='eq(' ;;
     ult_u32) operation='ult(' ;;
-    signed_lt_i32) operation='ult('; result_name=air4_tmp_0 ;;
+    signed_lt_i32) operation='slt('; result_name=air4_tmp_0 ;;
     calls) operation='call @increment(' ;;
     temp_collision) operation='add('; result_name=air4_tmp_1 ;;
     if_u32) operation='if %air4_cond_0 {'; result_name=air4_tmp_0 ;;
@@ -34,9 +34,12 @@ for source in add_u32 sub_u32 mul_u32 eq_u32 ult_u32 signed_lt_i32 calls temp_co
   else
     grep -F "let %$result_name = $operation" "$tmp/$source.air" >/dev/null
   fi
+  # Since C3 a signed `<` is a native `slt` (the kernel has the signed
+  # ordering), not an `ult` over both operands biased by 2^31 — this case kept
+  # the older expectation and failed from that commit until it was pinned here.
   if [[ "$source" == signed_lt_i32 ]]; then
-    grep -F '2147483648:i32' "$tmp/$source.air" >/dev/null
-    grep -F 'let %air4_tmp_0 = ult(' "$tmp/$source.air" >/dev/null
+    grep -F 'let %air4_tmp_0 = slt(' "$tmp/$source.air" >/dev/null
+    ! grep -F '2147483648:i32' "$tmp/$source.air" >/dev/null
   fi
   if [[ "$source" == casts ]]; then
     grep -F 'let %air4_tmp_0 = sext(%n) : i64;' "$tmp/$source.air" >/dev/null

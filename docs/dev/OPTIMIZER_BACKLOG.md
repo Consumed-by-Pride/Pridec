@@ -26,7 +26,7 @@ after the C0 fix (`143bedc`); every OPT number below is post-fix._
 | C10 | Loop-invariant code motion (LAIR opt) | exp15 | loops | M | low | **done 2026-12-25** (`hoist_invariants`) |
 | C11 | Integer reassociation (depth reduction) | exp16, exp01 | ILP | S–M | low (mod 2⁶⁴) | **done 2026-12-25** (`rebalance_chain`) |
 | C12 | `assume` honesty + emission cost report | exp11 | dev UX | S | none | done (`air4 stats` + W4062-W4064 advisories) |
-| C13 | `select` kernel op (branchless data flow) | exp13, exp19, exp20 | hot branches | M | low | open |
+| C13 | `select` kernel op (branchless data flow) | exp13, exp19, exp20 | hot branches | M | low | **done 2026-12-25** (`select` in both surfaces + opt-in `if_convert`) |
 | C14 | Inline small pure fns in loops | exp22 | helper calls in loops | M | low | open |
 | C15 | Factoring (distributive) in optimizer/e-graph | exp23 | arithmetic | M | med (overflow) | open |
 | C16 | Clean do-while rotation (no phase flag) | exp24 | loop entry | S | low | open |
@@ -147,9 +147,18 @@ fails on wrong answers; keep new passes covered by it.
   `@sq`'s `x*x`), and the address reads the cell the multiply used to
   produce. Corpus, `make test-opt-gate` with the baseline untouched:
   movement **2125 → 6847** bindings, and with the pass disabled exactly
-  2125 again, so C4 accounts for all 4722 and nothing else moved (joins
-  2700→1508, transfers 4052→3087, callis 72→56, misplaced 15→0, traps
-  831→692, mergeable 85→0, hose pushes 58, performs 135 unchanged). A
+  2125 again — but the 6847 was partly a **counting artifact**, corrected
+  by C13 (see the syntax-only arity bug there): `air4 metrics` parses
+  through the syntax-only product, which rejected the very three-operand
+  `addr %p, %i, 8` this item introduced, so the optimized side of any
+  module holding a scaled address was under-counted. With that fixed the
+  same pipeline reads movement **2125 → 2301** (+176 on the corpus) while
+  the AIR-stage totals are unchanged (joins 2700→1508, transfers
+  4052→3087, callis 72→56, misplaced 15→0, traps 831→692, mergeable 85→0,
+  hose pushes 58, performs 135 unchanged — those come from `air4 ops`,
+  not `air4 metrics`). The local win is the real one: every runtime
+  indexed access stops paying a multiply, which 4,722 corpus-wide
+  *bindings* never measured. A
   124-program sample of the pfront fixtures: `mul` 90 → 47 emitted vs
   optimized (59 with the pass off) and bindings 3048 → 2707.
   Gates: `AIR/tests/optimize.cpp` 585 programs / 132,032 observations →
@@ -328,12 +337,95 @@ fails on wrong answers; keep new passes covered by it.
   **W4064** duplicate load of one address in an expression. The
   tail-self-call lint was retired by C5 (the transform removed the
   shape). Fixtures `tests/pfront/261-264` (positive + quiet negative).
-- **C13 — no `select`.** Three hand-rolled branchless idioms
+- **C13 — no `select`.** ~~Three hand-rolled branchless idioms
   (arithmetic select, flag-mul filter, sign-flag abs) work around the
   missing op, each correct only under range contracts. Add
   `select(cond, a, b)` → LLVM `select`; define bool's canonical LAIR
-  form (i1 vs i64) first. Retires T17/T23/T24 contortions by
-  construction.
+  form (i1 vs i64) first.~~ **Done 2026-12-25: the op is in both
+  surfaces, the conversion exists, and it stays opt-in on purpose.**
+  The canonical bool question answers itself from the IR: `eq`, `ult`,
+  `slt`, `feq`, `flt`, `fle` already bind `i1` (`Binding::result()`),
+  `if` and `br` already demand `i1`, so `select`'s condition is `i1` too
+  and no second bool form is introduced. LAIR spells it
+  `%s = select %c, %a, %b : i64;`, AIR `let %s = select(%c, %a, %b);`;
+  the alternatives fix the width, the condition must be `i1`, and a
+  fourth operand is `P035` in both. The verifier clause sits with the
+  comparison ops in `src/verify.cpp`; the printer, the predictive
+  grammar (each surface gets its own `select` alternative, outside
+  `R::Primitive`, because it is the one three-operand operator),
+  completion and `explain` all know it.
+  `select` is PURE: `pure()`, `pure_expression()` (the three-operand
+  path `addr` already needed) and `simplify()` fold an equal pair to
+  that value and a literal condition to the chosen side; two identical
+  selects common through the e-graph. It is never speculated *from* an
+  `if`: `if` promises the unselected arm does not execute, so converting
+  an arm that traps or computes is refused (tested).
+  `if_convert` (`AIR/src/optimize.cpp`, after the fold ladders, before
+  the e-graph) rewrites two shapes, both proved by the oracle over every
+  argument: (a) `br c, ^j(x…), ^j(y…)` where both edges reach the SAME
+  join becomes one `select` per differing position, the branch becomes a
+  jump and the now single-entry join threads away; (b) two arms with no
+  parameters and no bindings that each end in `ret` become `select` +
+  `ret`. Arm parameters are block-scoped, so an arm with parameters is
+  skipped (measured the hard way: `%y` from the arm was non-dominating).
+  Measured on a corpus-shaped sample (a signed-divide helper and a
+  quieting pass over the same data, `tmp/c13/cond.air`, run with the pass
+  forced on): the module goes from
+  `ops=24 ctrl={join=5,jump=8,if=9,br=0,cut=2,ret=4} trap=3` to
+  `ops=27 select=4 ctrl={join=0,jump=3,if=0,br=5,cut=0,ret=3} trap=3` —
+  every join and every `if` is gone, `@air4_sdiv_i64` drops from
+  `ctrl={join=2,jump=4,if=4,ret=2}` to `{join=0,jump=0,if=0,br=1,ret=1}`
+  through `select %an, %aa, %a` + `select %neg, %sq, %uq`, and `@quiet`
+  from `{join=5,jump=3,if=4,ret=1}` to `{join=0,jump=2,if=0,br=2,ret=1}`
+  (its multiply disappears with the branch). The three extra operations
+  are the price: four selects bought nine ifs and five joins.
+  **Why it is opt-in** (`OptimizeBudget::convert_select`, default
+  false): every conversion buys a branch with a binding, and
+  `tests/opt/gate.py` forbids an optimized file whose binding count
+  exceeds its own lowering or its recorded baseline. Measured across the
+  662 emitted sources with the pass on: LAIR branches **7715 → 7324**,
+  blocks **21589 → 21025**, selects 392, bindings **100193 → 100581**
+  (+0.39%) — but 82 files end above their `lower` count and 98 above
+  their baseline, so the gate fails honestly. Turning it on is a gate
+  decision (re-record the baseline with the diff as review, or add a
+  control-flow counter that can pay for a binding), not something this
+  pass may take for itself. With the flag off the corpus output is
+  byte-identical to before (same joins 2700→1508); the gate now *reads*
+  movement 2301 instead of 6847 because the counter bug below is fixed,
+  not because anything regressed — see C4.
+  Gates: `AIR/tests/optimize.cpp` 590 programs / 132,164 observations →
+  594 / 132,246, five new cases: the two converted shapes with the oracle
+  over every argument, the pass-off control (the default budget keeps the
+  branch, both blocks and the same answers), trap-arm and computing-arm
+  refusals, and the literal/equal/duplicate folds; positive control: with
+  `if_convert` reverted the suite fails at
+  `C13: a value-choosing branch survived`.
+  Three real bugs this item exposed and fixed, none of them optional:
+  (1) the syntax-only parser decided instruction arity from the
+  operator's TEXT, which a syntax-only parse never copies — so both
+  `select` and C4's scaled `addr` were rejected by `air4 diagnostics`,
+  `explain`, `complete` and **`air4 metrics`** while `check` accepted
+  them; arity now keys on the tag, and the code counts what the parser
+  reads. That last one mattered: `tests/opt/gate.py` weighs programs with
+  `air4 metrics`, so the gate had been under-counting any optimized
+  module containing a scaled address (`examples/tokei/main.pie`: 8,413
+  counted vs 12,959 real, i.e. 4,546 bindings invisible), which is where
+  C4's inflated "movement 6847" came from. `AIR/tests/syntax.cpp` now
+  parses a scaled `addr` and a `select` in BOTH products and rejects a
+  fourth operand in both.
+  (2) `R::LairScale`, the factored optional scale, was missing from
+  `title()` in `explain.cpp`, which threw (`AIR4 internal failure`) on
+  every caret inside a two-operand `addr`.
+  (3) `tests/grammar.py` only drew 1,200 AIR modules, which stopped
+  covering every operator alternative once `select` joined the list; both
+  languages now draw 4,000 and the operator list is covered again.
+  Still open, on purpose: the AIR 4 emitter does not choose `select` for
+  an `if` in value position (`pfront/pear_ir/air4_emit.c3`), and the lab
+  kernels' hand-rolled idioms are source-level, so T17/T23/T24 are
+  expressible now but not yet retired — retiring them needs the emitter
+  (which would also have to take the same size decision) or an idiom
+  recogniser that rewrites the flag-mul/arith-select shapes, which IS
+  binding-negative and would pass the gate on its own.
 - **C14 — no inlining.** `sq(xs[i])` keeps `call @sq` per iteration
   (61 vs 26 OPT hand-inlined). Inline small pure single-purpose
   same-module helpers, loops first; watch `pub`/separate-compilation.
@@ -356,14 +448,14 @@ fails on wrong answers; keep new passes covered by it.
 
 1. **Now, pre-backend, cheap:** ~~C5~~ (done), ~~C12~~ (done),
    ~~C8 decision~~ (done 2026-12-25: ptr+extent, elide read-only
-   copies), ~~C1~~ done, ~~C3~~ done, C4
-   kernel addition while the kernel is young, C13 `select` design.
+   copies), ~~C1~~ done, ~~C3~~ done, ~~C4~~ done, ~~C13~~ done
+   (`select` in both surfaces; the conversion is opt-in).
 2. **With backend bring-up:** C2 (emitter-side bounds elision while
    facts are in hand), C7 (or backend `divrem`), C9 (range tree).
 3. **Optimizer maturity:** ~~C10~~, ~~C11~~, ~~C6~~ and ~~C4~~ done
    2026-12-25 — each validated by its HTP pair converging, and the last
    three by corpus movement (1540 → 2125 → 6847). What is left without a
-   backend: C13 (`select`), C14 (inline small pure helpers in loops), and
+   backend: C14 (inline small pure helpers in loops), and
    C9 (match → range tree), which is emitter-side and also backend-free
    but rewrites AIR 4 dispatch, so it has to hold the 497-source corpus
    and the conformance cases while it moves.

@@ -30,7 +30,10 @@ void Grammar::common() {
     add(R::ParamTail, {T::Ellipsis});
     add(R::Param, {{T::Local, U::Parameter}, T::Colon, T::Type});
     for (auto [word, tag] : keywords) {
-        if (primitive(tag))
+        // `select` is primitive for the parser (a value operation) but it is
+        // the one three-operand operator, so it has its own alternatives below
+        // rather than sharing `Primitive`'s two-operand shape.
+        if (primitive(tag) && tag != T::Select)
             add(R::Primitive, {tag});
         if (conversion(tag))
             add(R::Conversion, {tag});
@@ -75,6 +78,9 @@ void Grammar::air() {
     add(R::AirCommand, {T::Trap, T::Semicolon});
     add(R::AirOperation,
         {R::Primitive, T::LeftParen, R::AirValue, T::Comma, R::AirValue, T::RightParen});
+    add(R::AirOperation,
+        {T::Select, T::LeftParen, R::AirValue, T::Comma, R::AirValue, T::Comma, R::AirValue,
+         T::RightParen});
     add(R::AirOperation,
         {R::Conversion, T::LeftParen, R::AirValue, T::RightParen, T::Colon, T::Type});
     add(R::AirOperation,
@@ -154,7 +160,13 @@ void Grammar::lair() {
     add(R::LairOperation, {T::Stack, R::LairValue});
     add(R::LairOperation, {T::Store, R::LairValue, T::Comma, R::LairValue});
     add(R::LairOperation, {T::VStore, R::LairValue, T::Comma, R::LairValue});
-    add(R::LairOperation, {T::Addr, R::LairValue, T::Comma, R::LairValue});
+    add(R::LairOperation, {T::Select, R::LairValue, T::Comma, R::LairValue, T::Comma, R::LairValue});
+    // A scaled address is the same two operands plus an optional element size;
+    // an optional suffix needs the tail factored out to stay one-token
+    // predictable.
+    add(R::LairOperation, {T::Addr, R::LairValue, T::Comma, R::LairValue, R::LairScale});
+    add(R::LairScale, {T::Comma, R::LairValue});
+    add(R::LairScale, {});
     add(R::LairOperation, {T::Call, {T::Global, U::Callee}, R::LairArguments});
     add(R::LairOperation, {T::Calli, R::LairArguments});
     add(R::LairOperation, {T::Gptr, {T::Global, U::Storage}});

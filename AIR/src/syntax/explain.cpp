@@ -79,6 +79,8 @@ string_view title(RuleId id) {
         return "optional LAIR arguments";
     case RuleId::LairMore:
         return "additional LAIR arguments";
+    case RuleId::LairScale:
+        return "optional LAIR address scale";
     case RuleId::Edge:
         return "LAIR edge";
     case RuleId::Count:

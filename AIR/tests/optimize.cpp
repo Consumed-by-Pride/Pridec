@@ -100,6 +100,8 @@ struct Oracle {
                 auto found = memory.find(a[0]);
                 return found == memory.end() ? 0 : found->second;
             }
+            if (b.op == "select")
+                return a[0] ? a[1] : a[2]; // C13: the condition is i1
             if (b.op == "addr") {
                 // C4: `addr base, index, scale` is `base + index*scale`, so it
                 // lands on the same cell key as the byte-offset form the
@@ -224,6 +226,27 @@ size_t count_op(const Module& m, const std::string& fn, const std::string& op) {
     return n;
 }
 
+// How many blocks one function has. Branch-to-select conversion is a control
+// flow win before it is a binding win: the join it leaves behind has one
+// predecessor and the block pass threads it away.
+size_t count_blocks(const Module& m, const std::string& fn) {
+    for (const auto& f : m.functions)
+        if (f.name == fn)
+            return f.blocks.size();
+    return 0;
+}
+
+// How many blocks in one function end in a given transfer. A branch is a
+// terminator, not a binding, so `count_op` cannot see it.
+size_t count_ends(const Module& m, const std::string& fn, Kind kind) {
+    size_t n = 0;
+    for (const auto& f : m.functions)
+        if (f.name == fn)
+            for (const auto& b : f.blocks)
+                n += b.end.kind == kind ? 1 : 0;
+    return n;
+}
+
 // How many bindings in one function name `op` with exactly `arity` operands.
 // C4's scaled address is the same opcode with one more operand, so the arity is
 // what tells the two forms apart.
@@ -302,7 +325,7 @@ void invariant(const std::string& source) {
                            report.forwarded || report.threaded || report.beta ||
                            report.joinparams || report.deadjoins || report.traps ||
                            report.merged || report.factored || report.egraph ||
-                           report.hoisted || report.scaled))
+                           report.hoisted || report.scaled || report.selected))
         throw std::runtime_error("bad optimize report: work=" + std::to_string(report.work) +
                                  " changed=" + std::to_string(report.changed) +
                                  " folded=" + std::to_string(report.folded) +
@@ -322,6 +345,7 @@ void invariant(const std::string& source) {
                                  " egraph=" + std::to_string(report.egraph) +
                                  " hoisted=" + std::to_string(report.hoisted) +
                                  " scaled=" + std::to_string(report.scaled) +
+                                 " selected=" + std::to_string(report.selected) +
                                  " src=" + source);
     ++cases;
 }
@@ -760,6 +784,144 @@ int main() {
                                                  write(optimized));
                     ++checks;
                 }
+            ++cases;
+        }
+        // C13: a branch whose two edges pick values for one join is a value
+        // choice wearing control flow. `select` says it directly, so the branch
+        // goes away, the join becomes single-entry and the block pass threads
+        // it out. The lab's kernels hand-rolled this shape (arithmetic select,
+        // flag-mul filter, sign-flag abs) because the IR had no such op — the
+        // signed-divide helper shows the same ladder in the corpus.
+        {
+            auto src = function_text(
+                "fn @f(%c:i1,%a:i64,%b:i64)->i64{^entry: br %c, ^j(%a), ^j(%b); "
+                "^j(%x:i64): ret %x;}");
+            auto plain = lower(src);
+            auto report = optimize(plain, OptimizeBudget{.work = 10000000, .space = 1000000, .convert_select = true});
+            verify(plain);
+            if (count_op(plain, "@f", "select") != 1 ||
+                count_ends(plain, "@f", Kind::Branch) != 0 || count_blocks(plain, "@f") != 1 ||
+                !report.selected)
+                throw std::runtime_error("C13: a value-choosing branch survived\n" +
+                                         write(plain));
+            for (uint64_t c = 0; c < 2; ++c)
+                for (uint64_t a = 0; a < 4; ++a)
+                    for (uint64_t b = 0; b < 4; ++b) {
+                        auto got = result(plain, {c, a, b});
+                        if (got != std::optional<uint64_t>{c ? a : b})
+                            throw std::runtime_error("C13: select chose the wrong value\n" +
+                                                     write(plain));
+                        ++checks;
+                    }
+            // The conversion is what moved it: the default pipeline (this pass
+            // off, because each conversion costs a binding) keeps both blocks
+            // and still answers the same.
+            auto disabled = lower(src);
+            auto off = optimize(disabled, OptimizeBudget{.work = 10000000, .space = 1000000});
+            if (off.selected || count_op(disabled, "@f", "select") != 0 ||
+                count_ends(disabled, "@f", Kind::Branch) != 1 ||
+                count_blocks(disabled, "@f") != 2)
+                throw std::runtime_error("C13: the default pipeline converted the branch\n" +
+                                         write(disabled));
+            for (uint64_t c = 0; c < 2; ++c)
+                if (result(disabled, {c, 5, 9}) != std::optional<uint64_t>{c ? 5u : 9u})
+                    throw std::runtime_error("C13: the disabled pass changed an answer");
+            ++cases;
+        }
+        {
+            // The same choice at the function's tail: both arms return. The
+            // condition still has to be honoured, and the two arm blocks must
+            // disappear rather than linger as dead code.
+            auto src = function_text(
+                "fn @f(%c:i1,%a:i64,%b:i64)->i64{^entry: br %c, ^t(), ^f(); "
+                "^t(): ret %a; ^f(): ret %b;}");
+            auto plain = lower(src);
+            auto report = optimize(plain, OptimizeBudget{.work = 10000000, .space = 1000000, .convert_select = true});
+            verify(plain);
+            if (count_op(plain, "@f", "select") != 1 || count_blocks(plain, "@f") != 1 ||
+                !report.selected)
+                throw std::runtime_error("C13: the returning arms survived\n" + write(plain));
+            for (uint64_t c = 0; c < 2; ++c)
+                for (uint64_t a = 0; a < 3; ++a)
+                    for (uint64_t b = 0; b < 3; ++b) {
+                        if (result(plain, {c, a, b}) != std::optional<uint64_t>{c ? a : b})
+                            throw std::runtime_error("C13: the tail select chose wrong\n" +
+                                                     write(plain));
+                        ++checks;
+                    }
+            // A trap arm is never converted: dropping it would drop the trap.
+            auto trapped = lower(function_text(
+                "fn @f(%c:i1,%a:i64,%b:i64)->i64{^entry: br %c, ^t(), ^f(); "
+                "^t(): trap; ^f(): ret %a;}"));
+            optimize(trapped, OptimizeBudget{.work = 10000000, .space = 1000000, .convert_select = true});
+            verify(trapped);
+            if (count_op(trapped, "@f", "select") != 0)
+                throw std::runtime_error("C13: a trap arm became a select\n" + write(trapped));
+            ++cases;
+        }
+        {
+            // Every differing position becomes its own select, and a position
+            // the two edges already agree on does not.
+            auto src = function_text(
+                "fn @f(%c:i1,%a:i64,%b:i64)->i64{^entry: br %c, ^j(%a, %b), ^j(%b, %a); "
+                "^j(%y:i64,%z:i64): %s = add %y, %z : i64; ret %s;}");
+            auto plain = lower(src);
+            auto baseline = plain;
+            optimize(plain, OptimizeBudget{.work = 10000000, .space = 1000000, .convert_select = true});
+            verify(plain);
+            if (count_op(plain, "@f", "select") != 2 ||
+                count_ends(plain, "@f", Kind::Branch) != 0)
+                throw std::runtime_error("C13: a two-argument join did not convert\n" +
+                                         write(plain));
+            std::mt19937_64 random(0x1313);
+            for (size_t k = 0; k < 32; ++k) {
+                vector<uint64_t> args = {random() % 2, random() % 16, random() % 16};
+                if (result(plain, args) != result(baseline, args))
+                    throw std::runtime_error("C13: a two-argument join changed an answer");
+                ++checks;
+            }
+            // An arm that computes something is not converted: only values the
+            // branch would have produced on both paths may be selected.
+            auto computed = lower(function_text(
+                "fn @f(%c:i1,%a:i64,%b:i64)->i64{^entry: br %c, ^t(), ^f(); "
+                "^t(): %x = mul %a, %a : i64; ret %x; ^f(): ret %b;}"));
+            optimize(computed, OptimizeBudget{.work = 10000000, .space = 1000000, .convert_select = true});
+            verify(computed);
+            if (count_op(computed, "@f", "select") != 0)
+                throw std::runtime_error("C13: an arm with a binding was flattened\n" +
+                                         write(computed));
+            ++cases;
+        }
+        {
+            // The op itself: a literal condition picks its side, equal
+            // alternatives make the condition irrelevant, and two identical
+            // selects are one value.
+            auto picks = lower(function_text(
+                "fn @f(%a:i64,%b:i64)->i64{^entry:%s = select 1, %a, %b : i64; ret %s;}"));
+            optimize(picks, {10000000, 1000000});
+            verify(picks);
+            if (count_op(picks, "@f", "select") != 0 || count_op(picks, "@f", "load") != 0)
+                throw std::runtime_error("C13: a literal condition did not fold\n" + write(picks));
+            for (uint64_t a = 0; a < 4; ++a)
+                if (result(picks, {a, a + 7}) != std::optional<uint64_t>{a})
+                    throw std::runtime_error("C13: the folded select chose the other side");
+            auto same = lower(function_text(
+                "fn @f(%c:i1,%a:i64)->i64{^entry:%s = select %c, %a, %a : i64; ret %s;}"));
+            optimize(same, {10000000, 1000000});
+            verify(same);
+            if (count_op(same, "@f", "select") != 0)
+                throw std::runtime_error("C13: equal alternatives kept the select\n" +
+                                         write(same));
+            auto twice = lower(function_text(
+                "fn @f(%c:i1,%a:i64,%b:i64)->i64{^entry:%s = select %c, %a, %b : i64; "
+                "%t = select %c, %a, %b : i64; %u = add %s, %t : i64; ret %u;}"));
+            optimize(twice, {10000000, 1000000});
+            verify(twice);
+            if (count_op(twice, "@f", "select") != 1)
+                throw std::runtime_error("C13: two identical selects were kept\n" + write(twice));
+            for (uint64_t c = 0; c < 2; ++c)
+                if (result(twice, {c, 3, 8}) != std::optional<uint64_t>{c ? 6u : 16u})
+                    throw std::runtime_error("C13: commoned selects changed an answer");
             ++cases;
         }
         // C4: `xs[i]` lowers to `mul i, 8` + `addr base, product`, so every

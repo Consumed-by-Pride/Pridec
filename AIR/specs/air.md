@@ -22,6 +22,7 @@ operation = op, "(", value, ",", value, ")" | cvt, "(", value, ")", ":", type
          | "gptr", "(", global, ")", ":", type
          | "calli", args, ":", type
          | "asm", string, ",", string, ",", args, ":", type
+         | "select", "(", value, ",", value, ",", value, ")"
          | mem, "(", value, ",", value, ")" | "call", global, args ;
 op       = "add" | "sub" | "mul" | "eq" | "ult" | "slt" | "and" | "or" | "xor" | "shl" | "sar" | "shr"
          | "fdiv" | "feq" | "flt" | "fle" ;
@@ -46,6 +47,7 @@ A body has exactly one final command. No fallthrough after a cut, implicit retur
 - Module storage is declared at the top level: `global @g : i64 = 5:i64;` defines bytes with a literal initializer whose type matches the declaration, `extern global @g : ptr;` names bytes another object file defines, and `pub global` exports a definition. Global names share the module namespace with functions — a collision is rejected. Bodies take an address with `let %p = gptr(@g) : ptr;`: the operand must name a declared global, the result is always `ptr`, and `gptr` is an ordered binding like `call` — its address is a constant, but AIR keeps the state chain honest and the optimizer may not reorder across it.
 - Function parameters are in scope throughout the body. `as ^done` binds a distinguished return consumer expecting one value of the declared return type. It does not bind a value named `%done`.
 - `let %v = op; C` evaluates `op` once and binds its result only in `C`. Local names do not escape their lexical scopes. Branches inherit the same environment and cannot see each other's new bindings. No shadowing, even in disjoint branches, in this interchange format; rename source binders during elaboration.
+- `select(%c, %a, %b)` is the value form of the same choice (kernel addition, C13): `%c` must be `i1`, `%a` and `%b` must share one type and the result is that type. It yields `%a` for 1 and `%b` for 0. Both alternatives are operands, so both are already evaluated — unlike `if`, `select` never suppresses an arm's trap or cost, which is exactly why it is a *pure* operation the optimizer may fold, commute and common. Use `if` when the unselected side must not run.
 - `if v { A } else { B }` requires `v : i1`. Execute only `A` for 1 or `B` for 0. A trap or nonterminating call in the unselected arm must not execute.
 - `join ^k(params) { K } in { C }` defines a local continuation and starts with **C**, not K. `^k` is in scope in both bodies, so K may loop. Its parameters are in scope only in K. K sees the surrounding lexical environment, not new names bound inside C. No continuation escapes its function.
 - `jump ^k(args);` transfers control to a local join, binding all arguments simultaneously, with exact arity and types. There is no return to the jump site. `⟨v | ^k⟩` transfers one value to a unary join or to the function's return consumer. `jump` is not a second spelling for function return.

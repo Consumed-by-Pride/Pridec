@@ -34,9 +34,11 @@ entry    = "^entry", ":", {binding}, term ;
 block    = dest, params, ":", {binding}, term ;
 binding  = local, {",", local}, "=", instr, ":", type, ";" ;
 instr    = op, arg, ",", arg
+         | "select", arg, ",", arg, ",", arg
          | cvt, arg
          | "load", arg | "vload", arg | "stack", arg
          | mem, arg, ",", arg
+         | "addr", arg, ",", arg, scale
          | "gptr", global | "fnptr", global
          | "asm", string, ",", string, ",", args
          | "call", global, args
@@ -46,7 +48,8 @@ op       = "add" | "sub" | "mul" | "eq" | "ult" | "slt" | "and" | "or" | "xor" |
 cvt      = "trunc" | "zext" | "sext"
          | "fpext" | "fptrunc" | "sitofp" | "uitofp"
          | "fptosi" | "fptoui" | "bitcast" ;
-mem      = "store" | "vstore" | "addr" ;
+mem      = "store" | "vstore" ;
+scale    = [",", arg] ;
 arg      = local | natural | decimal ;
 args     = "(", [arg, {",", arg}], ")" ;
 edge     = dest, args ;
@@ -95,9 +98,10 @@ the instruction (verifier, `src/verify.cpp`):
 | `%v = load %p : i64;` (`vload`) | the loaded type | `ptr` | the annotation |
 | `%s = stack %n : ptr;` | `ptr` | one non-`ptr` width | `ptr` |
 | `%u = store %p, %v : i64;` (`vstore`) | the stored value's width | `ptr`, then a value of that width | the stored value |
-| `%q = addr %p, %n : ptr;` | `ptr` | `ptr`, then a non-`ptr` width | `ptr` |
+| `%q = addr %p, %n : ptr;` (`addr %p, %i, 8` scaled) | `ptr` | `ptr`, then a non-`ptr` width, then optionally a literal element size | `ptr` |
 | `%p = gptr @g : ptr;` | `ptr` | a declared global | `ptr` |
 | `%p = fnptr @f : ptr;` | `ptr` | a declared function | `ptr` |
+| `%s = select %c, %a, %b : i64;` | the alternatives' width | `%c` is `i1`, both alternatives that width | the annotation |
 | `%r = call @f(%x) : i8;` | the callee's result type | typed by `@f`'s signature | the annotation |
 | `%r = calli(%fp, %env) : i8;` | the result type (no signature exists) | code `ptr`, then any well-typed values | the annotation |
 | `%q, %r = asm "…", "…", (%x) : i64;` | every output's type | per the constraint string (below) | the annotation, per output |
@@ -113,6 +117,15 @@ bitwise on the same patterns; `shl` shifts left, `shr` right logically and
 width rather than wrapping, and the verifier rejects floats for all six.
 Integer arithmetic wraps modulo `2^N` at the instruction
 width; there is no overflow flag, poison or trap from arithmetic.
+
+`select %c, %a, %b` is the value form of `if` (`C13`): it yields `%a` for
+a true condition and `%b` for a false one, with the width of the alternatives
+— the same width `if`'s arms would have to agree on. It is a *pure* operation:
+both alternatives are already computed values, so a backend may emit a
+conditional move or `select` instruction, and the optimizer may fold, commute
+and common it. It is therefore not a way to avoid evaluating one side: keep
+`if` when an arm traps or is expensive. Arithmetic `addr %p, %i, 8` is the
+scaled form (`C4`): `%p` advanced by `%i * 8` bytes in one operation.
 
 Direct calls may recurse, return once, trap or diverge. Bindings execute in
 order; an instruction result becomes available only after it, and only in
