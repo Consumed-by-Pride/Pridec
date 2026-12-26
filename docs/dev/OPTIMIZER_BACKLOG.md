@@ -30,7 +30,7 @@ after the C0 fix (`143bedc`); every OPT number below is post-fix._
 | C14 | Inline small pure fns in loops | exp22 | helper calls in loops | M | low | **done 2026-12-25** (`inline_calls`, size-safe; emitter advisory open) |
 | C15 | Factoring (distributive) in optimizer/e-graph | exp23 | arithmetic | M | med (overflow) | **done 2026-12-25** (`factor_terms`, distributive; ring identity, no overflow contract) |
 | C16 | Clean do-while rotation (no phase flag) | exp24 | loop entry | S | low | **done 2026-12-25** (body in the head block, condition in a latch join) |
-| C17 | Loop unroll/dual-acc for runtime counts | exp18 | latency-bound loops | L | med | **built 2026-12-25** (`split_reduction`, opt-in `split_reductions`: two accumulators over an unrolled pair, step binding reused; halves the carried chain for +4 rows on a two-row body — 10 of 666 sources still grow, so default-on waits until rows come out of those same files) |
+| C17 | Loop unroll/dual-acc for runtime counts | exp18 | latency-bound loops | L | med | **done 2026-12-25** (`split_reduction`: two accumulators over an unrolled pair, step binding reused, on by default under a size budget — it may spend only rows the module's own passes saved, so 12 loops in 4 sources split and no source grows; `split_growth` is the latency-bound profile that takes the size cost on purpose) |
 
 ## C0 — done: the optimizer deleted runtime-bound loops
 
@@ -697,56 +697,61 @@ fails on wrong answers; keep new passes covered by it.
   duplicated.** The second element's index *is* the first element's step
   value, so when nothing but the back edge reads that value the pass
   renames the step in place (`%i.1 = add %i, 1` becomes the pair's second
-  index) instead of emitting a second binding beside it. When the body
-  also folds the step (`s += i + 1` is one `add` doing both jobs) the
-  rename would strand those reads, so there the index still gets its own
-  binding. That one rule took `262_helper_in_loop` from +4 to +0 and the
-  corpus from 11 growing sources to 10.
-  **Why it ships opt-in (`OptimizeBudget::split_reductions`, default
-  off):** the corpus gate forbids an optimized file that outgrows its own
-  lowering, and with the split on **10 of 666 sources grow**, +49
-  bindings in total: `195_matrix_ops` 50 → 63, `rd01_reduction_split`
-  23 → 29, `117_alloc_array` 7 → 12, `162_pointer_ops` 15 → 19,
-  `96_while_loop` 3 → 7, `210_perform_coerce` 7 → 11,
-  `fe04_join_binders` 20 → 24, `18_flow` 6 → 10, `c04_while`
-  10 → 13, `149_alloc_patterns` 23 → 25 — plus
-  `examples/pride/template.pie`, whose optimized size returns to its own
-  lowering, 163 → 173: there the split gives back ten bindings of
-  movement the file had before. The owner's call on 2026-12-25 was
-  neither "allow the growth" nor "leave it off" but *keep upgrading it
-  until none gets bigger* — hence the size work below, and hence this
-  still being a switch until that is true; C13's `convert_select` sits in
-  exactly the same place. With it off the gate is unchanged: 666
-  rows, movement 2819, joins 2709→1511, transfers 4057→3085, callis
-  72→56. Tests in `AIR/tests/optimize.cpp` turn it on: two folds in the
-  loop, one combine block, oracle equality over trip counts 0…40, a
-  `mul` identity, idempotence, and four controls that must NOT split (an
-  effect in the body, `%acc` read twice, a stride of two, and the
-  by-name exit — which must split *and* return the whole sum).
-  **The growth is structural, not slack (`make test-opt-gate` with the
-  switch on, 2026-12-25).** A split loop runs the element work twice —
-  that is what makes it two elements per iteration — so its rows are the
-  second copy of the body, the mid-pair test (+1) and the combine (+1)
-  where the rolled loop had one body and one test. Growth is `body rows
-  + 2` minus one where the step is reused, and the corpus agrees row for
-  row: `@sum_to`'s two-row body grows +4 — `%acc_2`, `%i_1.1` (the reused
-  step), `%i_1.mid`, `%acc_1.b2`, `%i_1.2`, `%acc_1.sum` against
-  `%air4_cond_0`, `%acc_2`, `%i_2` — because the pair needs a test of its
-  own for an odd tail, so the loop's test is not saved. Carrying two
-  indices as header parameters (advance once per pair instead of twice)
-  is the last shave available and buys exactly one binding; inlining the
-  combine into a bare-`ret` exit block removes a *block*, not a binding,
-  so the gate's column does not move. Zero growth is therefore not
-  reachable by tuning the split: the ledger has to be balanced by rows
-  removed from the same ten sources, which is what C2 (emitter-side
-  bounds elision) and the address fold are for — a source that has paid
-  its checks down has slack for a split. The owner's rule stands:
-  default-on only when no source grows.
-  _Note for whoever flips the default:_ the C4 case in
-  `AIR/tests/optimize.cpp` asserts `count_arity(f, "addr", 3) == 1` for a
-  loop that indexes an array, and the split legitimately duplicates that
-  `addr`; that assertion has to become "one per element copy" in the same
-  commit.
+  index) instead of emitting a binding beside it. When the body also
+  folds the step (`s += i + 1` is one `add` doing both jobs) the rename
+  would strand those reads, so there the index gets its own binding.
+  **Third rule, the one that let it default on: the split spends only
+  rows the module already saved.** The growth is not slack, it is the
+  transform — a split loop runs the element work twice, so it costs its
+  body's rows plus the mid-pair test plus the combine, and no tuning
+  removes the second copy (`@sum_to`'s two-row body grows +4:
+  `%air4_cond_0`, `%acc_2`, `%i_2` become `%air4_cond_0`, `%acc_2`,
+  `%i_1.1` — the reused step — `%i_1.mid`, `%acc_1.b2`, `%i_1.2`,
+  `%acc_1.sum`). Nor can the rows be found in those files: the ten that
+  used to grow hold between them a handful of `slt` guards, not the +49 a
+  full unroll wants. So the pass got a budget instead of an exemption.
+  `optimize` now runs a module twice when the split is on — first exactly
+  as it ran before C17 existed, then again with the split offered the
+  result and allowed to spend, at most, the rows the first pass removed
+  (`binding_rows(module)`, the gate's own column). A split that does not
+  fit leaves its function rolled and its counters with it. The two passes
+  are what make the budget honest: the splitter cannot spend rows that
+  arrive later, and no module ends above its lowering. `split_growth` is
+  the latency-bound profile and skips the accounting on purpose.
+  **Measured 2026-12-25 with the split on by default (`make
+  test-opt-gate`, baseline untouched):** 666 sources, **12 split loops in
+  4 sources** — `178_sorting_algorithms` 39 → 37 rows, `195_matrix_ops`
+  50 → 47, `ar01_repeat` 843 → 835, `examples/pride/template.pie`
+  175 → 162 — **no source grows, no baseline row moves**, movement 2791
+  bindings (2819 was the no-split reading: the 28 rows between them are
+  what the twelve splits spent out of the pass's own savings), joins
+  2709 → 1511, transfers 4057 → 3085, callis 72 → 56, traps 831 → 692,
+  mergeable 93 → 0. The shadow of that budget is reach: most loops in the
+  corpus live in files with nothing to spare, so 654 of 666 sources keep
+  their rolled loop. The latency-bound profile (`split_growth`, off by
+  default) is the rest of the story and the reason the transform exists:
+  with it on, 10 of 666 sources grow by +49 bindings in total
+  (`195_matrix_ops` 50 → 63, `rd01_reduction_split` 23 → 29,
+  `117_alloc_array` 7 → 12, `162_pointer_ops` 15 → 19, `96_while_loop`
+  3 → 7, `210_perform_coerce` 7 → 11, `fe04_join_binders` 20 → 24,
+  `18_flow` 6 → 10, `c04_while` 10 → 13, `149_alloc_patterns` 23 → 25),
+  and `@sum` over 0..10 executes **113 blocks instead of 143**,
+  `@guarded` over 0..8 **79 instead of 144**, a `mul` reduction over 0..7
+  64 instead of 80 — same answers at every trip count. That is the
+  owner's trade, and it stays a switch: nothing grows unless the caller
+  says the loop is latency-bound.
+  Tests in `AIR/tests/optimize.cpp` cover both settings: one case proves
+  a bare-loop module stays rolled under the default budget (nothing
+  saved, nothing to spend), one proves a module that did save rows gets
+  its loop split and does not end above its lowering, and the shape cases
+  ask for `split_growth` — two folds, one combine block, oracle equality
+  over trip counts 0…40, a `mul` identity, idempotence, and four controls
+  that must NOT split (an effect in the body, `%acc` read twice, a stride
+  of two, and the by-name exit, which must split *and* return the whole
+  sum). _Whoever turns on `split_growth` as the default:_ the C4 case
+  asserts `count_arity(f, "addr", 3) == 1` for a loop that indexes an
+  array, and the growth profile legitimately duplicates that `addr`; that
+  assertion has to become "one per element copy" first.
 
 ## Sequencing (from the lab)
 
@@ -762,10 +767,11 @@ fails on wrong answers; keep new passes covered by it.
    done 2026-12-25 — each validated by its HTP pair converging, and the
    last three by corpus movement (2301 → 2813 after C14; the reading
    before the metrics fix was 6847). What is left without a backend:
-   ~~C17~~ built 2026-12-25 (`split_reduction`, two accumulators over an
-   unrolled pair; opt-in because 10 of 666 sources still grow by their
-   second body's worth — it defaults on once paying rows come out of
-   those same files). ~~C9~~ done
+   ~~C17~~ done 2026-12-25 (`split_reduction`, two accumulators over an
+   unrolled pair; on by default under a size budget — it spends only the
+   rows the module's own passes saved, so no source outgrows its lowering,
+   and `split_growth` is the latency-bound profile for callers who want
+   the full trade). ~~C9~~ done
    2026-12-25 (emitter-side dispatch search; it held the 815-source
    corpus, the conformance cases and the AIR 4 slice — shape and value —
    while it moved).

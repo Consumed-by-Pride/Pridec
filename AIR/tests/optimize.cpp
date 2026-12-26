@@ -2744,9 +2744,10 @@ int main() {
         // C17: a reduction loop gets a second accumulator over an unrolled
         // pair, so the loop's recurrence is one fold per TWO elements instead
         // of one per element. It is the one pass here that spends bindings on
-        // purpose, so it is opt-in: the default pipeline must leave the loop
-        // alone, and the enabled pipeline must reach the same value for every
-        // trip count with two independent folds in the loop.
+        // purpose, so it runs under a size budget: the rows it spends have to
+        // be rows the module already saved, and no module may end above the
+        // rows it was lowered with. `split_growth` is the profile that skips
+        // that accounting and takes the cost on purpose.
         {
             const std::string sum_loop =
                 "lair 4.0;module @m{fn @f(%n:i64)->i64{^entry:jump ^loop(0, 0);"
@@ -2786,16 +2787,17 @@ int main() {
             };
             auto original = read(sum_loop);
             verify(original);
-            // Default: unchanged. The corpus gate forbids an optimized file
-            // that outgrows its own lowering, so the trade is off unless the
-            // caller asks for it.
+            // Default budget: the split is enabled, but this module is one
+            // bare loop — the pass saves nothing here, so there is nothing to
+            // spend on a second body and the loop stays rolled.
             auto plain = original;
             auto without = optimize(plain, {10000000, 1000000});
             if (without.split != 0 || count_blocks(plain, "@f") != count_blocks(original, "@f") ||
                 folds(plain) != 1)
-                throw std::runtime_error("C17: the split ran without being asked\n" + write(plain));
+                throw std::runtime_error("C17: the split spent rows the module did not save\n" +
+                                         write(plain));
             auto optimized = original;
-            auto report = optimize(optimized, OptimizeBudget{.split_reductions = true});
+            auto report = optimize(optimized, OptimizeBudget{.split_reductions = true, .split_growth = true});
             verify(optimized);
             if (report.split != 1)
                 throw std::runtime_error("C17: a canonical reduction loop was not split\n" +
@@ -2829,9 +2831,47 @@ int main() {
             // Idempotence: the split shape has three header parameters and a
             // mid-loop test, so a second run has nothing to match.
             auto twice = optimized;
-            auto again = optimize(twice, OptimizeBudget{.split_reductions = true});
+            auto again = optimize(twice, OptimizeBudget{.split_reductions = true, .split_growth = true});
             if (again.split != 0 || result(twice, {12}) != result(original, {12}))
                 throw std::runtime_error("C17: the split is not a fixpoint\n" + write(twice));
+            ++cases;
+        }
+        // C17's size budget is the reason the pass can default on: a loop is
+        // unrolled when the rest of the module paid for the copy, and the
+        // module still ends no larger than it was lowered.
+        {
+            const std::string paid =
+                "lair 4.0;module @m{"
+                "fn @f(%n:i64)->i64{^entry:jump ^loop(0, 0);"
+                "^loop(%acc:i64,%i:i64):%c = slt %i, %n : i64; br %c, ^body(), ^done(%acc);"
+                "^body():%next = add %acc, %i : i64;%step = add %i, 1 : i64;"
+                "jump ^loop(%next, %step);"
+                "^done(%r:i64):ret %r;}"
+                "fn @g(%x:i64)->i64{^entry:%a = add %x, 1 : i64;%b = mul %a, 2 : i64;"
+                "%c = sub %b, %b : i64;%d = add %c, %c : i64;%e = mul %d, 0 : i64;"
+                "%un = add %e, 7 : i64;ret %x;}}";
+            auto rows = [](const Module& m) {
+                size_t total = 0;
+                for (const auto& f : m.functions)
+                    for (const auto& b : f.blocks)
+                        total += b.bindings.size();
+                return total;
+            };
+            auto before = read(paid);
+            verify(before);
+            auto after = before;
+            auto report = optimize(after, {10000000, 1000000});
+            if (report.split != 1)
+                throw std::runtime_error("C17: a loop whose module saved rows was not split\n" +
+                                         write(after));
+            if (rows(after) > rows(before))
+                throw std::runtime_error("C17: the split outgrew the module's own lowering\n" +
+                                         write(after));
+            for (uint64_t n = 0; n <= 12; ++n)
+                if (result(after, {n}) != result(before, {n}))
+                    throw std::runtime_error("C17: the paid split changed an answer at n=" +
+                                             std::to_string(n) + "\n" + write(after));
+            ++checks;
             ++cases;
         }
         // C17 controls, each one a real rule of the pass.
@@ -2847,7 +2887,7 @@ int main() {
             auto original = read(mul_loop);
             verify(original);
             auto optimized = original;
-            auto report = optimize(optimized, OptimizeBudget{.split_reductions = true});
+            auto report = optimize(optimized, OptimizeBudget{.split_reductions = true, .split_growth = true});
             verify(optimized);
             if (report.split != 1)
                 throw std::runtime_error("C17: a mul reduction was not split\n" + write(optimized));
@@ -2866,7 +2906,7 @@ int main() {
                 "^done(%r:i64):ret %r;}}";
             auto effect = read(effect_loop);
             verify(effect);
-            if (optimize(effect, OptimizeBudget{.split_reductions = true}).split != 0)
+            if (optimize(effect, OptimizeBudget{.split_reductions = true, .split_growth = true}).split != 0)
                 throw std::runtime_error("C17: a loop with a call in its body was split\n" +
                                          write(effect));
             // The accumulator read twice in the body cannot be split: the
@@ -2879,7 +2919,7 @@ int main() {
                 "^done(%r:i64):ret %r;}}";
             auto twice = read(twice_loop);
             verify(twice);
-            if (optimize(twice, OptimizeBudget{.split_reductions = true}).split != 0)
+            if (optimize(twice, OptimizeBudget{.split_reductions = true, .split_growth = true}).split != 0)
                 throw std::runtime_error("C17: a twice-read accumulator was split\n" +
                                          write(twice));
             // A step of two is not the canonical one, and the pass assumes it.
@@ -2891,7 +2931,7 @@ int main() {
                 "^done(%r:i64):ret %r;}}";
             auto stride = read(stride_loop);
             verify(stride);
-            if (optimize(stride, OptimizeBudget{.split_reductions = true}).split != 0)
+            if (optimize(stride, OptimizeBudget{.split_reductions = true, .split_growth = true}).split != 0)
                 throw std::runtime_error("C17: a stride-2 loop was split\n" + write(stride));
             // The emitter's joined exits read the loop's value BY NAME from a
             // dominated block instead of taking it as an edge argument; that
@@ -2906,7 +2946,7 @@ int main() {
             auto named = read(named_exit);
             verify(named);
             auto named_optimized = named;
-            auto named_report = optimize(named_optimized, OptimizeBudget{.split_reductions = true});
+            auto named_report = optimize(named_optimized, OptimizeBudget{.split_reductions = true, .split_growth = true});
             verify(named_optimized);
             if (named_report.split != 1)
                 throw std::runtime_error("C17: a by-name exit was not split\n" +

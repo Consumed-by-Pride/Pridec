@@ -2914,6 +2914,20 @@ bool optimize_function(Function& f, const Module& module, Meter& meter,
     return true;
 }
 } // namespace
+// The size column the corpus gate measures: binding rows, which is what an
+// unroll copies and what a fold removes.
+size_t binding_rows(const Function& f) {
+    size_t rows = 0;
+    for (const auto& b : f.blocks)
+        rows += b.bindings.size();
+    return rows;
+}
+size_t binding_rows(const Module& m) {
+    size_t rows = 0;
+    for (const auto& f : m.functions)
+        rows += binding_rows(f);
+    return rows;
+}
 OptimizeReport optimize(Module& low, OptimizeBudget allowance) {
     if (!low.low)
         throw std::invalid_argument("optimization requires LAIR; lower AIR first");
@@ -2936,10 +2950,49 @@ OptimizeReport optimize(Module& low, OptimizeBudget allowance) {
     Module candidate = low;
     verify(candidate);
     Meter meter{allowance, report};
+    // C17 is the one pass here that spends size, and it may not spend it on
+    // credit: a module is first optimized exactly as it was before the split
+    // existed, and only the rows that pass removed are then available for body
+    // copies. The budget is per module because the corpus gate measures size
+    // per module: a loop may spend a saving its neighbour made, and no module
+    // can end above the rows it was lowered with. `split_growth` is the
+    // latency-bound profile and skips the accounting on purpose.
+    const size_t lowered_rows = binding_rows(candidate);
+    size_t slack = 0;
+    const bool budgeted = allowance.split_reductions && !allowance.split_growth;
+    meter.limit.split_reductions = allowance.split_reductions && !budgeted;
     for (auto& f : candidate.functions) {
         if (f.is_extern) continue; // signature only — nothing to optimize
         if (!optimize_function(f, low, meter, report))
             break;
+    }
+    if (budgeted && !report.exhausted) {
+        slack = lowered_rows > binding_rows(candidate) ? lowered_rows - binding_rows(candidate) : 0;
+        meter.limit.split_reductions = true;
+        for (auto& f : candidate.functions) {
+            if (f.is_extern) continue;
+            Function rolled = f;
+            const size_t rows = binding_rows(rolled);
+            const OptimizeReport before = report;
+            if (!optimize_function(f, low, meter, report))
+                break;
+            const size_t spent = binding_rows(f) > rows ? binding_rows(f) - rows : 0;
+            if (spent > slack) {
+                // The copy does not fit in what the module saved: keep this
+                // function's rolled loop, and the counters that went with it.
+                f = std::move(rolled);
+                const size_t work = report.work;
+                const bool exhausted = report.exhausted;
+                const string probe = report.meter;
+                report = before;
+                report.work = work;
+                report.exhausted = exhausted;
+                report.meter = probe;
+            } else {
+                slack -= spent;
+            }
+        }
+        meter.limit.split_reductions = allowance.split_reductions;
     }
     if (report.exhausted) {
         // Discard every partial change. The caller keeps the verified input

@@ -42,13 +42,20 @@ struct OptimizeBudget {
     // C17's split is the one pass here that spends SIZE on purpose: an
     // unroll-by-two body copy, a mid-loop test and a combine, to halve a
     // reduction's recurrence (one fold per two elements instead of one per
-    // element). It is opt-in for the same reason C13's conversion is: the
-    // corpus gate forbids an optimized file that outgrows its own lowering, and
-    // 11 of 666 sources do outgrow it with the split on (+1 to +13 bindings,
-    // the widest `conformance/cases/195_matrix_ops.pie` 50 -> 63). Turning it
-    // on by default is a gate-policy decision (an owner call), not an optimizer
-    // one; `AIR/tests/optimize.cpp` turns it on and proves the trade.
-    bool split_reductions = false; // split reduction loops over two accumulators (LAIR, C17)
+    // element). The size is not free and cannot be made free -- the second copy
+    // is what the pass is -- so it runs under a budget instead: a function that
+    // the rest of the pass already shrank below its own lowering may spend those
+    // rows on a split, and a function that would end up bigger keeps its rolled
+    // loop. That is the whole rule; with it on, no source outgrows its lowering
+    // and the corpus gate's size column stays at zero growth.
+    bool split_reductions = true; // split reduction loops over two accumulators (LAIR, C17)
+    // The latency-bound profile of the same pass (exp18's trade, measured on the
+    // corpus): let the split spend rows a function has not saved yet, i.e. take
+    // the size cost on purpose. Measured that way `@sum` over 0..10 executes 113
+    // blocks instead of 143 and `@guarded` over 0..8 79 instead of 144, at +49
+    // bindings over 10 of 666 sources. Off by default; the budget above is what
+    // makes the pass shippable, this is what makes it reachable.
+    bool split_growth = false; // let the split outgrow its function (LAIR, C17)
 };
 struct OptimizeReport {
     bool changed = false;
