@@ -325,6 +325,7 @@ std::optional<Candidate> simplify(const Binding& inst, Meter& meter) {
 struct Expression {
     string op;
     string left, right;
+    string third; // C4: the addr scale; empty for every other operation
     unsigned width;
     auto operator<=>(const Expression&) const = default;
 };
@@ -333,10 +334,78 @@ Expression expression_key(const Binding& inst) {
     if ((inst.op == "add" || inst.op == "mul" || inst.op == "eq" ||
          inst.op == "and" || inst.op == "or" || inst.op == "xor") && right < left)
         std::swap(left, right);
-    return {inst.op, std::move(left), std::move(right), inst.width};
+    // A scaled address keeps its scale, so `addr p, i, 8` and `addr p, i, 4`
+    // are different expressions and two identical ones still meet here.
+    string third = inst.args.size() > 2 ? inst.args[2].text : string();
+    return {inst.op, std::move(left), std::move(right), std::move(third), inst.width};
 }
 bool pure_expression(const Binding& inst) {
-    return !inst.op.starts_with('@') && pure(inst.op) && inst.args.size() == 2;
+    return !inst.op.starts_with('@') && pure(inst.op) &&
+           (inst.args.size() == 2 || (inst.op == "addr" && inst.args.size() == 3));
+}
+// C4: every indexed access pays a scaling multiply. `xs[i]` lowers to
+// `mul i, 8` + `addr base, product`, so a loop with a runtime index spends one
+// instruction per access on arithmetic the address itself can carry. The
+// scaled form `addr base, i, 8` says the same thing in one operation and one
+// address computation.
+//
+// This is a rewrite of operands, not a new value: the `addr` keeps its name and
+// position, and the multiply loses one use — dead-result cleanup takes it when
+// this was the last, while a multiply with another user simply stays (the
+// address is no worse off for it). Only a 64-bit product folds: below 64 the
+// multiply truncates, and the scaled form computes `index*scale` in the index's
+// own width, so a narrow multiply would change the address of a large index.
+// The scale is a literal element size, which is what makes the new form
+// cheaper than the multiply it replaces.
+bool scale_addresses(Function& f, Meter& meter, OptimizeReport& report) {
+    // One SSA name has one definition in a function, so one map serves every
+    // block: the e-graph merges the identical multiplies of an expression and
+    // leaves its users in whichever blocks use them, so the product an access
+    // scales by is often defined in a dominating block, not beside it.
+    std::map<std::string, const Binding*> products;
+    for (const auto& b : f.blocks) {
+        if (!meter.charge())
+            return false;
+        for (const auto& inst : b.bindings)
+            if (!inst.name.empty() && !products.contains(inst.name))
+                products.emplace(inst.name, &inst);
+    }
+    for (auto& b : f.blocks) {
+        for (auto& inst : b.bindings) {
+            if (!meter.charge())
+                return false;
+            if (inst.op != "addr" || inst.args.size() != 2 || literal(inst.args[1]))
+                continue;
+            auto found = products.find(inst.args[1].text);
+            if (found == products.end())
+                continue;
+            const Binding& prior = *found->second;
+            if (prior.op != "mul" || prior.args.size() != 2 || prior.width < 64)
+                continue;
+            for (size_t side = 0; side < 2; ++side) {
+                const auto& constant_side = prior.args[side];
+                const auto& index = prior.args[1 - side];
+                if (!literal(constant_side) || literal(index))
+                    continue;
+                if (!meter.charge(2))
+                    return false;
+                long long scale = 0;
+                auto text = constant_side.text;
+                auto [ptr, ec] =
+                    std::from_chars(text.data(), text.data() + text.size(), scale);
+                if (ec != std::errc{} || ptr != text.data() + text.size() || scale < 1 ||
+                    scale > 4096)
+                    break;
+                Value scaled = inst.args[1]; // keeps the offset's location
+                scaled.text = std::to_string(scale);
+                scaled.width = 0;
+                inst.args = {inst.args[0], index, std::move(scaled)};
+                ++report.scaled;
+                break;
+            }
+        }
+    }
+    return true;
 }
 // Combine adjacent constant terms in wrapping add, multiply and subtract
 // chains. Each replacement is exact modulo the instruction width. The earlier
@@ -925,6 +994,7 @@ bool forward_memory(Function& f, size_t index, Meter& meter, OptimizeReport& rep
         std::string base;
         long long off = 0;
         std::string dyn;
+        long long scale = 1; // C4: the element size `dyn` is scaled by
         auto operator<=>(const Key&) const = default;
     };
     std::map<Key, std::pair<Value, unsigned>> stored;    // address -> stored value
@@ -947,8 +1017,24 @@ bool forward_memory(Function& f, size_t index, Meter& meter, OptimizeReport& rep
                 key.base = cur.text;
                 return key;
             }
-            if (d.op != "addr" || d.args.size() != 2)
+            if (d.op != "addr" || (d.args.size() != 2 && d.args.size() != 3))
                 return std::nullopt;
+            if (d.args.size() == 3) {
+                // C4's scaled address: base + index*scale. One scaled term per
+                // key, exactly like one dynamic offset — `a[i]` and `a[j]` stay
+                // apart, `a[i]` and `a[i]` meet.
+                if (!key.dyn.empty())
+                    return std::nullopt;
+                long long scale = 0;
+                auto text = d.args[2].text;
+                auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), scale);
+                if (ec != std::errc{} || ptr != text.data() + text.size() || scale < 1)
+                    return std::nullopt;
+                key.dyn = d.args[1].text;
+                key.scale = scale;
+                cur = d.args[0];
+                continue;
+            }
             if (literal(d.args[1])) {
                 long long step = 0;
                 auto text = d.args[1].text;
@@ -1000,7 +1086,7 @@ bool forward_memory(Function& f, size_t index, Meter& meter, OptimizeReport& rep
                 auto kills = [&](const Key& fact, unsigned fact_width) {
                     if (fact.slot != k->slot || fact.base != k->base)
                         return false;
-                    if (fact.dyn != k->dyn)
+                    if (fact.dyn != k->dyn || fact.scale != k->scale)
                         return true; // dynamic offsets cannot be compared
                     return ranges_overlap(k->off, span, fact.off, byte_span(fact_width));
                 };
@@ -1808,15 +1894,27 @@ bool optimize_function(Function& f, Meter& meter, OptimizeReport& report) {
         }
         const size_t before =
             report.folded + report.propagated + report.removed + report.branches +
-            report.reused + report.reassociated + report.forwarded;
+            report.reused + report.reassociated + report.forwarded + report.scaled;
         for (size_t i = 0; i < f.blocks.size(); ++i)
             if (!clean_block(f, i, facts, meter, report))
                 return false;
         if (report.folded + report.propagated + report.removed + report.branches +
-                report.reused + report.reassociated + report.forwarded !=
+                report.reused + report.reassociated + report.forwarded + report.scaled !=
             before) {
             progress = true;
             moved = true;
+        }
+        // C4: fold the scaling multiply into the address. It runs after the
+        // fold and reuse ladders, so the multiply it absorbs is the settled one
+        // (and one the e-graph may have merged into a dominating block).
+        if (!meter.limit.no_scale) {
+            const size_t before_scale = report.scaled;
+            if (!scale_addresses(f, meter, report))
+                return false;
+            if (report.scaled != before_scale) {
+                progress = true;
+                moved = true;
+            }
         }
         // The e-graph stage backs up clean_block's source-order pass: it
         // only moves uses (representative substitution), so any change it
@@ -1913,7 +2011,8 @@ OptimizeReport optimize(Module& low, OptimizeBudget allowance) {
     verify(candidate);
     report.changed = report.folded || report.propagated || report.removed || report.branches ||
                       report.reused || report.reassociated || report.forwarded ||
-                      report.threaded || report.traps || report.egraph || report.hoisted;
+                      report.threaded || report.traps || report.egraph || report.hoisted ||
+                      report.scaled;
     if (report.changed)
         low = std::move(candidate);
     return report;

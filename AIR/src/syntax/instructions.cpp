@@ -211,8 +211,17 @@ void Parser::operation(Binding& inst) {
             error("P034", "expected ',' before second operand; annotate the instruction once");
         separator(Tag::Comma, "between binary operands");
         operand();
-        if (at(Tag::Comma))
-            error("P035", "binary instruction takes exactly two operands");
+        if (at(Tag::Comma)) {
+            // C4: `addr` is the one operation with a third operand — the
+            // element scale of a scaled address, `addr base, index, scale`.
+            // Every other binary instruction still takes exactly two.
+            if (inst.op != "addr")
+                error("P035", "binary instruction takes exactly two operands");
+            separator(Tag::Comma, "before the addr scale");
+            operand();
+            if (at(Tag::Comma))
+                error("P035", "binary instruction takes exactly two operands");
+        }
         return;
     }
     auto left = need(Tag::LeftParen);

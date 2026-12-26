@@ -27,6 +27,7 @@ struct OptimizeBudget {
     bool no_tree = false;   // skip structured tree rewrites (arm merge, test factor)
     bool no_egraph = false; // skip the per-block e-graph stage (LAIR)
     bool no_hoist = false;  // skip loop-invariant motion (LAIR)
+    bool no_scale = false;  // skip scaled-address folding (LAIR, C4)
 };
 struct OptimizeReport {
     bool changed = false;
@@ -50,6 +51,7 @@ struct OptimizeReport {
     size_t factored = 0;    // shared arm test moved above its if
     size_t egraph = 0;      // class members rewritten to their representative
     size_t hoisted = 0;     // loop-invariant bindings moved into a preheader
+    size_t scaled = 0;      // addrs that absorbed a scaling multiply (C4)
 };
 // Optimizes a verified or unverified LAIR module. On success the input is
 // replaced by a freshly verified candidate. On budget exhaustion the input

@@ -17,7 +17,7 @@ after the C0 fix (`143bedc`); every OPT number below is post-fix._
 | C1 | Native signed compares (`slt`) | exp01/11/15 bias adds | every loop header | M | low | **done 2026-12-25** |
 | C2 | Bounds-check elision via dominance/facts | exp01, exp11 | every indexed access | M | med | open (backend bring-up) |
 | C3 | Native `and/or/xor/shl/sar/shr` ops | exp04, exp05, exp14 | kills helper ladders | M | low | done 2026-12-25 |
-| C4 | Scaled addressing (`addr` with scale) | all loops (`mul i,8`) | every access | S–M | low | open |
+| C4 | Scaled addressing (`addr` with scale) | all loops (`mul i,8`) | every access | S–M | low | **done 2026-12-25** (`addr base, index, scale` + `scale_addresses`) |
 | C5 | Tail self-recursion → loop jump in emitter | exp12 | recursion-heavy code | S | low | done (join-wrap in `emit_fn`; exp12 rec OPT 0 self-calls, 25 = loop) |
 | C6 | Load GVN/CSE | exp03 | hot loops | M | med (aliasing) | **done 2026-12-25** (`forward_memory` opaque-base keys + `pure(addr)`) |
 | C7 | Divmod-pair fusion + helper specialization | exp06, exp04 | formatting/indexing | M | low | open (backend bring-up) |
@@ -118,6 +118,56 @@ fails on wrong answers; keep new passes covered by it.
   `addr`; literal indices fold, runtime indices pay forever. Add a
   scaled-address form (one op, maps to a single LLVM GEP).
   _Test:_ exp01 naive OPT `mul` count 1→0.
+  **Done 2026-12-25, in the optimizer rather than the emitter.** LAIR's
+  `addr` gains an optional third operand, the element size: `addr base,
+  index, scale` is `base + index*scale` — the same address, one
+  operation, no multiply to carry it. AIR 4 is deliberately untouched:
+  the front end still emits `mul i, k` + `addr base, product`, and
+  `scale_addresses` (`AIR/src/optimize.cpp`) absorbs the multiply into
+  the address afterwards, so every optimized module gets the win without
+  moving the AIR dispatch the corpus leans on. The verifier refuses the
+  scaled form above LAIR (`air addr takes a pointer and a byte offset`)
+  and wants 1 ≤ scale ≤ 4096, a literal. Emitting it directly from the
+  front end is a one-line emitter change for later, once the AIR surface
+  is willing to grow an operand.
+  Rules the fold keeps: the address keeps its name and position and the
+  multiply loses a use, so a product with another user simply stays (the
+  address is no worse off) and dead-result cleanup takes it when this was
+  the last use. Only a 64-BIT product folds — below 64 the multiply
+  truncates, while the scaled form computes `index*scale` in the index's
+  own width, so folding a narrow product would move the address of a
+  large index. The product is looked up FUNCTION-WIDE, not just in the
+  accessed block: the e-graph merges an expression's identical multiplies
+  and leaves its users wherever they are, so the multiply an access
+  scales by is often defined in a dominating block (measured first: the
+  second and third `xs[i]` of a loop kept their `mul` until the lookup
+  went cross-block).
+  Measured: exp01/93_commute's `sum_sq` loop goes from 11 operations to 7
+  with `mul` 3 → 0 in the body (the function's only remaining multiply is
+  `@sq`'s `x*x`), and the address reads the cell the multiply used to
+  produce. Corpus, `make test-opt-gate` with the baseline untouched:
+  movement **2125 → 6847** bindings, and with the pass disabled exactly
+  2125 again, so C4 accounts for all 4722 and nothing else moved (joins
+  2700→1508, transfers 4052→3087, callis 72→56, misplaced 15→0, traps
+  831→692, mergeable 85→0, hose pushes 58, performs 135 unchanged). A
+  124-program sample of the pfront fixtures: `mul` 90 → 47 emitted vs
+  optimized (59 with the pass off) and bindings 3048 → 2707.
+  Gates: `AIR/tests/optimize.cpp` 585 programs / 132,032 observations →
+  590 / 132,164. The oracle models the scaled form on the SAME cell key
+  the multiply produced, so a mistaken address shows up as a wrong
+  answer, not as a plausible other one. Fixtures: the emitted shape folds
+  and still reads the seeded cell; the loop shape folds with the oracle
+  over n=0..8; an i32 product is left alone (multiply and all); a product
+  with a second user keeps its binding; the scale is part of the C6
+  address identity (one scaled address twice is one load, the same index
+  at 8 and at 4 is two); `OptimizeBudget{.no_scale = true}` puts the
+  multiply back and the answers do not move. Positive control: with
+  `scale_addresses` reverted the suite fails at `C4: the scaling multiply
+  survived`. Not done, on purpose: `shl`-scaled addresses stay (they need
+  the same width proof for no extra gain), and both C10's hoister and the
+  e-graph still only understand two-operand operations, so a scaled
+  address is not hoisted out of a loop — it is cheap where it sits, which
+  is the point.
 - **C5 — tail self-recursion is not fused.** ~~Per-element `call` +
   join stays through optimization; static size even looks smaller
   (24 vs 25) — the cost is dynamic.~~ **Done:** `emit_fn` wraps a body
@@ -310,14 +360,13 @@ fails on wrong answers; keep new passes covered by it.
    kernel addition while the kernel is young, C13 `select` design.
 2. **With backend bring-up:** C2 (emitter-side bounds elision while
    facts are in hand), C7 (or backend `divrem`), C9 (range tree).
-3. **Optimizer maturity:** ~~C10~~, ~~C11~~ and ~~C6~~ done 2026-12-25 —
-   each validated by its HTP pair converging (C6 additionally by the
-   corpus movement, 1540 → 2125). What is left without a backend: C4
-   (scaled addressing — it changes `addr`'s arity, so it lands with the
-   C6 key in hand), C13 (`select`), C14 (inline small pure helpers in
-   loops), and C9 (match → range tree), which is emitter-side and also
-   backend-free but rewrites AIR 4 dispatch, so it has to hold the
-   497-source corpus and the conformance cases while it moves.
+3. **Optimizer maturity:** ~~C10~~, ~~C11~~, ~~C6~~ and ~~C4~~ done
+   2026-12-25 — each validated by its HTP pair converging, and the last
+   three by corpus movement (1540 → 2125 → 6847). What is left without a
+   backend: C13 (`select`), C14 (inline small pure helpers in loops), and
+   C9 (match → range tree), which is emitter-side and also backend-free
+   but rewrites AIR 4 dispatch, so it has to hold the 497-source corpus
+   and the conformance cases while it moves.
 
 ## What is already good (don't break it)
 

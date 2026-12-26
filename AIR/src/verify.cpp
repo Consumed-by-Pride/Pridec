@@ -11,6 +11,7 @@ struct Checker {
     const Signatures& signatures;
     const Globals& globals;
     Function& f;
+    bool low = false; // LAIR surface: it has forms the AIR 4 grammar does not
     std::unordered_set<string> declared, labels;
     std::unordered_map<string, unsigned> available;
     std::unordered_map<string, const Params*> targets;
@@ -144,12 +145,30 @@ struct Checker {
                     inst.at.fail(inst.op + " target must be ptr");
                 inst.width = value(inst.args[1], inst.width);
             } else if (inst.op == "addr") {
-                if (inst.args.size() != 2)
-                    inst.at.fail("addr takes a pointer and an offset");
+                if (inst.args.size() != 2 && inst.args.size() != 3)
+                    inst.at.fail("addr takes a pointer and an offset, plus an optional scale");
                 if (value(inst.args[0], kPtrWidth) != kPtrWidth)
                     inst.at.fail("addr base must be ptr");
                 if (value(inst.args[1]) == kPtrWidth)
                     inst.at.fail("addr offset must be an integer");
+                if (inst.args.size() == 3) {
+                    // C4: `addr base, index, scale` is `base + index*scale` — an
+                    // element index that keeps its scaling multiply out of the
+                    // program (one address computation instead of two). Only LAIR
+                    // has the form: the optimizer introduces it, and AIR 4 keeps
+                    // the byte-offset spelling the front end emits.
+                    if (!low)
+                        inst.at.fail("air addr takes a pointer and a byte offset");
+                    const auto& scale = inst.args[2];
+                    if (scale.text.starts_with('%'))
+                        inst.at.fail("addr scale must be a literal element size");
+                    uint64_t n = 0;
+                    auto r = std::from_chars(scale.text.data(),
+                                             scale.text.data() + scale.text.size(), n);
+                    if (r.ec != std::errc{} || r.ptr != scale.text.data() + scale.text.size() ||
+                        n < 1 || n > 4096)
+                        inst.at.fail("addr scale must be 1..4096");
+                }
                 if (inst.width && inst.width != kPtrWidth)
                     inst.at.fail("addr result must be ptr");
                 inst.width = kPtrWidth;
@@ -312,6 +331,7 @@ struct Checker {
         leave(params, b);
     }
     void lair() {
+        low = true;
         Flow flow(f);
         auto children = flow.dominator_tree();
         for (const auto& b : f.blocks) targets.emplace(b.label, &b.params);

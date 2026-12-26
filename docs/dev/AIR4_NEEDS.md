@@ -107,7 +107,10 @@ Adoption order follows the performance goal (1.3–1.5× vs hand-tuned C++):
    **Status: v1 implemented end to end (specs → reference core → emitter →
    fixture): `ptr` is an opaque width (ir.hpp `kPtrWidth`), `load` names its
    result type, `store` returns its value operand, `addr` takes a byte
-   offset; the emitter scales `p + n` by the pointee (remembered on
+   offset — and, in LAIR only, an optional element scale (`addr base,
+   index, scale` = `base + index*scale`, introduced by the optimizer's C4
+   fold so an indexed access stops paying a scaling `mul`); the emitter
+   scales `p + n` by the pointee (remembered on
    `TyInfo` for unannotated `let q = p`) and lowers `*p`, `p[i]` and
    `*p = v`. Deferred: address spaces, `alloc`/`free` (need runtime
    externs), `ref`, pointer→int casts, field/struct writes through

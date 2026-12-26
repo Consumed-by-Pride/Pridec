@@ -100,8 +100,13 @@ struct Oracle {
                 auto found = memory.find(a[0]);
                 return found == memory.end() ? 0 : found->second;
             }
-            if (b.op == "addr")
-                return (a[0] << 16) ^ (a[1] & 0xFFFF); // deterministic cell key
+            if (b.op == "addr") {
+                // C4: `addr base, index, scale` is `base + index*scale`, so it
+                // lands on the same cell key as the byte-offset form the
+                // multiply would have produced.
+                uint64_t off = a.size() > 2 ? a[1] * a[2] : a[1];
+                return (a[0] << 16) ^ (off & 0xFFFF);
+            }
             throw std::runtime_error("unknown primitive: " + b.op);
         };
         std::map<std::string, std::pair<size_t, const Params*>> targets;
@@ -219,6 +224,19 @@ size_t count_op(const Module& m, const std::string& fn, const std::string& op) {
     return n;
 }
 
+// How many bindings in one function name `op` with exactly `arity` operands.
+// C4's scaled address is the same opcode with one more operand, so the arity is
+// what tells the two forms apart.
+size_t count_arity(const Module& m, const std::string& fn, const std::string& op, size_t arity) {
+    size_t n = 0;
+    for (const auto& f : m.functions)
+        if (f.name == fn)
+            for (const auto& b : f.blocks)
+                for (const auto& inst : b.bindings)
+                    n += inst.op == op && inst.args.size() == arity ? 1 : 0;
+    return n;
+}
+
 // A literal whose bit pattern stays in range for `width`.
 std::string val_operand(unsigned width) {
     static std::mt19937_64 pick(0x11A1B2);
@@ -284,7 +302,7 @@ void invariant(const std::string& source) {
                            report.forwarded || report.threaded || report.beta ||
                            report.joinparams || report.deadjoins || report.traps ||
                            report.merged || report.factored || report.egraph ||
-                           report.hoisted))
+                           report.hoisted || report.scaled))
         throw std::runtime_error("bad optimize report: work=" + std::to_string(report.work) +
                                  " changed=" + std::to_string(report.changed) +
                                  " folded=" + std::to_string(report.folded) +
@@ -303,6 +321,7 @@ void invariant(const std::string& source) {
                                  " factored=" + std::to_string(report.factored) +
                                  " egraph=" + std::to_string(report.egraph) +
                                  " hoisted=" + std::to_string(report.hoisted) +
+                                 " scaled=" + std::to_string(report.scaled) +
                                  " src=" + source);
     ++cases;
 }
@@ -741,6 +760,151 @@ int main() {
                                                  write(optimized));
                     ++checks;
                 }
+            ++cases;
+        }
+        // C4: `xs[i]` lowers to `mul i, 8` + `addr base, product`, so every
+        // runtime-indexed access pays a scaling multiply. The scaled form
+        // `addr base, i, 8` says the same thing in one operation. The rewrite is
+        // judged two ways, because either alone is a lie: structurally (the
+        // multiply is gone and the address carries the element size) and against
+        // the independent oracle, which reads the cell the multiply produced.
+        {
+            auto src =
+                "lair 4.0;module @m{"
+                "fn @f(%b:ptr,%i:i64)->i64{^entry:%m = mul %i, 8 : i64; "
+                "%a = addr %b, %m : ptr; %l = load %a : i64; %s = add %l, %l : i64; ret %s;}"
+                "fn @g(%x:i64,%i:i64)->i64{^entry:%b = stack 64 : ptr; "
+                "%q = addr %b, %i, 8 : ptr; %st = store %q, %x : i64; "
+                "%r = call @f(%b, %i) : i64; ret %r;}}";
+            auto plain = lower(src);
+            auto report = optimize(plain, {10000000, 1000000});
+            verify(plain);
+            if (count_arity(plain, "@f", "mul", 2) != 0 || count_arity(plain, "@f", "addr", 3) != 1 ||
+                count_arity(plain, "@f", "addr", 2) != 0)
+                throw std::runtime_error("C4: the scaling multiply survived\n" + write(plain));
+            if (!report.scaled)
+                throw std::runtime_error("C4: the fold was not reported");
+            for (uint64_t x = 0; x < 8; ++x)
+                for (uint64_t i = 0; i < 8; ++i) {
+                    auto got = result(plain, {x, i}, "@g");
+                    if (got != std::optional<uint64_t>{2 * x})
+                        throw std::runtime_error("C4: the scaled address reads another cell\n" +
+                                                 write(plain));
+                    ++checks;
+                }
+            // The pass is what moved it: with `no_scale` the multiply and the
+            // byte-offset address come back, and the answers do not move.
+            auto disabled = lower(src);
+            auto off = optimize(disabled, OptimizeBudget{.no_scale = true});
+            if (off.scaled || count_arity(disabled, "@f", "mul", 2) != 1 ||
+                count_arity(disabled, "@f", "addr", 3) != 0)
+                throw std::runtime_error("C4: no_scale did not disable the fold\n" +
+                                         write(disabled));
+            for (uint64_t x = 0; x < 4; ++x)
+                if (result(disabled, {x, 3}, "@g") != std::optional<uint64_t>{2 * x})
+                    throw std::runtime_error("C4: the disabled pass changed an answer");
+            auto second = optimize(plain, {10000000, 1000000});
+            if (second.scaled || write(plain).find("addr %b, %i, 8") == std::string::npos)
+                throw std::runtime_error("C4: a second run moved the address again");
+            ++cases;
+        }
+        {
+            // The motivating shape: a loop indexing an array with the counter.
+            // One multiply per iteration, and every iteration pays it. The
+            // oracle runs the loop for n=0..8 through a caller that seeds the
+            // first cell, so an off-by-one address would change the answer.
+            auto src =
+                "lair 4.0;module @m{"
+                "fn @f(%b:ptr,%n:i64)->i64{^entry:jump ^loop(0, 0);"
+                "^loop(%i:i64,%acc:i64): %c = slt %i, %n : i64; br %c, ^body(), ^done();"
+                "^body(): %m = mul %i, 8 : i64; %a = addr %b, %m : ptr; %l = load %a : i64; "
+                "%s = add %acc, %l : i64; %k = add %i, 1 : i64; jump ^loop(%k, %s);"
+                "^done(): ret %acc;}"
+                "fn @g(%x:i64,%n:i64)->i64{^entry:%b = stack 64 : ptr; "
+                "%q = addr %b, 0, 8 : ptr; %st = store %q, %x : i64; "
+                "%r = call @f(%b, %n) : i64; ret %r;}}";
+            auto plain = lower(src);
+            auto baseline = plain;
+            optimize(plain, {10000000, 1000000});
+            verify(plain);
+            if (count_arity(plain, "@f", "mul", 2) != 0 ||
+                count_arity(plain, "@f", "addr", 3) != 1)
+                throw std::runtime_error("C4: a loop's index multiply survived\n" + write(plain));
+            for (uint64_t x = 0; x < 4; ++x)
+                for (uint64_t n = 0; n < 9; ++n) {
+                    if (result(plain, {x, n}, "@g") != result(baseline, {x, n}, "@g"))
+                        throw std::runtime_error("C4: the loop changed an observation\n" +
+                                                 write(plain));
+                    if (result(plain, {x, n}, "@g") != std::optional<uint64_t>{n ? x : 0})
+                        throw std::runtime_error("C4: the loop reads another cell");
+                    ++checks;
+                }
+            ++cases;
+        }
+        {
+            // Only a 64-bit product folds. Below 64 the multiply truncates the
+            // product while the scaled form computes `index*scale` in the
+            // index's own width, so a narrow multiply would move the address of
+            // a large index — it stays, multiply and all.
+            auto src = function_text(
+                "fn @f(%b:ptr,%x:i64)->i64{^entry:%t = trunc %x : i32; %m = mul %t, 8 : i32; "
+                "%a = addr %b, %m : ptr; %l = load %a : i64; ret %l;}");
+            auto plain = lower(src);
+            auto report = optimize(plain, {10000000, 1000000});
+            verify(plain);
+            if (report.scaled || count_arity(plain, "@f", "addr", 2) != 1 ||
+                count_arity(plain, "@f", "mul", 2) != 1)
+                throw std::runtime_error("C4: a narrow product was folded into the address\n" +
+                                         write(plain));
+            ++cases;
+        }
+        {
+            // A multiply with a second user keeps its binding: the address is no
+            // worse off for the fold, and the arithmetic still needs the product.
+            auto src = function_text(
+                "fn @f(%b:ptr,%i:i64)->i64{^entry:%m = mul %i, 8 : i64; %a = addr %b, %m : ptr; "
+                "%l = load %a : i64; %k = add %m, %i : i64; %s = add %l, %k : i64; ret %s;}");
+            auto plain = lower(src);
+            auto baseline = plain;
+            optimize(plain, {10000000, 1000000});
+            verify(plain);
+            if (count_arity(plain, "@f", "mul", 2) != 1 ||
+                count_arity(plain, "@f", "addr", 3) != 1)
+                throw std::runtime_error("C4: a multiply-used product was dropped\n" + write(plain));
+            std::mt19937_64 random(0xC4C4C4);
+            for (size_t k = 0; k < 32; ++k) {
+                vector<uint64_t> args = {random() % 8, random() % 8};
+                if (result(plain, args, "@f") != result(baseline, args, "@f"))
+                    throw std::runtime_error("C4: a shared product changed an answer");
+                ++checks;
+            }
+            ++cases;
+        }
+        {
+            // The scale is part of the address identity: two reads of one scaled
+            // address are one load, and the same index at another element size is
+            // another address. The caller seeds both cells, so a mistaken merge
+            // shows up as a wrong sum.
+            auto same = function_text(
+                "fn @f(%b:ptr,%i:i64)->i64{^entry:%a0 = addr %b, %i, 8 : ptr; "
+                "%l0 = load %a0 : i64; %a1 = addr %b, %i, 8 : ptr; %l1 = load %a1 : i64; "
+                "%s = add %l0, %l1 : i64; ret %s;}");
+            auto one = lower(same);
+            optimize(one, {10000000, 1000000});
+            verify(one);
+            if (count_op(one, "@f", "load") != 1 || count_arity(one, "@f", "addr", 3) != 1)
+                throw std::runtime_error("C4: two reads of one scaled address kept both loads\n" +
+                                         write(one));
+            auto different = function_text(
+                "fn @f(%b:ptr,%i:i64)->i64{^entry:%a0 = addr %b, %i, 8 : ptr; "
+                "%l0 = load %a0 : i64; %a1 = addr %b, %i, 4 : ptr; %l1 = load %a1 : i64; "
+                "%s = add %l0, %l1 : i64; ret %s;}");
+            auto two = lower(different);
+            optimize(two, {10000000, 1000000});
+            verify(two);
+            if (count_op(two, "@f", "load") != 2)
+                throw std::runtime_error("C4: two element sizes of one index were merged\n" +
+                                         write(two));
             ++cases;
         }
         // C6: one redundant load is one value, whether its address came from a
