@@ -18,6 +18,7 @@
 // lower. The oracle below is a copy of the one in tests/optimize.cpp: it shares
 // no compile/opt code with the library, so it cannot agree by construction.
 #include "optimize.hpp"
+#include "version.hpp"
 #include "syntax/witness.hpp"
 #include <cstdlib>
 #include <fstream>
@@ -173,6 +174,11 @@ Module load(const std::string& source) {
 } // namespace
 
 int main(int argc, char** argv) {
+    if (argc >= 2 && (std::string_view(argv[1]) == "--version" || std::string_view(argv[1]) == "-V")) {
+        std::cout << "aireval (Pridec) " << air4::pride_version << '\n'
+                  << "  AIR 4 value interpreter (not a backend: one integer parameter)" << '\n';
+        return 0;
+    }
     if (argc < 3) {
         std::cerr << "usage: aireval FILE FN [LO HI]   (FN takes one integer parameter)\n"
                      "  evaluates FN over the inclusive sweep LO..HI (default 0..8)\n"

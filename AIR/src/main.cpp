@@ -2,6 +2,7 @@
 #include "facts.hpp"
 #include "optimize.hpp"
 #include "syntax/witness.hpp"
+#include "version.hpp"
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -14,6 +15,11 @@
 
 int run(int argc, char** argv) {
     std::string_view command = argc > 1 ? argv[1] : "";
+    if (command == "--version" || command == "-V") {
+        std::cout << "air4 (Pridec) " << air4::pride_version << '\n'
+                  << "  AIR 4 reader, checker and lowering (ends at .lair)" << '\n';
+        return 0;
+    }
     if (command == "grammar" && (argc == 3 || argc == 4)) {
         std::cout << air4::syntax::spec::grammar_report(argv[2], argc == 4 ? argv[3] : "");
         return std::cout ? 0 : 2;
@@ -75,7 +81,8 @@ int run(int argc, char** argv) {
           !rename_command && !facts_command && !diff_command && !merge_command &&
           !space_command))) {
         std::cerr
-            << "usage: air4 check|fmt|tokens|tree|diagnostics|recover|outline|repair FILE|-\n"
+            << "usage: air4 --version\n"
+               "       air4 check|fmt|tokens|tree|diagnostics|recover|outline|repair FILE|-\n"
                "       air4 lower FILE|- [-o OUT]\n"
                "       air4 complete|lookup|explain FILE|- [BYTE]\n"
                "       air4 summary|metrics|semantic|calls|lint|unresolved FILE|-\n"

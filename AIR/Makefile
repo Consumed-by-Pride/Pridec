@@ -1,5 +1,9 @@
 CXXFLAGS ?= -O2 -g
-CPPFLAGS += -Iinclude -Ibuild
+# The version comes from VERSION at the repository root: stamped into every
+# translation unit here, so `air4 --version` and `aireval --version` cannot
+# disagree with the tag (`make test-version` checks the front end's copy too).
+PRIDE_VERSION := $(shell cat ../VERSION 2>/dev/null || echo unknown)
+CPPFLAGS += -Iinclude -Ibuild -DPRIDE_VERSION='"$(PRIDE_VERSION)"'
 FLAGS = -std=c++23 -Wall -Wextra -Wpedantic -fPIC -MMD -MP
 LIB := $(patsubst src/%.cpp,build/%.o,$(wildcard src/syntax/*.cpp)) $(addprefix build/, verify.o cfg.o lower.o write.o api.o optimize.o air_optimize.o facts.o)
 

@@ -1,0 +1,63 @@
+# Changelog
+
+Versions are the git tags. `VERSION` at the repository root is the canonical
+number; every tool prints it (`pfrontc --version`, `air4 --version`,
+`aireval --version`, `pieparser --version`, `pride-run --version`), and
+`make test-version` fails when the copies disagree.
+
+The nightly series (`0.1.0`, `0.1.1`, …) is machine-cut by `ci/nightly.sh` from
+a green `main`; hand-cut releases are tagged explicitly and must match
+`VERSION`.
+
+## 0.0.1-alpha.1 — first front-end alpha
+
+The first tag that is a *release* rather than a night's build. What it is: a
+front end that takes `.pie` source to verified AIR 4, a middle end that lowers
+and optimizes it, and an interpreter that evaluates a value from the result. It
+is not a native compiler — there is no backend in this tree yet, and nothing
+here pretends otherwise.
+
+### Runs
+
+- `pride-run FILE.pie FN [LO HI]` walks the whole pipeline in one command:
+  `pfrontc` → `air4 lower` → `aireval`. The value comes from the AIR 4
+  interpreter.
+- `aireval` now ships in the release archive (it did not before), so the
+  downloaded tarball can compute something instead of only checking.
+
+### Identity
+
+- One version number, `VERSION`, printed by all five tools and gated by
+  `make test-version`; `air4` and `aireval` are stamped from it at build time,
+  so there is no second copy to drift.
+- `air4 --version`, `aireval --version`, `pieparser --version` and
+  `pride-run --version` exist now (`pfrontc --version` printed a description
+  with no number).
+
+### Packaging
+
+- The release archive carries `aireval`, `pride-run`, `VERSION`, `LICENSE`,
+  `README.md`, this changelog, `docs/pride/*.md` and `examples/*.pie` beside
+  the three binaries it already had.
+- The release workflow runs the full `make test` gate set (conformance,
+  optimizer gate, formatter, grown corpus, tokei, ABI gate, vision, hardening)
+  instead of five gates, and then unpacks its own archive and runs
+  `pride-run` from inside it — a release that cannot compute a Fibonacci
+  number fails before it is published.
+
+### Compiler
+
+- C17: reduction loops are split over two accumulators (dual-accumulate),
+  halving the loop-carried recurrence. On by default under a size budget: the
+  split may spend only rows the module's own passes saved, so no source
+  outgrows its lowering; `split_growth` is the latency-bound profile that
+  takes the size cost on purpose.
+- C9: dense-match dispatch as a search; C16 rotated do-while loops.
+
+### Known gaps in this alpha
+
+- No native backend: `pride-run` evaluates, it does not execute `main`.
+- The CI gate set is complete, but the source printer round-trips 95% of the
+  corpus (35 files), and 71 of 261 stdlib modules emit warnings.
+- `docs/dev/` still carries pre-alpha measurements; where a number there
+  disagrees with a gate, the gate is right.

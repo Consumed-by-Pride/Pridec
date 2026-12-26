@@ -132,7 +132,27 @@ c3c:
 	@$(C3C) --version >/dev/null && echo "c3c available: $(C3C)"
 
 # ── Tests ───────────────────────────────────────────────────────────────
-test: test-vision test-pfront test-conform test-fmt test-harness test-experiments test-subtype test-type-store test-bounty test-grown test-tokei test-runtime test-abi-gate test-opt-gate
+test: test-vision test-version test-run test-pfront test-conform test-fmt test-harness test-experiments test-subtype test-type-store test-bounty test-grown test-tokei test-runtime test-abi-gate test-opt-gate
+
+# The version is written down in C3 by hand and stamped into the AIR tools from
+# VERSION at build time, so the copies are compared here: a bump that misses one
+# fails a gate instead of shipping two banners.
+.PHONY: test-version
+test-version:
+	@echo "==> the version agrees everywhere"
+	@bash scripts/version-check.sh
+
+# The command a user meets first has to keep computing. This is the cheapest
+# end-to-end proof in the tree: source -> AIR 4 -> LAIR -> interpreter, with a
+# base case and a recursive value pinned, so a lowering that verifies but
+# computes the wrong thing fails here.
+.PHONY: test-run
+test-run:
+	@echo "==> pride-run computes"
+	@out=$$(./pride-run examples/fib.pie fib 0 10); \
+	 printf '%s\n' "$$out" | grep -qx '@fib(0) = 0' || { echo "pride-run: fib(0) is not 0" >&2; exit 1; }; \
+	 printf '%s\n' "$$out" | grep -qx '@fib(10) = 55' || { echo "pride-run: fib(10) is not 55" >&2; exit 1; }; \
+	 printf 'pride-run: fib(0) = 0, fib(10) = 55 — PASS\n'
 
 # The goal sentence exists in exactly one place -- the owner's words -- and is
 # quoted in the four files a new agent is told to read. This checks it is still

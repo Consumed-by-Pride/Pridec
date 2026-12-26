@@ -1,7 +1,10 @@
 name: CI
 
 # Every push to main and every pull request builds the toolchain and runs the
-# full gate set. A green main run then tags the next bare x.x.x (see
+# gate set a release runs -- `make test` (conformance, optimizer gate,
+# formatter, grown corpus, tokei, ABI gate, vision, hardening) plus the AIR
+# suite, the AIR 4 fixtures and the printer round-trip. A release is never gated
+# less than a merge, and a merge never less than a release. A green main run then tags the next bare x.x.x (see
 # ci/nightly.sh); that tag push is what triggers release.yml, so every pass
 # produces a nightly build.
 
@@ -41,14 +44,27 @@ jobs:
       - name: Build pfrontc
         run: make pfrontc
 
-      - name: Build AIR 4 checker
-        run: make air4-checker
+      - name: Build AIR 4 tools
+        run: |
+          make air4-checker
+          make aireval-tool
+
+      - name: Version
+        run: |
+          ./pfrontc --version
+          ./AIR/build/air4 --version
+          ./AIR/build/aireval --version
+          make test-version
 
       - name: Pfront -> AIR 4 fixtures
         run: make test-pfront-air4
 
-      - name: Pfront regression (incl. hardening + audit)
-        run: make test-pfront
+      # One command for the whole gate set: conformance (262 cases), the
+      # optimizer gate, formatter, grown, tokei, ABI, vision, hardening and the
+      # runtime tests. Running the gates by hand here is how the release
+      # workflow drifted away from what the repo actually claims.
+      - name: Full gate set
+        run: make test
 
       - name: AIR checker test suite
         run: make -C AIR test
@@ -56,8 +72,10 @@ jobs:
       - name: Roundtrip
         run: bash tests/pfront/roundtrip.sh
 
-      - name: Runtime (P1 data stack)
-        run: make test-runtime
+      - name: The pipeline computes
+        run: |
+          ./pride-run examples/fib.pie fib 0 10 | tee pipe.txt
+          grep -qx '@fib(10) = 55' pipe.txt
 
       # Informational while the ladder is still climbing to 495/495: never
       # blocks a pass, but the number lands in the run summary and artifact.

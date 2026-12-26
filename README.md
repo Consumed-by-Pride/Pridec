@@ -39,7 +39,7 @@ The revised pitch:
 
 6. Absolutely zero Rust propaganda in the build pipeline. (pls no bro)
 
-#### FYI: this thing is very early so incomplete and expect a v0.0.1 release by mid-2027
+#### FYI: this thing is very early so incomplete. The first tagged alpha is **0.0.1-alpha.1** (front end → verified AIR 4, plus an interpreter that evaluates values); the `v0.0.1` milestone proper is still expected by mid-2027.
 
 Pride is a gradually-sorted systems language built on the classical sequent calculus λ̄μμ̃ (Curien–Herbelin 2000). Instead of bolting features on later, it bakes multi-stage programming, algebraic effects, semantic subtyping, IRDL dialects (à la MLIR), and PGL decision-tree pattern matching straight into the core. Basically: every term produces something, every context consumes it, and actual computation is just the cut where they collide.
 Right now, this repo ships pfrontc (the front end), which spits out canonical AIR 4.0 (Abstractive Intermediate Representation) text. The PEAR backend eats that file to produce LLVM bitcode or native binaries for whatever programs it currently supports. Backend coverage is still partial.
@@ -65,20 +65,39 @@ export LD_LIBRARY_PATH="\$HOME/.cache/llvm23:/usr/lib/x86_64-linux-gnu"
 
 ### Run
 
+The shortest path from a `.pie` file to a number, with the version it is:
+
+```bash
+./pride-run --version                     # 0.0.1-alpha.1 (VERSION at the root)
+./pride-run examples/fib.pie fib 0 10     # @fib(0) = 0 ... @fib(10) = 55
+```
+
+`pride-run` walks the whole compiler as it exists today — front end to AIR 4,
+`air4` lowering to LAIR, `aireval` evaluating one integer-parameter function.
+**The value comes from the AIR 4 interpreter, not from native code: there is no
+backend in this tree yet.** What runs, computes; what needs memory, syscalls or
+effects lowers and verifies but does not evaluate.
+
+The pieces, if you want them separately:
+
 ```bash
 ./pfrontc path/to/file.pie               # dumps file.air (AIR 4.0) next to your source and stops there
-# scripts/pie-exe.sh (HISTORICAL): pfrontc -> pear1c -> native binary. pear1c
-# reads AIR 3.1 text, which pfrontc no longer emits (rung 14b); the chain is
-# retired until a backend consumes AIR 4.0.
+./AIR/build/air4 lower file.air          # AIR 4 -> LAIR (verified), text on stdout
+./AIR/build/air4 optimize file.air       # AIR 4 -> optimized LAIR
+./AIR/build/aireval file.lair @fn 0 8    # evaluate @fn over 0..8 in the LAIR
 ./pfrontc path/to/file.pie --dump-ast     # prints the resolved, post-theory AST
 ./pfrontc path/to/file.pie --strict-types # turns sort/type hints into hard errors
 ./pfrontc --help                          # shows the rest of the flags
 ```
 
+Every tool reports the same number (`--version`), and `make test-version` fails
+if `VERSION`, the front end's constant and the AIR tools ever disagree.
+
 ### Run the test suites
 
 ```bash
-make test                            # main no-regression gate (known failures stay visible)
+make test                            # the gate set a release must pass (see ci/README.md)
+make test-version                    # every tool still reports the same version
 make test-pfront                     # pfront regression suite under tests/pfront/
 make test-conform                    # semantic conformance under conformance/
 bash scripts/c89c_pfront_regress.sh  # rebuilds + runs known-good workloads

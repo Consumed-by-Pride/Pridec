@@ -17,6 +17,13 @@
 
 module pfront_main;
 
+// The version every Pride tool reports. `VERSION` at the repository root is the
+// canonical copy: this constant, `air4`'s compile-time stamp and the release
+// tag are checked against it by `make test-version` (part of `make test`) and
+// by the release workflow, so a bump that misses one of them fails a gate
+// instead of shipping a lying banner.
+const String PRIDE_VERSION = "0.0.1-alpha.1";
+
 import pfront_lex;
 import pfront_core;
 import pfront_defassign;
@@ -1256,8 +1263,9 @@ fn void print_usage()
 
 fn void print_version()
 {
-    printf("pfront (Pridec) — PEAR: Pride's Engine for Abstractive Representations\n");
-    printf("front end + theory layer + AIR lowering (ends at .air; the native backends are separate programs)\n");
+    printf("pfront (Pridec) %s\n", PRIDE_VERSION);
+    printf("  PEAR: Pride's Engine for Abstractive Representations\n");
+    printf("  front end + theory layer + AIR lowering (ends at .air; the native backends are separate programs)\n");
 }
 
 // Linux getrlimit/setrlimit: resource 3 = RLIMIT_STACK, rlim_t = ulong.

@@ -3,10 +3,12 @@
 What a Pride program may use if it is meant to **compile and lower**, as opposed
 to merely parse. Read this before `SYNTAX.md` if you are writing real code.
 
-> **Nothing runs yet.** The execution step this document used to describe was
-> deleted at the `.air` boundary (round 15, `docs/design/FRONTEND_150K.md`).
-> "Proven" below now means *checked and lowered to a module that verifies* —
-> not executed.
+> **Status note (0.0.1-alpha.1).** Everything below is written against the
+> retired AIR 3.1 pipeline and is kept as history; the current pipeline is
+> `.pie → AIR 4 → LAIR → aireval`, described in `RUNNING.md`. Under it,
+> "proven" means *lowered to a module that verifies*, and a value can also be
+> computed by the AIR 4 interpreter (`./pride-run FILE.pie FN 0 8`) — but no
+> native backend exists, so nothing starts a process.
 
 Every claim below is tied to a file in this repository that the gate
 (`tests/air3/gate.sh`) checks, so it can be re-checked rather than believed.

@@ -32,21 +32,46 @@ ci/README.md                    # this file
    - *Or do nothing*: the script's default path downloads the official
      `c3lang/c3c v0.8.7` release from GitHub and normalizes its layout.
 
+## The version rule
+
+`VERSION` at the repository root is the canonical number. The front end carries
+it as a C3 constant (`pfront/pfront_main.c3`, `PRIDE_VERSION`), the AIR tools are
+stamped from the file at build time, and the launchers read it at run time.
+`make test-version` (part of `make test`) fails when the copies disagree, and
+`--version` on all five tools is checked against it.
+
+- A **prerelease** tag (anything with a `-`, e.g. `0.0.1-alpha.1`) must equal
+  `VERSION` exactly; the release workflow refuses to publish otherwise.
+- A **nightly** tag (`x.y.z`) is machine-cut on a commit that does not touch
+  `VERSION`, so there the mismatch is recorded in `BUILD_INFO.txt`, not fatal.
+  Bump `VERSION` in the commit that means to change the number.
+
 ## What happens
 
 ```
 push to main / PR
-  └─ ci.yml: build pfrontc + air4, run gates
-       gates: test-pfront-air4, test-pfront (hardening + parser depth guard), AIR make test,
-              roundtrip, test-runtime; coverage reported, never blocking
+  └─ ci.yml: build pfrontc + air4 + aireval, run gates
+       gates: test-version, test-pfront-air4 (fixtures + value tables),
+              `make test` (conformance, optimizer gate, formatter, grown,
+              tokei, ABI gate, vision, hardening, runtime), AIR make test,
+              roundtrip, and `pride-run` computing fib(10) = 55;
+              coverage reported, never blocking
        green + push to main
          └─ ci/nightly.sh tags the next x.x.x (first run: 0.1.0)
               └─ release.yml on that tag: rebuild + same gates
                    └─ GitHub Release "x.y.z" with
                         pridec-x.y.z-linux-x86_64.tar.gz   (pfrontc, air4,
-                                                            pieparser,
-                                                            BUILD_INFO,
-                                                            coverage.txt)
+                                                            aireval, pieparser,
+                                                            pride-run, VERSION,
+                                                            stdlib/, docs/pride/,
+                                                            examples/, LICENSE,
+                                                            README, CHANGELOG,
+                                                            BUILD_INFO, coverage)
+                          unpacked in a scratch dir and smoke-tested before
+                          publishing: every --version must match VERSION,
+                          a stdlib-importing example must compile, and
+                          `pride-run examples/fib.pie fib 0 10` must end at
+                          @fib(10) = 55
                         pridec-x.y.z-linux-x86_64.tar.gz.sha256
 ```
 

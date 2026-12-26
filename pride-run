@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+# pride-run — one command from .pie source to an evaluated value.
+#
+#   pride-run FILE.pie FN [LO HI]      sweep FN over LO..HI (default 0..8)
+#   pride-run --version
+#
+# The path it walks is the whole compiler as it exists today:
+#
+#   pfrontc FILE.pie -o FILE.air     front end: parse, resolve, type, emit AIR 4
+#   air4 lower FILE.air > FILE.lair  middle end: AIR 4 -> LAIR (verified)
+#   aireval FILE.lair FN LO HI       evaluate a one-parameter function
+#
+# The value comes from the AIR 4 interpreter, not from native code: there is no
+# backend in this tree yet, and this script does not pretend otherwise. What it
+# removes is the three-step incantation between you and a number.
+#
+# Options before the positional arguments are passed to the front end:
+#   -I DIR        add a module search root (repeatable)
+#   --keep        keep the generated .air/.lair and print their paths
+set -euo pipefail
+
+root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+version=$(cat "$root/VERSION" 2>/dev/null || echo unknown)
+
+usage() {
+  cat <<'USAGE'
+usage: pride-run FILE.pie FN [LO HI] [front-end options]
+       pride-run --version
+
+Compiles FILE.pie to AIR 4, lowers it to LAIR, and evaluates FN (one integer
+parameter) over the inclusive sweep LO..HI, printing `FN(x) = value` per input.
+
+Options before FILE.pie:
+  -I DIR      add a module search root, repeatable (defaults: . and ./stdlib)
+  --keep      keep the generated .air and .lair, and print where they went
+  --version   print the version and exit
+  --help      this message
+
+The evaluator is AIR 4's interpreter, not a native backend: a program that
+needs memory, syscalls or effects will lower but not evaluate here.
+USAGE
+}
+
+find_tool() { # name
+  local name=$1 candidate
+  for candidate in "$root/$name" "$root/AIR/build/$name"; do
+    if [ -x "$candidate" ]; then printf '%s\n' "$candidate"; return 0; fi
+  done
+  if command -v "$name" >/dev/null 2>&1; then command -v "$name"; return 0; fi
+  return 1
+}
+
+roots=()
+keep=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --version|-V) printf 'pride-run (Pridec) %s\n' "$version"; exit 0 ;;
+    --help|-h) usage; exit 0 ;;
+    --keep) keep=1; shift ;;
+    -I) [ $# -ge 2 ] || { echo "pride-run: -I needs a directory" >&2; exit 2; }
+        roots+=(-I "$2"); shift 2 ;;
+    -I*) roots+=("$1"); shift ;;
+    --) shift; break ;;
+    -*) echo "pride-run: unknown option $1 (front-end options go before FILE.pie)" >&2; exit 2 ;;
+    *) break ;;
+  esac
+done
+
+if [ $# -lt 2 ]; then usage >&2; exit 2; fi
+src=$1 fn=$2 lo=${3:-0} hi=${4:-8}
+case "$fn" in @*) ;; *) fn="@$fn" ;; esac  # LAIR names functions with a sigil
+[ -f "$src" ] || { echo "pride-run: no such file: $src" >&2; exit 2; }
+
+pfrontc=$(find_tool pfrontc) || { echo "pride-run: cannot find pfrontc beside $root or on PATH" >&2; exit 2; }
+air4=$(find_tool air4)        || { echo "pride-run: cannot find air4 beside $root or on PATH" >&2; exit 2; }
+aireval=$(find_tool aireval)  || { echo "pride-run: cannot find aireval beside $root or on PATH" >&2; exit 2; }
+
+# The standard library ships beside the tools; "." stays first so a program's
+# own directory wins, exactly as the front end's default order does.
+[ ${#roots[@]} -gt 0 ] || roots=(-I .)
+[ -d "$root/stdlib" ] && roots+=(-I "$root/stdlib")
+
+work=$(mktemp -d)
+cleanup() { [ "$keep" = 1 ] || rm -rf "$work"; }
+trap cleanup EXIT
+air="$work/$(basename "${src%.pie}").air"
+lair="$work/$(basename "${src%.pie}").lair"
+
+if ! out=$("$pfrontc" --plain --quiet "$src" "${roots[@]}" -o "$air" 2>&1); then
+  printf '%s\n' "$out" >&2
+  echo "pride-run: the front end refused $src" >&2
+  exit 1
+fi
+if [ ! -s "$air" ]; then
+  printf '%s\n' "$out" >&2
+  echo "pride-run: no AIR written for $src" >&2
+  exit 1
+fi
+
+if ! "$air4" lower "$air" > "$lair"; then
+  echo "pride-run: air4 could not lower $air" >&2
+  exit 1
+fi
+
+if [ "$keep" = 1 ]; then
+  printf 'pride-run: kept %s and %s\n' "$air" "$lair" >&2
+fi
+exec "$aireval" "$lair" "$fn" "$lo" "$hi"

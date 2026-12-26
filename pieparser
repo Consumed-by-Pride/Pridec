@@ -24,5 +24,10 @@ for arg in "$@"; do
     usage
     exit 0
   fi
+  if [[ "$arg" == --version || "$arg" == -V ]]; then
+    echo "pieparser (Pridec) $(cat "$root/VERSION" 2>/dev/null || echo unknown)"
+    echo "  .pie -> AIR 4.0 entry point; parsing, resolution and diagnostics are Pfront's"
+    exit 0
+  fi
 done
 exec "$root/pfrontc" --emit-air4 "$@"
