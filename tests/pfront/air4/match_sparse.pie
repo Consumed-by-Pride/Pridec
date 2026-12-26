@@ -1,0 +1,14 @@
+-- C9 control: a run that is not consecutive (0, 2, 4, 6) is NOT a dense
+-- ordinal set — the value does not name the arm — so these keep the linear
+-- equality chain. The multi-arm literal match with a hole must not be turned
+-- into a search, or the missing values would pick a neighbouring arm.
+fn sparse : i64 -> i64
+| x -> match x
+  | 0 -> 10
+  | 2 -> 12
+  | 4 -> 14
+  | 6 -> 16
+  | _ -> 0
+
+fn main : i64 -> i64
+| n -> sparse(n)

@@ -37,10 +37,17 @@ build/optimize: tests/optimize.cpp src/optimize.hpp $(LIB)
 build/facts: tests/facts.cpp src/facts.hpp $(LIB)
 	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(FLAGS) -MF build/facts.bin.d $< $(LIB) $(LDFLAGS) -o $@
 
+# tests/aireval.cpp is a tool, not a test: it evaluates an emitted program so
+# emitter shapes can be compared on results instead of on text. Built with the
+# rest so it cannot rot, but it is not run by `make test` (there is nothing to
+# run it against until a fixture is named).
+build/aireval: tests/aireval.cpp src/optimize.hpp $(LIB)
+	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(FLAGS) -MF build/aireval.bin.d $< $(LIB) $(LDFLAGS) -o $@
+
 build/incremental build/stream: build/%: tests/%.cpp $(LIB)
 	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(FLAGS) $< $(LIB) $(LDFLAGS) -o $@
 
-test: all build/stream build/document build/abi build/behavior build/syntax-test build/incremental build/optimize build/facts
+test: all build/stream build/document build/abi build/behavior build/syntax-test build/incremental build/optimize build/facts build/aireval
 	./build/syntax-test
 	./build/incremental
 	./build/stream

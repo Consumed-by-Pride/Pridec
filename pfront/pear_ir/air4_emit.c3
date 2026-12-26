@@ -6164,11 +6164,168 @@ fn void bind_pat_idents(Ctx* c, Node* pat, Val sv)
     }
 }
 
+// ── dense match dispatch ────────────────────────────────────────────────────
+
+// The single integer a pattern pins the scrutinee to, when it pins exactly one.
+fn bool pat_pin(Node* pat, long* out)
+{
+    if (pat == null || pat.kind != Nk.N_PAT_LITERAL || pat.child_count < 1) { return false; }
+    Node* lit = pat.children[0];
+    if (lit == null) { return false; }
+    if (lit.kind != Nk.N_EXPR_INT && lit.kind != Nk.N_EXPR_CHAR) { return false; }
+    // A width-annotated literal (`5u8`) converts the comparison; that is a
+    // typed test, not a dense ordinal, so it keeps the linear chain.
+    if (lit.p.width != 0) { return false; }
+    *out = (long)lit.p.ival;
+    return true;
+}
+
+// C9: a run of arms pinned to the consecutive values base..base+n-1 does not
+// need one equality test per arm — the value IS the arm ordinal, so a balanced
+// binary search reaches the arm in ceil(log2 n) compares (3 for 8 arms instead
+// of up to 8) and costs n-1 splits instead of n equalities.
+//
+// Only a guard-free run of untyped integer/char literal arms qualifies: ranges,
+// guards, wildcards and variant patterns do not name one value each, so they
+// are not part of the run. A run only ever becomes a PREFIX of the search:
+// the arms before it must be exactly the values it claims (so the run's
+// ordinals really are the values), and the arms after it — a `_` default, a
+// range, anything — stay on the linear chain in the search's miss branch. That
+// keeps first-match-wins intact: values inside the span can only match the run
+// (each is one arm's exact value), and everything else falls through.
+fn int match_dense_run(Node* m, long* base)
+{
+    if (m == null || m.child_count < 5) { return 0; } // scrutinee + 4 arms
+    int count = (int)m.child_count - 1;
+    long first = 0;
+    int n = 0;
+    for (int i = 0; i < count; i++)
+    {
+        Node* arm = m.children[i + 1];
+        if (arm == null || arm.kind != Nk.N_MATCH_ARM || arm.child_count != 2) { break; }
+        long v;
+        if (!pat_pin(arm.children[0], &v)) { break; }
+        if (n == 0) { first = v; }
+        else if (v != first + (long)n) { break; }
+        n++;
+    }
+    if (n < 4) { return 0; }
+    *base = first;
+    return n;
+}
+
+// The search proper: `%off` is `sv - base`, already known to be < n, so the
+// leaves below are the arms and no bound test is needed anywhere.
+fn void emit_dense_search(Ctx* c, Node* m, int i, int j, char* off, TyInfo t, Dest d)
+{
+    if (c.err != null) { return; }
+    if (j - i == 1)
+    {
+        Node* arm = m.children[i + 1];
+        region_push(c);
+        if (c.err != null) { region_pop(c); return; }
+        emit_end(c, arm.children[1], d);
+        region_pop(c);
+        return;
+    }
+    int mid = i + (j - i) / 2;
+    Val piv = val_lit((ulong)mid, t, true);
+    Val split = emit_cmp(c, (int)Tk.TOKEN_LT, val_name(off, t), piv, null, m.children[mid + 1]);
+    if (c.err != null) { return; }
+    char[160] ss;
+    val_str(&split, &ss[0], 160);
+    emit_indent(c);
+    emit_s(c, "if ");
+    emit_s(c, &ss[0]);
+    emit_s(c, " {\n");
+    c.depth++;
+    emit_dense_search(c, m, i, mid, off, t, d);
+    c.depth--;
+    emit_indent(c);
+    emit_s(c, "} else {\n");
+    c.depth++;
+    emit_dense_search(c, m, mid, j, off, t, d);
+    c.depth--;
+    emit_indent(c);
+    emit_s(c, "}\n");
+    c.terminated = true;
+}
+
+fn void emit_match_dense(Ctx* c, Node* m, int n, long base, Val sv, Dest d)
+{
+    if (c.err != null) { return; }
+    int count = (int)m.child_count - 1;
+    TyInfo t = sv.ty.set ? sv.ty : ty_default();
+    Val basev = val_lit((ulong)base, t, true);
+    Val nv = val_lit((ulong)n, t, true);
+    char[160] svs;
+    char[160] bs;
+    char[160] ns;
+    val_str(&sv, &svs[0], 160);
+    val_str(&basev, &bs[0], 160);
+    val_str(&nv, &ns[0], 160);
+    char* off = fresh(c, null);
+    if (c.err != null) { return; }
+    char* in = fresh(c, null);
+    if (c.err != null) { return; }
+    // One span test replaces every out-of-range arm test: `ult` on the offset
+    // is false for values below base (the subtraction wraps to a huge width
+    // value) and for values above the last arm.
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, off);
+    emit_s(c, " = sub(");
+    emit_s(c, &svs[0]);
+    emit_s(c, ", ");
+    emit_s(c, &bs[0]);
+    emit_s(c, ");\n");
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, in);
+    emit_s(c, " = ult(%");
+    emit_s(c, off);
+    emit_s(c, ", ");
+    emit_s(c, &ns[0]);
+    emit_s(c, ");\n");
+    emit_indent(c);
+    emit_s(c, "if %");
+    emit_s(c, in);
+    emit_s(c, " {\n");
+    c.depth++;
+    emit_dense_search(c, m, 0, n, off, t, d);
+    c.depth--;
+    emit_indent(c);
+    emit_s(c, "} else {\n");
+    c.depth++;
+    if (n == count)
+    {
+        emit_line(c, "trap;");
+    }
+    else
+    {
+        emit_match_arms(c, m, n, sv, d);
+    }
+    c.depth--;
+    emit_indent(c);
+    emit_s(c, "}\n");
+    c.terminated = true;
+}
+
 // ── match ───────────────────────────────────────────────────────────────────
 
 fn void emit_match_arms(Ctx* c, Node* m, int idx, Val sv, Dest d)
 {
     if (c.err != null) { return; }
+    if (idx == 0)
+    {
+        long base;
+        int dense_n = match_dense_run(m, &base);
+        if (dense_n != 0)
+        {
+            emit_match_dense(c, m, dense_n, base, sv, d);
+            return;
+        }
+    }
     int count = (int)m.child_count - 1;
     if (idx >= count)
     {

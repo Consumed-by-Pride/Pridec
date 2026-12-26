@@ -553,6 +553,9 @@ tests/pfront/air4/do_while.pie	3	2	3	2	5	3	0	0
 tests/pfront/air4/eq_u32.pie	1	1	0	0	0	0	0	0
 tests/pfront/air4/floats.pie	7	7	0	0	0	0	0	0
 tests/pfront/air4/if_u32.pie	1	1	0	0	0	0	0	0
+tests/pfront/air4/match_dense.pie	10	9	0	0	0	0	0	0
+tests/pfront/air4/match_sparse.pie	5	5	0	0	0	0	0	0
+tests/pfront/air4/match_tail.pie	7	6	0	0	0	0	0	0
 tests/pfront/air4/mul_u32.pie	1	1	0	0	0	0	0	0
 tests/pfront/air4/ptrs.pie	8	8	0	0	0	0	0	0
 tests/pfront/air4/signed_lt_i32.pie	1	1	0	0	0	0	0	0

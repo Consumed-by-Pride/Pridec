@@ -22,7 +22,7 @@ after the C0 fix (`143bedc`); every OPT number below is post-fix._
 | C6 | Load GVN/CSE | exp03 | hot loops | M | med (aliasing) | **done 2026-12-25** (`forward_memory` opaque-base keys + `pure(addr)`) |
 | C7 | Divmod-pair fusion + helper specialization | exp06, exp04 | formatting/indexing | M | low | open (backend bring-up) |
 | C8 | Aggregate/array params: no stack copies | exp08, exp03 | ABI — **decide before freeze!** | M | med | **decided 2026-12-25** (ptr+extent, elide read-only copies); impl. with backend |
-| C9 | Match emission as range tree / switch | exp02, exp17 | dispatch | M | low | open (backend bring-up) |
+| C9 | Match emission as range tree / switch | exp02, exp17 | dispatch | M | low | **done 2026-12-25** (consecutive literal arms → one span test + balanced `slt` search) |
 | C10 | Loop-invariant code motion (LAIR opt) | exp15 | loops | M | low | **done 2026-12-25** (`hoist_invariants`) |
 | C11 | Integer reassociation (depth reduction) | exp16, exp01 | ILP | S–M | low (mod 2⁶⁴) | **done 2026-12-25** (`rebalance_chain`) |
 | C12 | `assume` honesty + emission cost report | exp11 | dev UX | S | none | done (`air4 stats` + W4062-W4064 advisories) |
@@ -254,6 +254,54 @@ fails on wrong answers; keep new passes covered by it.
   if-chain (8×`eq`), while the frontend already built decision trees.
   Emit a balanced range tree (`ult` splits, ≤ ⌈log₂n⌉ compares) or add a
   switch op. _Test:_ exp02 match OPT compares ≤3 worst-case.
+  **Done 2026-12-25: a run of consecutive literal arms is a search, not a
+  chain.** `match_dense_run` (`pfront/pear_ir/air4_emit.c3`) accepts the
+  longest PREFIX of arms whose patterns pin one untyped integer/char
+  literal each, at consecutive values `base..base+n-1`, `n ≥ 4`, no
+  guards. That run is dispatched by `emit_match_dense`: `%off = sub(x,
+  base)`, one unsigned span test `ult(%off, n)`, then
+  `emit_dense_search` — a balanced binary search on `%off < mid`, whose
+  leaves ARE the arm bodies. Everything else — a gap in the values, a
+  range arm, a guard, a typed literal, a variant pattern — keeps the
+  linear chain, because those do not name one value per arm: a search
+  over a partition that is not total would run a different arm than the
+  chain does, and that is the one failure a shape test cannot see.
+  The run is only ever the FRONT of the match: values inside the span can
+  only match the run (each is one arm's exact value), so the tree's miss
+  branch is the chain for the arms after the run — the `_` default, a
+  range tail, anything — emitted once, at the span test. First-match-wins
+  is preserved by construction.
+  Static cost: `n-1` splits + 2 (`sub`, `ult`) instead of `n` equalities
+  — **+1 binding** per run, and no join/transfer/callis change at all,
+  because the tree branches in place (every side still ends in the
+  block's dest). Dynamic: `⌈log₂ n⌉ + 2` blocks per dispatch instead of
+  up to `n + 2`.
+  Measured with the new `AIR/tests/aireval.cpp`, which lowers and EXECUTES
+  an emitted program, so these are results, not text: the 8-arm
+  `match_dense.pie` returns 100..107 for 0..7 and the `_` arm for 8, -1
+  and -2, and an 18-input sweep executes **60 blocks instead of 134**; the
+  corpus fixture `legacy/tests/lowering/c09_match_dense.pie` (4 dense arms
+  + `_`) is **20 steps instead of 24**, same checksum
+  (`0xef7803b800e81e20`). Edge shapes were diffed old-vs-new on the same
+  sweeps and all agree: `u8` scrutinee (width masking), base `-3`
+  (negative span), and `i32` arms at `2147483644..2147483647` (a value
+  past the top wraps to the `_` arm, not the last arm).
+  Corpus reach, stated plainly: **1 of 815 sources changes**, and it is
+  the fixture named after this item (`c09_match_dense.pie`, +1 binding,
+  baseline row `5 5` → `6 5`). The opt gate stays at joins 2709→1511,
+  transfers 4057→3085, callis 72→56 with movement 2816 → **2819**, and
+  663 → 666 rows (the three new fixtures). This language dispatches through
+  clause sets (`fn f | 0 -> ...`) at least as often as through `match`,
+  and no clause set in the corpus has ≥ 4 consecutive literal heads, so
+  wiring the same tree to clauses is a change to make when one appears.
+  Tests: `tests/pfront/air4/match_dense.pie` (shape: `sub`+`ult`+7 `slt`,
+  no `eq`), `match_sparse.pie` (control: 0,2,4,6 keeps `eq` and gets no
+  span test), `match_tail.pie` (the run's miss branch reaches a literal
+  arm after the run, then `_`), and eight value tables in
+  `tests/pfront/air4/run.sh` that fail if any input selects a neighbouring
+  arm or the wrong miss branch. Making the span test
+  signed (`ult` → `slt`) fails those tables on `dense(-2)`: a below-span
+  offset wraps to a huge width value, so the test has to be unsigned.
 - **C10 — no loop-invariant motion.** `k*k` stays in the body through
   optimization; static counts identical, dynamic 16× vs 1× — which is
   why count-based gates miss it (block placement is the metric).
@@ -611,6 +659,19 @@ fails on wrong answers; keep new passes covered by it.
   statically larger, dynamically half the dependency depth). Unroll-by-2/4
   with scalar tail in the LAIR optimizer, sequenced last and gated
   behind C12's cost report.
+  _Census 2026-12-25 (not started):_ `tmp/c15/scan_loops.py` counts back
+  edges in the optimized corpus — **2065 loops, mean body 3.36 bindings**
+  (min 1, max 259). Duplicating a 3.4-binding body while deleting one
+  iteration of control (test + increment ≈ 2 bindings) makes the median
+  loop **bigger**, so a default-on factor-2 unroll cannot pass the size
+  rule that every other item was held to; and the depth win the item
+  quotes comes from a SECOND accumulator (dual-accumulate), which is a
+  different transformation from unrolling — unrolling alone leaves the
+  dependency chain exactly as long as the trip count. Both facts want a
+  decision before code: either the size rule gets an exception for
+  measured-latency-bound loops, or C17 waits for the backend, where the
+  trade is visible in real code. `air4 stats` (C12) and the new
+  `tests/aireval.cpp` step count are the instruments for that argument.
 
 ## Sequencing (from the lab)
 
@@ -621,15 +682,14 @@ fails on wrong answers; keep new passes covered by it.
    (`inline_calls`), ~~C15~~ done (`factor_terms`), ~~C16~~ done
    (rotated do-while, no phase bit).
 2. **With backend bring-up:** C2 (emitter-side bounds elision while
-   facts are in hand), C7 (or backend `divrem`), C9 (range tree).
+   facts are in hand), C7 (or backend `divrem`).
 3. **Optimizer maturity:** ~~C10~~, ~~C11~~, ~~C6~~, ~~C4~~ and ~~C14~~
    done 2026-12-25 — each validated by its HTP pair converging, and the
    last three by corpus movement (2301 → 2813 after C14; the reading
    before the metrics fix was 6847). What is left without a backend:
-   C17 (unroll, sequenced last), and C9 (match → range tree), which is
-   emitter-side
-   and also backend-free but rewrites AIR 4 dispatch, so it has to hold
-   the 497-source corpus and the conformance cases while it moves.
+   C17 (unroll, sequenced last). ~~C9~~ done 2026-12-25 (emitter-side
+   dispatch search; it held the 815-source corpus, the conformance cases
+   and the AIR 4 slice — shape and value — while it moved).
 
 ## What is already good (don't break it)
 

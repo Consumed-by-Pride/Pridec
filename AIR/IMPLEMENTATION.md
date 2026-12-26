@@ -31,6 +31,7 @@ C++23, standard library only. All code lives here, independently of the 3.1 buil
 | `src/write.cpp` | Canonical text for either language. |
 | `src/api.cpp`, `src/main.cpp` | C boundary and CLI client. |
 | `tests/` | C linkage and executable conformance tests. |
+| `tests/aireval.cpp` | Evaluates one function of an emitted program over an argument sweep: lowers the text, then runs it with the optimizer harness's independent oracle. The only way to compare two emitter shapes on RESULTS (and on dynamic step count) instead of on text; `make aireval-tool`. |
 
 An owning module stores names as strings and child bodies as indices into a per-function arena. No references into the caller's input survive a request. AIR and LAIR share scalar instructions, not control semantics: the reader builds lexical bodies for AIR and labeled blocks for LAIR. Verification annotates AIR with operand widths for lowering. Check the resulting graph again independently. No optimization data structures on this path.
 

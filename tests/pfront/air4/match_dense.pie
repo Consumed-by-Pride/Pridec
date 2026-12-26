@@ -1,0 +1,18 @@
+-- C9: arms pinned to consecutive integers are dispatched by a balanced binary
+-- search on `value - base`, not by one equality per arm. 8 arms cost 7 splits
+-- and 3 compares on any path; the `_` arm stays the single fallback branch, so
+-- an out-of-span value reaches it exactly once instead of after 8 tests.
+fn dense : i64 -> i64
+| x -> match x
+  | 0 -> 100
+  | 1 -> 101
+  | 2 -> 102
+  | 3 -> 103
+  | 4 -> 104
+  | 5 -> 105
+  | 6 -> 106
+  | 7 -> 107
+  | _ -> 0
+
+fn main : i64 -> i64
+| n -> dense(n)

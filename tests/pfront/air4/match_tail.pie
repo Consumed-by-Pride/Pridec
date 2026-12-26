@@ -1,0 +1,15 @@
+-- C9: the run is only the FRONT of the match. Values inside 0..3 take the
+-- search; everything else leaves it through the span test and reaches the
+-- arms after the run in source order — here the literal 9, then `_`. A miss
+-- branch wired to the wrong place shows up as 9 → 0 or 4 → 200.
+fn tail : i64 -> i64
+| x -> match x
+  | 0 -> 10
+  | 1 -> 11
+  | 2 -> 12
+  | 3 -> 13
+  | 9 -> 90
+  | _ -> 0
+
+fn main : i64 -> i64
+| n -> tail(n)

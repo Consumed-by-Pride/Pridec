@@ -168,11 +168,18 @@ pieparser: $(BINARY)
 air4-checker:
 	$(MAKE) -C AIR build/air4
 
+# tests/aireval.cpp runs an emitted AIR program (lowered, then evaluated by the
+# optimizer harness's independent oracle). It is what lets the AIR 4 slice
+# assert RESULTS, not just text, for anything the emitter changes.
+aireval-tool:
+	$(MAKE) -C AIR build/aireval
+
 # Optional AIR 4 vertical slice. The checker is built here, not assumed to
 # exist as an ignored workspace artifact or user-provided executable.
-.PHONY: test-pfront-air4
-test-pfront-air4: pieparser air4-checker
-	PIEPARSER=./pieparser PFRONTC=./$(BINARY) AIR4=$${AIR4:-./AIR/build/air4} bash tests/pfront/air4/run.sh
+.PHONY: test-pfront-air4 aireval-tool
+test-pfront-air4: pieparser air4-checker aireval-tool
+	PIEPARSER=./pieparser PFRONTC=./$(BINARY) AIR4=$${AIR4:-./AIR/build/air4} \
+	  AIRVAL=$${AIRVAL:-./AIR/build/aireval} bash tests/pfront/air4/run.sh
 
 # Full corpus gate. This is deliberately separate from the passing slice tests
 # until every clean source in Pfront/conformance lowers and verifies as AIR 4.
