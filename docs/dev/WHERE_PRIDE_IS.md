@@ -1,5 +1,11 @@
 # Where Pride actually is, and what "beating Rust" means from here
 
+> **Historical (2026-12-13, tree `6433ca7`).** Kept because the argument about
+> the missing bottom layer still stands. The numbers in it are not current: the
+> AIR 4 pipeline, the optimizer, and the release packaging have all moved since.
+> For numbers that are checked by a gate, read `docs/dev/ALPHA_ROADMAP.md` and
+> run `make test` — the gates win.
+
 Written 2026-12-13, measured against the tree at `6433ca7`. Every number below is
 a command I ran in this session, not a memory.
 

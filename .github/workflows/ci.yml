@@ -41,13 +41,10 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: bash ci/bootstrap.sh
 
-      - name: Build pfrontc
-        run: make pfrontc
-
-      - name: Build AIR 4 tools
-        run: |
-          make air4-checker
-          make aireval-tool
+      # The whole toolchain: pfrontc, air4, aireval, pieparser. A fresh
+      # clone gets what a release archive carries.
+      - name: Build
+        run: make
 
       - name: Version
         run: |

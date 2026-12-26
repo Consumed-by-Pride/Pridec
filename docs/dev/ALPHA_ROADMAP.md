@@ -1,0 +1,83 @@
+# Roadmap to the alphas — rough, measured, and kept true
+
+Written 2026-12-26 against `c809ae7` (tag-in-waiting `0.0.1-alpha.1`). Every
+number below is a command this session ran. When a number here disagrees with a
+gate, the gate is right and this file gets fixed in the same commit.
+
+The shape of the thing: the front end emits verified AIR 4 and there is an
+interpreter that computes values from it. There is no backend. So the alpha
+series is about making what exists *trustworthy and usable*, not about adding
+language surface — the surface already holds (506/506 coverage, 262/262
+conformance, 261/261 stdlib, 666 sources through the optimizer gate).
+
+---
+
+## alpha.1 — "it is a thing you can download and run"  (**done**, `c809ae7`)
+
+| item | state |
+|---|---|
+| one version number, printed by all five tools | **done** — `VERSION`, `make test-version` |
+| one command from source to a number | **done** — `pride-run`, `make test-run` pins `fib(10)` |
+| an archive that works outside the checkout | **done** — ships `stdlib/`, `aireval`, `pride-run`, docs, examples; smoke-tested before publish |
+| gates a release must pass = gates a merge must pass | **done** — `make test` + AIR suite + fixtures + roundtrip in both workflows |
+
+## alpha.2 — "the surfaces do not lie"  (in progress: 5 left)
+
+| # | item | why it matters | gate that lands with it | state |
+|---|---|---|---|---|
+| 5 | exec-corpus value tables | the only values ever checked are 8 match-dispatch tables; `tests/exec` (96 programs) has no expectations at all | `make test-exec` | **open** — 8 tables |
+| 6 | printer round-trip | `--print-src` is the "nothing is hidden" promise; printed source that no longer lowers makes it a lie | `make test-roundtrip` (floor 709 → **806**) | **done** — 800 pass / 0 fail / 146 skipped |
+| 7 | stdlib warning hygiene | "compiles clean" should mean 0 errors *and* 0 warnings | `make test-stdlib` | **done** — 261/261 compile, 0 errors, 524 warnings (floor 524); the codes are indexed, the count is not yet zero |
+| 8 | error-code index | 142 codes existed and none were documented in `docs/reference/` | `make test-codes` | **done** — 151 codes in `docs/reference/ERRORS.md`, gate fails on drift |
+| 9 | doc truth sweep | `docs/dev/*` carried pre-alpha measurements that read as current | review | **done** — historical banners on `WHERE_PRIDE_IS.md` and `ROADMAP.md`, both pointing here |
+| 10 | `make all` builds the toolchain | a fresh clone should get the five tools, not one | `make` in CI | **done** — `all: toolchain`; both workflows build with plain `make` |
+
+Order: 10 (minutes), 9 (hours), 8, 7, 6, 5 (days). Each item lands with its
+gate; no item lands that trades another gate.
+
+### What item 6 actually was
+
+Round-trip was reported as a type-annotation problem. It was not: the printer
+was emitting source that meant something else. Fourteen defects, each found by
+printing a file, compiling the print, and reading the first diagnostic:
+
+| printed | should have been | cause |
+|---|---|---|
+| `¬p ? ¬q` | `¬ p and ¬ q` | seven infix tokens (`and`, `or`, `as`, `∈`, `@`, `..`, `..=`) had a precedence and no spelling, and `op_text` answers `?` for anything it does not know |
+| `impl AreaArea {` | `impl Area for Pt` | the impl header printed the interface name twice and never the `for` target |
+| `P { P, x: x }` | `P { x }` | a struct pattern's type-path child was printed as a FIELD |
+| `_S { A: a }` | `{ A: a }` | an ANONYMOUS struct pattern has no name; the fallback was printed as one |
+| `fn scale : (Self, i64) -> Self { }` | `fn scale : (Self, i64) -> Self` | every bodyless fn (interface member, `extern`, prelude decl) gained an empty body, and a body kills the signature |
+| `_G<Vec, i64>` | `Vec<i64>` | a generic type's base name was printed as its first ARGUMENT |
+| `type NonNull<T> = (typaram ...)` | `type NonNull<T> = T ∩ ¬null` | the `N_DECL_TYPEPARAM` child was taken for the aliased type |
+| `(fn(A, A) -> A ! [r], A)` | `(A -> A ! [..r], A)` | a fn type with an effect row cannot be written `fn(...)` inside parentheses, and the row's `..` tail was dropped |
+| `..x:(t);y:(t);` | `({ x : i64, y : i64, .. })` | a structural record type printed its resolver signature STRING |
+| `extern fn sink() -> i64 -> ()` | `extern fn sink : i64 -> () ! [IO]` | the colon spelling of an extern signature printed its parameters twice |
+| `if c {} .m()` | `(if c {}).m()` | block-shaped expressions and struct literals needed parentheses as postfix receivers |
+| `while c then f(a, b)` | same | a `then` body is an expression, but was printed as a block, turning one call into three statements |
+| `os.linux;` + args | `os.linux.memmove(...)` | same defect, in `stdlib/fmt.pie` |
+| `}; \| 2 -> ...` | `} \| 2 -> ...` | the brace form refuses a `;` after a block-bodied match arm |
+
+Two guards came out of it that outlive the fixes: `make test-roundtrip` is now
+part of `make test` (it was a CI-only gate), and
+`tests/pfront/test_printer_operators.py` holds `sp_prec` and `op_text` together,
+so an operator added to one and not the other fails in the harness rather than
+in a printed file.
+
+## alpha.3 — "the language, documented like a language"
+
+- Error-message quality pass: every code reachable from a corpus case, with the
+  case named in the index. (Follows 8.)
+- `docs/pride/SYNTAX.md` reconciled with what the front end actually accepts;
+  today the emitter is the authority and the doc trails it.
+- Conformance growth: 262 cases is what the corpus holds, not what the language
+  is; grow toward the effect/row/modal corners the theory passes were built for.
+- Compile-speed budget: `--time-passes` exists, nothing asserts a number.
+
+## beta gate — "a program is a process"
+
+- A backend that consumes AIR 4/LAIR (the retired AIR 3.1 chain is history).
+- `tests/exec` value tables become native-execution tests: same expectations,
+  real processes, `aireval` demoted to the reference implementation.
+- Then, and only then, the README's "FASTER THAN RUST" clause has something to
+  measure.

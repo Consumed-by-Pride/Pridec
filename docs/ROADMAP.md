@@ -4,6 +4,13 @@
 read §1–§4 before touching code. Every number here was measured, not estimated.
 Every number has the command that produces it.
 
+> **Status (2026-12-26).** The phase plan below is the long view and still
+> governs priority. Its numbers are from `54f179b` (2026-12-13) and have moved:
+> the optimizer is no longer two passes (the corpus gate reports movement 2791
+> bindings over 666 sources), the front end holds 506/506 lowering coverage and
+> 262/262 conformance, and the AIR 4 interpreter can compute values. The
+> near-term, gate-checked plan is `docs/dev/ALPHA_ROADMAP.md`.
+
 Last measured: `54f179b`, 2026-12-13.
 
 ---

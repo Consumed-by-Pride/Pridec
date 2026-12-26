@@ -108,6 +108,25 @@ fn char* op_text(int op)
          operator now has an explicit case.
         */
         case TOKEN_TILDE:         return "~";
+        // Keywords used as infix operators, and the operators that only appear
+        // in a few corners of the grammar. Every token `sp_prec` assigns a
+        // precedence to needs a spelling here, or the printer emits `?` and the
+        // round-trip re-parses an undefined name: `¬ p and ¬ q` printed as
+        // `¬p ? ¬q`. `tests/pfront/test_printer_operators.py` holds the two
+        // lists together so the next operator cannot repeat it.
+        case TOKEN_KW_AND:        return "and";
+        case TOKEN_KW_OR:         return "or";
+        case TOKEN_KW_AS:         return "as";
+        case TOKEN_ELEMENT:       return "\u2208";
+        case TOKEN_AT:            return "@";
+        case TOKEN_DOTDOT:        return "..";
+        case TOKEN_DOTDOTEQ:      return "..=";
+        // `¬` is type negation in a type position and a prefix `not` in an
+        // expression; either way it is the token that was written, and a
+        // printer that answers "?" invents a character the language does not
+        // have (re-parse then reports an undefined name on a line that looks
+        // like a typo). `tests/pfront/141_unary_operands.pie` was the case.
+        case TOKEN_NEGATION:      return "\u00ac";
         default:                  return "?";
     }
 }
@@ -484,6 +503,22 @@ fn void SrcOut.putn(SrcOut* o, char* s, usz n)
     for (usz i = 0; i < n; i++) { o.putb(s[i]); }
 }
 
+// Unsigned decimal. `put_int` takes a signed value, so an unsigned literal
+// above INT64_MAX would come out negated; this prints the bits as written.
+fn void SrcOut.put_uint(SrcOut* o, ulong u)
+{
+    char[32] tmp;
+    int n = 0;
+    if (u == 0) { o.putb('0'); return; }
+    while (u > 0 && n < 31)
+    {
+        tmp[n] = (char)('0' + (char)(u % 10));
+        u = u / 10;
+        n = n + 1;
+    }
+    while (n > 0) { n = n - 1; o.putb(tmp[n]); }
+}
+
 fn void SrcOut.put_int(SrcOut* o, long v)
 {
     char[32] tmp;
@@ -617,6 +652,15 @@ fn int sp_prec(int op)
     }
 }
 
+// Is this node a type? Same ordinal range check the stats pass uses; kept
+// local so the printer does not depend on which translation unit is linked.
+fn bool is_type_node(Node* n)
+{
+    if (n == null) { return false; }
+    int ki = (int)n.kind;
+    return ki >= (int)Nk.N_TY_NAME && ki <= (int)Nk.N_TY_REFINE;
+}
+
 // Precedence of a node used as an operand. Anything that is not a binary
 // operator binds tighter than every binary operator, so it never needs
 // parentheses.
@@ -633,6 +677,23 @@ fn int sp_node_prec(Node* n)
      this and both are needed.
     */
     if (n.kind == Nk.N_EXPR_CAST) { return 14; }
+    /*
+     A STRUCT LITERAL is 99: one below the postfix level, so a receiver that is
+     a struct literal gets the parentheses `(Pt { x: 3 }).x` the parser needs,
+     while a struct literal standing on its own, or as a plain operand, keeps
+     the spelling it had. Printed bare, `wide(Pt { x: 3 }).y` re-parsed as a
+     call whose argument list closed at the wrong brace (E1030, probe.pie).
+    */
+    if (n.kind == Nk.N_EXPR_STRUCT_LIT) { return 99; }
+    /*
+     A block-shaped expression is 99 for the same reason: `if c { a } else { b }
+     .method()` binds the dot to the WHOLE if-expression in source, but printed
+     bare the receiver ended at the `}` and the re-parse read the postfix as a
+     stray token (E1050, m01_value_receiver_shapes.pie). At 99 the postfix
+     contexts parenthesise it as `(if ... { } else { }).method()`.
+    */
+    if (n.kind == Nk.N_EXPR_IF || n.kind == Nk.N_EXPR_MATCH
+        || n.kind == Nk.N_BLOCK) { return 99; }
     return 100;
 }
 
@@ -670,7 +731,34 @@ fn char* sp_name(Node* n, pfront_core::Interner* it)
 // are re-emitted as a suffix when the parser recorded them.
 fn void sp_int_literal(Node* n, SrcOut* o)
 {
-    o.put_int((long)n.p.ival);
+    /*
+     `p.ival` is an ulong, so BOTH readings live in it and the node has to say
+     which one it is a literal of. Printing every value through put_int
+     reinterpreted the bits as signed: `18446744073709551615u64` came out as
+     `-1u64`, a different constant that happened to typecheck, so no gate
+     complained. Unsigned values print unsigned.
+
+     INT64_MIN is the other shape that cannot be written as one literal: the
+     magnitude overflows the signed range before the negation is applied, which
+     is why stdlib/math/consts.pie spells it `-9223372036854775807i64 - 1i64`.
+     The folded value has to be spelled the same way or re-parsing refuses the
+     file with E3034 ("constant expression overflows").
+    */
+    ulong u = n.p.ival;
+    if (!n.p.is_signed && n.p.width != 0)
+    {
+        o.put_uint(u);
+    }
+    else if ((long)u == -9223372036854775807L - 1)
+    {
+        o.tok("(-9223372036854775807 - 1)");
+        if (n.p.width != 0) { o.tok(n.p.is_signed ? "i64" : "u64"); }
+        return;
+    }
+    else
+    {
+        o.put_int((long)u);
+    }
     if (n.p.width != 0)
     {
         o.putb(n.p.is_signed ? 'i' : 'u');
@@ -987,7 +1075,12 @@ fn void sp_expr(Node* n, pfront_core::Interner* it, int min_prec, SrcOut* o)
                      the array literal, not of any statement around it. Dropping
                      it lost the operand types of every IRDL rule.
                     */
-                    if (el.type_ann != null)
+                    // ONLY for the bare-name form the IRDL rules write. On any
+                    // other element the annotation is the RESOLVED type, not
+                    // source syntax: printing it produced
+                    // `[&q as ShapeDyn : ShapeDyn, ...]`, which the parser then
+                    // refused to close (E1042).
+                    if (el.type_ann != null && el.kind == Nk.N_EXPR_IDENT)
                     {
                         o.tok(" : ");
                         sp_type(el.type_ann, it, o);
@@ -1034,8 +1127,15 @@ fn void sp_expr(Node* n, pfront_core::Interner* it, int min_prec, SrcOut* o)
             o.tok("while ");
             sp_expr(n.children[0], it, 0, o);
             o.tok(" ");
-            if (n.child_count > 1) { sp_block_inline(n.children[1], it, o); }
-            else { o.tok("{ }"); }
+            /*
+             The body of `while c then s` is an EXPRESSION, not a block. Feeding
+             it to sp_block_inline printed its children as if they were the
+             statements of a block -- `os.linux.memmove(a, b, c)` became three
+             lines (`os.linux;`, `a as ptr;`, `c as u64;`) and the call vanished
+             (stdlib/fmt.pie). A body that is not a block is wrapped instead,
+             which is what sp_if_arm already does for `if`.
+            */
+            sp_if_arm(n.child_count > 1 ? n.children[1] : null, it, o);
         }
         case N_EXPR_FOR:
         {
@@ -1044,14 +1144,12 @@ fn void sp_expr(Node* n, pfront_core::Interner* it, int min_prec, SrcOut* o)
             o.tok(" in ");
             if (n.child_count > 1) { sp_expr(n.children[1], it, 0, o); }
             o.tok(" ");
-            if (n.child_count > 2) { sp_block_inline(n.children[2], it, o); }
-            else { o.tok("{ }"); }
+            sp_if_arm(n.child_count > 2 ? n.children[2] : null, it, o);
         }
         case N_EXPR_LOOP:
         {
             o.tok("loop ");
-            if (n.child_count > 0) { sp_block_inline(n.children[0], it, o); }
-            else { o.tok("{ }"); }
+            sp_if_arm(n.child_count > 0 ? n.children[0] : null, it, o);
         }
         case N_EXPR_MATCH:
         {
@@ -1077,11 +1175,17 @@ fn void sp_expr(Node* n, pfront_core::Interner* it, int min_prec, SrcOut* o)
                     sp_expr(guard.children[0], it, 0, o);
                 }
                 o.tok(" -> ");
-                if (arm.child_count > 0)
-                {
-                    sp_expr(arm.children[arm.child_count - 1], it, 0, o);
-                }
-                o.tok(";");
+                Node* body = arm.child_count > 0 ? arm.children[arm.child_count - 1] : null;
+                if (body != null) { sp_expr(body, it, 0, o); }
+                /*
+                 NO `;` after an arm whose body is a brace block. The brace form
+                 accepts `| p -> { ... } | q -> ...` and refuses
+                 `| p -> { ... }; | q -> ...` -- "expected '}' to close match" on
+                 the arm AFTER a block-bodied one, which is exactly how the
+                 layout-form sources print (39_rpn_eval.pie, 90_interpreter.pie,
+                 x11_actor_protocol.pie).
+                */
+                if (body == null || body.kind != Nk.N_BLOCK) { o.tok(";"); }
             }
             o.tok(" }");
         }
@@ -1243,8 +1347,16 @@ fn void sp_expr(Node* n, pfront_core::Interner* it, int min_prec, SrcOut* o)
             }
             else if (n.type_ann != null) { sp_type(n.type_ann, it, o); }
             else { o.tok("u8"); }
+            /*
+             The field name is NOT a child: parse_offsetof keeps it in name_id
+             (there is no subtree for a name). Printing children alone produced
+             `offsetof(Vec3f, )`, which the parser rejects -- on a builtin whose
+             whole point is to be spelled out in the IR.
+            */
             o.tok(", ");
-            if (n.child_count > 1) { sp_expr(n.children[1], it, 0, o); }
+            char* fld = sp_name(n, it);
+            if (fld != null) { o.tok(fld); }
+            else if (n.child_count > 1) { sp_expr(n.children[1], it, 0, o); }
             else if (n.child_count == 1) { sp_expr(n.children[0], it, 0, o); }
             o.tok(")");
         }
@@ -1267,7 +1379,7 @@ fn void sp_expr(Node* n, pfront_core::Interner* it, int min_prec, SrcOut* o)
             if (nm != null) { o.tok(nm); o.tok(" = "); }
             if (n.child_count > 0) { sp_expr(n.children[0], it, 0, o); }
             o.tok(" ");
-            if (n.child_count > 1) { sp_block_inline(n.children[1], it, o); }
+            sp_if_arm(n.child_count > 1 ? n.children[1] : null, it, o);
         }
         case N_EXPR_IF:
         {
@@ -1367,7 +1479,37 @@ fn void sp_expr(Node* n, pfront_core::Interner* it, int min_prec, SrcOut* o)
             o.tok("comptime ");
             sp_expr(n.children[0], it, 0, o);
         }
-        case N_EXPR_QUOTE:  { o.tok("quote ");  sp_expr(n.children[0], it, 0, o); }
+        case N_EXPR_QUOTE:
+        {
+            /*
+             A quotation carries the SIGIL it was written with in p.op: `quote`,
+             `~Tree`, `~Data`, `~Bytes`. Printing every one of them as `quote`
+             dropped the representation, and -- because the statement then read
+             as an ordinary expression -- turned a quoted fragment into a real
+             one, which the stage checker reported as E3202 "cross-stage
+             variable escape" on a program that was correct (examples/sigils.pie).
+            */
+            switch ((Tk)n.p.op)
+            {
+                case TOKEN_SIGIL_TREE:  o.tok("~Tree ");  break;
+                case TOKEN_SIGIL_DATA:  o.tok("~Data ");  break;
+                case TOKEN_SIGIL_BYTES: o.tok("~Bytes "); break;
+                default:                o.tok("quote "); break;
+            }
+            // Child 0 may be the box environment `[Γ]`; the operand is last.
+            if (n.child_count > 1 && n.children[0].kind == Nk.N_TY_EFFECT_ROW
+                && n.children[0].p.aux == 2)
+            {
+                o.tok("[");
+                for (usz i = 0; i < n.children[0].child_count; i++)
+                {
+                    if (i > 0) { o.tok(", "); }
+                    sp_expr(n.children[0].children[i], it, 0, o);
+                }
+                o.tok("] ");
+            }
+            if (n.child_count > 0) { sp_expr(n.children[n.child_count - 1], it, 0, o); }
+        }
         case N_EXPR_SPLICE: { o.tok("splice "); sp_expr(n.children[0], it, 0, o); }
         case N_EXPR_REIFY:  { o.tok("reify ");  sp_expr(n.children[0], it, 0, o); }
         case N_EXPR_EVAL:   { o.tok("eval ");   sp_expr(n.children[0], it, 0, o); }
@@ -1487,7 +1629,18 @@ fn void sp_call_args(Node** args, usz n, pfront_core::Interner* it, SrcOut* o, u
     for (usz i = from; i < n; i++)
     {
         if (!first) { o.tok(", "); }
-        sp_expr(args[i], it, 0, o);
+        // An argument is printed at the loosest level, so a struct literal in an
+        // argument position needs its parentheses by hand: `f(Pt { x: 3 })`.
+        if (args[i] != null && args[i].kind == Nk.N_EXPR_STRUCT_LIT)
+        {
+            o.tok("(");
+            sp_expr(args[i], it, 0, o);
+            o.tok(")");
+        }
+        else
+        {
+            sp_expr(args[i], it, 0, o);
+        }
         first = false;
     }
 }
@@ -1518,6 +1671,13 @@ fn void sp_effect_row(Node* n, pfront_core::Interner* it, SrcOut* o)
         Node* e = n.children[i];
         if (e.kind == Nk.N_TY_EFFECT_ELEM)
         {
+            /*
+             `p.aux == 1` marks the row's TAIL variable (`..r`). Printing it as
+             a plain element closed the row: `! [..r]` came back as `! [r]`, a
+             different type that the checker then treats as a concrete effect
+             name.
+            */
+            if (e.p.aux == 1) { o.tok(".."); }
             char* nm = sp_name(e, it);
             if (nm != null) { o.tok(nm); }
             if (e.child_count > 0)
@@ -1534,6 +1694,21 @@ fn void sp_effect_row(Node* n, pfront_core::Interner* it, SrcOut* o)
         else { sp_type(e, it, o); }
     }
     o.tok("]");
+}
+
+/*
+ A quantifier's binder (`∀ A . ...`) is an N_DECL_TYPEPARAM, not a type node, so
+ sp_type had no case for it and printed `(typaram /* unprintable type */)` in
+ the middle of the annotation. The binder prints as the name it binds, with its
+ bound if it has one.
+*/
+fn void sp_type_binder(Node* n, pfront_core::Interner* it, SrcOut* o)
+{
+    if (n == null) { o.tok("_"); return; }
+    if (n.kind == Nk.N_TY_NAME || n.kind == Nk.N_TY_GENERIC) { sp_type(n, it, o); return; }
+    char* nm = sp_name(n, it);
+    o.tok(nm != null ? nm : "_");
+    if (n.type_ann != null) { o.tok(" : "); sp_type(n.type_ann, it, o); }
 }
 
 fn void sp_type(Node* n, pfront_core::Interner* it, SrcOut* o)
@@ -1575,8 +1750,52 @@ fn void sp_type(Node* n, pfront_core::Interner* it, SrcOut* o)
     {
         case N_TY_NAME:
         {
-            char* nm = sp_name(n, it);
-            o.tok(nm != null ? nm : "_");
+            /*
+             A STRUCTURAL record type (`{ x : i64, y : i64, .. }`, §11.9) is
+             resolved into a synthesized nominal struct whose NAME is its own
+             signature string -- `..x:(t);y:(t);` -- so the type node is a plain
+             name bound to that declaration. Printing the name put the signature
+             string into the source, where it is not a type at all. The shape is
+             what the source wrote, and the declaration still has the fields, so
+             the shape is what gets printed.
+            */
+            if (n.resolved != null && (n.resolved.flags & pfront_core::NF_STRUCTURAL) != 0)
+            {
+                Node* d = n.resolved;
+                // A record shape is written in parentheses wherever it is a
+                // PARAMETER (`fn f : ({ x : i64, .. }) -> i64`); bare, the
+                // `{` starts a block. Parentheses are always legal around a
+                // type, so both spellings print the same way.
+                o.tok("({ ");
+                bool first = true;
+                for (usz i = 0; i < d.child_count; i++)
+                {
+                    Node* f = d.children[i];
+                    if (f == null || f.kind != Nk.N_DECL_FIELD) { continue; }
+                    if (!first) { o.tok(", "); }
+                    char* fnm = sp_name(f, it);
+                    o.tok(fnm != null ? fnm : "_");
+                    o.tok(" : ");
+                    if (f.type_ann != null) { sp_type(f.type_ann, it, o); }
+                    else { o.tok("()"); }
+                    first = false;
+                }
+                if ((d.flags & pfront_core::NF_OPENROW) != 0) { o.tok(", .."); }
+                o.tok(" })");
+            }
+            else
+            {
+                /*
+                 p.aux == 77 marks a `dyn Shape` trait object: the parser records
+                 the interface name and the marker, with no wrapper node. Printing
+                 the name alone turned a trait object into the bare interface name,
+                 so `as dyn Shape` came back as `as Shape` -- a different type,
+                 silently.
+                */
+                if (n.p.aux == 77) { o.tok("dyn "); }
+                char* nm = sp_name(n, it);
+                o.tok(nm != null ? nm : "_");
+            }
         }
         case N_TY_SELF:   o.tok("Self");
         case N_TY_BOTTOM: o.tok("⊥");
@@ -1657,29 +1876,47 @@ fn void sp_type(Node* n, pfront_core::Interner* it, SrcOut* o)
         }
         case N_TY_FN:
         {
-            // A function TYPE always parenthesises its parameters:
-            //   fn(i64) -> i64      -- one parameter, STILL parenthesised
-            //   fn(i64, i64) -> i64
-            // Only a DECLARATION signature writes a single parameter bare, and
-            // that spelling is handled by sp_fn_signature_type. Emitting
-            // `fn i64 -> i64` here is rejected with E1012.
-            o.tok("fn");
-            usz nparams = n.child_count > 0 ? n.child_count - 1 : 0;
-            o.tok("(");
-            if (nparams == 1)
+            /*
+             Two source spellings reach this kind, and they are NOT
+             interchangeable:
+
+               fn(A, A) -> A            -- the `fn` form, no effect row
+               (A, A) -> A ! [..r]      -- the arrow form, WITH a row
+
+             The `fn(...)` form cannot carry a row inside a parenthesised type:
+             the `! [r]` is read as the effect row of the whole group and the
+             parse dies at the comma ("expected ')' after parenthesised type",
+             E1012, examples/effect_demo.pie and three more). So a function
+             type that has a row is printed in the arrow spelling -- which is
+             also the spelling every source in the corpus uses for it.
+
+             Also here: an arrow form's single parameter is printed bare
+             (`A -> A`), while several parameters keep their parentheses.
+            */
+            usz last = n.child_count;
+            bool has_row = false;
+            while (last > 1 && n.children[last - 1].kind == Nk.N_TY_EFFECT_ROW)
             {
-                Node* p0 = n.children[0];
-                if (p0.kind == Nk.N_TY_TUPLE)
-                {
-                    for (usz i = 0; i < p0.child_count; i++)
-                    {
-                        if (i > 0) { o.tok(", "); }
-                        sp_type(p0.children[i], it, o);
-                    }
-                }
-                else { sp_type(p0, it, o); }
+                has_row = true;
+                last = last - 1;
             }
-            else if (nparams > 1)
+            usz nparams = last > 0 ? last - 1 : 0;
+
+            if (!has_row)
+            {
+                // A function TYPE always parenthesises its parameters:
+                //   fn(i64) -> i64      -- one parameter, STILL parenthesised
+                //   fn(i64, i64) -> i64
+                // Only a DECLARATION signature writes a single parameter bare,
+                // and that spelling is handled by sp_fn_signature_type.
+                o.tok("fn(");
+            }
+            else if (nparams != 1 || n.children[0].kind == Nk.N_TY_TUPLE)
+            {
+                o.tok("(");
+            }
+
+            if (nparams > 0)
             {
                 Node* p0 = n.children[0];
                 if (p0.kind == Nk.N_TY_TUPLE)
@@ -1690,6 +1927,7 @@ fn void sp_type(Node* n, pfront_core::Interner* it, SrcOut* o)
                         sp_type(p0.children[i], it, o);
                     }
                 }
+                else if (nparams == 1) { sp_type(p0, it, o); }
                 else
                 {
                     for (usz i = 0; i < nparams; i++)
@@ -1699,33 +1937,61 @@ fn void sp_type(Node* n, pfront_core::Interner* it, SrcOut* o)
                     }
                 }
             }
-            else if (nparams == 0) { }
-            o.tok(") -> ");
-            /*
-             The result is the child AFTER the parameters, and an effect row
-             may follow it as one more child. Taking children[last] blindly
-             made the row the result and printed `fn(A, A) -> ! [r], A` in
-             parameter position, which fails at the comma.
-            */
-            usz last = n.child_count;
-            bool has_row = false;
-            while (last > 1 && n.children[last - 1].kind == Nk.N_TY_EFFECT_ROW)
+
+            if (!has_row)
             {
-                has_row = true;
-                last = last - 1;
+                o.tok(") -> ");
+                if (last > 1) { sp_type(n.children[last - 1], it, o); }
+                else { o.tok("()"); }
             }
-            if (last > 1) { sp_type(n.children[last - 1], it, o); }
-            else { o.tok("()"); }
-            if (has_row) { o.tok(" "); sp_effect_row(n.children[n.child_count - 1], it, o); }
+            else
+            {
+                o.tok(" -> ");
+                if (last > 1) { sp_type(n.children[last - 1], it, o); }
+                else { o.tok("()"); }
+                o.tok(" ");
+                sp_effect_row(n.children[n.child_count - 1], it, o);
+            }
         }
         case N_TY_GENERIC:
         {
-            char* nm = sp_name(n, it);
-            o.tok(nm != null ? nm : "_G");
-            o.tok("<");
-            for (usz i = 0; i < n.child_count; i++)
+            /*
+             TWO shapes share this kind:
+
+               `Vec<i64>`                       -- child 0 is the base name, then
+                                                   the arguments (p.aux != 3)
+               the `<A, B>` half of `f<A, B>(x)` -- arguments only, the name is
+                                                   on the parent (p.aux == 3)
+
+             The printer assumed the second and read the node's own (absent)
+             name, so every generic type came out as `_G<Vec, i64>`: the base
+             name demoted to a first argument, which is a different type
+             (`E3003 unknown type name`), and one nothing could resolve.
+            */
+            usz first = 0;
+            if (n.p.aux != 3)
             {
-                if (i > 0) { o.tok(", "); }
+                if (n.child_count > 0 && (n.children[0].kind == Nk.N_TY_NAME
+                                          || n.children[0].kind == Nk.N_TY_PATH))
+                {
+                    first = 1;
+                    sp_type(n.children[0], it, o);
+                }
+                else
+                {
+                    char* nm = sp_name(n, it);
+                    o.tok(nm != null ? nm : "_G");
+                }
+            }
+            else
+            {
+                char* nm = sp_name(n, it);
+                o.tok(nm != null ? nm : "_G");
+            }
+            o.tok("<");
+            for (usz i = first; i < n.child_count; i++)
+            {
+                if (i > first) { o.tok(", "); }
                 sp_type(n.children[i], it, o);
             }
             o.tok(">");
@@ -1754,14 +2020,14 @@ fn void sp_type(Node* n, pfront_core::Interner* it, SrcOut* o)
         case N_TY_FORALL:
         {
             o.tok("∀ ");
-            sp_type(n.children[0], it, o);
+            sp_type_binder(n.children[0], it, o);
             o.tok(" . ");
             sp_type_at(n.children[1], it, 0, o);
         }
         case N_TY_EXISTS:
         {
             o.tok("∃ ");
-            sp_type(n.children[0], it, o);
+            sp_type_binder(n.children[0], it, o);
             o.tok(" . ");
             sp_type_at(n.children[1], it, 0, o);
         }
@@ -1870,12 +2136,40 @@ fn void sp_pattern(Node* n, pfront_core::Interner* it, SrcOut* o)
         }
         case N_PAT_STRUCT:
         {
+            /*
+             `P { x }` carries the type name as child 0 (a path or ty-name, the
+             same shape N_PAT_VARIANT documents below), then the fields. Printing
+             every child emitted the type twice -- `P { P, x: x }` -- which the
+             parser then rejected with "expected a field name in struct
+             pattern", on a pattern the source had written correctly.
+            */
             char* nm = sp_name(n, it);
-            o.tok(nm != null ? nm : "_S");
-            o.tok(" { ");
-            for (usz i = 0; i < n.child_count; i++)
+            usz first = 0;
+            if (n.child_count > 0)
             {
-                if (i > 0) { o.tok(", "); }
+                NodeKind k0 = n.children[0].kind;
+                if (k0 == Nk.N_MODULE_PATH || k0 == Nk.N_TY_PATH)
+                {
+                    first = 1;
+                }
+                else if (k0 == Nk.N_TY_NAME && n.children[0].child_count == 0)
+                {
+                    first = 1;
+                    if (nm == null) { nm = sp_name(n.children[0], it); }
+                }
+            }
+            /*
+             An ANONYMOUS struct pattern (`| { x: 0, y } -> ...`, the form the
+             spec uses everywhere, since the scrutinee already fixes the type)
+             has no name child. The "_{struct}" fallback was printed as a NAME,
+             so the pattern became the named form of a struct called _S --
+             "unknown type name", on a pattern the source had written.
+            */
+            if (nm != null) { o.tok(nm); o.tok(" "); }
+            o.tok("{ ");
+            for (usz i = first; i < n.child_count; i++)
+            {
+                if (i > first) { o.tok(", "); }
                 sp_pattern(n.children[i], it, o);
             }
             o.tok(" }");
@@ -2206,7 +2500,14 @@ fn void sp_if_arm(Node* arm, pfront_core::Interner* it, SrcOut* o)
     if (arm == null) { o.tok("{ }"); return; }
     if (arm.kind == Nk.N_BLOCK) { sp_block_inline(arm, it, o); return; }
     o.tok("{ ");
-    sp_expr(arm, it, 0, o);
+    /*
+     The arm of `if c then X` is a STATEMENT position, not an expression one:
+     `if c == 43u8 then let _5 = Parser.advance()` is legal source. Printing the
+     arm through sp_expr gave `(let /* unprintable */)` -- a comment inside an
+     expression, which the re-parse refused (E1050, examples/rfc_number.pie).
+    */
+    if (pfront_core::is_decl(arm.kind)) { sp_stmt(arm, it, o); }
+    else { sp_expr(arm, it, 0, o); }
     o.tok(" }");
 }
 
@@ -2405,10 +2706,31 @@ fn void sp_fn_decl(Node* n, pfront_core::Interner* it, SrcOut* o)
         o.tok("extern fn ");
         char* nm = sp_name(n, it);
         o.tok(nm != null ? nm : "_ext");
-        sp_param_list(n, it, o);
-        o.tok(" -> ");
-        if (n.type_ann != null) { sp_type(n.type_ann, it, o); }
-        else { o.tok("()"); }
+        /*
+         TWO spellings, same as a plain `fn`:
+           extern fn sink(i64) -> () ! [IO]   -- params are N_DECL_PARAM children
+           extern fn sink : i64 -> () ! [IO]  -- type_ann is the whole signature
+         Only the first was handled, so the colon form printed its parameter
+         list twice: `extern fn sink() -> i64 -> () ! [IO]`, which does not
+         parse (E1050, tests/pfront/88_handlers.pie and two more).
+        */
+        bool has_params = false;
+        for (usz i = 0; i < n.child_count; i++)
+        {
+            if (n.children[i].kind == Nk.N_DECL_PARAM) { has_params = true; break; }
+        }
+        if (!has_params && n.type_ann != null && n.type_ann.kind == Nk.N_TY_FN)
+        {
+            o.tok(" : ");
+            sp_type(n.type_ann, it, o);
+        }
+        else
+        {
+            sp_param_list(n, it, o);
+            o.tok(" -> ");
+            if (n.type_ann != null) { sp_type(n.type_ann, it, o); }
+            else { o.tok("()"); }
+        }
         o.newline();
         return;
     }
@@ -2544,9 +2866,16 @@ fn void sp_fn_decl(Node* n, pfront_core::Interner* it, SrcOut* o)
     {
         if (n.children[i - 1].kind == Nk.N_BLOCK) { body = n.children[i - 1]; break; }
     }
-    o.tok(" ");
-    if (body != null) { sp_block_inline(body, it, o); }
-    else { o.tok("{ }"); }
+    /*
+     A fn with neither clauses nor a block is a SIGNATURE: an interface member,
+     a prelude declaration, an `extern fn`. The `{ }` fallback turned every one
+     of them into a function with an empty body -- and an interface member with
+     a body is not a signature any more, so `fn scale : (Self, i64) -> Self { }`
+     inside an `interface` block failed to resolve `Self` (E3003, on a
+     declaration the source had spelled correctly). Source spells a signature by
+     stopping, so the printer does too.
+    */
+    if (body != null) { o.tok(" "); sp_block_inline(body, it, o); }
     o.newline();
 }
 
@@ -2748,6 +3077,15 @@ fn void sp_decl(Node* n, pfront_core::Interner* it, SrcOut* o)
             for (usz i = 0; i < n.child_count; i++)
             {
                 if (n.children[i].kind == Nk.N_MODULE_PATH) { continue; }
+                /*
+                 The resolver attaches one synthesized struct per structural
+                 record shape to the module root (§11.9). Its name IS the shape
+                 signature (`..x:(t);y:(t);`), so printing it emits `struct
+                 ..x:(t);y:(t); { ... }` -- not source, and a parse error before
+                 anything else in the file is read.
+                */
+                if (n.children[i].kind == Nk.N_DECL_STRUCT
+                    && (n.children[i].flags & pfront_core::NF_STRUCTURAL) != 0) { continue; }
                 sp_decl(n.children[i], it, o);
             }
         }
@@ -2780,6 +3118,7 @@ fn void sp_decl(Node* n, pfront_core::Interner* it, SrcOut* o)
         }
         case N_DECL_STRUCT:
         {
+            if ((n.flags & pfront_core::NF_STRUCTURAL) != 0) { break; }
             sp_visibility(n, o);
             o.tok("struct ");
             char* nm = sp_name(n, it);
@@ -2794,6 +3133,9 @@ fn void sp_decl(Node* n, pfront_core::Interner* it, SrcOut* o)
             o.tok("enum ");
             char* nm = sp_name(n, it);
             o.tok(nm != null ? nm : "_E");
+            // `enum Opt<T>` -- the type parameters are children, and dropping
+            // them left `T` undefined in every field that named it (E3003).
+            sp_generic_params(n, it, o);
             o.tok(" ");
             sp_variants(n, it, o);
         }
@@ -2803,6 +3145,8 @@ fn void sp_decl(Node* n, pfront_core::Interner* it, SrcOut* o)
             o.tok("union ");
             char* nm = sp_name(n, it);
             o.tok(nm != null ? nm : "_U");
+            // Same as the enum case: `type Maybe<T> = union` keeps `<T>`.
+            sp_generic_params(n, it, o);
             o.tok(" ");
             sp_fields(n, it, o);
         }
@@ -2820,8 +3164,21 @@ fn void sp_decl(Node* n, pfront_core::Interner* it, SrcOut* o)
             o.tok("type ");
             char* nm = sp_name(n, it);
             o.tok(nm != null ? nm : "_T");
+            sp_generic_params(n, it, o);
             o.tok(" = ");
-            if (n.child_count > 0) { sp_type(n.children[0], it, o); }
+            /*
+             Child 0 is a TYPE PARAMETER when the alias is generic
+             (`type NonNull<T> = T ∩ ¬null`). Taking it as the body printed the
+             binder instead of the aliased type, and the file lost its
+             definition.
+            */
+            Node* body = null;
+            for (usz i = 0; i < n.child_count; i++)
+            {
+                Node* c = n.children[i];
+                if (c != null && c.kind != Nk.N_DECL_TYPEPARAM) { body = c; break; }
+            }
+            if (body != null) { sp_type(body, it, o); }
             else if (n.type_ann != null) { sp_type(n.type_ann, it, o); }
             o.tok(";");
             o.newline();
@@ -3040,14 +3397,23 @@ fn void sp_decl(Node* n, pfront_core::Interner* it, SrcOut* o)
         }
         case N_DECL_IMPL:
         {
+            /*
+             `impl Iface for Type` has TWO type children (the interface, then
+             the target); a plain `impl Type` has one. The old code printed the
+             first child's NAME and then its type text -- so `impl Area for Pt`
+             came out as `impl AreaArea {`: the interface twice, the `for`
+             target never, and the result an unknown-type error on a
+             declaration the source spelled correctly.
+            */
+            bool for_form = n.child_count > 1 && is_type_node(n.children[1]);
             o.tok("impl ");
             if (n.child_count > 0)
             {
-                char* nm = sp_name(n.children[0], it);
-                o.tok(nm != null ? nm : "_");
-                if (n.children[0].kind == Nk.N_TY_NAME || n.children[0].kind == Nk.N_TY_PATH)
+                sp_type(n.children[0], it, o);
+                if (for_form)
                 {
-                    sp_type(n.children[0], it, o);
+                    o.tok(" for ");
+                    sp_type(n.children[1], it, o);
                 }
             }
             o.tok(" {");

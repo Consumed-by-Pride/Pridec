@@ -36,10 +36,7 @@ jobs:
         run: bash ci/bootstrap.sh
 
       - name: Build
-        run: |
-          make pfrontc
-          make air4-checker
-          make aireval-tool
+        run: make
 
       - name: Version agrees with the tag
         run: |

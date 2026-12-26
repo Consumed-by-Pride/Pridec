@@ -93,9 +93,21 @@ PEAR_IR   := $(AIR_CORE) $(AIR4_EMIT)
 SOURCES   := $(PFRONT) $(PEAR_IR) $(THEORY)
 
 # ── Top-level targets ───────────────────────────────────────────────────
-.PHONY: all c3c lint-pride test test-pfront test-conform test-fmt test-bounty test-grown test-tokei test-harness test-experiments test-subtype test-type-store test-runtime test-abi-gate test-opt-gate air-baseline air4-checker pieparser clean
+.PHONY: all toolchain codes test-stdlib c3c lint-pride test test-pfront test-roundtrip test-conform test-fmt test-bounty test-grown test-tokei test-harness test-experiments test-subtype test-type-store test-runtime test-abi-gate test-opt-gate air-baseline air4-checker pieparser clean
 
-all: $(BINARY)
+# `make` builds the whole toolchain, not just the front end: the five tools a
+# release archive carries. `make pfrontc` is still there for the compiler alone
+# (it is what the C3-only harnesses rebuild in a loop, and rebuilding the AIR
+# side on every one of those would double their cost).
+all: toolchain
+
+toolchain: $(BINARY) air4-checker aireval-tool pieparser
+	@echo "==> toolchain: pfrontc, air4, aireval, pieparser, pride-run"
+	@./pfrontc --version | head -1
+	@./AIR/build/air4 --version | head -1
+	@./AIR/build/aireval --version | head -1
+	@./pieparser --version | head -1
+	@./pride-run --version | head -1
 
 # pfrontc ends at .air: no LLVM, no native codegen. The backend layer was
 # removed at the owner's request and is being reworked against this boundary;
@@ -132,7 +144,7 @@ c3c:
 	@$(C3C) --version >/dev/null && echo "c3c available: $(C3C)"
 
 # ── Tests ───────────────────────────────────────────────────────────────
-test: test-vision test-version test-run test-pfront test-conform test-fmt test-harness test-experiments test-subtype test-type-store test-bounty test-grown test-tokei test-runtime test-abi-gate test-opt-gate
+test: test-vision test-version test-codes test-stdlib test-run test-pfront test-roundtrip test-conform test-fmt test-harness test-experiments test-subtype test-type-store test-bounty test-grown test-tokei test-runtime test-abi-gate test-opt-gate
 
 # The version is written down in C3 by hand and stamped into the AIR tools from
 # VERSION at build time, so the copies are compared here: a bump that misses one
@@ -141,6 +153,23 @@ test: test-vision test-version test-run test-pfront test-conform test-fmt test-h
 test-version:
 	@echo "==> the version agrees everywhere"
 	@bash scripts/version-check.sh
+
+# The diagnostic index is generated from the call sites, so it cannot drift:
+# `make codes` rewrites it, `make test-codes` (inside `make test`) fails when the
+# committed copy is stale.
+.PHONY: test-codes
+codes:
+	@python3 tools/error_index.py --write
+test-codes:
+	@echo "==> diagnostic index is current"
+	@python3 tools/error_index.py
+
+# The stdlib claim ("261 modules, 0 errors") is a gate, and its warning count
+# only ratchets down (tests/stdlib/warnings.floor).
+.PHONY: test-stdlib
+test-stdlib:
+	@echo "==> stdlib compiles"
+	@bash tests/stdlib/run.sh
 
 # The command a user meets first has to keep computing. This is the cheapest
 # end-to-end proof in the tree: source -> AIR 4 -> LAIR -> interpreter, with a
@@ -167,6 +196,15 @@ test-vision:
 test-harness: $(BINARY)
 	python3 -m unittest discover -s tests/harness -p 'test_*.py'
 
+# The printer's promise: what `--print-src` writes is still a program. Prints
+# every input, compiles the print, and holds the pass count at a recorded floor
+# (tests/pfront/roundtrip.floor). The CI workflows ran this on their own; it is
+# a merge gate in this file too, because release gates and merge gates are the
+# same gates.
+test-roundtrip: $(BINARY)
+	@echo "==> printer round-trip"
+	bash tests/pfront/roundtrip.sh
+
 test-pfront: $(BINARY)
 	@echo "==> tests/pfront harness self-test"
 	bash tests/pfront/selftest.sh
@@ -174,6 +212,8 @@ test-pfront: $(BINARY)
 	bash tests/pfront/hardening.sh
 	@echo "==> parser depth guard"
 	python3 tests/pfront/test_depth_limit.py
+	@echo "==> printer operator coverage"
+	python3 tests/pfront/test_printer_operators.py
 	@echo "==> tests/pfront regression"
 	bash tests/pfront/run.sh
 	@echo "==> --emit-api contract view"

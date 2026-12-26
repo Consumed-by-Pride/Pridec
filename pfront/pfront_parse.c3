@@ -1946,6 +1946,10 @@ fn Node* Parser.parse_expr_prec(Parser* p, int min_prec)
             Node* gc = p.mk_at(Nk.N_EXPR_GENERIC_CALL, p.cur());
             p.add(gc, left);
             Node* tg = p.mk_at(Nk.N_TY_GENERIC, p.cur());
+            // Marks a bare TYPE-ARGUMENT LIST (the name lives on the enclosing
+            // N_EXPR_GENERIC_CALL). A generic type proper carries its base name
+            // as child 0 instead, and the printer has to tell the two apart.
+            tg.p.aux = 3;
             if (!p.check(Tk.TOKEN_GT))
             {
                 while (true)

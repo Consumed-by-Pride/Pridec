@@ -9,6 +9,41 @@ The nightly series (`0.1.0`, `0.1.1`, …) is machine-cut by `ci/nightly.sh` fro
 a green `main`; hand-cut releases are tagged explicitly and must match
 `VERSION`.
 
+## Unreleased — alpha.2, "the surfaces do not lie"
+
+Work in progress; `VERSION` stays `0.0.1-alpha.1` until the series is cut. The
+roadmap this follows is `docs/dev/ALPHA_ROADMAP.md`.
+
+### Gates
+
+- `make all` builds the whole toolchain (all five tools, each printing its
+  version) and both workflows build with plain `make`.
+- `make test-codes` regenerates `docs/reference/ERRORS.md` (151 codes) from the
+  sources and fails when the doc drifts.
+- `make test-stdlib` compiles every stdlib module and holds the warning count
+  at a recorded floor (524 today, from 261 modules, 0 errors).
+- `make test-roundtrip` is now a merge gate, not a CI-only step.
+
+### The printer
+
+`--print-src` re-emits the tree as `.pie`. It was emitting source that meant
+something else, so the round-trip gate stood at 765 pass / 35 fail. Fourteen
+defects were fixed — dropped operators (`and`, `or`, `∈`, `..`, …), struct
+patterns and struct literals printed without their name or with their type name
+as a field, generic types printed as `_G<Name, args>`, structural record types
+printed as their resolver signature, effect rows losing their `..` tail,
+`extern fn` colon signatures printed twice, `then` bodies printed as blocks (one
+call became three statements), and a match arm separator the brace form
+refuses. The gate is now 800 pass / 0 fail (floor 806 including the refused
+cases). Nothing in the language changed: every fix is the printer agreeing with
+what the parser accepts.
+
+### Docs
+
+- `docs/dev/ALPHA_ROADMAP.md` records the plan and its measured state.
+- `docs/dev/WHERE_PRIDE_IS.md` and `docs/ROADMAP.md` carry historical banners;
+  they described the tree as it was before alpha.1.
+
 ## 0.0.1-alpha.1 — first front-end alpha
 
 The first tag that is a *release* rather than a night's build. What it is: a
