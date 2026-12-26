@@ -1,0 +1,30 @@
+# Value tables for the execution corpus.
+#
+# One row per sweep: PROGRAM, FUNCTION, LO, HI, then one expected value per
+# input LO..HI. A value is what `aireval` prints after `@fn(x) = ` -- an
+# integer, or `trap` for a defined trap.
+#
+# The expectations are DERIVED FROM THE PROGRAM, not recorded from a run: this
+# file is the oracle, so writing what the interpreter happens to do would make
+# the gate circular. Every row names a pure function (no IO, no Alloc) so the
+# answer is a function of the input alone.
+#
+# `aireval` sweeps ONE integer parameter, so a program with no unary
+# `i64 -> i64` function cannot be pinned yet. That is a limit of the evaluator,
+# not of the corpus: 12 of 64 programs have such a function today.
+02_fibonacci.pie	fib	0	10	0 1 1 2 3 5 8 13 21 34 55
+05_mutual_recursion.pie	is_even	0	5	1 0 1 0 1 0
+09_higher_order.pie	add5	0	3	5 6 7 8
+13_irdl_lowering.pie	identity	-3	2	-3 -2 -1 0 1 2
+17_pgen_patterns.pie	classify	0	4	100 1 4 9 16
+17_pgen_patterns.pie	clamped_square	-1	3	0 0 1 4 9
+38_array_lit_ptr.pie	sq	-2	3	4 1 0 1 4 9
+40_vec_algorithms.pie	sqrt_i64	-1	4	0 0 1 1 1 2
+43_time_calendar_stopwatch.pie	is_leap_year	2023	2024	0 1
+43_time_calendar_stopwatch.pie	is_leap_year	1900	1900	0
+43_time_calendar_stopwatch.pie	is_leap_year	2000	2000	1
+48_irdl_guards_variadic.pie	identity	0	2	0 1 2
+51_capability_lifts.pie	echo	0	2	0 1 2
+90_interpreter.pie	is_digit	46	50	0 0 1 1 1
+90_interpreter.pie	is_digit	57	58	1 0
+test_stage_passthrough.pie	compute	0	3	10 11 12 13

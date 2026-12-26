@@ -25,7 +25,7 @@ conformance, 261/261 stdlib, 666 sources through the optimizer gate).
 
 | # | item | why it matters | gate that lands with it | state |
 |---|---|---|---|---|
-| 5 | exec-corpus value tables | the only values ever checked are 8 match-dispatch tables; `tests/exec` (96 programs) has no expectations at all | `make test-exec` | **open** — 8 tables |
+| 5 | exec-corpus value tables | the only values ever checked were 8 match-dispatch tables; `tests/exec` (64 `.pie` programs) had no expectations at all | `make test-exec` | **started** — 70 values over 16 sweeps in 12 programs; the remaining 52 expose no unary `i64 -> i64` function, and `aireval` sweeps exactly one integer parameter |
 | 6 | printer round-trip | `--print-src` is the "nothing is hidden" promise; printed source that no longer lowers makes it a lie | `make test-roundtrip` (floor 709 → **806**) | **done** — 800 pass / 0 fail / 146 skipped |
 | 7 | stdlib warning hygiene | "compiles clean" should mean 0 errors *and* 0 warnings | `make test-stdlib` | **done** — 261/261 compile, 0 errors, 524 warnings (floor 524); the codes are indexed, the count is not yet zero |
 | 8 | error-code index | 142 codes existed and none were documented in `docs/reference/` | `make test-codes` | **done** — 151 codes in `docs/reference/ERRORS.md`, gate fails on drift |
@@ -63,6 +63,23 @@ part of `make test` (it was a CI-only gate), and
 `tests/pfront/test_printer_operators.py` holds `sp_prec` and `op_text` together,
 so an operator added to one and not the other fails in the harness rather than
 in a printed file.
+
+### What item 5 still needs
+
+`aireval` evaluates a ONE-parameter function over an integer range. That is the
+whole reason the tables cover 12 of 64 programs: the other 52 write `main`, a
+`() -> () ! [IO]` entry point that does syscalls, and a value table cannot pin
+what nothing can produce yet. Two ways out, in order of cost:
+
+1. Give the evaluator a zero-argument mode (`@main` returning `i64`), which
+   covers every program whose `main` computes something it prints.
+2. Give it a k-argument mode, k read from the function's own signature, which
+   covers the rest.
+
+Both are middle-end work, which is why item 5 lands as a gate that grows rather
+than as a number that arrives. The corpus already carries `-- EXPECT:` lines
+describing stdout for the day a backend runs them; the value table is the
+interpreter's half of that same promise.
 
 ## alpha.3 — "the language, documented like a language"
 

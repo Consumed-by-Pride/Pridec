@@ -93,7 +93,7 @@ PEAR_IR   := $(AIR_CORE) $(AIR4_EMIT)
 SOURCES   := $(PFRONT) $(PEAR_IR) $(THEORY)
 
 # ── Top-level targets ───────────────────────────────────────────────────
-.PHONY: all toolchain codes test-stdlib c3c lint-pride test test-pfront test-roundtrip test-conform test-fmt test-bounty test-grown test-tokei test-harness test-experiments test-subtype test-type-store test-runtime test-abi-gate test-opt-gate air-baseline air4-checker pieparser clean
+.PHONY: all toolchain codes test-stdlib c3c lint-pride test test-exec test-pfront test-roundtrip test-conform test-fmt test-bounty test-grown test-tokei test-harness test-experiments test-subtype test-type-store test-runtime test-abi-gate test-opt-gate air-baseline air4-checker pieparser clean
 
 # `make` builds the whole toolchain, not just the front end: the five tools a
 # release archive carries. `make pfrontc` is still there for the compiler alone
@@ -144,7 +144,7 @@ c3c:
 	@$(C3C) --version >/dev/null && echo "c3c available: $(C3C)"
 
 # ── Tests ───────────────────────────────────────────────────────────────
-test: test-vision test-version test-codes test-stdlib test-run test-pfront test-roundtrip test-conform test-fmt test-harness test-experiments test-subtype test-type-store test-bounty test-grown test-tokei test-runtime test-abi-gate test-opt-gate
+test: test-vision test-version test-codes test-stdlib test-run test-exec test-pfront test-roundtrip test-conform test-fmt test-harness test-experiments test-subtype test-type-store test-bounty test-grown test-tokei test-runtime test-abi-gate test-opt-gate
 
 # The version is written down in C3 by hand and stamped into the AIR tools from
 # VERSION at build time, so the copies are compared here: a bump that misses one
@@ -195,6 +195,15 @@ test-vision:
 # produce a false EXPECT-CLEAN pass.
 test-harness: $(BINARY)
 	python3 -m unittest discover -s tests/harness -p 'test_*.py'
+
+# Values, not just refusals: tests/exec is the corpus a backend will one day
+# run as processes, and until this target existed none of it had an expected
+# value. tests/exec/values.tsv is the oracle and it is written by hand from the
+# programs' semantics -- recording the interpreter's own output would make the
+# gate circular.
+test-exec: $(BINARY)
+	@echo "==> execution corpus value tables"
+	bash tests/exec/run.sh
 
 # The printer's promise: what `--print-src` writes is still a program. Prints
 # every input, compiles the print, and holds the pass count at a recorded floor
