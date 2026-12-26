@@ -21,7 +21,7 @@ conformance, 261/261 stdlib, 666 sources through the optimizer gate).
 | an archive that works outside the checkout | **done** — ships `stdlib/`, `aireval`, `pride-run`, docs, examples; smoke-tested before publish |
 | gates a release must pass = gates a merge must pass | **done** — `make test` + AIR suite + fixtures + roundtrip in both workflows |
 
-## alpha.2 — "the surfaces do not lie"  (in progress: 5 left)
+## alpha.2 — "the surfaces do not lie"  (in progress: 5, the rest landed)
 
 | # | item | why it matters | gate that lands with it | state |
 |---|---|---|---|---|
