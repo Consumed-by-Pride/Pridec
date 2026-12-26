@@ -1025,6 +1025,405 @@ bool hoist_invariants(Function& f, Meter& meter, OptimizeReport& report) {
     return true;
 }
 
+// ── C17: dual-accumulator reduction splitting ──────────────────────────────
+
+std::optional<size_t> block_named(const Function& f, const std::string& label) {
+    for (size_t i = 0; i < f.blocks.size(); ++i)
+        if (f.blocks[i].label == label)
+            return i;
+    return std::nullopt;
+}
+
+// A renamed copy of a loop body: the counter becomes `ind_text`, the
+// accumulator becomes `acc_text`, and every name the body defines is fresh, so
+// the copy can sit beside the original. Order is preserved, so each copy's
+// uses still follow their definitions.
+vector<Binding> copy_loop_body(const Block& body, const std::string& ind,
+                               const std::string& ind_text, const std::string& acc,
+                               const std::string& acc_text, const std::string& suffix,
+                               std::set<std::string>& used) {
+    vector<Binding> out;
+    out.reserve(body.bindings.size());
+    std::map<std::string, std::string> rename;
+    for (const auto& inst : body.bindings) {
+        Binding copy = inst;
+        if (!inst.name.empty()) {
+            std::string fresh = inst.name + suffix;
+            while (used.contains(fresh))
+                fresh += 'x';
+            used.insert(fresh);
+            rename[inst.name] = fresh;
+            copy.name = fresh;
+        }
+        for (auto& arg : copy.args) {
+            if (literal(arg))
+                continue;
+            if (arg.text == ind) {
+                arg.text = ind_text;
+                continue;
+            }
+            if (arg.text == acc) {
+                arg.text = acc_text;
+                continue;
+            }
+            auto found = rename.find(arg.text);
+            if (found != rename.end())
+                arg.text = found->second;
+        }
+        out.push_back(std::move(copy));
+    }
+    return out;
+}
+
+// C17 — dual-accumulator reduction splitting (unroll by two, one accumulator
+// per copy).
+//
+// A loop carried by exactly (acc, i), whose body folds one element into `acc`
+// with a wrapping associative op and steps `i` by one, has a recurrence as
+// long as its trip count: every element waits for the previous fold. Giving
+// the even and odd elements their OWN accumulators halves that chain — the two
+// folds are independent — and the two chains meet once, after the loop, in one
+// combine. That latency, not the step count, is what this pass buys, which is
+// why it is the one pass here that deliberately spends bindings: one body copy,
+// one mid-loop test, one combine. The owner asked for exactly this trade in
+// C17 ("the real thing: dual-accumulate").
+//
+// Accepted shape — every part checked, nothing assumed:
+//   ^H(%acc, %i):                 exactly two parameters
+//     %cond = slt|ult %i, X       the test reads the counter first
+//     br %cond, ^B(), ^E(...)     one edge folds, the other leaves the loop
+//   ^B():                         no parameters, single block, ends in a jump
+//     ...                         only pure ops and loads: a store, call, asm,
+//                                 atomic, stack or trap would run twice
+//     %acc_next = add|mul %acc, %x   the fold is the only reader of %acc
+//     %i_next = add %i, 1            step one
+//     jump ^H(%acc_next, %i_next)
+//   ^E(...):                      every argument is %acc or %i
+//   and ^H has exactly one predecessor from outside the loop (the preheader).
+//
+// Output, with %accB started at the fold's identity (0 for add, 1 for mul):
+//   ^H(%acc, %i, %accB): %cond = slt|ult %i, X
+//     br %cond, ^B, ^combine(%acc, %accB, %i)
+//   ^B:  <original element over %i>  %i_next becomes %i + 1 and names the
+//        second element; %mid = slt|ult %i+1, X
+//        br %mid, ^second, ^combine(%acc_next, %accB, %i+1)
+//   ^second: <renamed copy over %i+1> %accB2 = fold %accB, %x'
+//        %i2 = add %i, 2 ... jump ^H(%acc_next, %i2, %accB2)
+//   ^combine(%a, %b, %f): %s = fold %a, %b ... jump ^E(<combined args>)
+//
+// Both exits carry (even folds, odd folds, counter) and the test is the
+// original one, so no counter value can wrap past the exit the loop used to
+// take; add and mul commute and associate modulo 2^width, so the split value
+// equals the sequential one at every trip count, zero and one included.
+bool split_reduction(Function& f, Meter& meter, OptimizeReport& report) {
+    if (f.blocks.size() < 3)
+        return true;
+    Flow flow(f);
+    if (!meter.charge(flow.order.size() + f.blocks.size() + 1))
+        return false;
+    std::set<std::string> used;
+    for (const auto& p : f.params)
+        used.insert(p.name);
+    for (const auto& b : f.blocks) {
+        for (const auto& p : b.params)
+            used.insert(p.name);
+        for (const auto& i : b.bindings)
+            used.insert(i.name);
+    }
+    for (size_t header = 0; header < f.blocks.size(); ++header) {
+        if (!meter.charge())
+            return false;
+        const Block& H = f.blocks[header];
+        if (H.params.size() != 2 || H.end.kind != Kind::Branch || H.end.edges.size() != 2)
+            continue;
+        if (literal(H.end.value))
+            continue;
+        std::optional<size_t> cond_at;
+        for (size_t i = 0; i < H.bindings.size(); ++i)
+            if (H.bindings[i].name == H.end.value.text)
+                cond_at = i;
+        if (!cond_at)
+            continue;
+        const Binding cond = H.bindings[*cond_at];
+        if ((cond.op != "slt" && cond.op != "ult") || cond.args.size() != 2 ||
+            literal(cond.args[0]))
+            continue;
+        // The counter is whichever parameter the test reads first.
+        std::optional<size_t> ind_idx;
+        for (size_t p = 0; p < H.params.size(); ++p)
+            if (H.params[p].name == cond.args[0].text)
+                ind_idx = p;
+        if (!ind_idx)
+            continue;
+        const size_t acc_idx = 1 - *ind_idx;
+        const Param acc = H.params[acc_idx];
+        const Param ind = H.params[*ind_idx];
+        if (!literal(cond.args[1]) &&
+            (cond.args[1].text == acc.name || cond.args[1].text == ind.name))
+            continue;
+        // One edge folds back into the header, the other leaves the loop.
+        std::optional<size_t> body;
+        size_t body_edge = 2;
+        for (size_t e = 0; e < 2; ++e) {
+            auto t = block_named(f, H.end.edges[e].label);
+            if (!t || *t == header)
+                continue;
+            const Block& T = f.blocks[*t];
+            if (T.params.empty() && T.end.kind == Kind::Jump && T.end.edges.size() == 1 &&
+                T.end.edges[0].label == H.label) {
+                body = *t;
+                body_edge = e;
+            }
+        }
+        if (!body || body_edge == 2)
+            continue;
+        const size_t exit_edge = 1 - body_edge;
+        // Exactly one way into the loop from outside it.
+        size_t outside = 0;
+        for (size_t pred : flow.predecessors[header])
+            if (pred != *body)
+                ++outside;
+        if (outside != 1)
+            continue;
+        const Block& B = f.blocks[*body];
+        if (B.end.kind != Kind::Jump || B.end.edges.size() != 1 ||
+            B.end.edges[0].args.size() != 2)
+            continue;
+        // The loop leaves through one block whose only way in is this header
+        // (threading has usually merged the exit shell into the join that holds
+        // the loop's results). That block either takes the values as arguments
+        // or — since LAIR names are visible to dominated blocks — reads them by
+        // name, which the combine has to replace; every other block must not
+        // mention them at all, because a mention after the loop would adopt one
+        // accumulator instead of the combined value.
+        const std::string exit_label = H.end.edges[exit_edge].label;
+        auto exit_at = block_named(f, exit_label);
+        if (!exit_at || *exit_at == header || *exit_at == *body)
+            continue;
+        {
+            const auto& preds = flow.predecessors[*exit_at];
+            if (preds.size() != 1 || preds[0] != header)
+                continue;
+        }
+        bool mention = false;
+        for (size_t i = 0; i < f.blocks.size(); ++i) {
+            if (i == header || i == *body || i == *exit_at)
+                continue;
+            const Block& other = f.blocks[i];
+            for (const auto& inst : other.bindings)
+                for (const auto& arg : inst.args)
+                    if (arg.text == acc.name || arg.text == ind.name)
+                        mention = true;
+            for (const auto& edge : other.end.edges)
+                for (const auto& arg : edge.args)
+                    if (arg.text == acc.name || arg.text == ind.name)
+                        mention = true;
+            if (!literal(other.end.value) &&
+                (other.end.value.text == acc.name || other.end.value.text == ind.name))
+                mention = true;
+        }
+        if (mention)
+            continue;
+        const vector<Value> exit_args = H.end.edges[exit_edge].args;
+        {
+            bool exit_plain = true;
+            for (const auto& arg : exit_args)
+                if (arg.text != acc.name && arg.text != ind.name)
+                    exit_plain = false;
+            if (!exit_plain)
+                continue;
+        }
+        const std::string acc_next = B.end.edges[0].args[acc_idx].text;
+        const std::string ind_next = B.end.edges[0].args[*ind_idx].text;
+        if (!acc_next.starts_with('%') || !ind_next.starts_with('%'))
+            continue;
+        std::optional<size_t> fold_at, step_at;
+        bool body_safe = true;
+        for (size_t i = 0; i < B.bindings.size(); ++i) {
+            const Binding& inst = B.bindings[i];
+            // Running the body twice must not double an effect.
+            if (!pure(inst.op) && inst.op != "load")
+                body_safe = false;
+            if (inst.name == acc_next)
+                fold_at = i;
+            if (inst.name == ind_next)
+                step_at = i;
+        }
+        if (!body_safe || !fold_at || !step_at)
+            continue;
+        const Binding fold = B.bindings[*fold_at];
+        const Binding step = B.bindings[*step_at];
+        if ((fold.op != "add" && fold.op != "mul") || fold.args.size() != 2)
+            continue;
+        // %acc is read by the fold and by nothing else in the body.
+        size_t acc_uses = 0;
+        for (const auto& inst : B.bindings)
+            for (const auto& arg : inst.args)
+                if (arg.text == acc.name)
+                    ++acc_uses;
+        if (acc_uses != 1 || (fold.args[0].text != acc.name && fold.args[1].text != acc.name))
+            continue;
+        if (step.op != "add" || step.args.size() != 2)
+            continue;
+        const Value* one = nullptr;
+        if (step.args[0].text == ind.name && literal(step.args[1]))
+            one = &step.args[1];
+        else if (step.args[1].text == ind.name && literal(step.args[0]))
+            one = &step.args[0];
+        if (one == nullptr || bits(one->text) != 1)
+            continue;
+        auto mint = [&](std::string base) {
+            while (used.contains(base))
+                base += 'x';
+            used.insert(base);
+            return base;
+        };
+        const std::string comb_l = mint(H.label + ".combine");
+        const std::string second_l = mint(H.label + ".second");
+        const std::string accB = mint(acc.name + ".b");
+        const std::string join = mint(ind.name + ".1");   // %i + 1
+        const std::string step2 = mint(ind.name + ".2");  // %i + 2
+        const std::string foldB = mint(acc.name + ".b2"); // the odd folds
+        const std::string comb = mint(acc.name + ".sum"); // the split value
+        // Value names must start with '%': H.label starts with '^', so the
+        // test's name is minted from the counter instead.
+        const std::string midc = mint(ind.name + ".mid");  // is a pair left?
+        const std::string ca = mint(acc.name + ".a");
+        const std::string cb = mint(acc.name + ".c");
+        const std::string cf = mint(ind.name + ".f");
+        const Location at = H.at;
+        const vector<Binding> original = B.bindings;
+        // 1. The header takes the second accumulator, appended so the existing
+        //    edges keep their argument order.
+        f.blocks[header].params.push_back(Param{accB, acc.width});
+        // 2. The first copy is the original body: its fold already feeds the
+        //    even accumulator. Its step binding is renamed to the second
+        //    element's index, and the mid-loop test decides whether the pair
+        //    runs or the loop leaves with what it has.
+        {
+            auto& bindings = f.blocks[*body].bindings;
+            // The second element's index is a NEW binding, not a rename of the
+            // step: the step's value is often the element itself (`s += i + 1`
+            // folds the same `add`), and renaming it would leave those uses
+            // naming a value that no longer exists.
+            Binding index = step;
+            index.name = join;
+            bindings.push_back(std::move(index));
+            Binding mid = cond;
+            mid.name = midc;
+            mid.args[0] = Value{.at = at, .text = join};
+            bindings.push_back(std::move(mid));
+            Block& Body = f.blocks[*body];
+            Body.end.kind = Kind::Branch;
+            Body.end.value = Value{.at = at, .text = midc};
+            Body.end.edges = {Edge{.label = second_l, .args = {}},
+                              Edge{.label = comb_l,
+                                   .args = {Value{.at = at, .text = acc_next},
+                                            Value{.at = at, .text = accB},
+                                            Value{.at = at, .text = join}}}};
+            Body.end.dest.clear();
+            Body.end.params.clear();
+            Body.end.first = Body.end.second = 0;
+            f.blocks[header].end.edges[body_edge].label = Body.label;
+            f.blocks[header].end.edges[body_edge].args.clear();
+            f.blocks[header].end.edges[exit_edge].label = comb_l;
+            f.blocks[header].end.edges[exit_edge].args = {Value{.at = at, .text = acc.name},
+                                                          Value{.at = at, .text = accB},
+                                                          Value{.at = at, .text = ind.name}};
+        }
+        // 3. The second copy is the same element work on %i + 1, folding into
+        //    the odd accumulator, then the step of two.
+        {
+            Block second;
+            second.at = at;
+            second.label = second_l;
+            Block source;
+            source.at = at;
+            source.label = B.label;
+            source.bindings = original;
+            second.bindings =
+                copy_loop_body(source, ind.name, join, acc.name, accB, ".b2", used);
+            for (auto& inst : second.bindings)
+                if (inst.op == fold.op && inst.args.size() == 2 &&
+                    (inst.args[0].text == accB || inst.args[1].text == accB)) {
+                    inst.name = foldB;
+                    break;
+                }
+            Binding advance;
+            advance.at = at;
+            advance.name = step2;
+            advance.op = "add";
+            advance.args = {Value{.at = at, .text = ind.name}, Value{.at = at, .text = "2"}};
+            advance.width = ind.width;
+            second.bindings.push_back(std::move(advance));
+            // The header's argument order is whatever the loop wrote, with the
+            // second accumulator appended: place the values by index, not by
+            // the order this pass happens to think in.
+            second.end.kind = Kind::Jump;
+            vector<Value> back(3);
+            back[acc_idx] = Value{.at = at, .text = acc_next};
+            back[*ind_idx] = Value{.at = at, .text = step2};
+            back[2] = Value{.at = at, .text = foldB};
+            second.end.edges = {Edge{.label = H.label, .args = std::move(back)}};
+            f.blocks.push_back(std::move(second));
+        }
+        // 4. The combine: reachable from either exit, and the only place the
+        //    two chains meet.
+        {
+            Block combine;
+            combine.at = at;
+            combine.label = comb_l;
+            combine.params = {Param{ca, acc.width}, Param{cb, acc.width}, Param{cf, ind.width}};
+            Binding sum;
+            sum.at = at;
+            sum.name = comb;
+            sum.op = fold.op;
+            sum.args = {Value{.at = at, .text = ca}, Value{.at = at, .text = cb}};
+            sum.width = acc.width;
+            combine.bindings.push_back(std::move(sum));
+            combine.end.kind = Kind::Jump;
+            Edge leave;
+            leave.label = exit_label;
+            for (const auto& arg : exit_args)
+                leave.args.push_back(Value{.at = at, .text = arg.text == acc.name ? comb : cf});
+            combine.end.edges.push_back(std::move(leave));
+            f.blocks.push_back(std::move(combine));
+        }
+        // 4b. The exit block reads the loop's results by name: point those
+        //     reads at the combine (its parameters and its sum), which the
+        //     combine now dominates because it is the exit's only predecessor.
+        {
+            Block& E = f.blocks[*exit_at];
+            auto redirect = [&](Value& v) {
+                if (v.text == acc.name)
+                    v.text = comb;
+                else if (v.text == ind.name)
+                    v.text = cf;
+            };
+            for (auto& inst : E.bindings)
+                for (auto& arg : inst.args)
+                    redirect(arg);
+            for (auto& edge : E.end.edges)
+                for (auto& arg : edge.args)
+                    redirect(arg);
+            if (!literal(E.end.value))
+                redirect(E.end.value);
+        }
+        // 5. The preheader hands in the identity of the fold.
+        const std::string identity = fold.op == "mul" ? "1" : "0";
+        for (size_t pred : flow.predecessors[header]) {
+            if (pred == *body)
+                continue;
+            for (auto& edge : f.blocks[pred].end.edges)
+                if (edge.label == f.blocks[header].label)
+                    edge.args.push_back(Value{.at = at, .text = identity});
+        }
+        ++report.split;
+        return true; // one loop per call; the driver loop comes back
+    }
+    return true;
+}
+
 // Run 18a: CFG threading. Lowering leaves blocks whose whole body is a
 // jump (a forwarding shell) and blocks with a single predecessor reached
 // only by an unconditional jump. Both are rewritten away: predecessor
@@ -2474,6 +2873,18 @@ bool optimize_function(Function& f, const Module& module, Meter& meter,
                 progress = true;
                 moved = true;
             }
+        }
+        // C17: a canonical reduction loop gets a second accumulator over an
+        // unrolled pair, which halves the recurrence per element at the cost of
+        // one body copy. Last, like C11, so it rewrites the shape the fold
+        // ladders have settled rather than one they are still collapsing.
+        if (!moved && meter.limit.split_reductions) {
+            const size_t before_split = report.split;
+            for (size_t i = 0; i < f.blocks.size(); ++i)
+                if (!split_reduction(f, meter, report))
+                    return false;
+            if (report.split != before_split)
+                progress = true;
         }
         // C11: materialise the balanced shape of a wrapping add/mul chain that
         // is deeper than ceil(log2 terms). Last, and only on a round where

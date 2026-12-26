@@ -39,6 +39,16 @@ struct OptimizeBudget {
     bool convert_select = false; // branch-to-select conversion (LAIR, opt-in)
     bool no_inline = false;      // skip inlining of one-binding callees (LAIR, C14)
     bool no_factor = false;      // skip distributive factoring (LAIR, C15)
+    // C17's split is the one pass here that spends SIZE on purpose: an
+    // unroll-by-two body copy, a mid-loop test and a combine, to halve a
+    // reduction's recurrence (one fold per two elements instead of one per
+    // element). It is opt-in for the same reason C13's conversion is: the
+    // corpus gate forbids an optimized file that outgrows its own lowering, and
+    // 11 of 666 sources do outgrow it with the split on (+1 to +13 bindings,
+    // the widest `conformance/cases/195_matrix_ops.pie` 50 -> 63). Turning it
+    // on by default is a gate-policy decision (an owner call), not an optimizer
+    // one; `AIR/tests/optimize.cpp` turns it on and proves the trade.
+    bool split_reductions = false; // split reduction loops over two accumulators (LAIR, C17)
 };
 struct OptimizeReport {
     bool changed = false;
@@ -66,6 +76,7 @@ struct OptimizeReport {
     size_t selected = 0;    // branches replaced by a select on their join (C13)
     size_t inlined = 0;     // calls replaced by their callee's body (C14)
     size_t distributed = 0; // mul(a,k)+mul(b,k) turned into mul(a+b,k) (C15)
+    size_t split = 0;       // reduction loops split over two accumulators (C17)
 };
 // Optimizes a verified or unverified LAIR module. On success the input is
 // replaced by a freshly verified candidate. On budget exhaustion the input

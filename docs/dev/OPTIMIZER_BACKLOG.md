@@ -30,7 +30,7 @@ after the C0 fix (`143bedc`); every OPT number below is post-fix._
 | C14 | Inline small pure fns in loops | exp22 | helper calls in loops | M | low | **done 2026-12-25** (`inline_calls`, size-safe; emitter advisory open) |
 | C15 | Factoring (distributive) in optimizer/e-graph | exp23 | arithmetic | M | med (overflow) | **done 2026-12-25** (`factor_terms`, distributive; ring identity, no overflow contract) |
 | C16 | Clean do-while rotation (no phase flag) | exp24 | loop entry | S | low | **done 2026-12-25** (body in the head block, condition in a latch join) |
-| C17 | Loop unroll/dual-acc for runtime counts | exp18 | latency-bound loops | L | med | open — sequence last |
+| C17 | Loop unroll/dual-acc for runtime counts | exp18 | latency-bound loops | L | med | **built 2026-12-25** (`split_reduction`, opt-in `split_reductions`: two accumulators over an unrolled pair) |
 
 ## C0 — done: the optimizer deleted runtime-bound loops
 
@@ -659,19 +659,56 @@ fails on wrong answers; keep new passes covered by it.
   statically larger, dynamically half the dependency depth). Unroll-by-2/4
   with scalar tail in the LAIR optimizer, sequenced last and gated
   behind C12's cost report.
-  _Census 2026-12-25 (not started):_ `tmp/c15/scan_loops.py` counts back
-  edges in the optimized corpus — **2065 loops, mean body 3.36 bindings**
-  (min 1, max 259). Duplicating a 3.4-binding body while deleting one
-  iteration of control (test + increment ≈ 2 bindings) makes the median
-  loop **bigger**, so a default-on factor-2 unroll cannot pass the size
-  rule that every other item was held to; and the depth win the item
-  quotes comes from a SECOND accumulator (dual-accumulate), which is a
-  different transformation from unrolling — unrolling alone leaves the
-  dependency chain exactly as long as the trip count. Both facts want a
-  decision before code: either the size rule gets an exception for
-  measured-latency-bound loops, or C17 waits for the backend, where the
-  trade is visible in real code. `air4 stats` (C12) and the new
-  `tests/aireval.cpp` step count are the instruments for that argument.
+  _Census 2026-12-25:_ `tmp/c15/scan_loops.py` counts back edges in the
+  optimized corpus — **2065 loops, mean body 3.36 bindings** (min 1, max
+  259). That settled the shape of the item: duplicating a 3.4-binding
+  body while removing one iteration of control makes the median loop
+  **bigger**, and unrolling alone leaves the dependency chain exactly as
+  long as the trip count. The thing that halves the chain is a SECOND
+  accumulator, so C17 was implemented as that and not as a bare unroll
+  (owner's call, 2026-12-25: "the real thing: dual-accumulate").
+  **Built 2026-12-25: `split_reduction` (`AIR/src/optimize.cpp`).** A
+  loop carried by exactly `(acc, i)` whose body folds one element into
+  `acc` with a wrapping associative op (`add`/`mul`), steps `i` by one,
+  reads `%acc` nowhere else, and runs no effect (only pure ops and loads)
+  is split in two:
+  `^H(%acc,%i)` becomes `^H(%acc,%i,%accB)`; the original body folds the
+  even elements, its mid-loop test (`%i+1 < X`) either runs the second
+  copy on `%i+1` — folding the odd elements into `%accB` — or leaves for
+  `^H.combine(%acc,%accB,%i)`; the combine is the one place the chains
+  meet (`add|mul`, then the edge the loop used to take). `%accB` starts
+  at the fold's identity (0 for `add`, 1 for `mul`) on the preheader
+  edge, and the loop's own test is untouched, so no counter value can
+  wrap past the exit the loop used to take. Two rules earned their place
+  during the work: the back-edge arguments are placed by the header's
+  parameter index (a `mul` fixture with the accumulator in position 1
+  caught the order bug), and the exit block, which the emitter often
+  lets read `%acc` BY NAME instead of taking it as an edge argument, has
+  its reads redirected to the combine — without that the loop returns
+  one accumulator's half (`legacy/tests/air3/prog/fe04_join_binders.pie`
+  was the case).
+  Measured (oracle, same inputs before and after, identical results):
+  `@sum` over 0..10 executes **113 blocks instead of 143**, `@guarded`
+  (the corpus fixture above) over 0..8 **79 instead of 144**, and a `mul`
+  reduction over 0..7 64 instead of 80. The loop now carries two
+  folds, one fold per TWO elements per chain, which is the recurrence
+  halving the item asked for.
+  **Why it ships opt-in (`OptimizeBudget::split_reductions`, default
+  off):** the corpus gate forbids an optimized file that outgrows its own
+  lowering, and with the split on **11 of 666 sources grow** — +1 to +13
+  bindings, widest `conformance/cases/195_matrix_ops.pie` 50 → 63, then
+  `117_alloc_array` 7 → 12, `96_while_loop` 3 → 7, `c04_while` 10 → 13,
+  `18_flow` 6 → 10, `262_helper_in_loop` 4 → 8, `rd01_reduction_split`
+  23 → 29. That is a gate-policy decision (an owner call: either the gate
+  learns a per-row growth allowance for latency-bound loops, or the pass
+  stays a switch), not an optimizer decision — C13's `convert_select` is
+  in exactly the same position. With it off the gate is unchanged: 666
+  rows, movement 2819, joins 2709→1511, transfers 4057→3085, callis
+  72→56. Tests in `AIR/tests/optimize.cpp` turn it on: two folds in the
+  loop, one combine block, oracle equality over trip counts 0…40, a
+  `mul` identity, idempotence, and four controls that must NOT split (an
+  effect in the body, `%acc` read twice, a stride of two, and the
+  by-name exit — which must split *and* return the whole sum).
 
 ## Sequencing (from the lab)
 
@@ -687,9 +724,12 @@ fails on wrong answers; keep new passes covered by it.
    done 2026-12-25 — each validated by its HTP pair converging, and the
    last three by corpus movement (2301 → 2813 after C14; the reading
    before the metrics fix was 6847). What is left without a backend:
-   C17 (unroll, sequenced last). ~~C9~~ done 2026-12-25 (emitter-side
-   dispatch search; it held the 815-source corpus, the conformance cases
-   and the AIR 4 slice — shape and value — while it moved).
+   ~~C17~~ built 2026-12-25 (`split_reduction`, two accumulators over an
+   unrolled pair; opt-in because 11 of 666 sources grow — the gate's size
+   rule needs an owner decision before it can default on). ~~C9~~ done
+   2026-12-25 (emitter-side dispatch search; it held the 815-source
+   corpus, the conformance cases and the AIR 4 slice — shape and value —
+   while it moved).
 
 ## What is already good (don't break it)
 

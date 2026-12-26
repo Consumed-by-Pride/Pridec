@@ -2741,6 +2741,182 @@ int main() {
             ++checks;
             ++cases;
         }
+        // C17: a reduction loop gets a second accumulator over an unrolled
+        // pair, so the loop's recurrence is one fold per TWO elements instead
+        // of one per element. It is the one pass here that spends bindings on
+        // purpose, so it is opt-in: the default pipeline must leave the loop
+        // alone, and the enabled pipeline must reach the same value for every
+        // trip count with two independent folds in the loop.
+        {
+            const std::string sum_loop =
+                "lair 4.0;module @m{fn @f(%n:i64)->i64{^entry:jump ^loop(0, 0);"
+                "^loop(%acc:i64,%i:i64):%c = slt %i, %n : i64; br %c, ^body(), ^done(%acc, %i);"
+                "^body():%next = add %acc, %i : i64;%step = add %i, 1 : i64;"
+                "jump ^loop(%next, %step);"
+                "^done(%r:i64,%last:i64):ret %r;}}";
+            // Folds feeding an accumulator that the loop carries: one before the
+            // split, two after, because each accumulator now folds every other
+            // element.
+            // The accumulators are the parameters named `%acc...` (the counter is
+            // `%i`), so this counts the folds that advance an accumulator.
+            auto folds = [](const Module& m) {
+                size_t count = 0;
+                for (const auto& f : m.functions) {
+                    if (f.name != "@f")
+                        continue;
+                    std::vector<std::string> carried; // the loop's accumulators
+                    for (const auto& b : f.blocks)
+                        if (b.label == "^loop")
+                            for (const auto& p : b.params)
+                                if (p.name.starts_with("%acc"))
+                                    carried.push_back(p.name);
+                    for (const auto& b : f.blocks)
+                        for (const auto& inst : b.bindings) {
+                            if (inst.op != "add")
+                                continue;
+                            for (const auto& arg : inst.args)
+                                if (std::find(carried.begin(), carried.end(), arg.text) !=
+                                    carried.end()) {
+                                    ++count;
+                                    break;
+                                }
+                        }
+                }
+                return count;
+            };
+            auto original = read(sum_loop);
+            verify(original);
+            // Default: unchanged. The corpus gate forbids an optimized file
+            // that outgrows its own lowering, so the trade is off unless the
+            // caller asks for it.
+            auto plain = original;
+            auto without = optimize(plain, {10000000, 1000000});
+            if (without.split != 0 || count_blocks(plain, "@f") != count_blocks(original, "@f") ||
+                folds(plain) != 1)
+                throw std::runtime_error("C17: the split ran without being asked\n" + write(plain));
+            auto optimized = original;
+            auto report = optimize(optimized, OptimizeBudget{.split_reductions = true});
+            verify(optimized);
+            if (report.split != 1)
+                throw std::runtime_error("C17: a canonical reduction loop was not split\n" +
+                                         write(optimized));
+            if (folds(optimized) != 2)
+                throw std::runtime_error("C17: the loop does not carry two folds\n" +
+                                         write(optimized));
+            // The two chains meet in exactly one combine block, reached from
+            // both exits.
+            {
+                size_t combines = 0;
+                for (const auto& f : optimized.functions)
+                    if (f.name == "@f")
+                        for (const auto& b : f.blocks)
+                            if (b.label.ends_with(".combine"))
+                                ++combines;
+                if (combines != 1)
+                    throw std::runtime_error("C17: expected one combine block, found " +
+                                             std::to_string(combines) + "\n" + write(optimized));
+            }
+            // The split value must equal the sequential one at every trip
+            // count — zero and one included, which is where an identity and a
+            // missing tail show up.
+            for (uint64_t n = 0; n <= 40; ++n) {
+                const auto got = result(optimized, {n});
+                if (got != result(original, {n}))
+                    throw std::runtime_error("C17: the split changed an observation at n=" +
+                                             std::to_string(n) + "\n" + write(optimized));
+                ++checks;
+            }
+            // Idempotence: the split shape has three header parameters and a
+            // mid-loop test, so a second run has nothing to match.
+            auto twice = optimized;
+            auto again = optimize(twice, OptimizeBudget{.split_reductions = true});
+            if (again.split != 0 || result(twice, {12}) != result(original, {12}))
+                throw std::runtime_error("C17: the split is not a fixpoint\n" + write(twice));
+            ++cases;
+        }
+        // C17 controls, each one a real rule of the pass.
+        {
+            // A mul reduction: the second accumulator must start at the fold's
+            // identity, which is 1 here — 0 would zero the product.
+            const std::string mul_loop =
+                "lair 4.0;module @m{fn @f(%n:i64)->i64{^entry:jump ^loop(0, 1);"
+                "^loop(%i:i64,%acc:i64):%c = slt %i, %n : i64; br %c, ^body(), ^done(%acc);"
+                "^body():%next = mul %acc, 2 : i64;%step = add %i, 1 : i64;"
+                "jump ^loop(%step, %next);"
+                "^done(%r:i64):ret %r;}}";
+            auto original = read(mul_loop);
+            verify(original);
+            auto optimized = original;
+            auto report = optimize(optimized, OptimizeBudget{.split_reductions = true});
+            verify(optimized);
+            if (report.split != 1)
+                throw std::runtime_error("C17: a mul reduction was not split\n" + write(optimized));
+            for (uint64_t n = 0; n <= 8; ++n)
+                if (result(optimized, {n}) != result(original, {n}))
+                    throw std::runtime_error("C17: the mul identity is wrong at n=" +
+                                             std::to_string(n) + "\n" + write(optimized));
+            // A side effect in the body would run twice.
+            const std::string effect_loop =
+                "lair 4.0;module @m{fn @g(%x:i64)->i64{^entry:%a = add %x, 1 : i64;"
+                "%b = mul %a, 2 : i64;ret %b;}"
+                "fn @f(%n:i64)->i64{^entry:jump ^loop(0, 0);"
+                "^loop(%acc:i64,%i:i64):%c = slt %i, %n : i64; br %c, ^body(), ^done(%acc);"
+                "^body():%w = call @g(%i) : i64;%next = add %acc, %w : i64;"
+                "%step = add %i, 1 : i64;jump ^loop(%next, %step);"
+                "^done(%r:i64):ret %r;}}";
+            auto effect = read(effect_loop);
+            verify(effect);
+            if (optimize(effect, OptimizeBudget{.split_reductions = true}).split != 0)
+                throw std::runtime_error("C17: a loop with a call in its body was split\n" +
+                                         write(effect));
+            // The accumulator read twice in the body cannot be split: the
+            // second reader needs the value the first fold just made.
+            const std::string twice_loop =
+                "lair 4.0;module @m{fn @f(%n:i64)->i64{^entry:jump ^loop(0, 0);"
+                "^loop(%acc:i64,%i:i64):%c = slt %i, %n : i64; br %c, ^body(), ^done(%acc);"
+                "^body():%probe = mul %acc, 2 : i64;%next = add %acc, %probe : i64;"
+                "%step = add %i, 1 : i64;jump ^loop(%next, %step);"
+                "^done(%r:i64):ret %r;}}";
+            auto twice = read(twice_loop);
+            verify(twice);
+            if (optimize(twice, OptimizeBudget{.split_reductions = true}).split != 0)
+                throw std::runtime_error("C17: a twice-read accumulator was split\n" +
+                                         write(twice));
+            // A step of two is not the canonical one, and the pass assumes it.
+            const std::string stride_loop =
+                "lair 4.0;module @m{fn @f(%n:i64)->i64{^entry:jump ^loop(0, 0);"
+                "^loop(%acc:i64,%i:i64):%c = slt %i, %n : i64; br %c, ^body(), ^done(%acc);"
+                "^body():%next = add %acc, %i : i64;%step = add %i, 2 : i64;"
+                "jump ^loop(%next, %step);"
+                "^done(%r:i64):ret %r;}}";
+            auto stride = read(stride_loop);
+            verify(stride);
+            if (optimize(stride, OptimizeBudget{.split_reductions = true}).split != 0)
+                throw std::runtime_error("C17: a stride-2 loop was split\n" + write(stride));
+            // The emitter's joined exits read the loop's value BY NAME from a
+            // dominated block instead of taking it as an edge argument; that
+            // block has to adopt the combined value or it returns one
+            // accumulator's half.
+            const std::string named_exit =
+                "lair 4.0;module @m{fn @f(%n:i64)->i64{^entry:jump ^loop(0, 0);"
+                "^loop(%acc:i64,%i:i64):%c = slt %i, %n : i64; br %c, ^body(), ^done();"
+                "^body():%next = add %acc, %i : i64;%step = add %i, 1 : i64;"
+                "jump ^loop(%next, %step);"
+                "^done():ret %acc;}}";
+            auto named = read(named_exit);
+            verify(named);
+            auto named_optimized = named;
+            auto named_report = optimize(named_optimized, OptimizeBudget{.split_reductions = true});
+            verify(named_optimized);
+            if (named_report.split != 1)
+                throw std::runtime_error("C17: a by-name exit was not split\n" +
+                                         write(named_optimized));
+            for (uint64_t n = 0; n <= 20; ++n)
+                if (result(named_optimized, {n}) != result(named, {n}))
+                    throw std::runtime_error("C17: the by-name exit returns half the sum at n=" +
+                                             std::to_string(n) + "\n" + write(named_optimized));
+            ++cases;
+        }
         // The reference examples survive the pass.
         for (std::string name : {"tick", "guard", "sum"}) {
             std::ifstream in("LAIR/examples/" + name + ".lair");
