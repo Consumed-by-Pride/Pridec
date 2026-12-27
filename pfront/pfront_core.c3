@@ -341,6 +341,7 @@ struct Payload
     int    name_col;
     int    op;          // operator token (as int, avoids lexer dep here)
     int    aux;         // secondary discriminant (cast kind, asm dialect, ...)
+    bool   stage_rel;   // N_EXPR_QUOTE/SPLICE: `at Stage L+n` (relative to the current stage), aux is n
     char   width;       // integer/float bit width (8/16/32/64), 0 = unset
     bool   is_signed;
 }
@@ -418,7 +419,6 @@ const usz MAX_ANON_TYS = 4096;
 PNode*[MAX_ANON_TYS] g_anon_decl;
 PNode*[MAX_ANON_TYS] g_anon_of;     // the N_TY_STRUCT node the decl came from
 usz                  g_anon_n;
-usz                  g_st_absorbed;   // §11.9: `anytype` markers absorbed into fn type parameters
 usz                  g_st_match;      // §11.9: zero-cost structural matches accepted at call boundaries
 usz                  g_st_noescape;   // §dormant: NF_NOESCAPE lambdas whose env stayed on the stack
 // g_rec_fwd / g_tail_fused / g_cc_plumb moved to air_util (the shared floor):
@@ -640,6 +640,7 @@ fn PNode* Arena.node(Arena* a, NodeKind k, int line, int col)
     n.p.slen = 0;
     n.p.op = 0;
     n.p.aux = 0;
+    n.p.stage_rel = false;
     n.member_kw = -1;
     n.p.width = 0;
     n.p.is_signed = true;

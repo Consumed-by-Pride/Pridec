@@ -216,7 +216,7 @@ conformance/cases/53_generic_struct_concrete.pie	5	4	0	0	0	0	0	0
 conformance/cases/54_recursive_generic.pie	0	0	0	0	0	0	0	0
 conformance/cases/55_generic_map.pie	0	0	0	0	0	0	0	0
 conformance/cases/56_concrete_field_still_warns.pie	0	0	0	0	0	0	0	0
-conformance/cases/57_cross_module_generic_type.pie	0	0	0	0	0	0	0	0
+conformance/cases/57_cross_module_generic_type.pie	2	2	0	0	0	0	0	0
 conformance/cases/58_use_alias.pie	2	2	0	0	0	0	0	0
 conformance/cases/59_cross_module_collision.pie	3	3	0	0	0	0	0	0
 conformance/cases/60_str_primitive.pie	0	0	0	0	0	0	0	0
@@ -240,7 +240,7 @@ conformance/cases/79_irdl_guarded.pie	3	3	0	0	0	0	0	0
 conformance/cases/80_irdl_variadic.pie	1	1	0	0	0	0	0	0
 conformance/cases/81_clause_guard_typed.pie	3	3	0	0	0	0	0	0
 conformance/cases/82_xmod_arg_check.pie	2	2	1	0	0	0	0	0
-conformance/cases/83_xmod_field_check.pie	0	0	0	0	0	0	0	0
+conformance/cases/83_xmod_field_check.pie	2	2	0	0	0	0	0	0
 conformance/cases/84_ascii_union_guidance.pie	0	0	0	0	0	0	0	0
 conformance/cases/85_unsafe_block.pie	2	2	1	1	1	1	0	0
 conformance/cases/86_unchecked_block.pie	1	1	1	0	1	0	0	0

@@ -1935,10 +1935,6 @@ fn Node* Parser.parse_expr_prec(Parser* p, int min_prec)
         // otherwise be read as less-than. See the comment on
         // generic_inst_follows for the disambiguation rule.
         if (t == Tk.TOKEN_LT && left != null
-            && (left.kind == Nk.N_EXPR_IDENT || left.kind == Nk.N_EXPR_PATH))
-        {
-        }
-        if (t == Tk.TOKEN_LT && left != null
             && (left.kind == Nk.N_EXPR_IDENT || left.kind == Nk.N_EXPR_PATH)
             && p.generic_inst_follows())
         {
@@ -2259,7 +2255,7 @@ fn int atomic_op_index(Tk t)
         case TOKEN_KW_ATOMIC_UMAX:    return 11;
         case TOKEN_KW_ATOMIC_UMIN:    return 12;
         case TOKEN_KW_ATOMIC_CMPXCHG: return 13;
-        default: return 3;
+        default: return -1;   // not an atomic operation: the caller reports it
     }
 }
 // `atomic_add(p, v, "acquire")` / `fence("release")`: a trailing string literal naming a memory order is the order,
@@ -3546,6 +3542,7 @@ fn Node* Parser.parse_primary(Parser* p)
             p.advance();
             Node* n = p.mk_at(Nk.N_EXPR_ATOMIC, t);
             n.p.op = pfront_parse::atomic_op_index(t.type);   // the AIR atomic-op number (air_text::atomic_op_name), not the token
+            if (n.p.op < 0) { p.err(1049, "unknown atomic operation"); n.p.op = 0; }
             n.p.ival = 4;                                      // seq_cst unless a trailing order string says otherwise
             n.effects = n.effects | pfront_core::EFF_IO;
             p.expect(Tk.TOKEN_LPAREN, 1049, "expected '(' after atomic operation");
@@ -3635,7 +3632,12 @@ fn Node* Parser.parse_primary(Parser* p)
             }
             p.add(n, p.parse_block_or_expr());
             // A trailing `at Stage L` fixes the fragment's target stage.
-            if (p.at_stage_keyword()) { n.p.aux = p.parse_stage_offset(); }
+            if (p.at_stage_keyword())
+            {
+                bool rel = false;
+                n.p.aux = p.parse_stage_offset(&rel);
+                n.p.stage_rel = rel;
+            }
             return n;
         }
 
@@ -5123,7 +5125,6 @@ fn void Parser.absorb_any_in(Parser* p, Node* ty, Node* fn_node)
         ty.name_id = tp.name_id;
         ty.flags = ty.flags | pfront_core::NF_RESOLVED;
         ty.resolved = tp;
-        pfront_core::g_st_absorbed = pfront_core::g_st_absorbed + 1;
         return;
     }
     for (usz i = 0; i < ty.child_count; i++) { p.absorb_any_in(ty.children[i], fn_node); }
@@ -5530,7 +5531,7 @@ fn Node* Parser.parse_struct_decl(Parser* p, bool is_pub, Nk kind)
         if (!p.accept(Tk.TOKEN_COMMA)) { p.accept(Tk.TOKEN_SEMI); }
         p.skip_newlines();
     }
-    if (indented) { while (p.accept(Tk.TOKEN_DEDENT)) {} }
+    if (indented) { p.accept(Tk.TOKEN_DEDENT); }   // exactly this block's DEDENT; an outer block's is not ours
     if (braced) { p.expect(Tk.TOKEN_RBRACE, 1088, "expected '}' to close struct body"); }
     return n;
 }
@@ -5599,7 +5600,7 @@ fn Node* Parser.parse_enum_decl(Parser* p, bool is_pub)
         p.accept(Tk.TOKEN_COMMA);
         p.skip_newlines();
     }
-    if (indented) { while (p.accept(Tk.TOKEN_DEDENT)) {} }
+    if (indented) { p.accept(Tk.TOKEN_DEDENT); }   // exactly this block's DEDENT; an outer block's is not ours
     if (braced) { p.expect(Tk.TOKEN_RBRACE, 1091, "expected '}' to close enum body"); }
     return n;
 }
@@ -5824,7 +5825,7 @@ fn Node* Parser.parse_effect_decl(Parser* p, bool is_pub)
         p.add(n, op);
         p.skip_newlines();
     }
-    if (indented) { while (p.accept(Tk.TOKEN_DEDENT)) {} }
+    if (indented) { p.accept(Tk.TOKEN_DEDENT); }   // exactly this block's DEDENT; an outer block's is not ours
     if (braced) { p.expect(Tk.TOKEN_RBRACE, 1095, "expected '}' to close effect body"); }
     return n;
 }
@@ -5878,7 +5879,7 @@ fn Node* Parser.parse_interface_decl(Parser* p, bool is_pub)
         else { break; }
         p.skip_newlines();
     }
-    if (indented) { while (p.accept(Tk.TOKEN_DEDENT)) {} }
+    if (indented) { p.accept(Tk.TOKEN_DEDENT); }   // exactly this block's DEDENT; an outer block's is not ours
     if (braced) { p.expect(Tk.TOKEN_RBRACE, 1097, "expected '}' to close interface"); }
     return n;
 }
@@ -5899,10 +5900,10 @@ fn Node* Parser.parse_impl_decl(Parser* p, bool is_pub)
      parsed as a for-LOOP: "expected 'in' in a for loop", on a declaration.
 
      `impl ... for` has ZERO uses in the stdlib, which is exactly why this
-     survived. The IDENT branch is kept in case a soft spelling appears.
+     survived. The only spelling is the keyword: a bare identifier of length 3
+     was also taken for `for`, so `impl Ord Foo` read `Foo` as the target.
     */
-    if (p.check(Tk.TOKEN_KW_FOR)
-        || (p.check(Tk.TOKEN_IDENT) && p.cur().len == 3))
+    if (p.check(Tk.TOKEN_KW_FOR))
     {
         // `impl Iface for Type`
         p.advance();
@@ -5949,7 +5950,7 @@ fn Node* Parser.parse_impl_decl(Parser* p, bool is_pub)
         // DEDENT may have been absorbed by the last member's body.
         if (indented && tok_starts_decl(p.ct()) && p.cur().col == 1) { break; }
     }
-    if (indented) { while (p.accept(Tk.TOKEN_DEDENT)) {} }
+    if (indented) { p.accept(Tk.TOKEN_DEDENT); }   // exactly this block's DEDENT; an outer block's is not ours
     if (braced) { p.expect(Tk.TOKEN_RBRACE, 1098, "expected '}' to close impl"); }
     return n;
 }
@@ -6176,12 +6177,12 @@ fn bool Parser.at_stage_keyword(Parser* p)
         && nx.start[2] == 'a' && nx.start[3] == 'g' && nx.start[4] == 'e';
 }
 
-fn int Parser.parse_stage_offset(Parser* p)
+fn int Parser.parse_stage_offset(Parser* p, bool* relative)
 {
     p.advance();   // at
     p.advance();   // Stage
     int base = 0;
-    bool relative = false;
+    *relative = false;
     if (p.check(Tk.TOKEN_LIT_INT))
     {
         Tok n = p.advance();
@@ -6191,7 +6192,7 @@ fn int Parser.parse_stage_offset(Parser* p)
     {
         // A symbolic level such as `L` means "relative to the current stage".
         p.advance();
-        relative = true;
+        *relative = true;
     }
     if (p.accept(Tk.TOKEN_PLUS))
     {
@@ -6209,7 +6210,7 @@ fn int Parser.parse_stage_offset(Parser* p)
             base = base - (int)parse_uint_literal(d.start, d.len);
         }
     }
-    return relative ? base : base;
+    return base;
 }
 
 // ── Attributes ──────────────────────────────────────────────────────────────

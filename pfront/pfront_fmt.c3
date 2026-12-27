@@ -1407,11 +1407,13 @@ fn void w(pfront_fmt::Fmt* f, pfront_core::PNode* n)
                 }
                 fstr(f, " ");
                 if (n.child_count > start) { w(f, n.children[start]); }
-                if (n.p.aux != 0)
+                if (n.p.stage_rel || n.p.aux != 0)
                 {
                     char[24] tmp2;
                     char* tp2 = &tmp2[0];
-                    int wr = snprintf(tp2, 24, " at Stage %d", n.p.aux);
+                    // A relative level prints as `L+n`; an absolute one as `n`.
+                    int wr = n.p.stage_rel ? snprintf(tp2, 24, " at Stage L%+d", n.p.aux)
+                                           : snprintf(tp2, 24, " at Stage %d", n.p.aux);
                     fstrn(f, tp2, (usz)wr);
                 }
             }

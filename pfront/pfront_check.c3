@@ -787,8 +787,8 @@ fn bool AccessChecker.check_assignable(AccessChecker* a, Node* lhs)
 
 fn void AccessChecker.report(AccessChecker* a)
 {
-    printf("  structural       : %d anytype params absorbed, %d anon shapes, %d zero-cost matches\n",
-           (int)pfront_core::g_st_absorbed, (int)pfront_core::g_anon_n, (int)pfront_core::g_st_match);
+    printf("  structural       : %d anon shapes, %d zero-cost matches\n",
+           (int)pfront_core::g_anon_n, (int)pfront_core::g_st_match);
     printf("  dormant facts    : %d noescape envs kept on stack, %d recursive fwd typedefs, %d tail calls fused\n",
            (int)pfront_core::g_st_noescape, (int)air_util::g_rec_fwd, (int)air_util::g_tail_fused);
     printf("  callconv         : %d callconv attribute ride(s) to GCC (prototype + definition each)\n", (int)air_util::g_cc_plumb);

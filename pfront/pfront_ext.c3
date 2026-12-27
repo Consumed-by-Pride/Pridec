@@ -757,7 +757,10 @@ fn Node* Parser.parse_irdl_decl(Parser* p)
                 // lowering's operand-effect guard).
                 // `..rest` (variadic operand): parsed so it can be diagnosed as
                 // unsupported (E3222) rather than derailing the whole block.
-                if (b.type == Tk.TOKEN_DOTDOT && pfront_parse::tok_is_member_name(p.peek(1).type))
+                // The rest name after `..` is an identifier only: a keyword such as
+                // `if` or `return` here is a syntax error, not a variadic name.
+                Tk rest_t = p.peek(1).type;
+                if (b.type == Tk.TOKEN_DOTDOT && (rest_t == Tk.TOKEN_IDENT || rest_t == Tk.TOKEN_TYPEVAR))
                 {
                     p.advance();
                     Tok vt = p.advance();
