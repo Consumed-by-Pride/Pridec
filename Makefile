@@ -144,7 +144,7 @@ c3c:
 	@$(C3C) --version >/dev/null && echo "c3c available: $(C3C)"
 
 # ── Tests ───────────────────────────────────────────────────────────────
-test: test-vision test-version test-codes test-stdlib test-run test-exec test-pfront test-roundtrip test-conform test-fmt test-harness test-experiments test-subtype test-type-store test-bounty test-grown test-tokei test-runtime test-abi-gate test-opt-gate
+test: test-vision test-version test-codes test-syntax-doc test-stdlib test-run test-exec test-pfront test-roundtrip test-conform test-fmt test-harness test-experiments test-subtype test-type-store test-bounty test-grown test-tokei test-runtime test-abi-gate test-opt-gate
 
 # The version is written down in C3 by hand and stamped into the AIR tools from
 # VERSION at build time, so the copies are compared here: a bump that misses one
@@ -163,6 +163,14 @@ codes:
 test-codes:
 	@echo "==> diagnostic index is current"
 	@python3 tools/error_index.py
+
+# `docs/pride/SYNTAX.md` claims to reproduce the parser's operator and keyword
+# tables. This gate reads those tables out of the front end and fails on drift,
+# so the doc cannot quietly trail the emitter again. No compiler needed.
+.PHONY: test-syntax-doc
+test-syntax-doc:
+	@echo "==> syntax book matches the front end"
+	@python3 tests/pfront/test_syntax_doc.py
 
 # The stdlib claim ("261 modules, 0 errors") is a gate, and its warning count
 # only ratchets down (tests/stdlib/warnings.floor).

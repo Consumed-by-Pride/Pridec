@@ -628,7 +628,7 @@ Highest binds tightest (the implementation's table, `infix_prec` in
 | 9 | `&` | bitwise and |
 | 8 | `^` | bitwise xor |
 | 7 | `\|` | bitwise or |
-| 6 | `<` `<=` `>` `>=` `∈` | comparison |
+| 6 | `<` `<=` `>` `>=` `∈` `≤` `≥` | comparison, with the unicode spellings the lexer also accepts |
 | 5 | `==` `!=` `≠` | equality |
 | 4 | `&&` / `and` | short-circuit |
 | 3 | `\|\|` / `or` | short-circuit |
@@ -636,7 +636,9 @@ Highest binds tightest (the implementation's table, `infix_prec` in
 | 1 | `++` | rewrite-rule composition |
 
 Prefix (unary) operators bind tighter than all of the above:
-`-` `!` `not` `~` `&` (address-of, **parse-only**) `*` (deref).
+`-` `!` `not` `¬` `~` `*` (deref) `&` (address-of, **parse-only**) and
+`&mut` (mutable address-of, also parse-only). `¬` is the unicode spelling of
+`not` and lexes as its own token; both spellings lower the same way.
 
 Suffix operations — call `(…)`, index `[…]`, field `.f`, method `.f(…)` — bind
 tightest of all and associate left.
@@ -892,8 +894,11 @@ pattern      = "_" | ident | literal | tuple_pat | array_pat | struct_pat
 
 ## 12. Keyword list
 
-The lexer recognises 113 keywords (`span_eq` table in `pfront/pfront_lex.c3`).
-Those that matter for ordinary programs:
+The lexer's `span_eq` table (`pfront/pfront_lex.c3`, `keyword_type`)
+recognises 113 words: 110 keyword tokens plus the three literal words
+`true`, `false` and `null`. `nullptr` is a keyword (`TOKEN_KW_NULLPTR`), not a
+literal, and `¬` is a token but not a word. Those that matter for ordinary
+programs:
 
 ```
 as        assert     atomic*      break      comptime   const      continue
@@ -908,11 +913,14 @@ align     alignof    and          not        or         packed     offsetof
 ```
 
 Most of these are keywords for features outside the executable subset
-(metaprogramming, IRDL, tensor algebra): `macro`, `quote`, `splice`, `stage`,
+(metaprogramming, IRDL, tensor algebra): `macro`, `splice`, `stage`,
 `reify`, `pattern`, `pgen`, `rewrite`, `rule`, `dialect`, `graph`, `hyperedge`,
 `invariant`, `region`, `freeze`, `generate`, `eval`, `lower`, `meta`, `node`,
-`edge`, `opcode`, `constexpr`, `fixpoint`, `tail`, `with`, `by`, `newtype`,
+`edge`, `opcode`, `constexpr`, `fixpoint`, `tail`, `by`, `newtype`,
 `poison`, `runtime`, `irdl`, `unquote`, `unchecked`.
+
+Two more parse in ordinary position without lowering — quote and with — so
+they sit in the block above and not in this list.
 
 **A keyword is not a variable name.** A binder is parsed as a pattern atom, and a
 pattern atom accepts only `TOKEN_IDENT` (`pfront_parse.c3`, `parse_pattern_atom`),

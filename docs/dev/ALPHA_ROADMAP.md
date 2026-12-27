@@ -86,15 +86,31 @@ work was written in — `pfrontc` cannot be rebuilt, so no `.pie` can be compile
 to `.air`. The next session that has the toolchain runs `make test-exec` with
 rows for the multi-argument functions in `tests/exec` and pins them.
 
-## alpha.3 — "the language, documented like a language"
+## alpha.3 — "the language, documented like a language"  (in progress: the doc gate)
 
 - Error-message quality pass: every code reachable from a corpus case, with the
   case named in the index. (Follows 8.)
-- `docs/pride/SYNTAX.md` reconciled with what the front end actually accepts;
-  today the emitter is the authority and the doc trails it.
+- `docs/pride/SYNTAX.md` reconciled with what the front end actually accepts —
+  **done**, as a gate: `make test-syntax-doc`
+  (`tests/pfront/test_syntax_doc.py`) reads `infix_prec`, `sp_prec`, `op_text`,
+  `keyword_type` and `parse_unary` out of the front end and fails when the book
+  disagrees. It found five claims that had drifted; the table below is what they
+  were. Reconcile-by-reading is what let them drift, so the item lands as a
+  check, not as a proofread. It needs no compiler, which is why it is the one
+  alpha.3 item that can land in a tree with no `pfrontc`.
 - Conformance growth: 262 cases is what the corpus holds, not what the language
   is; grow toward the effect/row/modal corners the theory passes were built for.
 - Compile-speed budget: `--time-passes` exists, nothing asserts a number.
+
+### What the syntax gate found
+
+| claim in the book | what the front end has |
+|---|---|
+| §6 level 6 is `<` `<=` `>` `>=` `∈` | also `≤` and `≥` — `TOKEN_LEQ_UNI`/`TOKEN_GEQ_UNI` bind at that level, `op_text` spells them, and they were documented nowhere |
+| prefix operators are `-` `!` `not` `~` `&` `*` | also `¬` (its own token, not a `not` alias) and `&mut` (`parse_unary` accepts `mut` after `&`) |
+| "the lexer recognises 113 keywords" | 113 words in the `span_eq` table, of which 110 are keyword tokens and three (`true`, `false`, `null`) are literal words |
+| `quote` and `with` are out-of-subset keywords | both have `parse_*` cases, so they parse; the book lists them twice, in both the "matters" block and the "never parsed" list |
+| the lexer's diagnostic names for the unicode tokens were `&cap;`, `&cup;`, `_|_`, `in-set`, `~not`, `forall`, `exists`, `empty`, `sigma`, `phi`, and the ASCII pairings `>=`/`<=`/`!=` for `≥`/`≤`/`≠` | every one of the 15 rows now answers the character that `unicode_operator_at` lexes, so a message that names an operator shows what the user types (`pfront_lex.c3`, `token_type_name`) |
 
 ## beta gate — "a program is a process"
 

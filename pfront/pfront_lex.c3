@@ -2213,8 +2213,14 @@ fn Diagnostic Lexer.get_diag(Lexer* self, int i)
 }
 
 // ── Display helper (additive; does NOT affect lexing/tokenizing) ─────────────
-// Maps a TokenType to a short human-readable name. Used by tooling such as the
-// AST printer in pride.c3. Pure presentation — no lexer state is touched.
+// Maps a TokenType to the text that lexes back to it. Used by tooling such as
+// the AST printer in pride.c3, and by diagnostics that name an operator
+// ("expected `≥`"), so a spelling here that is not surface syntax is a lie in
+// every message that prints it: the unicode tokens said `&cap;`, `_|_`,
+// `in-set` and `~not` before. Ordinal tokens that have no spelling (EOF,
+// NEWLINE, keywords whose word is the spelling) still answer a readable name.
+// `tests/pfront/test_syntax_doc.py` holds the unicode rows against the
+// `unicode_operator_at` table that lexes them.
 fn char* token_type_name(TokenType t)
 {
     switch (t)
@@ -2411,21 +2417,21 @@ fn char* token_type_name(TokenType t)
         case TOKEN_LSHIFTEQ:      return "<<=";
         case TOKEN_RSHIFT:        return ">>";
         case TOKEN_RSHIFTEQ:      return ">>=";
-        case TOKEN_ARROW:         return "->";
-        case TOKEN_MAPSTO:        return "|->";
-        case TOKEN_INTERSECT:     return "&cap;";
-        case TOKEN_UNION_SYM:     return "&cup;";
-        case TOKEN_NEGATION:      return "~not";
-        case TOKEN_BOTTOM:        return "_|_";
-        case TOKEN_GEQ_UNI:       return ">=";
-        case TOKEN_LEQ_UNI:       return "<=";
-        case TOKEN_NEQ_UNI:       return "!=";
-        case TOKEN_FORALL:        return "forall";
-        case TOKEN_EXISTS:        return "exists";
-        case TOKEN_ELEMENT:       return "in-set";
-        case TOKEN_EMPTYSET:      return "empty";
-        case TOKEN_SIGMA:         return "sigma";
-        case TOKEN_PHI:           return "phi";
+        case TOKEN_ARROW:         return "→";
+        case TOKEN_MAPSTO:        return "↦";
+        case TOKEN_INTERSECT:     return "∩";
+        case TOKEN_UNION_SYM:     return "∪";
+        case TOKEN_NEGATION:      return "¬";
+        case TOKEN_BOTTOM:        return "⊥";
+        case TOKEN_GEQ_UNI:       return "≥";
+        case TOKEN_LEQ_UNI:       return "≤";
+        case TOKEN_NEQ_UNI:       return "≠";
+        case TOKEN_FORALL:        return "∀";
+        case TOKEN_EXISTS:        return "∃";
+        case TOKEN_ELEMENT:       return "∈";
+        case TOKEN_EMPTYSET:      return "∅";
+        case TOKEN_SIGMA:         return "σ";
+        case TOKEN_PHI:           return "φ";
         case TOKEN_KW_BY:         return "by";
         case TOKEN_DOC_COMMENT:   return "doc_comment";
         default:                  return "?";
