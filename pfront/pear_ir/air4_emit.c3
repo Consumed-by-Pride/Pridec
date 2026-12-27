@@ -4457,6 +4457,49 @@ fn Val lower_lambda_call(Ctx* c, Node* lam, Node* e, int arg0, char* preferred, 
 
 // ── interface methods: static impl calls and `dyn` vtable dispatch ──────────
 
+// The method named `name` in an inherent `impl Type` block for `base`, or
+// null. An interface impl (`impl Iface Type`) has the interface in child 0,
+// so `children[0].resolved == base` excludes it.
+fn Node* find_inherent_method_in(Node* n, Node* base, uint name, int depth)
+{
+    if (n == null || depth > 6) { return null; }
+    if (n.kind == Nk.N_DECL_IMPL && n.child_count >= 1 && n.children[0] != null &&
+        n.children[0].resolved == base)
+    {
+        for (usz j = 1; j < n.child_count; j++)
+        {
+            Node* m = n.children[j];
+            if (m != null && m.kind == Nk.N_DECL_FN && m.name_id == name) { return m; }
+        }
+    }
+    for (usz i = 0; i < n.child_count; i++)
+    {
+        Node* r = find_inherent_method_in(n.children[i], base, name, depth + 1);
+        if (r != null) { return r; }
+    }
+    return null;
+}
+
+// `recv.m(args)` where `m` is an inherent method of the receiver's type.
+// This is the nominal case: it is tried before any free function of the
+// same name, so a method never falls through to a same-named function.
+fn FnEnt* inherent_method_ent(Ctx* c, Node* callee)
+{
+    Node* recv = callee.child_count >= 1 ? callee.children[0] : null;
+    if (recv == null || c == null || c.root == null) { return null; }
+    TyInfo rt = infer_ty(c, recv);
+    if (c.err != null || !rt.set || rt.agg == null || rt.agg.decl == null) { return null; }
+    Node* mf = find_inherent_method_in(c.root, rt.agg.decl, callee.name_id, 0);
+    if (mf == null) { return null; }
+    int nc = register_fn(c, mf, c.fns, c.fn_n);
+    if (nc >= 0) { c.fn_n = nc; }
+    for (int i = 0; i < c.fn_n; i++)
+    {
+        if (c.fns[i].decl == mf) { return &c.fns[i]; }
+    }
+    return null;
+}
+
 // The impl declaration for (interface, implementing type), or null.
 fn Node* find_impl_in(Node* n, Node* iface, Node* base, int depth)
 {
@@ -5287,6 +5330,12 @@ fn Val lower_call_args(Ctx* c, Node* e, Node* callee, int arg0, char* preferred,
                 }
             }
         }
+    }
+    // Nominal inherent methods come before any same-named function.
+    if (fe == null && callee.kind == Nk.N_EXPR_METHOD)
+    {
+        fe = inherent_method_ent(c, callee);
+        if (c.err != null) { return val_lit(0, ty_default(), false); }
     }
     // A same-named registered function binds only when the interface
     // paths above did not: an impl method must not be shadowed by an

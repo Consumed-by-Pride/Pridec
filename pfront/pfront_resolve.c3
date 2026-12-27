@@ -2354,7 +2354,14 @@ fn void Resolver.resolve_expr_inner(Resolver* r, Node* e)
             // argument — and `Type.method(inst)` the same way with the type
             // name acting as disambiguation only. A failed lookup keeps the
             // old behaviour (air-low reports the unsupported method form).
-            if (e.name_id != 0)
+            //
+            // Nominal methods win: `p.area()` must not bind a free `area`
+            // when some impl or interface declares a method of that name,
+            // because the receiver's type decides which one is meant and
+            // binding here dropped the impl method from the program. The
+            // receiver's type is not known during resolution, so any such
+            // declaration in a loaded module keeps the free function out.
+            if (e.name_id != 0 && !r.impl_method_named(e.name_id))
             {
                 Sym* fs = r.scopes == null ? null : r.scopes.lookup(e.name_id, pfront_core::NS_VALUE);
                 if (fs != null && fs.decl != null
@@ -2365,6 +2372,23 @@ fn void Resolver.resolve_expr_inner(Resolver* r, Node* e)
                     fs.used = true;
                     r.resolved_count = r.resolved_count + 1;
                 }
+            }
+            // A call that binds to nothing (no free function of that name in
+            // scope, and no impl or interface method declaring it) has no
+            // meaning. It used to lower to a silent `trap`, so report it here.
+            // `Type.Variant(x)` and `Type.f(x)` have a type name as receiver;
+            // those forms are resolved by their own paths, not by this check.
+            Node* urecv = e.child_count >= 1 ? e.children[0] : null;
+            bool recv_is_type = urecv != null && urecv.name_id != 0 && r.scopes != null
+                && r.scopes.lookup(urecv.name_id, pfront_core::NS_TYPE) != null;
+            if (e.name_id != 0 && e.resolved == null && !recv_is_type
+                && !r.impl_method_named(e.name_id))
+            {
+                r.unresolved_count = r.unresolved_count + 1;
+                r.diags.error_hint(pfront_core::Phase.PH_RESOLVE, 3005, e.line, e.col,
+                                   "no method or function of this name for the receiver",
+                                   "check spelling, or declare the function or method",
+                                   r.cur_file);
             }
             for (usz i = 0; i < e.child_count; i++) { r.resolve_expr(e.children[i]); }
         }
@@ -2964,6 +2988,36 @@ fn void attach_param_types(Node* f, Node* clause)
 }
 
 // ── Top-level driver ────────────────────────────────────────────────────────
+// True when a top-level impl or interface in `n` declares a function named
+// `name`. Impl and interface blocks are top-level declarations of a module.
+fn bool decl_has_impl_method(Node* n, uint name)
+{
+    if (n == null) { return false; }
+    for (usz i = 0; i < n.child_count; i++)
+    {
+        Node* blk = n.children[i];
+        if (blk == null || (blk.kind != Nk.N_DECL_IMPL && blk.kind != Nk.N_DECL_INTERFACE)) { continue; }
+        for (usz j = 0; j < blk.child_count; j++)
+        {
+            Node* m = blk.children[j];
+            if (m != null && m.kind == Nk.N_DECL_FN && m.name_id == name) { return true; }
+        }
+    }
+    return false;
+}
+
+fn bool Resolver.impl_method_named(Resolver* r, uint name)
+{
+    if (r.cur_module != null && decl_has_impl_method(r.cur_module.ast, name)) { return true; }
+    if (r.loader == null) { return false; }
+    for (usz i = 0; i < r.loader.module_count; i++)
+    {
+        Mod* m = r.loader.modules[i];
+        if (m != null && decl_has_impl_method(m.ast, name)) { return true; }
+    }
+    return false;
+}
+
 fn void Resolver.resolve_module(Resolver* r, Mod* m)
 {
     if (m == null || m.ast == null) { return; }
