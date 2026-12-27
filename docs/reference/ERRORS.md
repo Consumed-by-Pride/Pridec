@@ -32,7 +32,7 @@ snippet and help note.
 | 3005 | resolve | note | a similarly named declaration exists | check spelling, or import the module that defines it | 3 |
 | 3006 | resolve | error | unknown struct type in literal | — | 1 |
 | 3007 | resolve | error | break/continue used outside a loop | — | 1 |
-| 3008 | resolve | advisory | assignment to a binding not declared `mut` | Pride allows this; `let mut` documents the intent | 1 |
+| 3008 | resolve | advisory | immutable binding: assignment to a binding not declared `mut` | Pride allows this; `let mut` documents the intent | 1 |
 | 3010 | resolve | warning | _(built at run time: `same_pattern ? "duplicate binding in one pattern" : "this binding shadows an earlier one in the same scope"`)_ | — | 1 |
 | 3011 | resolve | error | anytype is only valid as a function parameter type | write the record shape { x : i64, ... } here, or move anytype into a fn signature | 1 |
 | 3020 | resolve | error | recursive type has infinite size | insert a pointer (`*T`) to break the cycle | 1 |
@@ -45,7 +45,7 @@ snippet and help note.
 | 3040 | resolve | error | binding is used in its own initialiser | the name is not in scope until the `let` completes | 2 |
 | 3050 | resolve | error | this declaration is private to its module | mark it `pub` to export it | 2 |
 | 3051 | resolve | error | public declaration exposes a private type | make the type `pub`, or the declaration private | 1 |
-| 3100 | resolve | error | _(built at run time: `&inf.composed_buf[0]`)_ | — | 4 |
+| 3100 | resolve | error | _(built at run time: `&inf.composed_buf[0]`)_ | — | 10 |
 | 3101 | resolve | advisory | inferred type refers to itself | an indirection (`*T`) would make the shape finite | 1 |
 | 3102 | resolve | advisory | _(built at run time: `inf.arity_text(at, a, b)`)_ | — | 3 |
 | 3103 | resolve | advisory | tuple index is past the end of the tuple | — | 1 |
@@ -80,7 +80,7 @@ snippet and help note.
 | 3313 | resolve | error | effectful operand passed to a Pure opcode | — | 1 |
 | 3320 | resolve | advisory | duplicate impl: this type already implements this interface | method resolution would be ambiguous | 1 |
 | 3321 | resolve | advisory | impl is missing a method the interface requires | add the method, or remove the interface | 1 |
-| 3330 | resolve | advisory | assignment to a binding not declared `mut` | Pride allows this; `let mut` documents the intent | 1 |
+| 3330 | resolve | advisory | immutable binding: assignment to a binding not declared `mut` | Pride allows this; `let mut` documents the intent | 1 |
 | 3331 | resolve | advisory | assignment to a `const` binding | — | 1 |
 | 3332 | resolve | advisory | write through a pointer not declared `mut` | Pride permits this; the write is emitted as written | 1 |
 | 3340 | resolve | advisory | ambiguous call: several overloads match equally well | add an explicit type annotation to disambiguate | 1 |

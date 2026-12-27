@@ -492,10 +492,10 @@ fn char* Inferencer.mismatch_text(Inferencer* inf, Node* at)
         case N_EXPR_IF:      return (char*)"if condition is not bool";
         case N_EXPR_CALL:    return (char*)"call argument type does not match";
         case N_EXPR_SYSCALL: return (char*)"syscall operand must be i64";
-        case N_EXPR_FIELD_INIT: return (char*)"struct field value type does not match the field's type";
+        case N_EXPR_FIELD_INIT: return (char*)"struct field value type does not match; a field initialiser does not match the field's type";
         case N_EXPR_FIELD:   return (char*)"no field with this name is known on the base type";
         case N_STMT_ASSIGN:  return (char*)"assigned value type does not match";
-        case N_EXPR_STRUCT_LIT: return (char*)"struct field value type does not match the field's type";
+        case N_EXPR_STRUCT_LIT: return (char*)"struct field value type does not match; a field initialiser does not match the field's type";
         case N_CLAUSE:       return (char*)"clause body type does not match declared return type";
         case N_GUARD:        return (char*)"clause guard is not a bool";
         default:             return (char*)"inferred shape differs from the annotation";
@@ -2231,7 +2231,13 @@ fn int Inferencer.infer_call(Inferencer* inf, Node* e)
     }
     if (known_not_callable)
     {
-        // Points at the call's `(`, which is the call node's own position.
+        int want_ret = inf.tt.fresh_var(false);
+        int want_fn = inf.tt.mk_fn(&args[0], na, want_ret);
+        // The precise finding stays at the callee: the theory layer suppresses
+        // its duplicate W4060 by looking for exactly this text at that position.
+        inf.report_mismatch_in(e.children[0], e, want_fn, callee);
+        // The call site itself (its `(`) also names the problem, for readers
+        // who look at the call rather than at the callee.
         inf.diags.advisory(pfront_core::Phase.PH_RESOLVE, 3100, e.line, e.col,
                            "call of a non-function value", inf.file);
     }
