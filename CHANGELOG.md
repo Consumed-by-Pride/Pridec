@@ -24,10 +24,16 @@ roadmap this follows is `docs/dev/ALPHA_ROADMAP.md`.
   at a recorded floor (524 today, from 261 modules, 0 errors).
 - `make test-roundtrip` is now a merge gate, not a CI-only step.
 - `make test-exec` evaluates `tests/exec` against hand-written value tables
-  (`tests/exec/values.tsv`): 70 values over 16 sweeps in 12 programs, checked
+  (`tests/exec/values.tsv`): 70 values over 16 rows in 12 programs, checked
   through `pfrontc` → `air4 lower` → `aireval`. The oracle is written from the
-  programs' semantics, not recorded from a run; the other 52 programs need an
-  evaluator that takes zero or k arguments, which `aireval` does not have yet.
+  programs' semantics, not recorded from a run.
+- `make test-exec-table` (`tools/exec_table.py`) checks that oracle without a
+  compiler: every row must name a program that exists, a function that program
+  declares with that arity, and the number of values the row shape implies. A
+  rename in the corpus now fails here, naming the row, instead of surfacing
+  later as an evaluator error. It also prints the census the roadmap quotes:
+  17 of the 64 programs expose an effect-free `i64 -> i64` function, 12 of them
+  have a row.
 
 ### The evaluator
 

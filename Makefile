@@ -144,7 +144,7 @@ c3c:
 	@$(C3C) --version >/dev/null && echo "c3c available: $(C3C)"
 
 # ── Tests ───────────────────────────────────────────────────────────────
-test: test-vision test-version test-codes test-syntax-doc test-stdlib test-run test-exec test-pfront test-roundtrip test-conform test-fmt test-harness test-experiments test-subtype test-type-store test-bounty test-grown test-tokei test-runtime test-abi-gate test-opt-gate
+test: test-vision test-version test-codes test-syntax-doc test-exec-table test-stdlib test-run test-exec test-pfront test-roundtrip test-conform test-fmt test-harness test-experiments test-subtype test-type-store test-bounty test-grown test-tokei test-runtime test-abi-gate test-opt-gate
 
 # The version is written down in C3 by hand and stamped into the AIR tools from
 # VERSION at build time, so the copies are compared here: a bump that misses one
@@ -218,6 +218,14 @@ test-exec: $(BINARY)
 # (tests/pfront/roundtrip.floor). The CI workflows ran this on their own; it is
 # a merge gate in this file too, because release gates and merge gates are the
 # same gates.
+# The exec value table has to be checkable without the compiler, or the oracle
+# rots silently between sessions: every row must name a program that exists, a
+# function that program declares, and a value count that matches the row shape.
+.PHONY: test-exec-table
+test-exec-table:
+	@echo "==> exec value table matches the corpus"
+	@python3 tools/exec_table.py
+
 test-roundtrip: $(BINARY)
 	@echo "==> printer round-trip"
 	bash tests/pfront/roundtrip.sh

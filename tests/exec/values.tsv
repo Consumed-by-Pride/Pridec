@@ -10,8 +10,10 @@
 # answer is a function of the input alone.
 #
 # `aireval` sweeps ONE integer parameter, so a program with no unary
-# `i64 -> i64` function cannot be pinned yet. That is a limit of the evaluator,
-# not of the corpus: 12 of 64 programs have such a function today.
+# `i64 -> i64` function needs an `at` row instead. `tools/exec_table.py` holds
+# this file against the corpus (row shapes, declared arity, value counts) and
+# prints the census: 17 of the 64 programs expose an effect-free
+# `i64 -> i64` function, and 12 of those have a row here.
 02_fibonacci.pie	fib	0	10	0 1 1 2 3 5 8 13 21 34 55
 05_mutual_recursion.pie	is_even	0	5	1 0 1 0 1 0
 09_higher_order.pie	add5	0	3	5 6 7 8
