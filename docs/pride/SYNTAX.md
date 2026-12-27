@@ -110,7 +110,9 @@ Suffixes `f32`, `f64`. No implicit float/integer conversion — use `as`.
 "hello\n"      "tab\there"      "quote\"inside"      "backslash\\"      "\x41"
 ```
 
-Escapes: `\n \r \t \\ \" \0` and `\xNN` (hex). A string literal is an array of
+Escapes the lexer accepts (`valid_escape_head` in `pfront/pfront_lex.c3`):
+`\n` `\r` `\t` `\0` `\\` `\'` `\"`, `\xNN` (one byte, hex) and `\u{HHHH}` (a code
+point, in braces). A string literal is an array of
 bytes; in value position where a pointer is wanted it decays to `*u8`
 (`"hi"` used as a `*u8` struct field initialiser, `gl01_const_globals.pie`).
 To pass one to `syscall` you cast it: `"text" as i64`.
@@ -141,9 +143,12 @@ value, and `as u8` / `as i64` make the width explicit.
 | Target-sized integers | `isz` (signed), `usz` (unsigned) |
 | Floats | `f32` `f64` |
 | Boolean | `bool` |
-| Unit | `()` |
+| Unit | `()` and the alias `unit` |
+| Bottom | `never` (lowers as unit) |
 | Raw pointer | `ptr` |
-| Byte | `u8` (there is no separate `char` type) |
+| Byte | `u8` |
+| Character | `char` — accepted, and it is a **32-bit unsigned** value, not a byte; `'a'` (`TOKEN_LIT_CHAR`) is the 8-bit literal, §1.7 |
+| 128-bit | `i128` `u128` — accepted and resolved, but AIR 4 knows widths 1..64, so both lower as their low 64 bits |
 
 `usz`/`isz` and the length stored in a slice are as wide as a pointer of the
 target (`pw01_target_width.pie`).

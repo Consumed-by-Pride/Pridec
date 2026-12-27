@@ -105,9 +105,9 @@ Two facts to carry into the session that has a toolchain:
 - `docs/pride/SYNTAX.md` reconciled with what the front end actually accepts —
   **done**, as a gate: `make test-syntax-doc`
   (`tests/pfront/test_syntax_doc.py`) reads `infix_prec`, `sp_prec`, `op_text`,
-  `keyword_type` and `parse_unary` out of the front end and fails when the book
-  disagrees. It found five claims that had drifted; the table below is what they
-  were. Reconcile-by-reading is what let them drift, so the item lands as a
+  `keyword_type`, `parse_unary`, `valid_escape_head`, `unicode_operator_at` and
+  `ty_from_node` out of the front end and fails when the book disagrees. It
+  found seven claims that had drifted; the table below is what they were. Reconcile-by-reading is what let them drift, so the item lands as a
   check, not as a proofread. It needs no compiler, which is why it is the one
   alpha.3 item that can land in a tree with no `pfrontc`.
 - Conformance growth: 262 cases is what the corpus holds, not what the language
@@ -122,6 +122,8 @@ Two facts to carry into the session that has a toolchain:
 | prefix operators are `-` `!` `not` `~` `&` `*` | also `¬` (its own token, not a `not` alias) and `&mut` (`parse_unary` accepts `mut` after `&`) |
 | "the lexer recognises 113 keywords" | 113 words in the `span_eq` table, of which 110 are keyword tokens and three (`true`, `false`, `null`) are literal words |
 | `quote` and `with` are out-of-subset keywords | both have `parse_*` cases, so they parse; the book lists them twice, in both the "matters" block and the "never parsed" list |
+| §1.6 lists six string escapes | the lexer accepts nine: `\'` and `\u{HHHH}` were missing, and `\u{...}` is the only way to write a code point |
+| §2.1 lists twelve primitive types and says "there is no separate `char` type" | `ty_from_node` resolves `char` (as a 32-bit unsigned value), plus `unit`, `never`, `i128` and `u128` — seventeen names |
 | the lexer's diagnostic names for the unicode tokens were `&cap;`, `&cup;`, `_|_`, `in-set`, `~not`, `forall`, `exists`, `empty`, `sigma`, `phi`, and the ASCII pairings `>=`/`<=`/`!=` for `≥`/`≤`/`≠` | every one of the 15 rows now answers the character that `unicode_operator_at` lexes, so a message that names an operator shows what the user types (`pfront_lex.c3`, `token_type_name`) |
 
 ## beta gate — "a program is a process"

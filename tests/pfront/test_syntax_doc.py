@@ -27,6 +27,7 @@ ROOT = Path(__file__).resolve().parents[2]
 PARSE = ROOT / "pfront" / "pfront_parse.c3"
 DUMP = ROOT / "pfront" / "pfront_dump.c3"
 LEX = ROOT / "pfront" / "pfront_lex.c3"
+EMIT = ROOT / "pfront" / "pear_ir" / "air4_emit.c3"
 DOC = ROOT / "docs" / "pride" / "SYNTAX.md"
 
 
@@ -85,6 +86,28 @@ def unicode_operators(lex_text: str) -> dict:
     body = lex_text[lex_text.index("Recognised sequences:"):]
     body = body[:body.index("*>")]
     return dict(re.findall(r"\u2192 (TOKEN_[A-Z0-9_]+)\s+\((\S+)\s+U\+[0-9A-F]{4}", body))
+
+
+def escape_heads(lex_text: str) -> set:
+    """The characters `valid_escape_head` accepts after a backslash."""
+    body = block(lex_text, "fn bool valid_escape_head")
+    found = re.findall(r"if \(c == '((?:[^'\\]|\\.)*)'\)", body)
+    return {c.replace("\\'", "'").replace("\\\\", "\\") for c in found}
+
+
+def primitive_types(emit_text: str) -> tuple:
+    """(names, aliases) from `ty_from_node`'s primitive table.
+
+    A name in this table is one the front end resolves to a primitive; the
+    second element is the AIR type each one lowers to, so the doc can be held
+    to the mapping and not just the list.
+    """
+    body = block(emit_text, "fn int ty_from_node")
+    pairs = dict(re.findall(r'if \(same\(nm, "([a-z0-9_]+)"\)\) \{ \*out = ty_make\(\(char\*\"([a-z0-9]+)\"',
+                            body))
+    if not pairs:
+        pairs = {n: "" for n in re.findall(r'if \(same\(nm, "([a-z0-9_]+)"\)\)', body)}
+    return set(re.findall(r'if \(same\(nm, "([a-z0-9_]+)"\)\)', body)), pairs
 
 
 def keyword_entries(lex_text: str) -> dict:
@@ -185,6 +208,37 @@ class SyntaxDoc(unittest.TestCase):
         self.assertEqual(missing, [], "prefix operators the doc never mentions: " + " ".join(missing))
         if "TOKEN_KW_MUT" in tokens:
             self.assertIn("mut", found, "`parse_unary` accepts `&mut`, the doc does not say so")
+
+    # ── §1.6 escapes and §2.1 primitive types ─────────────────────────────
+    def test_doc_escape_list_matches_the_lexer(self) -> None:
+        source = escape_heads(self.lex_text)
+        self.assertGreaterEqual(len(source), 6, "valid_escape_head changed shape")
+        found = section(self.doc, "### 1.6 String literals", "### 1.7 Character literals")
+        documented = set(re.findall(r"\\(.)", found))
+        missing = sorted(source - documented)
+        extra = sorted(documented - source)
+        self.assertEqual((missing, extra), ([], []),
+                         f"the lexer accepts {sorted(source)}; the doc lists {sorted(documented)}")
+
+    def test_doc_primitive_types_match_the_lowering(self) -> None:
+        names, lowered = primitive_types(EMIT.read_text())
+        self.assertGreaterEqual(len(names), 12, "the primitive table in `ty_from_node` changed shape")
+        found = section(self.doc, "### 2.1 Primitive types", "### 2.2 Compound types")
+        # Type names are lowercase; the same table mentions `TOKEN_LIT_CHAR`, and
+        # a scan that took every backticked word would call that a type.
+        documented = set(re.findall(r"`([a-z0-9_]+)`", found))
+        if "`()`" in found:
+            documented.add("unit")
+        missing = sorted(names - documented)
+        extra = sorted(documented - names)
+        self.assertEqual(missing, [], "the front end resolves these primitive names and §2.1 "
+                         "does not list them: " + " ".join(missing))
+        self.assertEqual(extra, [], "§2.1 lists these as primitive types and the front end "
+                         "does not resolve them: " + " ".join(extra))
+        # `char` is the one row the book contradicted: it said there is no char type.
+        if "char" in lowered:
+            self.assertNotIn("there is no separate `char` type", found,
+                             "§2.1 still denies `char` while `ty_from_node` resolves it")
 
     # ── §12 keyword list ──────────────────────────────────────────────────
     def test_doc_keyword_count_matches_the_lexer(self) -> None:

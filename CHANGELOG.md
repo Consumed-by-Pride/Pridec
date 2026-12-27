@@ -76,10 +76,14 @@ workspace tarball under 1 MB is refused by name instead of failing later inside
 (`tests/pfront/test_syntax_doc.py`) now reads the parser's precedence table, the
 printer's precedence table, the printer's operator spellings, the lexer's
 keyword table and the parser's prefix set out of the sources, and fails on any
-disagreement with the doc. Five claims had drifted: §6 was missing `≤` and `≥`,
+disagreement with the doc. Seven claims had drifted: §6 was missing `≤` and `≥`,
 the prefix list was missing `¬` and `&mut`, "113 keywords" counted three
-literal words as keywords, `quote` and `with` were listed as never parsing when
-both have `parse_*` cases, and the lexer's diagnostic name for `TOKEN_NEGATION`
+literal words as keywords, §1.6 listed six of the lexer's nine escapes
+(`\'` and `\u{HHHH}` were undocumented), §2.1 said "there is no separate
+`char` type" while the front end resolves `char` to a 32-bit unsigned value and
+also resolves `unit`, `never`, `i128` and `u128`, `quote` and `with` were
+listed as never parsing when both have `parse_*` cases, and the lexer's
+diagnostic name for `TOKEN_NEGATION`
 was `~not` where the surface spelling is `¬`; that one grew into a fifteenth:
 `token_type_name` named fifteen unicode tokens with prose instead of the
 character that lexes (`&cap;`, `&cup;`, `_|_`, `in-set`, `forall`, `exists`,
