@@ -495,6 +495,14 @@ fn void Parser.skip_newlines(Parser* p)
     while (p.check(Tk.TOKEN_NEWLINE)) { p.advance(); }
 }
 
+// Doc comments inside a body are not declarations, so they carry no meaning
+// here; they must be consumed before statement dispatch, which has no arm
+// for them. Newlines between them are skipped too.
+fn void Parser.skip_body_doc_comments(Parser* p)
+{
+    while (p.check(Tk.TOKEN_NEWLINE) || p.check(Tk.TOKEN_DOC_COMMENT)) { p.advance(); }
+}
+
 fn void Parser.skip_layout(Parser* p)
 {
     while (p.check(Tk.TOKEN_NEWLINE) || p.check(Tk.TOKEN_INDENT) || p.check(Tk.TOKEN_DEDENT))
@@ -2797,6 +2805,26 @@ fn long Parser.char_value(Parser* p, Tok t)
             }
             return value;
         }
+        // \u{H...H}: 1-6 hex digits naming a Unicode scalar, the same
+        // form the string lexer accepts.
+        if (n >= 5 && bytes[1] == 'u' && bytes[2] == '{' && bytes[n - 1] == '}')
+        {
+            usz digits = n - 4;
+            if (digits > 6) { p.err_at(1042, t.line, t.col, "invalid unicode escape"); return 0; }
+            long value = 0;
+            for (usz i = 0; i < digits; i++)
+            {
+                char c = bytes[3 + i]; int digit = -1;
+                if (c >= '0' && c <= '9') { digit = (int)(c - '0'); }
+                else if (c >= 'a' && c <= 'f') { digit = 10 + (int)(c - 'a'); }
+                else if (c >= 'A' && c <= 'F') { digit = 10 + (int)(c - 'A'); }
+                if (digit < 0) { p.err_at(1042, t.line, t.col, "invalid unicode escape digit"); return 0; }
+                value = value * 16 + digit;
+            }
+            if (value > 1114111 || (value >= 55296 && value <= 57343))
+            { p.err_at(1042, t.line, t.col, "invalid Unicode scalar in character literal"); return 0; }
+            return value;
+        }
         if (n == 2)
         {
             switch (bytes[1])
@@ -4383,6 +4411,8 @@ fn Node* Parser.parse_indented_block(Parser* p)
     int saved_stmt_indent = p.stmt_indent;
     while (!p.check(Tk.TOKEN_DEDENT) && !p.at_end())
     {
+        p.skip_body_doc_comments();
+        if (p.check(Tk.TOKEN_DEDENT) || p.at_end()) { break; }
         // An `else` here belongs to an enclosing `if`, never to this block.
         //
         // A nested `if` whose else-branch is INLINE (`else 2i64`) returns
@@ -4469,6 +4499,8 @@ fn Node* Parser.parse_virtual_block(Parser* p)
 
     while (!p.at_end())
     {
+        p.skip_body_doc_comments();
+        if (p.at_end()) { break; }
         if (p.check(Tk.TOKEN_KW_ELSE)) { break; }
         if (p.check(Tk.TOKEN_DEDENT)) { break; }
         if (p.cur().col < block_col) { break; }
