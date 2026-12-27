@@ -16,6 +16,33 @@ roadmap this follows is `docs/dev/ALPHA_ROADMAP.md`. One alpha.3 item landed
 early — the syntax book's reconciliation — because it needs no compiler and
 the rest of alpha.2 item 5 does.
 
+### AIR 4 to C
+
+- `AIR/build/air4c` translates a module's scalar-integer subset to one C file:
+  `add sub mul and or xor shl shr sar slt ult eq`, `trunc zext sext`, `select`,
+  direct calls, the four transfers with block arguments, and traps (a
+  `setjmp`/`longjmp` pair, so a trap crosses the C frames of the calls in
+  between). Everything else is refused by name — memory operations, inline
+  assembly, indirect calls, floats and pointers, globals, variadics — with the
+  reason, because the interpreter's cell map is not a target memory model.
+  `examples/sum.air` compiles and answers `@sum(92682) = 55607`.
+- `AIR/tests/cbackend.sh` is the gate: it compiles the generated C with
+  `-Wall -Wextra -Wpedantic -Werror` and compares 1227 calls over 11 modules
+  with `aireval`, requiring the two printed lines to be identical: the three AIR
+  examples, the same three as LAIR (the path with no lowering), the backend's
+  fixtures, and the arity fixture, including both exhaustive `i8` sweeps (256
+  inputs each for `@tick` and `@checked_square`). Literals beside the
+  differential rows are hand arithmetic, including the values
+  `examples/README.md` publishes; `@digits(999999) = 54` is a literal because the
+  interpreter's step budget cannot reach it. The census requires every AIR 4 and
+  LAIR module in `AIR/` to translate except four negative controls — memory,
+  float, pointer and an `extern` callee — each refused by name with no output
+  written. `--self-check` runs the gate against two deliberately wrong backends
+  and fails if either is accepted; a floor (`800`, ratcheting) catches silent
+  loss of coverage; `build/cbackend-refusal` pins 22 refusal classifications,
+  including the constructs a `.air` file cannot easily spell (`asm`, `calli`, a
+  multi-result binding, an unlowered transfer).
+
 ### Gates
 
 - `make all` builds the whole toolchain (all five tools, each printing its

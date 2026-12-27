@@ -88,3 +88,10 @@ legacy/tests/air3/prog/*.air
 # gate only greps stdout and never reads them.
 legacy/experiments/*.air
 legacy/experiments/stdlib_demos/*.air
+
+# ── Hand-written AIR corpus ─────────────────────────────────────────────
+# The ignore above is for emitter output. These files are inputs: examples,
+# fixtures and the C backend's cases and negative controls.
+!AIR/examples/*.air
+!AIR/tests/fixtures/*.air
+!AIR/tests/cbackend/*.air

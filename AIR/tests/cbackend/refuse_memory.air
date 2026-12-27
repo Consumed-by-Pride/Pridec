@@ -1,0 +1,19 @@
+air 4.0;
+module @Refuse {
+  // Outside the C backend's subset on purpose: `stack` and `load` need a memory
+  // model, and the interpreter's is a map of cells rather than any target's
+  // memory. tests/cbackend.sh requires this module to be REFUSED by name — a
+  // backend that quietly compiled it would be inventing an answer.
+  pub def @peek(%n: i64) -> i64 as ^done {
+    let %slot = stack(%n) : ptr;
+    let %v = load(%slot) : i64;
+    ⟨%v | ^done⟩
+  }
+
+  pub def @keep(%n: i64) -> i64 as ^done {
+    let %slot = stack(8:i64) : ptr;
+    let %stored = store(%slot, %n);
+    let %v = load(%slot) : i64;
+    ⟨%v | ^done⟩
+  }
+}

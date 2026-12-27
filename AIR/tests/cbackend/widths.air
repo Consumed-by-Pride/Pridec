@@ -1,0 +1,93 @@
+air 4.0;
+module @Widths {
+  // Arithmetic at every width the subset carries. The comment on each function is
+  // the expectation written out, not a recorded run: the gate compares this module
+  // against the interpreter, and the comments are what a reader can check by hand.
+  pub def @wrap8(%x: i8) -> i8 as ^done {        // (x + 100) mod 256
+    let %s = add(%x, 100:i8);
+    ⟨%s | ^done⟩
+  }
+
+  pub def @sub16(%x: i16) -> i16 as ^done {      // (x - 1000) mod 65536
+    let %d = sub(%x, 1000:i16);
+    ⟨%d | ^done⟩
+  }
+
+  pub def @mul32(%x: i32) -> i32 as ^done {      // (x * 65537) mod 2^32
+    let %p = mul(%x, 65537:i32);
+    ⟨%p | ^done⟩
+  }
+
+  pub def @mul64(%x: i64) -> i64 as ^done {      // (x * 3) mod 2^64
+    let %p = mul(%x, 3:i64);
+    ⟨%p | ^done⟩
+  }
+
+  pub def @narrow(%x: i64) -> i8 as ^done {      // low byte of x
+    let %t = trunc(%x) : i8;
+    ⟨%t | ^done⟩
+  }
+
+  pub def @widen(%x: i8) -> i64 as ^done {       // zero-extended, values stay unsigned
+    let %w = zext(%x) : i64;
+    ⟨%w | ^done⟩
+  }
+
+  pub def @signsar(%x: i8) -> i8 as ^done {      // arithmetic shift right by 2
+    let %s = sar(%x, 2:i8);
+    ⟨%s | ^done⟩
+  }
+
+  pub def @logshr(%x: i8) -> i8 as ^done {       // logical shift right by 2
+    let %s = shr(%x, 2:i8);
+    ⟨%s | ^done⟩
+  }
+
+  pub def @shl9(%x: i8) -> i8 as ^done {         // shift at or past the width is 0
+    let %s = shl(%x, 9:i8);
+    ⟨%s | ^done⟩
+  }
+
+  pub def @shl3(%x: i8) -> i8 as ^done {         // (x * 8) mod 256
+    let %s = shl(%x, 3:i8);
+    ⟨%s | ^done⟩
+  }
+
+  pub def @less(%x: i8) -> i8 as ^done {         // 1 when x < 127 signed
+    let %c = slt(%x, 127:i8);
+    let %r = zext(%c) : i8;
+    ⟨%r | ^done⟩
+  }
+
+  pub def @below(%x: i8) -> i8 as ^done {        // 1 when x < 128 unsigned
+    let %c = ult(%x, 128:i8);
+    let %r = zext(%c) : i8;
+    ⟨%r | ^done⟩
+  }
+
+  pub def @same(%x: i8) -> i8 as ^done {         // 1 when x == 255
+    let %c = eq(%x, 255:i8);
+    let %r = zext(%c) : i8;
+    ⟨%r | ^done⟩
+  }
+
+  pub def @pick(%x: i64, %a: i64, %b: i64) -> i64 as ^done {   // a when x == 0, else b
+    let %c = eq(%x, 0:i64);
+    let %s = select(%c, %a, %b);
+    ⟨%s | ^done⟩
+  }
+
+  pub def @mixed(%x: i32) -> i64 as ^done {      // (x & 0xFF) as i64, then * 2
+    let %masked = and(%x, 255:i32);
+    let %wide = zext(%masked) : i64;
+    let %doubled = mul(%wide, 2:i64);
+    ⟨%doubled | ^done⟩
+  }
+
+  pub def @flip(%x: i64) -> i64 as ^done {       // xor with a mask, then or, then and
+    let %a = xor(%x, 255:i64);
+    let %b = or(%a, 1024:i64);
+    let %c = and(%b, 4095:i64);
+    ⟨%c | ^done⟩
+  }
+}

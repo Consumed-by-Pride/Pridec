@@ -1,0 +1,33 @@
+air 4.0;
+module @Traps {
+  // Unsigned wrap-around is observable, so this function traps instead of
+  // answering: a + b < a means the sum left i8, and the answer is a trap.
+  pub def @add8(%a: i8, %b: i8) -> i8 as ^done {
+    let %sum = add(%a, %b);
+    let %wrapped = ult(%sum, %a);
+    if %wrapped {
+      trap;
+    } else {
+      ⟨%sum | ^done⟩
+    }
+  }
+
+  // The same trap reached through a call, so the longjmp crosses a C frame.
+  pub def @via_call(%a: i8, %b: i8) -> i8 as ^done {
+    let %r = call @add8(%a, %b);
+    ⟨%r | ^done⟩
+  }
+
+  // A trap that is not on the value path at all: it fires when the input is odd,
+  // which exercises a trap block with no result binding.
+  pub def @even_only(%n: i32) -> i32 as ^done {
+    let %odd = and(%n, 1:i32);
+    let %is_odd = eq(%odd, 1:i32);
+    if %is_odd {
+      trap;
+    } else {
+      let %half = shr(%n, 1:i32);
+      ⟨%half | ^done⟩
+    }
+  }
+}

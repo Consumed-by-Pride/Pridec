@@ -1,0 +1,5 @@
+# Three cases, one of each kind, for --self-check: a differential row, a
+# literal row, and a trap literal. The fakes must fail all three.
+examples/sum.air	@sum	at 3	ref|6
+tests/fixtures/arity.air	@add2	at 3,4	7
+tests/cbackend/traps.air	@add8	at 200,100	trap

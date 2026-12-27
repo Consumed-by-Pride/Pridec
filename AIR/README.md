@@ -16,7 +16,7 @@ Pride is the first intended producer, not a required dependency. Someone writing
 ## Try it (Linux, from this directory)
 
 ```sh
-make -j4                   # C++23 CLI and shared library; no Pfront or LLVM
+make -j4                   # C++23 CLI, the C backend and the shared library; no Pfront or LLVM
 build/air4 check examples/guard.air
 build/air4 fmt LAIR/examples/sum.lair
 build/air4 lower examples/sum.air | build/air4 check -
@@ -35,7 +35,7 @@ build/air4 space examples/guard.air       # proposed whitespace edits + text
 printf 'air 4.0; module @m {' | build/air4 recover -  # partial tree and diagnostics
 printf '%s' 'add(%a, 1:i8)' | build/air4 fragment - air.operation
 printf '%s' 'air 4.0; module @m {' | build/air4 complete -
-make test                  # C compiler, Bash and Python 3 (test harness only)
+make test                  # a C compiler, Bash and Python 3 (the C backend's output is compiled)
 make test-syntax-sanitize  # optional: ASan + UBSan
 make -j4 test-syntax-coverage  # optional: GCC/gcov line coverage
 make syntax-scale          # optional: Linux peak memory and elapsed time
@@ -44,7 +44,21 @@ make test-c3 C3C=c3c       # optional: C3 compiler on PATH or absolute path
 
 `check` is silent on success. `fmt` and `lower` verify before printing to stdout; `lower` additionally verifies the resulting LAIR graph. `-` reads stdin. Exit 0 means success, 1 invalid input, 2 usage, I/O or internal error. Failures go to stderr. `diagnostics` and `recover` are queries: malformed text returns a successful JSON report on stdout; use `check` as the validation gate. Use a separate output path; shell redirection truncates files before the tool starts.
 
-See [syntax services](SYNTAX.md) for incremental edits, fragments, completions, checked repairs, semantic token and selection projections, call-graph queries, advisory lint and comment-preserving spacing edits; see the [implementation map and C ABI](IMPLEMENTATION.md) for embedding. The reference implements the full draft core — both optimizer stages (including the per-block LAIR e-graph), range-facts analysis, and the syntax services — but no dialects beyond the kernel and no backend. The bounded evaluator is test-only.
+`build/air4c` translates the scalar-integer part of a module to C, and says so by
+name when a module is outside it:
+
+```sh
+build/air4c examples/sum.air -o /tmp/sum.c   # one C file, one function per AIR function
+cc -std=c11 -O1 /tmp/sum.c -o /tmp/sum
+/tmp/sum @sum 92682                          # @sum(92682) = 55607
+build/air4c examples/guard.air --fn          # the functions it can answer for
+```
+
+`bash tests/cbackend.sh` compiles what it prints and compares every case with
+`build/aireval`; see [the implementation map](IMPLEMENTATION.md#the-c-backend)
+for the subset and the refusal table.
+
+See [syntax services](SYNTAX.md) for incremental edits, fragments, completions, checked repairs, semantic token and selection projections, call-graph queries, advisory lint and comment-preserving spacing edits; see the [implementation map and C ABI](IMPLEMENTATION.md) for embedding. The reference implements the full draft core — both optimizer stages (including the per-block LAIR e-graph), range-facts analysis, and the syntax services — and one backend: `air4c`, which translates the scalar-integer subset of lowered AIR to C and refuses everything else by name ([what it covers](IMPLEMENTATION.md#the-c-backend)). It has no dialects beyond the kernel, and the bounded evaluator stays test-only: the backend is judged against it, not shipped in place of it.
 
 ## Read your first pair
 

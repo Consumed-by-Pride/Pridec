@@ -1,0 +1,8 @@
+air 4.0;
+module @RefuseFloat {
+  // A float parameter, and nothing else: the subset carries integers of a known
+  // width, and a float has no interpreter-defined bit pattern to reproduce.
+  pub def @half(%x: f32) -> f32 as ^done {
+    ⟨%x | ^done⟩
+  }
+}

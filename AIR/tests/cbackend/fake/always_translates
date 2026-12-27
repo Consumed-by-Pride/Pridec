@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# A stand-in for air4c that claims the whole language: everything translates, so
+# nothing is ever refused by name. tests/cbackend.sh --self-check runs the gate
+# against this to prove the refusal check is not vacuous.
+set -euo pipefail
+out=""
+src=""
+while (($#)); do
+    case $1 in
+        --version) echo "air4c (Pridec) 0.0.1-alpha.1"; echo "  AIR 4 to C: fake"; exit 0 ;;
+        --fn) echo "@fake 0"; exit 0 ;;
+        -o) out=$2; shift 2 ;;
+        *) src=$1; shift ;;
+    esac
+done
+[[ -n $out ]] || { echo "fake: -o is required" >&2; exit 2; }
+cat > "$out" <<'EOF'
+#include <stdint.h>
+#include <stdio.h>
+int main(int argc, char** argv)
+{
+    if (argc < 2) { fprintf(stderr, "usage: FN ARG...\n"); return 2; }
+    printf("%s(", argv[1]);
+    for (int i = 2; i < argc; ++i) printf("%s%s", i > 2 ? ", " : "", argv[i]);
+    printf(") = 0\n");
+    return 0;
+}
+EOF

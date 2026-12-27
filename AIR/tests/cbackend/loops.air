@@ -1,0 +1,69 @@
+air 4.0;
+module @Loops {
+  // 1 + 2 + ... + n, by a counted loop with two block parameters. The comment is
+  // the expectation: the value is n*(n+1)/2 reduced to i32, and the loop stops
+  // when i > n (an unsigned comparison, so the loop also stops on a huge n).
+  pub def @acc(%n: i32) -> i32 as ^done {
+    join ^loop(%i: i32, %sum: i32) {
+      let %stop = ult(%n, %i);
+      if %stop {
+        ⟨%sum | ^done⟩
+      } else {
+        let %next = add(%i, 1:i32);
+        let %total = add(%sum, %i);
+        jump ^loop(%next, %total);
+      }
+    } in {
+      jump ^loop(1:i32, 0:i32);
+    }
+  }
+
+  // a * b for small non-negative b, by repeated addition in i16
+  pub def @mul_slow(%a: i16, %b: i16) -> i16 as ^done {
+    join ^loop(%k: i16, %acc: i16) {
+      let %stop = eq(%k, %b);
+      if %stop {
+        ⟨%acc | ^done⟩
+      } else {
+        let %next = add(%k, 1:i16);
+        let %total = add(%acc, %a);
+        jump ^loop(%next, %total);
+      }
+    } in {
+      jump ^loop(0:i16, 0:i16);
+    }
+  }
+
+  // Nested loops: an inner three-step loop adds 2 each time, and the outer loop
+  // runs it n times, so the result is 6*n reduced to i8. `^after` is what the
+  // inner loop cuts to when it finishes, and it is where the outer loop's own
+  // step happens -- the continuation model, not a goto.
+  pub def @nest(%n: i8) -> i8 as ^done {
+    join ^outer(%i: i8, %acc: i8) {
+      let %ostop = eq(%i, %n);
+      if %ostop {
+        ⟨%acc | ^done⟩
+      } else {
+        join ^after(%v: i8) {
+          let %ni = add(%i, 1:i8);
+          jump ^outer(%ni, %v);
+        } in {
+          join ^inner(%j: i8, %acc2: i8) {
+            let %jstop = eq(%j, 3:i8);
+            if %jstop {
+              ⟨%acc2 | ^after⟩
+            } else {
+              let %nacc = add(%acc2, 2:i8);
+              let %nj = add(%j, 1:i8);
+              jump ^inner(%nj, %nacc);
+            }
+          } in {
+            jump ^inner(0:i8, %acc);
+          }
+        }
+      }
+    } in {
+      jump ^outer(0:i8, 0:i8);
+    }
+  }
+}

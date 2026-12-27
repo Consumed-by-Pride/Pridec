@@ -1,0 +1,83 @@
+# Cases for the C backend gate: FILE, FUNCTION, SPEC, EXPECT.
+#
+# SPEC is `at A,B,...` (one call; `-` means no arguments) or `sweep LO HI` (one
+# call per input, inclusive). EXPECT is `ref` (compare with build/aireval, the
+# reference interpreter), a literal (`7`, `trap`) written out from the program's
+# own arithmetic, or `ref|literal` to check both. The literals that come from a
+# document are the ones `AIR/examples/README.md` publishes: tick 0 -> 1,
+# 254 -> 255, 255 -> 255; sum 0 -> 0, 1 -> 1, 3 -> 6, 92682 -> 55607;
+# checked_square 0 -> 0, 15 -> 225, 16 -> trap, 255 -> trap.
+#
+# Nothing here is a recorded run. A `ref` row is a differential test, and every
+# literal beside it is arithmetic done by hand.
+examples/tick.air	@tick	sweep 0 255	ref
+examples/tick.air	@tick	at 0	ref|1
+examples/tick.air	@tick	at 254	ref|255
+examples/tick.air	@tick	at 255	ref|255
+examples/sum.air	@sum	at 0	ref|0
+examples/sum.air	@sum	at 1	ref|1
+examples/sum.air	@sum	at 3	ref|6
+examples/sum.air	@sum	at 92682	ref|55607
+examples/sum.air	@sum	sweep 0 40	ref
+examples/guard.air	@checked_square	sweep 0 255	ref
+examples/guard.air	@checked_square	at 0	ref|0
+examples/guard.air	@checked_square	at 15	ref|225
+examples/guard.air	@checked_square	at 16	ref|trap
+examples/guard.air	@checked_square	at 255	ref|trap
+# The same three programs in LAIR, which is what the backend actually takes:
+# `air4c` lowers AIR first, and a .lair file exercises the path with no lowering.
+LAIR/examples/tick.lair	@tick	sweep 0 255	ref
+LAIR/examples/tick.lair	@tick	at 0	ref|1
+LAIR/examples/tick.lair	@tick	at 255	ref|255
+LAIR/examples/sum.lair	@sum	sweep 0 40	ref
+LAIR/examples/sum.lair	@sum	at 3	ref|6
+LAIR/examples/sum.lair	@sum	at 255	ref|32640
+LAIR/examples/guard.lair	@checked_square	sweep 0 255	ref
+LAIR/examples/guard.lair	@checked_square	at 16	ref|trap
+LAIR/examples/guard.lair	@checked_square	at 15	ref|225
+tests/fixtures/arity.air	@zero	at -	ref|42
+tests/fixtures/arity.air	@add2	at 3,4	ref|7
+tests/fixtures/arity.air	@sum3	at -1,2,3	ref|4
+tests/cbackend/widths.air	@wrap8	at 200	ref|44
+tests/cbackend/widths.air	@sub16	at 100	ref|64636
+tests/cbackend/widths.air	@mul32	at 1000	ref|65537000
+tests/cbackend/widths.air	@mul64	at -1	ref|-3
+tests/cbackend/widths.air	@narrow	at 300	ref|44
+tests/cbackend/widths.air	@widen	at 200	ref|200
+tests/cbackend/widths.air	@signsar	at -8	ref|254
+tests/cbackend/widths.air	@logshr	at -8	ref|62
+tests/cbackend/widths.air	@shl9	at 255	ref|0
+tests/cbackend/widths.air	@shl3	at 200	ref|64
+tests/cbackend/widths.air	@less	at -3	ref|1
+tests/cbackend/widths.air	@below	at -3	ref|0
+tests/cbackend/widths.air	@same	at 255	ref|1
+tests/cbackend/widths.air	@pick	at 0,7,9	ref|7
+tests/cbackend/widths.air	@mixed	at 300	ref|88
+tests/cbackend/widths.air	@flip	at 0	ref|1279
+tests/cbackend/loops.air	@acc	at 0	ref|0
+tests/cbackend/loops.air	@acc	at 10	ref|55
+tests/cbackend/loops.air	@acc	at 1000	ref|500500
+tests/cbackend/loops.air	@mul_slow	at 7,6	ref|42
+tests/cbackend/loops.air	@mul_slow	at 300,4	ref|1200
+tests/cbackend/loops.air	@nest	at 0	ref|0
+tests/cbackend/loops.air	@nest	at 5	ref|30
+tests/cbackend/loops.air	@nest	at 100	ref|88
+tests/cbackend/calls.air	@fib	at 0	ref|0
+tests/cbackend/calls.air	@fib	at 1	ref|1
+tests/cbackend/calls.air	@fib	at 10	ref|55
+tests/cbackend/calls.air	@fib	at 18	ref|2584
+tests/cbackend/calls.air	@is_even	at 7	ref|0
+tests/cbackend/calls.air	@is_odd	at 7	ref|1
+tests/cbackend/calls.air	@twice	at 21	ref|84
+tests/cbackend/calls.air	@digits	at 1234	ref|10
+tests/cbackend/calls.air	@digits	at 12345	ref|15
+# 999999 is a hand value on purpose: the interpreter's step budget runs out on
+# the digit loop, and the arithmetic (9*6) is not in doubt.
+tests/cbackend/calls.air	@digits	at 999999	54
+tests/cbackend/traps.air	@add8	at 200,100	ref|trap
+tests/cbackend/traps.air	@add8	at 1,2	ref|3
+tests/cbackend/traps.air	@via_call	at 3,4	ref|7
+tests/cbackend/traps.air	@via_call	at 250,10	ref|trap
+tests/cbackend/traps.air	@even_only	at 8	ref|4
+tests/cbackend/traps.air	@even_only	at 9	ref|trap
+tests/cbackend/traps.air	@even_only	at 0	ref|0
