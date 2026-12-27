@@ -2,6 +2,11 @@
 
 **Owner direction and engineering review · 2026-12-13 · For the orchestrator, reviewers and workers**
 
+> **Historical (2026-12-13, before the backend retirement).** This is the owner's
+> direction and review of the tree as it stood then. The `pear_ir/air_*.c3` files
+> and `tools/air/airtool.c3` it links to went away with the AIR 3.1 backend (see
+> `docs/dev/ALPHA_ROADMAP.md`); those links are the record, not a map.
+
 A programmer should be able to write an ordinary `.pie` file without studying compiler theory. Another programmer should be able to use Pride to change what a program means, how it is checked, how it is transformed and how it becomes `.air`. Neither should have to fork Pfront or write a machine-code generator.
 
 **The test of this vision is what a programmer can change from Pride without asking us to change C3.**

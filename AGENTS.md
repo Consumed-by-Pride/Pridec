@@ -1,8 +1,11 @@
 # AGENTS.md — read this first
 
-**AIR 3.1 syntax is frozen in both profiles.** Read [the compatibility rules](docs/specs/AIR.md#syntax-freeze-air-31)
-before changing AIR. Run `make test-pfront-air4` (and the 497-source coverage
-bar, `make test-pfront-air4-coverage`). Keep improving lowering within that grammar.
+**AIR 4 is the only IR.** Its grammar and the rules for changing it are in
+[`AIR/specs/air.md`](AIR/specs/air.md), with `lowering.md`, `optimization.md` and
+`text.md` beside it; the AIR 3.1 pipeline and its fixtures are retired under
+`legacy/`. Read the contract before changing AIR, then run
+`make test-pfront-air4` (and the 497-source coverage bar,
+`make test-pfront-air4-coverage`). Keep improving lowering within that grammar.
 
 You are working on **Pridec**, the Pride compiler. Before you touch anything, read
 [`VISION.md`](VISION.md). It contains the owner's own definition of the goal, and

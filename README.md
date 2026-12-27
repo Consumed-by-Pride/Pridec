@@ -115,8 +115,8 @@ Heads up: a green test run just means **zero regressions against current baselin
 ---
 
 look at my glorius **[ARCHITECTURE.md](ARCHITECTURE.md)** for a pipeline walkthrough and
-**[pfront/pear_ir/README.md](pfront/pear_ir/README.md)** for the AIR
-bridge internals.
+**[AIR/specs/air.md](AIR/specs/air.md)** for the AIR 4 contract the emitter
+targets.
 
 ---
 

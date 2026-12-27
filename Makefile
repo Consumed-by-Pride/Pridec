@@ -161,7 +161,7 @@ c3c:
 	@$(C3C) --version >/dev/null && echo "c3c available: $(C3C)"
 
 # ── Tests ───────────────────────────────────────────────────────────────
-test: test-vision test-version test-codes test-syntax-doc test-exec-table test-stdlib test-run test-exec test-pfront test-roundtrip test-conform test-fmt test-harness test-experiments test-subtype test-type-store test-bounty test-grown test-tokei test-runtime test-abi-gate test-opt-gate
+test: test-vision test-version test-codes test-docs test-syntax-doc test-exec-table test-stdlib test-run test-exec test-pfront test-roundtrip test-conform test-fmt test-harness test-experiments test-subtype test-type-store test-bounty test-grown test-tokei test-runtime test-abi-gate test-opt-gate
 
 # The version is written down in C3 by hand and stamped into the AIR tools from
 # VERSION at build time, so the copies are compared here: a bump that misses one
@@ -182,6 +182,14 @@ test-codes:
 	@python3 tests/tools/test_error_index.py -q
 	@echo "==> diagnostic index is current"
 	@python3 tools/error_index.py
+
+# A link into a moved file is how documentation rots: nothing reads it, so the
+# text stays and the target goes. Files that legitimately describe an older tree
+# carry the `> **Historical` banner and are reported, not silently skipped.
+.PHONY: test-docs
+test-docs:
+	@echo "==> documentation links resolve"
+	@python3 tools/doc_links.py
 
 # `docs/pride/SYNTAX.md` claims to reproduce the parser's operator and keyword
 # tables. This gate reads those tables out of the front end and fails on drift,

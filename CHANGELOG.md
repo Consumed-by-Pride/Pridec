@@ -100,6 +100,20 @@ line, a message containing parentheses and commas, a generic `add(...)` whose
 severity is an argument — so the defect above fails a test instead of silently
 rewriting rows.
 
+### Documentation links
+
+`make test-docs` (`tools/doc_links.py`) resolves every relative link in the
+tree's Markdown and fails on a dead one. Thirteen were dead: `README.md` pointed
+at a `pfront/pear_ir/README.md` that does not exist, `docs/README.md` and
+`AGENTS.md` at `docs/specs/AIR.md` and `docs/specs/AIR3.md`, the AIR 1.0 vision
+doc at `docs/specs/AIR.md`, and `PRIDE_DIRECTION.md` at the seven
+`pear_ir/air_*.c3` files and `tools/air/airtool.c3` that went with the AIR 3.1
+backend. Those four now point at `AIR/specs/air.md` and its neighbours;
+`PRIDE_DIRECTION.md` carries the repo's `> **Historical` banner instead, and the
+gate reports which files it skipped for that reason, so a banner is a statement
+rather than a hiding place. `AGENTS.md`'s opening line said AIR 3.1 was frozen
+in both profiles; AIR 3.1 is retired under `legacy/` and AIR 4 is the only IR.
+
 ### The syntax book
 
 `docs/pride/SYNTAX.md` says its §6 table is "the implementation's table,

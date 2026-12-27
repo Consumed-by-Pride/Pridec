@@ -131,6 +131,12 @@ Two facts to carry into the session that has a toolchain:
 | §2.1 lists twelve primitive types and says "there is no separate `char` type" | `ty_from_node` resolves `char` (as a 32-bit unsigned value), plus `unit`, `never`, `i128` and `u128` — seventeen names |
 | the lexer's diagnostic names for the unicode tokens were `&cap;`, `&cup;`, `_|_`, `in-set`, `~not`, `forall`, `exists`, `empty`, `sigma`, `phi`, and the ASCII pairings `>=`/`<=`/`!=` for `≥`/`≤`/`≠` | every one of the 15 rows now answers the character that `unicode_operator_at` lexes, so a message that names an operator shows what the user types (`pfront_lex.c3`, `token_type_name`) |
 
+## Housekeeping that landed on the way
+
+* `make test-docs` — every relative Markdown link resolves, with historical
+  documents allowed to keep theirs behind the repo's banner (13 dead links
+  fixed, `tools/doc_links.py`).
+
 ## beta gate — "a program is a process"
 
 - A backend that consumes AIR 4/LAIR (the retired AIR 3.1 chain is history).

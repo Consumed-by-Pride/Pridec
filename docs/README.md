@@ -15,7 +15,7 @@ that boundary is built yet.
 | Work on the front end | [`pfront/README.md`](pfront/README.md) |
 | Work on the optimizer | [`dev/OPTIMIZER_BACKLOG.md`](dev/OPTIMIZER_BACKLOG.md) — C0–C17 evidence backlog from the HTP lab |
 | Understand the analyses | [`pfront/THEORY.md`](pfront/THEORY.md) |
-| Read the AIR contracts | [`specs/AIR.md`](specs/AIR.md), [`specs/AIR3.md`](specs/AIR3.md), and the independent AIR 4.0 draft at [`../AIR/specs/air.md`](../AIR/specs/air.md) |
+| Read the AIR contracts | [`../AIR/specs/air.md`](../AIR/specs/air.md) — the implemented format — with [`../AIR/specs/lowering.md`](../AIR/specs/lowering.md), [`../AIR/specs/optimization.md`](../AIR/specs/optimization.md) and [`../AIR/specs/text.md`](../AIR/specs/text.md) beside it |
 | Track the frontend campaign | [`design/FRONTEND_150K.md`](design/FRONTEND_150K.md) |
 
 ---
