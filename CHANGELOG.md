@@ -72,6 +72,22 @@ names the URL, the two ways to fix it, and the shape of the tarball to stage. A
 workspace tarball under 1 MB is refused by name instead of failing later inside
 `tar`; a blocked `curl -L` writes exactly that kind of empty file.
 
+### The diagnostic index is exact about where a message comes from
+
+`tools/error_index.py` read the first string literal within 600 characters of a
+code, so any diagnostic whose text is composed at run time was documented with
+its neighbour's literal — 13 of 183 sites had the wrong message (`/prelude.pie`,
+a statistics `printf` template), and eleven `add(...)` sites printed `add` in
+the severity column. The generator now reads the call's own argument list,
+takes the severity from `Severity.SEV_*` when the call is the generic `add`,
+and refuses to write the file when it cannot see a message argument at all.
+
+The index also gained what the call sites actually carry: a `help` column (34
+codes attach a suggestion) and, for the 41 codes that build their text into a
+buffer, the name of that buffer (`_(built at run time: &inf.composed_buf[0])_`)
+instead of a borrowed sentence. Those 41 codes are the worklist for the
+alpha.3 message-quality pass.
+
 ### The syntax book
 
 `docs/pride/SYNTAX.md` says its §6 table is "the implementation's table,

@@ -101,7 +101,12 @@ Two facts to carry into the session that has a toolchain:
 ## alpha.3 — "the language, documented like a language"  (in progress: the doc gate)
 
 - Error-message quality pass: every code reachable from a corpus case, with the
-  case named in the index. (Follows 8.)
+  case named in the index. (Follows 8.) — **the worklist half is done**: the
+  index now separates the 110 codes whose message is a literal at the call site
+  from the 41 that compose it at run time (naming the buffer) and the 34 that
+  carry a help note, so "which messages are worth rewriting" no longer needs a
+  run. Naming a *case* per code still needs the compiler: nothing in the tree
+  says which source reaches which code.
 - `docs/pride/SYNTAX.md` reconciled with what the front end actually accepts —
   **done**, as a gate: `make test-syntax-doc`
   (`tests/pfront/test_syntax_doc.py`) reads `infix_prec`, `sp_prec`, `op_text`,
