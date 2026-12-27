@@ -11829,6 +11829,19 @@ fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
             if (dec == null) { fail(c, e, (char*)"out of memory"); return val_lit(0, ty_default(), false); }
             usz dl = 0;
             if (sl > 0) { dl = a4_lit_decode(e.p.sptr, sl, dec); }
+            // Pointer contexts and every C string get a NUL terminator: C
+            // reads to the first zero byte, and a raw pointer carries no
+            // length. Without it `puts("hi")` read past the five bytes.
+            // The bytes live in this frame's stack slot, so a pointer to
+            // them is valid for the rest of the function, not beyond it.
+            bool cfat = true;
+            if (e.p.aux == 4) { cfat = false; }
+            else if (exp != null && exp.set)
+            {
+                AggInfo* sai0 = str_agg_of(c);
+                cfat = exp.agg != null && exp.agg == sai0;
+            }
+            if (!cfat && dl < 1024) { dec[dl] = 0; dl = dl + 1; }
             if (dl >= 1024)
             {
                 free(dec);
@@ -11889,12 +11902,7 @@ fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
                 emit_s(c, ");\n");
                 off = off + w;
             }
-            bool fat = true;
-            if (exp != null && exp.set)
-            {
-                AggInfo* sai = str_agg_of(c);
-                fat = exp.agg != null && exp.agg == sai;
-            }
+            bool fat = cfat;
             if (!fat)
             {
                 buf.ty = ty_ptr(c, ty_make((char*)"i8", 8, false));

@@ -1168,7 +1168,9 @@ fn int Inferencer.infer_inner(Inferencer* inf, Node* e)
             return e.p.width == 32 ? inf.tt.t_f32 : inf.tt.t_f64;
         case N_EXPR_BOOL:   return inf.tt.t_bool;
         case N_EXPR_CHAR:   return inf.tt.t_char;
-        case N_EXPR_STRING: return inf.tt.t_string;
+        case N_EXPR_STRING:
+            if (e.p.aux == 4) { return inf.tt.mk_ptr(inf.tt.t_u8, false); }
+            return inf.tt.t_string;
         case N_EXPR_BYTES:  return inf.tt.mk_slice(inf.tt.t_u8);
         case N_EXPR_UNIT:   return inf.tt.t_unit;
         case N_EXPR_NULL:   return inf.tt.mk_ptr(inf.tt.fresh_var(false), false);

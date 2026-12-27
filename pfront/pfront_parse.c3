@@ -2940,11 +2940,23 @@ fn Node* Parser.parse_literal(Parser* p)
         }
         case TOKEN_LIT_STRING:
         {
+            // aux 4: a C string, `c"..."`, typed as *u8 and NUL-terminated.
+            // Its body starts at the quote, so sptr/slen skip the `c`.
+            bool cstr = t.len > 1 && t.start != null && t.start[0] == 'c';
+            if (cstr)
+            {
+                // A brace would read as text here but as an interpolation in
+                // a plain string; refuse it rather than pick one silently.
+                for (usz k = 0; k < t.len; k++)
+                {
+                    if (t.start[k] == '{') { p.err_at(1042, t.line, t.col, "a C string literal cannot contain '{'"); return p.mk_error(t); }
+                }
+            }
             if (t.interp_open) { return p.parse_interp_rest(t); }
             Node* n = p.mk_at(Nk.N_EXPR_STRING, t);
-            n.p.sptr = t.start;
-            n.p.slen = t.len;
-            n.p.aux = 0;
+            n.p.sptr = cstr ? t.start + 1 : t.start;
+            n.p.slen = cstr ? t.len - 1 : t.len;
+            n.p.aux = cstr ? 4 : 0;
             return n;
         }
         case TOKEN_LIT_RAW_BYTES:

@@ -2126,6 +2126,13 @@ fn Token Lexer.next(Lexer* self)
         return lex_string(self, TokenType.TOKEN_LIT_RAW_BYTES, 2);
     }
 
+    // `c"..."`: a C string. The token starts at the `c`, so the parser can
+    // tell it from a plain string by its first byte.
+    if (c == 'c' && peek_at(self, 1) == '"')
+    {
+        return lex_string(self, TokenType.TOKEN_LIT_STRING, 2);
+    }
+
     if (c == '"')
     {
         return lex_string(self, TokenType.TOKEN_LIT_STRING, 1);
