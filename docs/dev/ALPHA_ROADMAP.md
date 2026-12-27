@@ -25,7 +25,7 @@ conformance, 261/261 stdlib, 666 sources through the optimizer gate).
 
 | # | item | why it matters | gate that lands with it | state |
 |---|---|---|---|---|
-| 5 | exec-corpus value tables | the only values ever checked were 8 match-dispatch tables; `tests/exec` (64 `.pie` programs) had no expectations at all | `make test-exec`, `make test-exec-table` | **started** — 70 values over 16 rows in 12 programs; `make test-exec-table` keeps the oracle honest without a compiler and prints the census (17 of 64 programs expose an effect-free `i64 -> i64` function, 12 of those have a row) |
+| 5 | exec-corpus value tables | the only values ever checked were 8 match-dispatch tables; `tests/exec` (64 `.pie` programs) had no expectations at all | `make test-exec`, `make test-exec-table` (table shape + the corpus' own `-- EXPECT:` contracts) | **started** — 70 values over 16 rows in 12 programs; `make test-exec-table` keeps the oracle honest without a compiler and prints the census (17 of 64 programs expose an effect-free `i64 -> i64` function, 12 of those have a row) |
 | 6 | printer round-trip | `--print-src` is the "nothing is hidden" promise; printed source that no longer lowers makes it a lie | `make test-roundtrip` (floor 709 → **806**) | **done** — 800 pass / 0 fail / 146 skipped |
 | 7 | stdlib warning hygiene | "compiles clean" should mean 0 errors *and* 0 warnings | `make test-stdlib` | **done** — 261/261 compile, 0 errors, 524 warnings (floor 524); the codes are indexed, the count is not yet zero |
 | 8 | error-code index | 142 codes existed and none were documented in `docs/reference/` | `make test-codes` | **done** — 151 codes in `docs/reference/ERRORS.md`, gate fails on drift |

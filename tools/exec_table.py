@@ -108,6 +108,46 @@ def rows() -> list:
     return out
 
 
+CONTRACT = re.compile(r"^-- (EXPECT|EXIT):(.*)$")
+# Three ways to reach a file descriptor: the io helpers, `sys_write`, and a raw
+# `syscall(1, ...)` — 01_hello.pie prints with the last one.
+PRINTS = re.compile(r"\bprint|sys_write|syscall\(\s*1\s*,")
+KNOWN_ESCAPES = {"n", "t", "\\"}
+
+
+def contracts(path: Path) -> dict:
+    """The output contract a program declares in its header comments.
+
+    `tests/exec` is what a backend will one day run as processes, so each
+    program states what it prints (`-- EXPECT:`) or the status it exits with
+    (`-- EXIT:`). Nothing checks those lines today — the evaluator returns
+    values, not stdout — but they are the only description of the corpus'
+    output, and a program that prints without one gives the future backend
+    gate nothing to compare against.
+    """
+    found = {"expect": None, "exit": None, "problems": []}
+    for number, line in enumerate(path.read_text().splitlines(), 1):
+        if not line.startswith("--") and found["expect"] is not None:
+            break
+        match = CONTRACT.match(line)
+        if not match:
+            continue
+        kind, body = match.group(1), match.group(2)
+        if kind == "EXPECT":
+            if not body.strip():
+                found["problems"].append(f"line {number}: empty `-- EXPECT:`")
+            for escape in re.findall(r"\\(.)", body):
+                if escape not in KNOWN_ESCAPES:
+                    found["problems"].append(f"line {number}: unknown escape `\\{escape}` "
+                                             "in the expected output")
+            found["expect"] = body
+        else:
+            if not body.strip().lstrip("-").isdigit():
+                found["problems"].append(f"line {number}: `-- EXIT:` is not a status: {body.strip()!r}")
+            found["exit"] = body.strip()
+    return found
+
+
 def census() -> tuple:
     """(programs, table-able programs, table-able programs with a row)."""
     covered = {r["program"] for r in rows() if "program" in r}
@@ -167,6 +207,21 @@ def main(argv: list) -> int:
                                 f"but {len(row['expected'])} expected values")
         values += len(row["expected"])
 
+    # ── the corpus' own output contracts ──────────────────────────────────
+    prints = declared = exits = 0
+    for source in sorted(CORPUS.glob("*.pie")):
+        contract = contracts(source)
+        for problem in contract["problems"]:
+            problems.append(f"{source.name}: {problem}")
+        if contract["expect"] is not None:
+            declared += 1
+        if contract["exit"] is not None:
+            exits += 1
+        if PRINTS.search(source.read_text()):
+            prints += 1
+            if contract["expect"] is None:
+                problems.append(f"{source.name}: prints but declares no `-- EXPECT:` line")
+
     programs, table_able, covered = census()
     swept = len({r["program"] for r in rows() if "program" in r})
     say = print if not quiet else (lambda *a, **k: None)
@@ -174,9 +229,12 @@ def main(argv: list) -> int:
         say(f"==> tests/exec: {len(rows())} rows, {values} values, {swept} programs in the table")
         say(f"==> corpus: {len(programs)} programs, {len(table_able)} expose an effect-free "
             f"`i64 -> i64` function, {len(covered)} of those have a row")
+        say(f"==> output: {prints} programs print, {declared} declare `-- EXPECT:`, "
+            f"{exits} declare `-- EXIT:`")
     else:
         print(f"exec table: {len(rows())} rows / {values} values / {swept} programs; "
-              f"{len(table_able)} of {len(programs)} programs table-able")
+              f"{len(table_able)} of {len(programs)} programs table-able; "
+              f"{declared} of {prints} printing programs declare their output")
     if problems:
         for problem in problems:
             print(problem, file=sys.stderr)

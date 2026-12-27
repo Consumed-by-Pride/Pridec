@@ -37,6 +37,12 @@ the rest of alpha.2 item 5 does.
   17 of the 64 programs expose an effect-free `i64 -> i64` function, 12 of them
   have a row. `tests/exec/run.sh --list` prints the table and needs none of the
   three tools, so the oracle is readable in a sandbox that cannot compile.
+- The same gate holds the corpus' other oracle: every program that can reach a
+  file descriptor (`print`, `sys_write`, a raw `syscall(1, ...)`) must declare
+  the bytes it writes in a `-- EXPECT:` line, the escapes in that line must be
+  `\n`, `\t` or `\\`, and `-- EXIT:` must be a status. 60 of 60 printing
+  programs declare their output today; the check is what keeps that true while
+  the evaluator cannot see stdout.
 
 ### The evaluator
 
