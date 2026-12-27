@@ -9,10 +9,12 @@ The nightly series (`0.1.0`, `0.1.1`, …) is machine-cut by `ci/nightly.sh` fro
 a green `main`; hand-cut releases are tagged explicitly and must match
 `VERSION`.
 
-## Unreleased — alpha.2, "the surfaces do not lie"
+## Unreleased — alpha.2, "the surfaces do not lie" (and the alpha.3 doc gate)
 
 Work in progress; `VERSION` stays `0.0.1-alpha.1` until the series is cut. The
-roadmap this follows is `docs/dev/ALPHA_ROADMAP.md`.
+roadmap this follows is `docs/dev/ALPHA_ROADMAP.md`. One alpha.3 item landed
+early — the syntax book's reconciliation — because it needs no compiler and
+the rest of alpha.2 item 5 does.
 
 ### Gates
 
