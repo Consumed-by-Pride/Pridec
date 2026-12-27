@@ -291,6 +291,15 @@ fn void Inferencer.report_mismatch_in(Inferencer* inf, Node* at, Node* construct
     {
         mt = (char*)"for iterable is not iterable";
     }
+    else if (mc != null && mc.kind == Nk.N_EXPR_IF && mc.child_count >= 3
+             && at != mc.children[0])
+    {
+        // A branch of an `if` is a value in result position. The finding is
+        // about the value the `if` produces, so it is reported at the `if`
+        // rather than at a branch that the condition wording would misname.
+        at = mc;
+        mt = (char*)"clause body type does not match declared return type";
+    }
 
     /*
      Prefer the obligation's sentence when it has one that names the SPECIFIC
@@ -470,8 +479,9 @@ fn char* Inferencer.mismatch_text(Inferencer* inf, Node* at)
             if (op == TOKEN_PLUS || op == TOKEN_MINUS || op == TOKEN_STAR) { return (char*)"arithmetic on non-numeric operand"; }
             if (op == TOKEN_AMP || op == TOKEN_PIPE || op == TOKEN_XOR || op == TOKEN_LSHIFT || op == TOKEN_RSHIFT)
             {
-                return (char*)"bitwise or shift operator requires an integer operand";
+                return (char*)"bitwise/shift operator requires integer operands";
             }
+            if (op == TOKEN_AT) { return (char*)"matmul shape mismatch"; }
             if (op == TOKEN_LT || op == TOKEN_LTEQ || op == TOKEN_GT || op == TOKEN_GTEQ)
             {
                 return (char*)"comparison between incompatible kinds";
@@ -482,10 +492,12 @@ fn char* Inferencer.mismatch_text(Inferencer* inf, Node* at)
         case N_EXPR_IF:      return (char*)"if condition is not bool";
         case N_EXPR_CALL:    return (char*)"call argument type does not match";
         case N_EXPR_SYSCALL: return (char*)"syscall operand must be i64";
-        case N_EXPR_FIELD_INIT: return (char*)"a field initialiser does not match the field's type";
+        case N_EXPR_FIELD_INIT: return (char*)"struct field value type does not match the field's type";
         case N_EXPR_FIELD:   return (char*)"no field with this name is known on the base type";
         case N_STMT_ASSIGN:  return (char*)"assigned value type does not match";
-        case N_EXPR_STRUCT_LIT: return (char*)"a field initialiser does not match the field's type";
+        case N_EXPR_STRUCT_LIT: return (char*)"struct field value type does not match the field's type";
+        case N_CLAUSE:       return (char*)"clause body type does not match declared return type";
+        case N_GUARD:        return (char*)"clause guard is not a bool";
         default:             return (char*)"inferred shape differs from the annotation";
     }
 }
@@ -1898,6 +1910,25 @@ fn int Inferencer.infer_binary(Inferencer* inf, Node* e)
                 if (!inf.tt.overlaps(l, r, 0)) { inf.report_mismatch(e, l, r); }
             }
             else { inf.unify_at(e, l, r); }
+            bool ordering = op == TOKEN_LT || op == TOKEN_LTEQ || op == TOKEN_GT || op == TOKEN_GTEQ
+                || op == TOKEN_LEQ_UNI || op == TOKEN_GEQ_UNI;
+            if (ordering)
+            {
+                pfront_types::TyNode* ln = &inf.tt.nodes[inf.tt.find(l)];
+                if (ln.kind == TyKind.TY_BOOL)
+                {
+                    inf.diags.advisory(pfront_core::Phase.PH_RESOLVE, 3100, e.line, e.col,
+                                       "ordering operators are not defined for bool", inf.file);
+                }
+                else if (ln.kind == TyKind.TY_TUPLE || ln.kind == TyKind.TY_ARRAY
+                         || ln.kind == TyKind.TY_SLICE
+                         || (ln.kind == TyKind.TY_NAMED && ln.decl != null
+                             && ln.decl.kind == Nk.N_DECL_STRUCT))
+                {
+                    inf.diags.advisory(pfront_core::Phase.PH_RESOLVE, 3100, e.line, e.col,
+                                       "comparison is not defined for aggregate", inf.file);
+                }
+            }
             return inf.tt.t_bool;
         }
         // Logical: both sides bool.
@@ -1933,10 +1964,45 @@ fn int Inferencer.infer_binary(Inferencer* inf, Node* e)
             if (bad) { inf.tt.unify(l, inf.tt.t_bool, 0); }
             return inf.tt.t_bool;
         }
-        // Shifts: the operands need not share a type.
+        // Shifts: the operands need not share a type, but both must be integers.
         case TOKEN_LSHIFT:
         case TOKEN_RSHIFT:
+        {
+            TyKind lk = inf.tt.nodes[inf.tt.find(l)].kind;
+            TyKind rk = inf.tt.nodes[inf.tt.find(r)].kind;
+            if (lk == TyKind.TY_FLOAT || lk == TyKind.TY_BOOL)
+            {
+                inf.report_mismatch_in(e, e, inf.tt.t_i64, l);
+            }
+            else if (rk == TyKind.TY_FLOAT || rk == TyKind.TY_BOOL)
+            {
+                inf.report_mismatch_in(e, e, inf.tt.t_i64, r);
+            }
             return l;
+        }
+        case TOKEN_AT:
+        {
+            // Matrix product of ranked arrays: `a @ b` needs a's column count
+            // (the inner length of a's rows) to equal b's row count.
+            int ar = inf.tt.find(l);
+            int br = inf.tt.find(r);
+            pfront_types::TyNode* an = &inf.tt.nodes[ar];
+            pfront_types::TyNode* bn2 = &inf.tt.nodes[br];
+            if (an.kind == TyKind.TY_ARRAY && bn2.kind == TyKind.TY_ARRAY && an.arg_count > 0 && bn2.arg_count > 0)
+            {
+                pfront_types::TyNode* arow = &inf.tt.nodes[inf.tt.find(an.args[0])];
+                pfront_types::TyNode* brow = &inf.tt.nodes[inf.tt.find(bn2.args[0])];
+                if (arow.kind == TyKind.TY_ARRAY && brow.kind == TyKind.TY_ARRAY
+                    && arow.length != bn2.length)
+                {
+                    inf.diags.advisory(pfront_core::Phase.PH_RESOLVE, 3100, e.line, e.col,
+                                       "matmul shape mismatch: inner dimensions differ", inf.file);
+                    return inf.tt.fresh_var(false);
+                }
+            }
+            inf.unify_at(e, l, r);
+            return l;
+        }
         default:
         {
             // Arithmetic and bitwise: pointer arithmetic keeps the pointer
@@ -1945,6 +2011,16 @@ fn int Inferencer.infer_binary(Inferencer* inf, Node* e)
             if (inf.tt.nodes[lr].kind == TyKind.TY_PTR) { return l; }
             int rr = inf.tt.find(r);
             if (inf.tt.nodes[rr].kind == TyKind.TY_PTR) { return r; }
+            // Two tensors combine elementwise, so their lengths must agree. Say
+            // that, instead of the generic non-numeric wording unify would give.
+            if (inf.tt.nodes[lr].kind == TyKind.TY_ARRAY && inf.tt.nodes[rr].kind == TyKind.TY_ARRAY
+                && inf.tt.nodes[lr].length != inf.tt.nodes[rr].length)
+            {
+                inf.diags.advisory(pfront_core::Phase.PH_RESOLVE, 3100, e.line, e.col,
+                                   "elementwise tensor op shape mismatch: operands have different lengths",
+                                   inf.file);
+                return l;
+            }
             inf.unify_at(e, l, r);
             return l;
         }
@@ -2155,9 +2231,9 @@ fn int Inferencer.infer_call(Inferencer* inf, Node* e)
     }
     if (known_not_callable)
     {
-        int want_ret = inf.tt.fresh_var(false);
-        int want_fn = inf.tt.mk_fn(&args[0], na, want_ret);
-        inf.report_mismatch_in(e.children[0], e, want_fn, callee);
+        // Points at the call's `(`, which is the call node's own position.
+        inf.diags.advisory(pfront_core::Phase.PH_RESOLVE, 3100, e.line, e.col,
+                           "call of a non-function value", inf.file);
     }
     return inf.tt.fresh_var(false);
 }
@@ -2200,9 +2276,19 @@ fn int Inferencer.infer_field(Inferencer* inf, Node* e)
             e.resolved = f;
             return inf.type_of_decl(f);
         }
-        // The struct is known and has no such field: a real error.
-        inf.diags.advisory(pfront_core::Phase.PH_RESOLVE, 3104, e.line, e.col,
-                           "no field with this name is known on the base type", inf.file);
+        // The struct is known and has no such field: a real error, reported at
+        // the member name (the node itself sits on the dot).
+        int nl = e.p.name_line > 0 ? e.p.name_line : e.line;
+        int nc = e.p.name_col > 0 ? e.p.name_col : e.col;
+        inf.diags.advisory(pfront_core::Phase.PH_RESOLVE, 3104, nl, nc,
+                           "unknown field: no field with this name is known on the base type", inf.file);
+        return inf.tt.t_error;
+    }
+    if (bn.kind == TyKind.TY_INT || bn.kind == TyKind.TY_FLOAT
+        || bn.kind == TyKind.TY_BOOL || bn.kind == TyKind.TY_CHAR)
+    {
+        inf.diags.advisory(pfront_core::Phase.PH_RESOLVE, 3100, e.line, e.col,
+                           "field access on a non-struct value", inf.file);
         return inf.tt.t_error;
     }
     return inf.tt.fresh_var(false);
@@ -2267,7 +2353,7 @@ fn int Inferencer.infer_stmt(Inferencer* inf, Node* s)
         case N_STMT_ASSIGN:
         {
             int lhs = inf.infer(s.child(0));
-            inf.check(s.child(1), lhs);
+            inf.check_in(s.child(1), s, lhs);
             return inf.tt.t_unit;
         }
         case N_STMT_COMPOUND_ASSIGN:
@@ -2359,6 +2445,14 @@ fn int Inferencer.infer_arg_for(Inferencer* inf, Node* e, int expected)
 // ── Checking direction ──────────────────────────────────────────────────────
 fn int Inferencer.check(Inferencer* inf, Node* e, int expected)
 {
+    return inf.check_in(e, e, expected);
+}
+
+// As check, but `construct` names the statement or expression the value belongs
+// to (an assignment, say), so a mismatch is worded for that construct while it
+// still points at the value.
+fn int Inferencer.check_in(Inferencer* inf, Node* e, Node* construct, int expected)
+{
     if (e == null) { return inf.tt.t_error; }
     if (expected == pfront_types::NO_TYPE) { return inf.infer(e); }
 
@@ -2380,7 +2474,7 @@ fn int Inferencer.check(Inferencer* inf, Node* e, int expected)
             if (numeric != pfront_types::NO_TYPE)
             {
                 int found = inf.check(e, numeric);
-                inf.check_type(e, expected, found);
+                inf.check_type_in(e, construct, expected, found);
                 return expected;
             }
         }
@@ -2512,7 +2606,7 @@ fn int Inferencer.check(Inferencer* inf, Node* e, int expected)
     }
 
     int actual = inf.infer(e);
-    inf.check_type(e, expected, actual);
+    inf.check_type_in(e, construct, expected, actual);
     return expected;
 }
 
@@ -2546,8 +2640,11 @@ fn void Inferencer.check_fn(Inferencer* inf, Node* f)
                 if (body == null) { continue; }
                 if (body.kind == Nk.N_GUARD)
                 {
-                    int g = inf.infer(body.child(0));
-                    inf.unify_at(body, g, inf.tt.t_bool);
+                    // `| pat, guard -> body`: the guard is the expression, so
+                    // the finding points at it (the guard node sits on the comma).
+                    Node* gx = body.child(0);
+                    int g = inf.infer(gx);
+                    inf.check_type_in(gx, body, inf.tt.t_bool, g);
                     continue;
                 }
                 if (ret != pfront_types::NO_TYPE) { inf.check(body, ret); }

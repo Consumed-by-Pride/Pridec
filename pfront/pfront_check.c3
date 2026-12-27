@@ -711,7 +711,7 @@ fn bool AccessChecker.check_assignable(AccessChecker* a, Node* lhs)
         {
             a.mut_violations = a.mut_violations + 1;
             a.diags.advisory_hint(pfront_core::Phase.PH_RESOLVE, 3330, lhs.line, lhs.col,
-                                  "assignment to a binding not declared `mut`",
+                                  "immutable binding: assignment to a binding not declared `mut`",
                                   "Pride allows this; `let mut` documents the intent",
                                   a.file);
             return true;
@@ -1248,7 +1248,7 @@ fn void Checker.check_expr(Checker* ck, Node* e, int depth)
                 {
                     ck.errors = ck.errors + 1;
                     ck.diags.advisory(pfront_core::Phase.PH_RESOLVE, 3353, e.line, e.col,
-                                      "no field with this name is known on the base type", ck.file);
+                                      "unknown field: no field with this name is known on the base type", ck.file);
                 }
             }
             return;

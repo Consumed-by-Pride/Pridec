@@ -2631,6 +2631,8 @@ fn Node* Parser.parse_postfix(Parser* p)
                 fld.name_id = p.intern_tok(nm);
                 fld.p.sptr = nm.start;
                 fld.p.slen = nm.len;
+                fld.p.name_line = nm.line;
+                fld.p.name_col = nm.col;
                 p.add(fld, e);
                 e = fld;
             }

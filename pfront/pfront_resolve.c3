@@ -2699,7 +2699,7 @@ fn void Resolver.resolve_stmt(Resolver* r, Node* s)
                 {
                     r.diags.advisory_hint(pfront_core::Phase.PH_RESOLVE, 3008,
                                           s.line, s.col,
-                                          "assignment to a binding not declared `mut`",
+                                          "immutable binding: assignment to a binding not declared `mut`",
                                           "Pride allows this; `let mut` documents the intent",
                                           r.cur_file);
                 }

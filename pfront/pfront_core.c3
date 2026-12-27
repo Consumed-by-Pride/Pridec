@@ -337,6 +337,8 @@ struct Payload
     double fval;        // float literal
     char*  sptr;        // string/char literal bytes, identifier text
     usz    slen;
+    int    name_line;    // N_EXPR_FIELD: where the member NAME sits (the node sits on the dot)
+    int    name_col;
     int    op;          // operator token (as int, avoids lexer dep here)
     int    aux;         // secondary discriminant (cast kind, asm dialect, ...)
     char   width;       // integer/float bit width (8/16/32/64), 0 = unset
