@@ -2988,14 +2988,24 @@ fn void attach_param_types(Node* f, Node* clause)
 }
 
 // ── Top-level driver ────────────────────────────────────────────────────────
-// True when a top-level impl or interface in `n` declares a function named
-// `name`. Impl and interface blocks are top-level declarations of a module.
+// True when a top-level declaration in `n` can be the callee of `x.name(...)`
+// other than a free function: a method of an impl or interface, or a field of
+// a struct (a function-valued field is called through the receiver). Those
+// blocks are top-level declarations of a module.
 fn bool decl_has_impl_method(Node* n, uint name)
 {
     if (n == null) { return false; }
     for (usz i = 0; i < n.child_count; i++)
     {
         Node* blk = n.children[i];
+        if (blk != null && blk.kind == Nk.N_DECL_STRUCT)
+        {
+            for (usz j = 0; j < blk.child_count; j++)
+            {
+                Node* f = blk.children[j];
+                if (f != null && f.kind == Nk.N_DECL_FIELD && f.name_id == name) { return true; }
+            }
+        }
         if (blk == null || (blk.kind != Nk.N_DECL_IMPL && blk.kind != Nk.N_DECL_INTERFACE)) { continue; }
         for (usz j = 0; j < blk.child_count; j++)
         {

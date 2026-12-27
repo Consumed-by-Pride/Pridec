@@ -29,7 +29,7 @@ snippet and help note.
 | 3002 | resolve | error | this name is not exported by the imported module | — | 1 |
 | 3003 | resolve | error | unknown type name | declare it, or import the module that defines it | 1 |
 | 3004 | resolve | error | this module does not export that name | — | 2 |
-| 3005 | resolve | note | a similarly named declaration exists | check spelling, or import the module that defines it | 3 |
+| 3005 | resolve | note | a similarly named declaration exists | check spelling, or import the module that defines it; check spelling, or declare the function or method | 4 |
 | 3006 | resolve | error | unknown struct type in literal | — | 1 |
 | 3007 | resolve | error | break/continue used outside a loop | — | 1 |
 | 3008 | resolve | advisory | immutable binding: assignment to a binding not declared `mut` | Pride allows this; `let mut` documents the intent | 1 |
