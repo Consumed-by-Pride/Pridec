@@ -31,72 +31,7 @@ C++23, standard library only. All code lives here, independently of the 3.1 buil
 | `src/write.cpp` | Canonical text for either language. |
 | `src/api.cpp`, `src/main.cpp` | C boundary and CLI client. |
 | `tests/` | C linkage and executable conformance tests. |
-| `src/cbackend.cpp`, `src/cbackend_main.cpp` | AIR 4 → C for the scalar-integer subset that has one, and a refusal by name for everything else; `air4c` prints the C, one `uint64_t` function per AIR function. |
-| `tests/cbackend_refusal.cpp` | Pins the refusal table: one module per construct the subset does not cover, including the ones a `.air` file cannot easily spell (`asm`, `calli`, a multi-result binding, an unlowered transfer), each required to name its construct. |
 | `tests/aireval.cpp` | Evaluates one function of an emitted program over an argument sweep: lowers the text, then runs it with the optimizer harness's independent oracle. The only way to compare two emitter shapes on RESULTS (and on dynamic step count) instead of on text; `make aireval-tool`. |
-
-## The C backend
-
-`air4c` writes one C translation unit for the part of AIR 4 that is the same on
-every machine it could be compiled for: integer arithmetic on values of a known
-width, direct calls, the four transfers, and traps. It is not a compiler for the
-language, and it does not pretend to be: a module is either translated in full
-or refused in full, and the refusal names the construct that caused it. Silent
-partial support would be worse than none, because a translated module that
-dropped an effect would look like an answer.
-
-| Translated | Why it is in the subset |
-|---|---|
-| `add sub mul and or xor shl shr sar slt ult eq` | Widths are explicit and the result is defined by masking, exactly as `tests/aireval.cpp` defines it. |
-| `trunc zext sext` | Widening and narrowing of a value whose bits are known; no memory is involved. |
-| `select` | A choice between two values the block already computed, with the interpreter's `!= 0` test. |
-| `call @f(…)` | A direct call to a function this module defines or declares extern with the same scalar signature. |
-| `⟨value \| ^dest⟩`, `return`, `jump`, `if`, `trap` | The four transfers, including block parameters: an edge assigns its arguments, then jumps. |
-
-Everything else is refused by name, and each refusal has the same reason: the
-target the C is compiled for is not the machine the interpreter models.
-
-| Refused | The reason in the message |
-|---|---|
-| `load vload store vstore stack addr gptr` | The interpreter's cell map is not a target memory model. |
-| `asm` | Inline assembly is the target's language, not AIR's. |
-| `calli`, function pointers | The callee is a value, and a C function pointer needs a signature per call site. |
-| `f32 f64` and pointer-width values | The subset carries integers of a known width; floats and pointers have no interpreter-defined bit pattern. |
-| globals, variadics | Neither has a cell-per-call model to translate into. |
-| `if`/`join`/`cut` in AIR form | The backend takes LAIR: `air4c` lowers first, so these reach it as blocks and jumps. |
-| a call to an `extern` function | There is no body to link against, so the C would not compile; saying so here is better than a link error later. |
-| a binding with extra results | Extra results are asm output lists, and zeroing them would be a silent wrong answer. |
-
-The emitted C keeps one `uint64_t` per AIR value, pre-masked the way the
-interpreter keeps it, and one label per block. An edge assigns the destination's
-parameters before it jumps, which is what "block arguments" mean once the text is
-gone. Values are never assumed to be in range: `air_shl` and friends take the
-width as a parameter and reproduce the interpreter's rule that a shift at or past
-the width is zero rather than undefined, and a trap is a `setjmp`/`longjmp` pair
-so it can cross the C frames of the calls in between.
-
-`tests/cbackend.sh` judges it. It compiles the generated C with
-`-Wall -Wextra -Wpedantic -Werror` and runs every case in
-`tests/cbackend/cases.tsv` twice: once through the generated program, once
-through `build/aireval`. The two printed lines must be identical, which makes the
-gate a differential test between two implementations of the same semantics rather
-than a record of either one. It compares 1227 calls over 11 modules — the AIR
-examples, the same three programs in LAIR (the path with no lowering), the
-backend's own fixtures, and the arity fixture — and a floor file (`800`, ratchet
-only) catches a change that quietly stops covering cases. Cases that also carry a
-literal carry arithmetic written out by hand, including the values
-`examples/README.md` publishes and both exhaustive `i8` sweeps (256 inputs each
-for `@tick` and `@checked_square`); `@digits(999999) = 54` is a literal only,
-because the interpreter's step budget cannot reach the answer.
-
-The gate also refuses to be vacuous. `--self-check` runs it against two
-deliberately wrong backends (`tests/cbackend/fake/`): one answers `0` to
-everything with the right labels, the other claims to translate everything. Each
-must be rejected, for its own reason, or the gate fails. The census at the end
-requires every AIR 4 and LAIR module in this tree to be translated except the
-four negative controls (`tests/cbackend/refuse_{memory,float,ptr,extern}.air`),
-each of which must be refused by name with no output written.
-`tests/cbackend_refusal.cpp` covers the rest of the table from C++ directly.
 
 An owning module stores names as strings and child bodies as indices into a per-function arena. No references into the caller's input survive a request. AIR and LAIR share scalar instructions, not control semantics: the reader builds lexical bodies for AIR and labeled blocks for LAIR. Verification annotates AIR with operand widths for lowering. Check the resulting graph again independently. No optimization data structures on this path.
 

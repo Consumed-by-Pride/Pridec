@@ -1,9 +1,0 @@
-air 4.0;
-module @RefusePtr {
-  // An opaque pointer in a signature. C could carry it, but the interpreter's
-  // values are integers and its pointers are cells, so translating this would be
-  // inventing the meaning of `%p` rather than carrying it.
-  pub def @width(%p: ptr) -> i64 as ^done {
-    ⟨0:i64 | ^done⟩
-  }
-}

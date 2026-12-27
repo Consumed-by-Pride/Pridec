@@ -5,10 +5,10 @@ CXXFLAGS ?= -O2 -g
 PRIDE_VERSION := $(shell cat ../VERSION 2>/dev/null || echo unknown)
 CPPFLAGS += -Iinclude -Ibuild -DPRIDE_VERSION='"$(PRIDE_VERSION)"'
 FLAGS = -std=c++23 -Wall -Wextra -Wpedantic -fPIC -MMD -MP
-LIB := $(patsubst src/%.cpp,build/%.o,$(wildcard src/syntax/*.cpp)) $(addprefix build/, verify.o cfg.o lower.o write.o api.o optimize.o air_optimize.o facts.o cbackend.o)
+LIB := $(patsubst src/%.cpp,build/%.o,$(wildcard src/syntax/*.cpp)) $(addprefix build/, verify.o cfg.o lower.o write.o api.o optimize.o air_optimize.o facts.o)
 
 .PHONY: all test clean
-all: build/air4 build/air4c build/libair4.so
+all: build/air4 build/libair4.so
 
 build build/syntax:
 	mkdir -p $@
@@ -48,21 +48,10 @@ build/facts: tests/facts.cpp src/facts.hpp $(LIB)
 build/aireval: tests/aireval.cpp src/optimize.hpp $(LIB)
 	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(FLAGS) -MF build/aireval.bin.d $< $(LIB) $(LDFLAGS) -o $@
 
-# The backend is a tool like aireval: it prints C for a module, and the gate that
-# judges it (tests/cbackend.sh) compiles that C and compares it with aireval.
-build/air4c: src/cbackend_main.cpp src/cbackend.hpp $(LIB)
-	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(FLAGS) -MF build/air4c.bin.d $< $(LIB) $(LDFLAGS) -o $@
-
-# The refusal table is a contract, so it has a unit test of its own: the shell
-# gate reads modules from text, and the constructs a test file cannot spell (asm,
-# calli, a multi-result binding, an unlowered transfer) are pinned here.
-build/cbackend-refusal: tests/cbackend_refusal.cpp src/cbackend.hpp $(LIB)
-	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(FLAGS) -MF build/cbackend-refusal.bin.d $< $(LIB) $(LDFLAGS) -o $@
-
 build/incremental build/stream: build/%: tests/%.cpp $(LIB)
 	$(CXX) $(CPPFLAGS) -Isrc $(CXXFLAGS) $(FLAGS) $< $(LIB) $(LDFLAGS) -o $@
 
-test: all build/stream build/document build/abi build/behavior build/syntax-test build/incremental build/optimize build/facts build/aireval build/air4c build/cbackend-refusal
+test: all build/stream build/document build/abi build/behavior build/syntax-test build/incremental build/optimize build/facts build/aireval
 	./build/syntax-test
 	./build/incremental
 	./build/stream
@@ -76,9 +65,6 @@ test: all build/stream build/document build/abi build/behavior build/syntax-test
 	./build/behavior
 	./build/optimize
 	bash tests/aireval.sh
-	bash tests/cbackend.sh
-	bash tests/cbackend.sh --self-check
-	./build/cbackend-refusal
 	./build/facts
 
 clean:
