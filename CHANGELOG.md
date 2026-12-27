@@ -59,6 +59,16 @@ refuses. The gate is now 800 pass / 0 fail (floor 806 including the refused
 cases). Nothing in the language changed: every fix is the printer agreeing with
 what the parser accepts.
 
+### Bootstrap
+
+`make c3c` now says what to do when it cannot get a toolchain. The download
+redirects `github.com` to `release-assets.githubusercontent.com`, which some
+sandboxes block while allowing `github.com`, so the failure is common and the
+old message was one line (`failed to download/extract c3c v0.8.7`) — it now
+names the URL, the two ways to fix it, and the shape of the tarball to stage. A
+workspace tarball under 1 MB is refused by name instead of failing later inside
+`tar`; a blocked `curl -L` writes exactly that kind of empty file.
+
 ### The syntax book
 
 `docs/pride/SYNTAX.md` says its §6 table is "the implementation's table,

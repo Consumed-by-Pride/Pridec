@@ -46,7 +46,10 @@ There is no network to `release-assets.githubusercontent.com`, so the download
 branch of `make c3c` dies with a TLS error. The *tarball* branch does work:
 put the 0.8.7 bootstrap at `google_drive/c3-binaries.tar.gz` (it comes from the
 owner's Google Drive, file id `1gwbUXPW2Ez58SGp2HST3z9hcIhUkdPeW`, and that
-directory is gitignored), then:
+directory is gitignored). That file is the v0.8.7 `c3-linux.tar.gz` release
+asset, **49,083,643 bytes** — exactly the size `curl` reports for it — and
+`make c3c` refuses anything under 1 MB instead of failing inside `tar`, which
+is what a blocked download leaves behind. Then:
 
 ```bash
 make c3c        # installs ~/.cache/c3tool/c3c087 + ~/c3lib087 from the tarball, no network
@@ -63,6 +66,13 @@ self-clean **261/261**, abi-gate PASS, opt-gate PASS; roundtrip **761 pass /
 35 fail** (floor 709), hardening **3/0**. `tests/pfront/audit.sh` now lives at
 `legacy/tests/pfront/audit.sh` (retired with the AIR 3.1 path). Treat those as
 the minimum, never lower a floor to make a gate green.
+
+Two gates need no toolchain, so they run even here and in a fresh clone:
+`make test-syntax-doc` (the syntax book against the front end's own tables) and
+`make test-exec-table` (`tests/exec/values.tsv` against the corpus' declared
+signatures). The AIR suite builds with `g++` alone: `make -C AIR build/aireval`
+then `make -C AIR test` is green in this sandbox (measured 2026-12-25: every
+step PASS, including the `aireval` sweep/`--at` contract).
 
 `gcc 12`, `ld`, and `python3` **are** available in this sandbox. `clang` and LLVM
 are **not**. That matters: a C backend is buildable and testable here today; an

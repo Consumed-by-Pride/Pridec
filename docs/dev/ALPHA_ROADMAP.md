@@ -83,8 +83,20 @@ accepts both row shapes now (`LO HI` sweep, `at A,B` or `at -` single call).
 growing it means running the gate, and the C3 toolchain (`c3c`, 49 MB, normally
 staged at `google_drive/c3-binaries.tar.gz`) is not present in the sandbox this
 work was written in — `pfrontc` cannot be rebuilt, so no `.pie` can be compiled
-to `.air`. The next session that has the toolchain runs `make test-exec` with
-rows for the multi-argument functions in `tests/exec` and pins them.
+to `.air`. `make test-exec-table` still runs in that sandbox — it needs no
+compiler — but it checks the oracle's shape, not its values.
+
+Two facts to carry into the session that has a toolchain:
+
+* five programs have a table-able unary function and no row yet —
+  `03_primes_sieve.pie:count_primes`, `14_effects.pie:safe_square`,
+  `25_effect_resume_value.pie:worker`, `27_effect_poly_forward.pie:inc_log`,
+  `47_algebraic_identities.pie:side`. Three of those are effect-handler
+  programs, so the open question is whether `aireval` evaluates a function
+  whose body performs an effect, not whether the signature is reachable.
+* every other program's functions take zero or k arguments, which `--at` now
+  reaches; the ones with `! [IO]` bodies are the ones that cannot be pinned,
+  because the value of `main` is not a number.
 
 ## alpha.3 — "the language, documented like a language"  (in progress: the doc gate)
 

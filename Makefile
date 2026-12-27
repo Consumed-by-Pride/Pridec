@@ -123,6 +123,11 @@ $(BINARY): $(PFRONT_SRC) | c3c
 c3c:
 	@set -eu; \
 	if [ ! -x "$(C3C)" ] || [ ! -d "$(C3C_LIB)/std" ]; then \
+	  if [ -f "$(C3_TARBALL)" ] && [ "$$(wc -c < "$(C3_TARBALL)")" -lt 1000000 ]; then \
+	    echo "$(C3_TARBALL) is only $$(wc -c < "$(C3_TARBALL)") bytes: not the 49 MB toolchain tarball." >&2; \
+	    echo "Delete it and stage the real c3-binaries.tar.gz." >&2; \
+	    exit 1; \
+	  fi; \
 	  if [ -f "$(C3_TARBALL)" ]; then \
 	    echo "==> installing c3c from workspace tarball $(C3_TARBALL) (no network needed)"; \
 	    rm -rf /tmp/c3tb; mkdir -p /tmp/c3tb; \
@@ -135,7 +140,19 @@ c3c:
 	  else \
 	  echo "==> fetching c3c $(C3C_VER) (network required)"; \
 	  mkdir -p $$(dirname $(C3C)) $(C3C_LIB) /tmp/c3i; \
-	  (cd /tmp/c3i && curl -fsSL $(C3C_URL) -o c3.tgz && tar -xzf c3.tgz) || { echo "failed to download/extract c3c $(C3C_VER)" >&2; exit 1; }; \
+	  (cd /tmp/c3i && curl -fsSL $(C3C_URL) -o c3.tgz && tar -xzf c3.tgz) || { \
+	    echo "" >&2; \
+	    echo "could not fetch c3c $(C3C_VER) from $(C3C_URL)" >&2; \
+	    echo "" >&2; \
+	    echo "Two ways to fix this, in order of preference:" >&2; \
+	    echo "  1. stage the toolchain tarball at $(C3_TARBALL) (49 MB," >&2; \
+	    echo "     c3-linux.tar.gz from the c3c $(C3C_VER) release); no network is used then." >&2; \
+	    echo "  2. run this target where release assets are reachable. The download" >&2; \
+	    echo "     redirects github.com -> release-assets.githubusercontent.com, and" >&2; \
+	    echo "     some sandboxes allow github.com and block that host (curl exit 35)." >&2; \
+	    echo "     c3c is not on PyPI or npm; building it needs LLVM headers." >&2; \
+	    exit 1; \
+	  }; \
 	  cp /tmp/c3i/c3/c3c $(C3C); chmod +x $(C3C); \
 	  rm -rf $(C3C_LIB)/std; cp -r /tmp/c3i/c3/lib/std $(C3C_LIB)/std; \
 	  rm -rf /tmp/c3i; \
