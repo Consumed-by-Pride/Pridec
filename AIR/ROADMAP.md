@@ -4,7 +4,7 @@
 
 ## 1. Agree on the small language before growing it
 
-Review the [shared text rules](specs/text.md), [AIR](specs/air.md), [LAIR](LAIR/README.md) and [translation](specs/lowering.md) together. For each proposed operation require one positive example, one malformed or ill-typed case, a meaning for edge cases, and a translation or explicit reason that it cannot yet lower. Keep design notes out of the accepted grammar until those answers exist.
+Review the [shared text rules](specs/text.md), [AIR](specs/air.md), [LAIR](../LAIR/README.md) and [translation](specs/lowering.md) together. For each proposed operation require one positive example, one malformed or ill-typed case, a meaning for edge cases, and a translation or explicit reason that it cannot yet lower. Keep design notes out of the accepted grammar until those answers exist.
 
 First milestone: two independently readable grammars, paired programs, rejection cases and an explanation of evaluation order. Review the first ambiguous or unrepresentable case before multiplying opcodes.
 
@@ -16,7 +16,7 @@ Next, lower serialized AIR in a separate process and compare behavior against in
 
 ### Optimization checkpoint
 
-Keep the direct route as the comparison baseline. The bounded AIR search and the LAIR optimizer (including [range facts](LAIR/analysis.md)) are implemented as independently switchable passes; wider program-level search remains an experiment. Test hostile growth, insufficient fuel and invalidation before evaluating profitability. Do not enable new search by default based on a smaller example alone.
+Keep the direct route as the comparison baseline. The bounded AIR search and the LAIR optimizer (including [range facts](../LAIR/analysis.md)) are implemented as independently switchable passes; wider program-level search remains an experiment. Test hostile growth, insufficient fuel and invalidation before evaluating profitability. Do not enable new search by default based on a smaller example alone.
 
 ## 3. Expand by semantic dependencies, not by copying an opcode list
 

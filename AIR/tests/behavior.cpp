@@ -118,11 +118,11 @@ int main() {
     for (string name : {"tick", "guard", "sum"}) {
         auto air = load("examples/" + name + ".air");
         test(name, air);
-        test(name, load("LAIR/examples/" + name + ".lair"));
+        test(name, load("../LAIR/examples/" + name + ".lair"));
         lower(air);
         test(name, checked(write(air)));
     }
-    auto wrong = write(load("LAIR/examples/guard.lair"));
+    auto wrong = write(load("../LAIR/examples/guard.lair"));
     wrong.replace(wrong.find("16 : i8"), 2, "17");
     if (observe(checked(wrong), 16) != 0) throw std::runtime_error("missed threshold control");
     std::cout << count << " input checks + well-typed wrong translation control: PASS\n";

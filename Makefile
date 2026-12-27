@@ -161,7 +161,7 @@ c3c:
 	@$(C3C) --version >/dev/null && echo "c3c available: $(C3C)"
 
 # ── Tests ───────────────────────────────────────────────────────────────
-test: test-vision test-version test-codes test-docs test-syntax-doc test-exec-table test-stdlib test-run test-exec test-pfront test-roundtrip test-conform test-fmt test-harness test-experiments test-subtype test-type-store test-bounty test-grown test-tokei test-runtime test-abi-gate test-opt-gate
+test: test-vision test-version test-codes test-docs test-syntax-doc test-exec-table test-stdlib test-run test-exec test-pfront test-roundtrip test-conform test-fmt test-harness test-experiments test-subtype test-type-store test-bounty test-grown test-tokei test-runtime test-abi-gate test-opt-gate test-pfront-air4-coverage
 
 # The version is written down in C3 by hand and stamped into the AIR tools from
 # VERSION at build time, so the copies are compared here: a bump that misses one
@@ -216,7 +216,9 @@ test-run:
 	@out=$$(./pride-run examples/fib.pie fib 0 10); \
 	 printf '%s\n' "$$out" | grep -qx '@fib(0) = 0' || { echo "pride-run: fib(0) is not 0" >&2; exit 1; }; \
 	 printf '%s\n' "$$out" | grep -qx '@fib(10) = 55' || { echo "pride-run: fib(10) is not 55" >&2; exit 1; }; \
-	 printf 'pride-run: fib(0) = 0, fib(10) = 55 — PASS\n'
+	out=$$(./pride-run --optimize examples/fib.pie fib 0 10); \
+	 printf '%s\n' "$$out" | grep -qx '@fib(10) = 55' || { echo "pride-run --optimize: fib(10) is not 55" >&2; exit 1; }; \
+	 printf 'pride-run: fib(0) = 0, fib(10) = 55 (plain and --optimize) — PASS\n'
 
 # The goal sentence exists in exactly one place -- the owner's words -- and is
 # quoted in the four files a new agent is told to read. This checks it is still
@@ -293,8 +295,10 @@ test-pfront-air4: pieparser air4-checker aireval-tool
 	PIEPARSER=./pieparser PFRONTC=./$(BINARY) AIR4=$${AIR4:-./AIR/build/air4} \
 	  AIRVAL=$${AIRVAL:-./AIR/build/aireval} bash tests/pfront/air4/run.sh
 
-# Full corpus gate. This is deliberately separate from the passing slice tests
-# until every clean source in Pfront/conformance lowers and verifies as AIR 4.
+# Full corpus gate: every valid source in Pfront/conformance/stdlib must
+# lower and verify as AIR 4. It failed while any valid source was refused;
+# the corpus now meets it (506/506 Pfront+conformance valid at last count),
+# so it runs as part of `make test` and blocks CI like every other gate.
 .PHONY: test-pfront-air4-coverage
 test-pfront-air4-coverage: pieparser air4-checker
 	PIEPARSER=./pieparser PFRONTC=./$(BINARY) AIR4=$${AIR4:-./AIR/build/air4} python3 tests/pfront/air4/coverage.py

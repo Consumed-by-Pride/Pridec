@@ -2,8 +2,8 @@
 
 **Status: implemented.** This file describes the one branch-sensitive
 analysis the reference core actually runs over LAIR — forward unsigned
-interval facts (`src/facts.hpp`, `src/facts.cpp`) and the optimizer passes
-that consume them (`src/optimize.cpp`). It replaces an earlier design note
+interval facts (`AIR/src/facts.hpp`, `AIR/src/facts.cpp`) and the optimizer passes
+that consume them (`AIR/src/optimize.cpp`). It replaces an earlier design note
 that described extended-SSI σ-identities and γ/θ region graphs as the
 optimizing form. Neither exists as a data structure in the code: there is
 no σ table, no region index, and no demand-driven SSI materialization. What
@@ -11,7 +11,7 @@ exists is narrower and sufficient for its consumers: a work-metered,
 flow-sensitive interval analysis whose facts are recomputed from scratch
 whenever the graph changes. (The design ambitions that note recorded for
 regional scheduling on the AIR side are tracked in
-[optimization.md](../specs/optimization.md); they are not LAIR facts.)
+[optimization.md](../AIR/specs/optimization.md); they are not LAIR facts.)
 
 Nothing here is a producer obligation. A standalone LAIR reader works
 without computing any of this; facts are derived on demand by the optimizer
@@ -125,11 +125,11 @@ the function partial: nothing here makes `@square` itself assume `[0,15]`,
 and discarding the `^fail` block would change the program's meaning at
 input 16. Changing the threshold to 17 moves the fact to `[0,16]`; merging
 both branch slots into `^accept` hulls it back to `[0,255]`. Both are
-pinned in `tests/facts.cpp`.
+pinned in `AIR/tests/facts.cpp`.
 
 ## Who consumes the facts
 
-In the LAIR optimizer (`src/optimize.cpp`, refreshed each round):
+In the LAIR optimizer (`AIR/src/optimize.cpp`, refreshed each round):
 
 - a comparison result with a proven singleton range folds to that constant;
 - a `br` on a proven-singleton condition collapses to a `jump` to the taken
@@ -143,14 +143,14 @@ In the LAIR optimizer (`src/optimize.cpp`, refreshed each round):
   the plainer transfers.
 
 The structured AIR stage has its own mirror of this analysis
-(`src/air_optimize.cpp`, behind `optimize_air`); the two share the rules,
+(`AIR/src/air_optimize.cpp`, behind `optimize_air`); the two share the rules,
 not the code. Cross-block legality in the LAIR stage is guarded separately:
 a binding that is used in another block is never deleted or substituted
 from under that use by same-block cleanup, whatever the facts say.
 
 ## Soundness obligations (tested)
 
-`tests/facts.cpp` enforces, over all 256 `i8` inputs on probe graphs:
+`AIR/tests/facts.cpp` enforces, over all 256 `i8` inputs on probe graphs:
 every value observed at a reached block entry falls inside the reported
 interval, and every binding result inside its reported range. The pinned
 probes are exactly the failure modes a careless version of this analysis

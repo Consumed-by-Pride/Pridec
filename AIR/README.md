@@ -1,6 +1,6 @@
 # AIR 4 · a language for describing computation
 
-**Draft 0.2 — standalone C++23 reference core, not frozen.** This directory is the independent development area for AIR 4.0 and [LAIR 4.0](LAIR/README.md). The production compiler's default output is AIR 4.0 text (the AIR 3.1 path is retired under `legacy/`). Do not pass these examples to the archived 3.1 reader.
+**Draft 0.2 — standalone C++23 reference core, not frozen.** This directory is the independent development area for AIR 4.0; its peer [LAIR 4.0](../LAIR/README.md) lives in top-level `LAIR/`, with both languages implemented here. The production compiler's default output is AIR 4.0 text (the AIR 3.1 path is retired under `legacy/`). Do not pass these examples to the archived 3.1 reader.
 
 An intermediate representation (IR) is a language between the one a programmer writes and the one a machine executes. Here there are two because they answer different questions:
 
@@ -11,19 +11,19 @@ An intermediate representation (IR) is a language between the one a programmer w
 
 Pride is the first intended producer, not a required dependency. Someone writing a small language can emit AIR, or emit LAIR directly if they already know the representations and control flow. A handwritten file has exactly the same obligations as compiler output.
 
-**How they optimize:** the opt-in path first folds and reuses safe pure expressions while AIR's structured regions remain explicit (including cut elimination and tree rewrites); after lowering, LAIR applies jump threading, dominance-aware cleanup, a per-block e-graph and branch facts. The default path runs neither optimizer. See the [optimization design](specs/optimization.md), the [LAIR optimizer stages](LAIR/README.md#optimization-stage) and the [range-facts analysis](LAIR/analysis.md).
+**How they optimize:** the opt-in path first folds and reuses safe pure expressions while AIR's structured regions remain explicit (including cut elimination and tree rewrites); after lowering, LAIR applies jump threading, dominance-aware cleanup, a per-block e-graph and branch facts. The default path runs neither optimizer. See the [optimization design](specs/optimization.md), the [LAIR optimizer stages](../LAIR/README.md#optimization-stage) and the [range-facts analysis](../LAIR/analysis.md).
 
 ## Try it (Linux, from this directory)
 
 ```sh
 make -j4                   # C++23 CLI and shared library; no Pfront or LLVM
 build/air4 check examples/guard.air
-build/air4 fmt LAIR/examples/sum.lair
+build/air4 fmt ../LAIR/examples/sum.lair
 build/air4 lower examples/sum.air | build/air4 check -
 build/air4 optimize examples/sum.air | build/air4 check -  # opt-in AIR pass, then LAIR cleanup
-build/air4 facts LAIR/examples/guard.lair                # branch-refined interval facts
+build/air4 facts ../LAIR/examples/guard.lair                # branch-refined interval facts
 build/air4 tokens examples/tick.air       # JSON, includes comments and exact whitespace
-build/air4 tree LAIR/examples/sum.lair    # JSON, no type checking
+build/air4 tree ../LAIR/examples/sum.lair    # JSON, no type checking
 build/air4 diagnostics examples/tick.air  # JSON array of syntax errors ([] here)
 build/air4 semantic examples/guard.air    # semantic token classifications
 build/air4 select examples/guard.air 110  # nested syntax ranges at a byte
@@ -90,7 +90,7 @@ Try 254, 255 and 0 by hand. The answers are 255, 255 and 1. Unconditionally addi
 1. [Architecture and decisions](ARCHITECTURE.md) — why a calculus and a control-flow graph, and where policy lives.
 2. [Shared text conventions](specs/text.md) — how to tokenize either language.
 3. [AIR kernel](specs/air.md) — grammar, binding, evaluation and the sequent-calculus interpretation.
-4. [LAIR core](LAIR/README.md) — instructions, SSA, branches and verification.
+4. [LAIR core](../LAIR/README.md) — instructions, SSA, branches and verification.
 5. [Lowering contract](specs/lowering.md) — a translation that needs no source AST.
 6. [Extensions](specs/extensions.md) — how an independent dialect can define meaning without owning the compiler.
 7. [Conformance workbook](examples/README.md) — three paired specimens, expected results and rejection tests.

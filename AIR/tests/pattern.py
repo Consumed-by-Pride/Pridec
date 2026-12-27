@@ -89,7 +89,7 @@ assert rewritten(tick, 'air.operation', 'add($x,1:i8)', 'mul($x,1:i8)').count('m
 comment_form = json.loads(call('match', tick, 'air.operation', 'add($x,$n[number]:$t[type]) // c'))
 assert [m['range'] for m in comment_form['matches']] == [m['range'] for m in found['matches'] if tick.read_text().encode()[m['captures']['op']['range']['start']:].startswith(b'add')]
 
-lair = Path('LAIR/examples/sum.lair')
+lair = Path('../LAIR/examples/sum.lair')
 latext = lair.read_text()
 instructions = match(lair, 'lair.instr', '$op[op] $x,$y : $t[type]')
 assert instructions['matches'], latext
@@ -126,7 +126,7 @@ bad(comment, 'air.nothing', '$x')
 bad(comment, 'air.body', '{trap;}?')
 bad(comment, 'air.binding', 'let $x[local] = add($x[global], 0:i8);')
 bad(comment, 'air.binding', 'let $x[local]tail = add(0:i8, 0:i8);')
-bad(Path('LAIR/examples/guard.lair').read_bytes(), 'lair.cfg', '{$b[body]}')
+bad(Path('../LAIR/examples/guard.lair').read_bytes(), 'lair.cfg', '{$b[body]}')
 too_many_captures = '(' + ','.join(f'$v{i}' for i in range(129)) + ')'
 bad(comment, 'air.arguments', too_many_captures)
 bad(comment, 'air.operation', 'add($x,0:i8)', 'call @g()')  # wrong language for def

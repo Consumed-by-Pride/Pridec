@@ -43,7 +43,7 @@ def tree(data):
     return [(n['kind'], n.get('field'), n['children']) for n in nodes]
 
 
-for path in [*Path('examples').glob('*.air'), *Path('LAIR/examples').glob('*.lair')]:
+for path in [*Path('examples').glob('*.air'), *Path('../LAIR/examples').glob('*.lair')]:
     source = b'// \t"\\ \xf0\x9f\x8c\x8d\r\n' + path.read_bytes().replace(b'\n', b'\r') + b'// eof'
     assert tree(source) == tree(run('fmt', source))
     assert run('diagnostics', source) == []

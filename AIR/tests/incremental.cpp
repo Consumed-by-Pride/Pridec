@@ -126,8 +126,8 @@ int main() {
     branches();
     std::mt19937 rng(401);
     for (auto path :
-         {"examples/tick.air", "examples/guard.air", "examples/sum.air", "LAIR/examples/guard.lair",
-          "LAIR/examples/tick.lair", "LAIR/examples/sum.lair"}) {
+         {"examples/tick.air", "examples/guard.air", "examples/sum.air", "../LAIR/examples/guard.lair",
+          "../LAIR/examples/tick.lair", "../LAIR/examples/sum.lair"}) {
         std::ifstream file(path);
         string text((std::istreambuf_iterator<char>(file)), {});
         random_edits(rng, text);

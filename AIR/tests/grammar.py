@@ -396,7 +396,7 @@ def check_diagnostic_coordinates(source, diagnostics):
 def main():
     rng = random.Random(401)
     totals = [0, 0]
-    for path, dialect in [('specs/air.md', 'air'), ('LAIR/README.md', 'lair')]:
+    for path, dialect in [('specs/air.md', 'air'), ('../LAIR/README.md', 'lair')]:
         grammar = Ebnf(path)
         other = 'lair' if dialect == 'air' else 'air'
         def compare(text, generated=False):
@@ -439,7 +439,7 @@ def multi_edit():
     pieces = ['', '@k', '^entry', '%x', '(', '{', '}', ')', '^k', ':', ',', 'let', 'pub',
               'ret', 'trap', 'if', 'in', 'else', 'def', '\x00', '\u00a0', '\r', '//abc\r', 'jump', 'bad']
     count = 0
-    for path in ('specs/air.md', 'LAIR/README.md'):
+    for path in ('specs/air.md', '../LAIR/README.md'):
         grammar = Ebnf(path)
         cases = 25000 if path == 'specs/air.md' else 5000
         for _ in range(cases):
@@ -491,7 +491,7 @@ summary_air = ('air 4.0;module @m{def @callee(%x:i8)->i8 as ^r{<%x|^r>}'
 air_projection = document_query(summary_air, 8)
 assert air_projection['syntaxValid'] and len(air_projection['functions']) == 2
 assert air_projection['functions'][1]['body']['statements'][0]['kind'] == 'call'
-lair_projection = document_query(Path('LAIR/examples/guard.lair').read_text(), 8)
+lair_projection = document_query(Path('../LAIR/examples/guard.lair').read_text(), 8)
 assert lair_projection['syntaxValid'] and len(lair_projection['functions']) == 2
 assert len(lair_projection['functions'][0]['body']['blocks']) == 4
 empty_projection = document_query('air 4.0;module @m{}', 8)
@@ -787,7 +787,7 @@ for path in Path('examples').glob('*.air'):
     data = path.read_bytes()
     out, error = reindent_query(data)
     assert error is None and out == data, path
-for path in Path('LAIR/examples').glob('*.lair'):
+for path in Path('../LAIR/examples').glob('*.lair'):
     data = path.read_bytes()
     out, error = reindent_query(data)
     assert error is None and out == data, path
@@ -881,7 +881,7 @@ rc, kept = space_query('air 4.0; module @m  // gap\n{ }')
 assert rc == 0 and kept['text'] == 'air 4.0; module @m  // gap\n{}'
 rc, invalid = space_query('air 4.0; module @m {')
 assert rc != 0
-for path in [*Path('examples').glob('*.air'), *Path('LAIR/examples').glob('*.lair')]:
+for path in [*Path('examples').glob('*.air'), *Path('../LAIR/examples').glob('*.lair')]:
     data = path.read_text()
     rc, result = space_query(data)
     assert rc == 0 and result['changed'] == 0 and result['text'] == data, path.name

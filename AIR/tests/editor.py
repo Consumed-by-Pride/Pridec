@@ -104,7 +104,7 @@ assert request(head+'let %x = call @absent(~')['signature'] is None
 query('lookup','',1,status=1)
 query('complete','',-1,status=2)
 
-for path in [*Path('examples').glob('*.air'), *Path('LAIR/examples').glob('*.lair')]:
+for path in [*Path('examples').glob('*.air'), *Path('../LAIR/examples').glob('*.lair')]:
     text = path.read_bytes()
     outline = query('outline',text)
     assert outline['syntaxValid'] and not outline['names']['unresolved']

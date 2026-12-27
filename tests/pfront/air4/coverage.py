@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Corpus coverage gate for clean Pfront/conformance .pie programs.
+"""Corpus coverage gate for clean Pfront/conformance/stdlib .pie programs.
 
 A source is in scope when the normal Pfront frontend accepts it without errors
 (warnings remain allowed, matching Pride's default untyped policy). Every such
 source must be emitted as AIR 4 and accepted by the independent AIR4 checker.
-This gate intentionally fails while any valid source is refused or omitted.
+This gate intentionally fails while any valid source is refused or omitted,
+and it blocks `make test` / CI accordingly.
 """
 from __future__ import annotations
 
@@ -36,6 +37,7 @@ def main() -> int:
 
     sources = sorted((ROOT / "tests/pfront").rglob("*.pie"))
     sources += sorted((ROOT / "conformance/cases").glob("*.pie"))
+    sources += sorted((ROOT / "stdlib").rglob("*.pie"))
     # Resolve normal imports from both primary suites and the standard library.
     includes = [ROOT / "tests/pfront", ROOT / "conformance/cases",
                 ROOT / "stdlib", ROOT]
@@ -94,13 +96,13 @@ def main() -> int:
                 continue
             verified += 1
 
-    print(f"AIR4 source coverage: {verified}/{valid} valid Pfront/conformance sources lowered and verified")
+    print(f"AIR4 source coverage: {verified}/{valid} valid Pfront/conformance/stdlib sources lowered and verified")
     if gaps:
         for gap in gaps:
             print(gap)
         print(f"AIR4 coverage incomplete: {len(gaps)} gap(s)")
         return 1
-    print("AIR4 coverage complete for the current Pfront + conformance corpus")
+    print("AIR4 coverage complete for the current Pfront + conformance + stdlib corpus")
     return 0
 
 

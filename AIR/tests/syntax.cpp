@@ -712,8 +712,8 @@ int main() {
     assert(!probe("lair 4.0;module @m{fn @f()->i8{^entry:<0|^entry>;}}"));
     std::mt19937 rng(314159);
     for (auto path :
-         {"examples/tick.air", "examples/sum.air", "examples/guard.air", "LAIR/examples/tick.lair",
-          "LAIR/examples/sum.lair", "LAIR/examples/guard.lair"})
+         {"examples/tick.air", "examples/sum.air", "examples/guard.air", "../LAIR/examples/tick.lair",
+          "../LAIR/examples/sum.lair", "../LAIR/examples/guard.lair"})
         mutations(path, rng);
     for (int i = 0; i < 1000; ++i) {
         string s(rng() % 160, ' ');
