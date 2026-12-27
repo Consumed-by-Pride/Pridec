@@ -99,8 +99,9 @@ struct Prepared {
     std::unordered_map<string, size_t> by_name;
 };
 
-// Globals live far above the stack-id range (stack() hands out 1, 2, 3, ...),
-// so a gptr cell can never alias a stack cell in the toy memory.
+// Every allocation owns a 64K-cell window: its base key is the offset-0 cell
+// and `addr` adds the in-window offset. Stack ids hand out 1, 2, 3, ... shifted
+// into bits 16 and up; globals sit far above them (bit 48), one window each.
 inline constexpr uint64_t kGlobalBase = uint64_t{1} << 48;
 // A code pointer (`fnptr(@f)`) is kCodeBase + the callee's function index. It
 // sits between the stack ids and the global cells, so `calli` can decode it
@@ -165,7 +166,7 @@ Prepared prepare(const Module& module) {
     Prepared out;
     std::unordered_map<string, uint64_t> global_addr;
     for (size_t i = 0; i < module.globals.size(); ++i)
-        global_addr.emplace(module.globals[i].name, kGlobalBase + i);
+        global_addr.emplace(module.globals[i].name, kGlobalBase + (uint64_t(i) << 16));
     // Callee names resolve module-wide up front: a call may target a
     // function defined later in the file (mutual recursion, forward calls).
     for (size_t fi = 0; fi < module.functions.size(); ++fi)
@@ -359,7 +360,7 @@ struct Machine {
             uint64_t bits = literal_bits(g.init.text, g.width);
             if (is_int_width(g.width))
                 bits &= mask_of(g.width);
-            memory[kGlobalBase + i] = bits;
+            memory[kGlobalBase + (uint64_t(i) << 16)] = bits;
         }
     }
 
@@ -534,7 +535,7 @@ struct Machine {
         if (op == "select")
             return a[0] ? a[1] : a[2]; // the condition is i1
         if (op == "stack")
-            return next_slot++;
+            return next_slot++ << 16; // base key: the offset-0 cell of its window
         if (op == "store") {
             memory[a[0]] = a[1];
             return a[1];
@@ -546,12 +547,13 @@ struct Machine {
         if (op == "gptr")
             return a[0]; // prepared to the global's cell address
         if (op == "addr") {
-            // `addr base, index, scale` is `base + index*scale`, landing on
-            // the same cell key the byte-offset multiply would produce.
-            // Inherited toy-model caveat, kept for observation identity:
-            // packing into 16 offset bits means distant offsets can alias.
+            // `addr base, index, scale` is `base + index*scale` within the
+            // base's 64K window. The base is already a window key (see stack
+            // and gptr), so the offset goes in the low 16 bits and a load or
+            // store through the base alone hits the same cell as addr(base, 0).
+            // Offsets past 16 bits still wrap inside the window.
             const uint64_t off = a.size() > 2 ? a[1] * a[2] : a[1];
-            return (a[0] << 16) ^ (off & 0xFFFF);
+            return a[0] ^ (off & 0xFFFF);
         }
         // fdiv/feq/flt/fle: values are bit patterns in cells; the binding
         // width (kF32Width/kF64Width) picks the interpretation. Single
