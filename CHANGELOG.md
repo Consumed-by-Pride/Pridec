@@ -88,6 +88,12 @@ buffer, the name of that buffer (`_(built at run time: &inf.composed_buf[0])_`)
 instead of a borrowed sentence. Those 41 codes are the worklist for the
 alpha.3 message-quality pass.
 
+`tests/tools/test_error_index.py` (run by `make test-codes`) feeds the extractor
+synthetic call sites — a composed message followed by a literal on the next
+line, a message containing parentheses and commas, a generic `add(...)` whose
+severity is an argument — so the defect above fails a test instead of silently
+rewriting rows.
+
 ### The syntax book
 
 `docs/pride/SYNTAX.md` says its §6 table is "the implementation's table,

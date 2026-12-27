@@ -178,6 +178,8 @@ test-version:
 codes:
 	@python3 tools/error_index.py --write
 test-codes:
+	@echo "==> diagnostic index extractor"
+	@python3 tests/tools/test_error_index.py -q
 	@echo "==> diagnostic index is current"
 	@python3 tools/error_index.py
 
