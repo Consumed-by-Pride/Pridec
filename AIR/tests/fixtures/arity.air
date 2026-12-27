@@ -1,0 +1,17 @@
+air 4.0;
+module @Arity {
+  pub def @zero() -> i64 as ^done {
+    ⟨42:i64 | ^done⟩
+  }
+
+  pub def @add2(%a: i64, %b: i64) -> i64 as ^done {
+    let %s = add(%a, %b);
+    ⟨%s | ^done⟩
+  }
+
+  pub def @sum3(%a: i64, %b: i64, %c: i64) -> i64 as ^done {
+    let %ab = add(%a, %b);
+    let %s = add(%ab, %c);
+    ⟨%s | ^done⟩
+  }
+}

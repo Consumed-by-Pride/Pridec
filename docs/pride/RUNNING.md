@@ -57,8 +57,15 @@ the interpreter has no heap and no kernel.
 ./AIR/build/air4 check prog.air           # the AIR 4 checker accepts it
 ./AIR/build/air4 lower prog.air > prog.lair
 ./AIR/build/air4 optimize prog.air > prog.opt.lair   # middle end (on by default)
-./AIR/build/aireval prog.lair @fn 0 8
+./AIR/build/aireval prog.lair @fn 0 8         # sweep one integer parameter
+./AIR/build/aireval prog.lair @combine --at 3,4  # one call, arguments written out
+./AIR/build/aireval prog.lair @main --at ""      # zero arguments
 ```
+
+`aireval` takes exactly two shapes: a sweep of a ONE-parameter function over an
+inclusive range, and `--at A,B,...` for a single call whose argument count must
+match the function's arity (`--at ""` for a `() -> T` function). A sweep over a
+function with any other arity is refused and points at `--at`.
 
 Useful front-end flags (`./pfrontc --help` for all of them):
 

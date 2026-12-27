@@ -66,20 +66,25 @@ in a printed file.
 
 ### What item 5 still needs
 
-`aireval` evaluates a ONE-parameter function over an integer range. That is the
-whole reason the tables cover 12 of 64 programs: the other 52 write `main`, a
+`aireval` evaluated a ONE-parameter function over an integer range. That was the
+whole reason the tables covered 12 of 64 programs: the other 52 write `main`, a
 `() -> () ! [IO]` entry point that does syscalls, and a value table cannot pin
-what nothing can produce yet. Two ways out, in order of cost:
+what nothing can produce.
 
-1. Give the evaluator a zero-argument mode (`@main` returning `i64`), which
-   covers every program whose `main` computes something it prints.
-2. Give it a k-argument mode, k read from the function's own signature, which
-   covers the rest.
+**Landed since:** `aireval FILE FN --at A,B,...` — one evaluation with the
+arguments written out, arity checked against the function, `--at ""` for a
+`() -> T`. The sweep keeps its exact output, checksum included, because
+`make test-run` pins it. `AIR/tests/aireval.sh` holds the command contract
+(0/1/2/3 arguments, arity and unknown-name refusals) and runs inside
+`make -C AIR test`; `AIR/tests/fixtures/arity.air` is its input. `tests/exec/run.sh`
+accepts both row shapes now (`LO HI` sweep, `at A,B` or `at -` single call).
 
-Both are middle-end work, which is why item 5 lands as a gate that grows rather
-than as a number that arrives. The corpus already carries `-- EXPECT:` lines
-describing stdout for the day a backend runs them; the value table is the
-interpreter's half of that same promise.
+**Still open:** the table itself has not grown past those 12 programs, because
+growing it means running the gate, and the C3 toolchain (`c3c`, 49 MB, normally
+staged at `google_drive/c3-binaries.tar.gz`) is not present in the sandbox this
+work was written in — `pfrontc` cannot be rebuilt, so no `.pie` can be compiled
+to `.air`. The next session that has the toolchain runs `make test-exec` with
+rows for the multi-argument functions in `tests/exec` and pins them.
 
 ## alpha.3 — "the language, documented like a language"
 

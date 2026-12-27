@@ -73,7 +73,8 @@ The shortest path from a `.pie` file to a number, with the version it is:
 ```
 
 `pride-run` walks the whole compiler as it exists today — front end to AIR 4,
-`air4` lowering to LAIR, `aireval` evaluating one integer-parameter function.
+`air4` lowering to LAIR, `aireval` evaluating a function by sweep or by explicit
+arguments.
 **The value comes from the AIR 4 interpreter, not from native code: there is no
 backend in this tree yet.** What runs, computes; what needs memory, syscalls or
 effects lowers and verifies but does not evaluate.
@@ -84,7 +85,8 @@ The pieces, if you want them separately:
 ./pfrontc path/to/file.pie               # dumps file.air (AIR 4.0) next to your source and stops there
 ./AIR/build/air4 lower file.air          # AIR 4 -> LAIR (verified), text on stdout
 ./AIR/build/air4 optimize file.air       # AIR 4 -> optimized LAIR
-./AIR/build/aireval file.lair @fn 0 8    # evaluate @fn over 0..8 in the LAIR
+./AIR/build/aireval file.lair @fn 0 8         # evaluate @fn over 0..8 in the LAIR
+./AIR/build/aireval file.lair @fn --at 3,4    # one call with explicit arguments
 ./pfrontc path/to/file.pie --dump-ast     # prints the resolved, post-theory AST
 ./pfrontc path/to/file.pie --strict-types # turns sort/type hints into hard errors
 ./pfrontc --help                          # shows the rest of the flags

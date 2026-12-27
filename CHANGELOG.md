@@ -29,6 +29,16 @@ roadmap this follows is `docs/dev/ALPHA_ROADMAP.md`.
   programs' semantics, not recorded from a run; the other 52 programs need an
   evaluator that takes zero or k arguments, which `aireval` does not have yet.
 
+### The evaluator
+
+- `aireval FILE FN --at A,B,...` evaluates once with the arguments written out,
+  checked against the function's arity; `--at ""` calls a `() -> T` function.
+  The sweep form (`LO HI`) is unchanged, checksum included. This is what lets a
+  value table reach the two- and three-parameter functions in `tests/exec`, not
+  just the unary ones.
+- `AIR/tests/aireval.sh` pins the command contract (0/1/2/3 arguments, arity and
+  unknown-name refusals, the sweep's checksum) and runs in `make -C AIR test`.
+
 ### The printer
 
 `--print-src` re-emits the tree as `.pie`. It was emitting source that meant

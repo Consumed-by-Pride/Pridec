@@ -64,6 +64,7 @@ test: all build/stream build/document build/abi build/behavior build/syntax-test
 	python3 tests/grammar.py
 	./build/behavior
 	./build/optimize
+	bash tests/aireval.sh
 	./build/facts
 
 clean:

@@ -1,5 +1,6 @@
-// aireval — evaluate one function of an emitted AIR 4 program over an
-// argument sweep.
+// aireval — evaluate one function of an emitted AIR 4 program, either over an
+// argument sweep (one integer parameter, what `pride-run` uses) or once with an
+// explicit argument list (`--at A,B,...`, any arity, including none).
 //
 // The compiler ends at AIR 4: there is no backend, so nothing executes a .pie
 // program. That leaves emitter changes (control-flow shapes, dispatch) with
@@ -176,19 +177,46 @@ Module load(const std::string& source) {
 int main(int argc, char** argv) {
     if (argc >= 2 && (std::string_view(argv[1]) == "--version" || std::string_view(argv[1]) == "-V")) {
         std::cout << "aireval (Pridec) " << air4::pride_version << '\n'
-                  << "  AIR 4 value interpreter (not a backend: one integer parameter)" << '\n';
+                  << "  AIR 4 value interpreter (not a backend: sweeps one integer parameter,"
+                     " or evaluates once with --at)" << '\n';
         return 0;
     }
     if (argc < 3) {
-        std::cerr << "usage: aireval FILE FN [LO HI]   (FN takes one integer parameter)\n"
-                     "  evaluates FN over the inclusive sweep LO..HI (default 0..8)\n"
-                     "  prints `FN(x) = value` per input, then `steps N checksum 0x...`\n";
+        std::cerr << "usage: aireval FILE FN [LO HI]      (FN takes one integer parameter)\n"
+                     "       aireval FILE FN --at A,B,...  (one evaluation; `--at \"\"` for none)\n"
+                     "  evaluates FN over the inclusive sweep LO..HI (default 0..8),\n"
+                     "  or once with the arguments given to --at, whose count must equal FN's\n"
+                     "  arity. Prints `FN(x) = value` per case, then `steps N checksum 0x...`\n";
         return 2;
     }
     const std::string path = argv[1];
     const std::string want = argv[2];
     long long lo = 0, hi = 8;
-    if (argc >= 5) {
+    /*
+     Two shapes, because a value table needs both: a SWEEP of one parameter
+     (what `pride-run` does, and what the eight match-dispatch tables pin) and a
+     single call with the arguments written out (`--at`). Without the second,
+     only programs that happen to expose a unary `i64 -> i64` function can have
+     an expected value at all -- 12 of the 64 in tests/exec.
+
+     The sweep stays the default and keeps its exact output, including the
+     checksum, which `make test-run` pins.
+    */
+    bool at_mode = false;
+    std::vector<uint64_t> at_args;
+    if (argc >= 4 && std::string_view(argv[3]) == "--at") {
+        at_mode = true;
+        std::string_view list = argc >= 5 ? std::string_view(argv[4]) : std::string_view{};
+        while (!list.empty()) {
+            const auto comma = list.find(',');
+            const std::string_view item = list.substr(0, comma);
+            at_args.push_back(static_cast<uint64_t>(
+                std::strtoll(std::string(item).c_str(), nullptr, 10)));
+            if (comma == std::string_view::npos)
+                break;
+            list.remove_prefix(comma + 1);
+        }
+    } else if (argc >= 5) {
         lo = std::strtoll(argv[3], nullptr, 10);
         hi = std::strtoll(argv[4], nullptr, 10);
     }
@@ -217,9 +245,16 @@ int main(int argc, char** argv) {
         std::cerr << ")\n";
         return 1;
     }
-    if (fn->params.size() != 1) {
+    if (at_mode) {
+        if (at_args.size() != fn->params.size()) {
+            std::cerr << "aireval: " << want << " takes " << fn->params.size()
+                      << " parameters; --at was given " << at_args.size() << '\n';
+            return 2;
+        }
+    } else if (fn->params.size() != 1) {
         std::cerr << "aireval: " << want << " takes " << fn->params.size()
-                  << " parameters; this tool sweeps one integer parameter\n";
+                  << " parameters; the sweep form takes one integer parameter"
+                     " (use --at A,B,... for the rest)\n";
         return 2;
     }
     Oracle o{.module = m};
@@ -228,11 +263,29 @@ int main(int argc, char** argv) {
         checksum = (checksum ^ v) * 1099511628211ull;
     };
     size_t trapped = 0;
-    for (long long x = lo; x <= hi; ++x) {
-        const uint64_t arg = static_cast<uint64_t>(x);
-        std::cout << want << '(' << x << ") = ";
+    /*
+     One code path for both shapes: a case is a label plus its arguments, so a
+     sweep is a run of one-argument cases and `--at` is a run of one case. The
+     checksum mixes the same fields in the same order either way.
+    */
+    std::vector<std::pair<std::string, std::vector<uint64_t>>> cases;
+    if (at_mode) {
+        std::string label;
+        for (size_t i = 0; i < at_args.size(); ++i) {
+            if (i != 0)
+                label += ", ";
+            label += std::to_string(static_cast<long long>(at_args[i]));
+        }
+        cases.emplace_back(label, at_args);
+    } else {
+        for (long long x = lo; x <= hi; ++x)
+            cases.emplace_back(std::to_string(x),
+                               std::vector<uint64_t>{static_cast<uint64_t>(x)});
+    }
+    for (const auto& [label, argv_case] : cases) {
+        std::cout << want << '(' << label << ") = ";
         try {
-            const uint64_t y = o.run(*fn, {arg}, 0);
+            const uint64_t y = o.run(*fn, argv_case, 0);
             std::cout << static_cast<long long>(y) << '\n';
             mix(1);
             mix(y);
@@ -247,9 +300,8 @@ int main(int argc, char** argv) {
             mix(0);
             trapped++;
         }
-        mix(arg);
-        if (x == hi)
-            break;
+        for (uint64_t a : argv_case)
+            mix(a);
     }
     std::cout << "steps " << o.steps << " checksum 0x" << std::hex << checksum << std::dec;
     if (trapped != 0)

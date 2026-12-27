@@ -14,6 +14,15 @@
 # semantics. Recording the interpreter's output instead would make the gate
 # circular; that file is the thing being trusted, so it is the thing a human
 # writes.
+#
+# A row has two shapes, matching `aireval`'s two:
+#
+#   PROGRAM  FN  LO  HI       v1 v2 ...   sweep FN over LO..HI (one parameter)
+#   PROGRAM  FN  at  A,B,...  v            one call, arguments written out
+#
+# `at` with `-` in the argument column calls FN with NO arguments (a `() -> i64`
+# function). The second shape is what lets a program expose a two- or
+# three-parameter function; the sweep shape only reaches unary `i64 -> i64`.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 PFRONTC=${PFRONTC:-./pfrontc}
@@ -60,18 +69,30 @@ while IFS=$'\t' read -r program fn lo hi expected; do
     programs="$programs $program"
   fi
 
-  # Expected values, in LO..HI order.
+  # How this row asks for its value, and how many values it should produce.
   read -r -a want <<< "$expected"
-  n=$((hi - lo + 1))
+  if [[ "$lo" == "at" ]]; then
+    # `-` in the argument column means NO arguments: a tab-separated empty
+    # field collapses when read, so absence needs a spelling.
+    args_col=$hi
+    [[ "$args_col" == "-" ]] && args_col=""
+    n=1
+    where="@$fn($args_col)"
+    eval_args=(--at "$args_col")
+  else
+    n=$((hi - lo + 1))
+    where="@$fn($lo..$hi)"
+    eval_args=("$lo" "$hi")
+  fi
   if [[ ${#want[@]} -ne $n ]]; then
-    echo "exec: $program @$fn($lo..$hi) needs $n values, the table has ${#want[@]}" >&2
+    echo "exec: $program $where needs $n values, the table has ${#want[@]}" >&2
     exit 1
   fi
 
   # `@fn(x) = value` per input, then a `steps ...` summary line.
-  "$AIRVAL" "$stem.lair" "@$fn" "$lo" "$hi" > "$tmp/eval.log" 2>&1 || {
+  "$AIRVAL" "$stem.lair" "@$fn" "${eval_args[@]}" > "$tmp/eval.log" 2>&1 || {
     sed -n '1,20p' "$tmp/eval.log" >&2
-    echo "exec: aireval refused $program @$fn" >&2
+    echo "exec: aireval refused $program $where" >&2
     exit 1
   }
   got=()
@@ -85,12 +106,16 @@ while IFS=$'\t' read -r program fn lo hi expected; do
 
   if [[ ${#got[@]} -ne $n ]]; then
     sed -n '1,20p' "$tmp/eval.log" >&2
-    echo "exec: $program @$fn printed ${#got[@]} values, expected $n" >&2
+    echo "exec: $program $where printed ${#got[@]} values, expected $n" >&2
     exit 1
   fi
   for i in $(seq 0 $((n - 1))); do
     if [[ "${got[$i]}" != "${want[$i]}" ]]; then
-      echo "$program: @$fn($((lo + i))) = ${got[$i]}, expected ${want[$i]}" >&2
+      if [[ "$lo" == "at" ]]; then
+        echo "$program: @$fn($hi) = ${got[$i]}, expected ${want[$i]}" >&2
+      else
+        echo "$program: @$fn($((lo + i))) = ${got[$i]}, expected ${want[$i]}" >&2
+      fi
       exit 1
     fi
   done
