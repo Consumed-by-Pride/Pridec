@@ -102,6 +102,10 @@ struct Prepared {
 // Globals live far above the stack-id range (stack() hands out 1, 2, 3, ...),
 // so a gptr cell can never alias a stack cell in the toy memory.
 inline constexpr uint64_t kGlobalBase = uint64_t{1} << 48;
+// A code pointer (`fnptr(@f)`) is kCodeBase + the callee's function index. It
+// sits between the stack ids and the global cells, so `calli` can decode it
+// and reject anything that is not a function's address.
+inline constexpr uint64_t kCodeBase = uint64_t{1} << 40;
 
 uint64_t mask_of(unsigned width) {
     if (width == 0 || width >= 64)
@@ -257,6 +261,20 @@ Prepared prepare(const Module& module) {
                         inst.at.fail("call to unknown function " + inst.op);
                     in.callee = static_cast<int>(callee->second);
                 }
+                if (inst.op == "fnptr") {
+                    // The operand names a function, not a global cell: it
+                    // becomes an immediate code pointer, no lookup by value.
+                    const auto fn = out.by_name.find(inst.args[0].text);
+                    if (fn == out.by_name.end())
+                        inst.at.fail("fnptr of unknown function " + inst.args[0].text);
+                    Operand o;
+                    o.kind = Operand::Kind::Imm;
+                    o.width = kPtrWidth;
+                    o.imm = kCodeBase + fn->second;
+                    in.args.push_back(o);
+                    pb.instrs.push_back(std::move(in));
+                    continue;
+                }
                 in.args.reserve(inst.args.size());
                 for (size_t ai = 0; ai < inst.args.size(); ++ai) {
                     unsigned ctx = inst.width; // binary ops: operand width
@@ -393,6 +411,22 @@ struct Machine {
             const PreparedBlock& block = frame.fn->blocks.at(frame.block);
             if (frame.next < block.instrs.size()) {
                 const Instr& inst = block.instrs[frame.next++];
+                if (inst.op == "calli") {
+                    // Indirect call: args[0] is the code pointer, the rest are
+                    // the callee's arguments. Anything that is not a function's
+                    // code address traps, as an extern callee does.
+                    const vector<uint64_t> all = values_of(frame, inst.args);
+                    const uint64_t target = all[0];
+                    if (target < kCodeBase || target - kCodeBase >= prepared.fns.size())
+                        throw std::out_of_range("trap");
+                    if (frames.size() > 64)
+                        throw std::runtime_error("recursion budget");
+                    const vector<uint64_t> argv(all.begin() + 1, all.end());
+                    const size_t slot = inst.result;
+                    frames.push_back(make_frame(static_cast<size_t>(target - kCodeBase), argv, slot));
+                    enter_block();
+                    continue;
+                }
                 if (inst.callee >= 0) {
                     if (frames.size() > 64)
                         throw std::runtime_error("recursion budget");
@@ -453,6 +487,8 @@ struct Machine {
         const vector<uint64_t> a = values_of(frame, inst.args);
         const string& op = inst.op;
         const unsigned w = inst.width;
+        if (op == "fnptr")
+            return a[0]; // prepared as an immediate code pointer
         if (op == "eq")
             return uint64_t(a[0] == a[1]);
         if (op == "ult")
