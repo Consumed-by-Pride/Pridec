@@ -35,7 +35,8 @@ the rest of alpha.2 item 5 does.
   rename in the corpus now fails here, naming the row, instead of surfacing
   later as an evaluator error. It also prints the census the roadmap quotes:
   17 of the 64 programs expose an effect-free `i64 -> i64` function, 12 of them
-  have a row.
+  have a row. `tests/exec/run.sh --list` prints the table and needs none of the
+  three tools, so the oracle is readable in a sandbox that cannot compile.
 
 ### The evaluator
 

@@ -30,15 +30,18 @@ AIR4=${AIR4:-./AIR/build/air4}
 AIRVAL=${AIRVAL:-./AIR/build/aireval}
 TABLE=${TABLE:-tests/exec/values.tsv}
 
-for tool in "$PFRONTC" "$AIR4" "$AIRVAL"; do
-  [[ -x "$tool" ]] || { echo "missing executable: $tool" >&2; exit 2; }
-done
 [[ -f "$TABLE" ]] || { echo "missing value table: $TABLE" >&2; exit 2; }
 
+# `--list` reads the table and nothing else, so it works where the toolchain does
+# not: a sandbox without `pfrontc` can still see what the oracle claims.
 if [[ "${1:-}" == "--list" ]]; then
   grep -vE '^\s*(#|$)' "$TABLE"
   exit 0
 fi
+
+for tool in "$PFRONTC" "$AIR4" "$AIRVAL"; do
+  [[ -x "$tool" ]] || { echo "missing executable: $tool" >&2; exit 2; }
+done
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
