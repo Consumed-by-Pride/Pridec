@@ -4,9 +4,9 @@ These are handwritten pairs. Each file stands alone. Run `make test` from `AIR/`
 
 | Pair | Export | Inputs → expected outcome | Why it matters |
 |---|---|---|---|
-| [AIR](tick.air) · [LAIR](../LAIR/examples/tick.lair) | `@tick` | 0 → 1, 254 → 255, 255 → 255 | Saturation is a choice by the author, not implicit overflow behavior. |
-| [AIR](sum.air) · [LAIR](../LAIR/examples/sum.lair) | `@sum` | 0 → 0, 1 → 1, 3 → 6, 92682 → 55607 | Initial transfer, backedge, simultaneous argument passing, 32-bit wrap. |
-| [AIR](guard.air) · [LAIR](../LAIR/examples/guard.lair) | `@checked_square` | 0 → 0, 15 → 225, 16 → trap, 255 → trap | Forward call, unary continuation, strict unsigned comparison and observable refusal at execution. |
+| [AIR](tick.air) · [LAIR](../../LAIR/examples/tick.lair) | `@tick` | 0 → 1, 254 → 255, 255 → 255 | Saturation is a choice by the author, not implicit overflow behavior. |
+| [AIR](sum.air) · [LAIR](../../LAIR/examples/sum.lair) | `@sum` | 0 → 0, 1 → 1, 3 → 6, 92682 → 55607 | Initial transfer, backedge, simultaneous argument passing, 32-bit wrap. |
+| [AIR](guard.air) · [LAIR](../../LAIR/examples/guard.lair) | `@checked_square` | 0 → 0, 15 → 225, 16 → trap, 255 → trap | Forward call, unary continuation, strict unsigned comparison and observable refusal at execution. |
 
 Oracles: `min(x+1,255)`; `(n*(n+1)/2) mod 2^32` with exact mathematical division **before** reducing; and `x*x` for unsigned x below 16, trap otherwise. Exhaust both `i8` domains. For large loop inputs use the formula, not billions of interpreter steps.
 

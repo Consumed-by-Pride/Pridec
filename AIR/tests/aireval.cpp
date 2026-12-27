@@ -5,9 +5,9 @@
 // The compiler ends at AIR 4: there is no backend, so nothing executes a .pie
 // program. That leaves emitter changes (control-flow shapes, dispatch) with
 // shape tests only. This tool closes the gap the cheap way: it lowers the AIR
-// text and evaluates it with the same independent oracle the optimizer harness
-// uses, so an emitted program can be checked against expected results and two
-// emitter shapes can be diffed on identical inputs:
+// text and evaluates it with an independent oracle, so an emitted program can
+// be checked against expected results and two emitter shapes can be diffed on
+// identical inputs:
 //
 //   ./pfrontc case.pie --emit-air4 -o /tmp/old.air    # before a change
 //   ./pfrontc case.pie --emit-air4 -o /tmp/new.air    # after a change
@@ -15,152 +15,560 @@
 //   build/aireval /tmp/new.air @classify 0 40 | tail -1
 //
 // Both must print the same `checksum`; `steps` is the dynamic work of the
-// sweep (blocks executed), which is the number a dispatch rewrite is trying to
-// lower. The oracle below is a copy of the one in tests/optimize.cpp: it shares
-// no compile/opt code with the library, so it cannot agree by construction.
+// sweep (blocks executed), which is the number a dispatch rewrite is trying
+// to lower. The machine below is a deliberate copy-in-spirit of the oracle in
+// tests/optimize.cpp: it shares no compile/opt code with the library, so it
+// cannot agree by construction. The duplication between the two test oracles
+// stays — independence, not brevity, is the point of both.
+//
+// The machine itself runs in two phases. Preparation (once per module, after
+// verify+lower) resolves every name to a numbered slot, every literal to its
+// bits, every block label to an index and every callee to a function index,
+// so the hot loop never touches a string map or re-parses a literal. Execution
+// is an explicit frame stack: interpreted calls push frames instead of
+// recursing in C++, so the depth budget (64, as before) is a counted policy
+// rather than a host-stack property, and a trap unwinds the whole observation
+// exactly as the recursive version did. Observable behavior — values, trap
+// and error lines, steps, checksum, exit codes — is unchanged from the
+// string-map oracle; the pinned sweep in tests/aireval.sh proves it.
 #include "optimize.hpp"
 #include "version.hpp"
 #include "syntax/witness.hpp"
+#include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <map>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
+
 namespace {
 using namespace air4;
-struct Oracle {
+
+// ---------------------------------------------------------------------------
+// Prepared form: the module after name resolution.
+//
+// A slot is one value cell in a frame: function parameters first, then block
+// parameters and binding results in first-appearance order. Slot widths are
+// recorded because several primitives need the *operand* width (signed
+// comparison, signed conversion), which LAIR spells only on the defining
+// binding. Literals are parsed once, here, with the same decimal stoull the
+// old per-lookup `get` used. `@name` operands are globals (only `gptr`
+// produces them in practice) and resolve to their cell address immediately.
+struct Operand {
+    enum class Kind { Slot, Imm } kind = Kind::Imm;
+    size_t slot = 0;
+    uint64_t imm = 0;
+    unsigned width = 0; // slot width, or the literal's annotated width
+};
+
+struct Instr {
+    string op;
+    vector<Operand> args;
+    size_t result = 0;
+    unsigned width = 0; // result width as the verifier annotated it
+    int callee = -1;    // function index for direct calls, else -1
+};
+
+struct PreparedEdge {
+    size_t target = 0;
+    vector<Operand> args;
+};
+
+struct PreparedBlock {
+    vector<Instr> instrs;
+    Kind end_kind = Kind::Trap;
+    Operand end_value;                 // Branch condition / Return value
+    vector<PreparedEdge> edges;        // Branch: 2, Jump: 1
+    std::vector<size_t> param_slots;   // filled from the target block
+};
+
+struct PreparedFn {
+    string name;
+    size_t arity = 0;
+    vector<unsigned> slot_widths;
+    vector<PreparedBlock> blocks;
+};
+
+struct Prepared {
+    vector<PreparedFn> fns;
+    std::unordered_map<string, size_t> by_name;
+};
+
+// Globals live far above the stack-id range (stack() hands out 1, 2, 3, ...),
+// so a gptr cell can never alias a stack cell in the toy memory.
+inline constexpr uint64_t kGlobalBase = uint64_t{1} << 48;
+
+uint64_t mask_of(unsigned width) {
+    if (width == 0 || width >= 64)
+        return ~uint64_t{0};
+    return (uint64_t{1} << width) - 1;
+}
+
+// Sign-extend the low `width` bits of `v`, the oracle's one signedness rule:
+// values are stored pre-masked, width says where the sign bit sits.
+int64_t signed_value(uint64_t v, unsigned width) {
+    if (width == 0 || width >= 64)
+        return static_cast<int64_t>(v);
+    v &= mask_of(width);
+    if (v & (uint64_t{1} << (width - 1)))
+        return static_cast<int64_t>(v) - (static_cast<int64_t>(1) << width);
+    return static_cast<int64_t>(v);
+}
+
+float float32_of(uint64_t bits) {
+    const uint32_t b = static_cast<uint32_t>(bits);
+    float f;
+    std::memcpy(&f, &b, sizeof f);
+    return f;
+}
+
+double float64_of(uint64_t bits) {
+    double d;
+    std::memcpy(&d, &bits, sizeof d);
+    return d;
+}
+
+uint64_t float32_bits(float f) {
+    uint32_t b;
+    std::memcpy(&b, &f, sizeof b);
+    return b;
+}
+
+uint64_t float64_bits(double d) {
+    uint64_t b;
+    std::memcpy(&b, &d, sizeof b);
+    return b;
+}
+
+// Literal text -> stored bits, once. Float-width literals are decimal text
+// (`1.5`, or a plain integer denoting that exact float value in a float
+// context) and must parse as floats — the old oracle's stoull saw only the
+// integer part. Integer literals keep the historical stoull behavior.
+uint64_t literal_bits(const string& text, unsigned width) {
+    if (width == kF32Width)
+        return float32_bits(std::strtof(text.c_str(), nullptr));
+    if (width == kF64Width)
+        return float64_bits(std::strtod(text.c_str(), nullptr));
+    return std::stoull(text);
+}
+
+Prepared prepare(const Module& module) {
+    Prepared out;
+    std::unordered_map<string, uint64_t> global_addr;
+    for (size_t i = 0; i < module.globals.size(); ++i)
+        global_addr.emplace(module.globals[i].name, kGlobalBase + i);
+    // Callee names resolve module-wide up front: a call may target a
+    // function defined later in the file (mutual recursion, forward calls).
+    for (size_t fi = 0; fi < module.functions.size(); ++fi)
+        out.by_name.emplace(module.functions[fi].name, fi);
+    for (size_t fi = 0; fi < module.functions.size(); ++fi) {
+        const Function& f = module.functions[fi];
+        PreparedFn pf;
+        pf.name = f.name;
+        pf.arity = f.params.size();
+        if (f.is_extern) {
+            out.fns.push_back(std::move(pf));
+            continue;
+        }
+        // Pass 1: allocate a slot for every value name — parameters, then
+        // per block its parameters and binding results (asm extras too, so
+        // slot indices stay stable even though asm itself never computes).
+        std::unordered_map<string, size_t> slots;
+        auto slot_for = [&](const string& name, unsigned width) -> size_t {
+            const auto it = slots.find(name);
+            if (it != slots.end())
+                return it->second;
+            const size_t slot = pf.slot_widths.size();
+            slots.emplace(name, slot);
+            pf.slot_widths.push_back(width);
+            return slot;
+        };
+        for (const auto& p : f.params)
+            slot_for(p.name, p.width);
+        for (const auto& block : f.blocks) {
+            for (const auto& p : block.params)
+                slot_for(p.name, p.width);
+            for (const auto& inst : block.bindings) {
+                slot_for(inst.name, inst.result());
+                for (const auto& extra : inst.extras)
+                    slot_for(extra, inst.width);
+            }
+        }
+        // Block label -> index, for edge resolution in pass 2.
+        std::unordered_map<string, size_t> block_index;
+        for (size_t i = 0; i < f.blocks.size(); ++i)
+            block_index.emplace(f.blocks[i].label, i);
+        // Pass 2: resolve operands, callees and edges. A literal's width is
+        // not reliably stamped on the Value (LAIR writes it as the binding
+        // annotation; the verifier resolves it from context without storing
+        // it back), so each operand is prepared with the context width the
+        // verifier itself used — binary ops take the binding width, calls
+        // take the callee's parameter widths, edges the target block's,
+        // `ret` the function's result width. A parser-stamped width (AIR
+        // suffixes) always wins over context.
+        auto operand = [&](const Value& v, const Location& at,
+                           unsigned context_width = 0) -> Operand {
+            Operand o;
+            if (v.text.starts_with('%')) {
+                const auto it = slots.find(v.text);
+                if (it == slots.end())
+                    at.fail("unresolved value " + v.text + " in @" +
+                            f.name.substr(1));
+                o.kind = Operand::Kind::Slot;
+                o.slot = it->second;
+                o.width = pf.slot_widths[o.slot];
+                return o;
+            }
+            if (v.text.starts_with('@')) {
+                const auto it = global_addr.find(v.text);
+                if (it == global_addr.end())
+                    at.fail("unknown global " + v.text + " in @" +
+                            f.name.substr(1));
+                o.kind = Operand::Kind::Imm;
+                o.imm = it->second;
+                o.width = kPtrWidth;
+                return o;
+            }
+            o.kind = Operand::Kind::Imm;
+            o.width = v.width ? v.width : context_width;
+            o.imm = literal_bits(v.text, o.width);
+            return o;
+        };
+        pf.blocks.resize(f.blocks.size());
+        for (size_t bi = 0; bi < f.blocks.size(); ++bi) {
+            const Block& block = f.blocks[bi];
+            PreparedBlock& pb = pf.blocks[bi];
+            for (const auto& p : block.params)
+                pb.param_slots.push_back(slots.at(p.name));
+            pb.instrs.reserve(block.bindings.size());
+            for (const auto& inst : block.bindings) {
+                Instr in;
+                in.op = inst.op;
+                in.width = inst.width;
+                in.result = slots.at(inst.name);
+                if (inst.op.starts_with('@')) {
+                    const auto callee = out.by_name.find(inst.op);
+                    if (callee == out.by_name.end())
+                        inst.at.fail("call to unknown function " + inst.op);
+                    in.callee = static_cast<int>(callee->second);
+                }
+                in.args.reserve(inst.args.size());
+                for (size_t ai = 0; ai < inst.args.size(); ++ai) {
+                    unsigned ctx = inst.width; // binary ops: operand width
+                    if (inst.op == "fpext")
+                        ctx = kF32Width;
+                    else if (inst.op == "fptrunc")
+                        ctx = kF64Width;
+                    else if (inst.op == "trunc" || inst.op == "zext" ||
+                             inst.op == "sext" || inst.op == "sitofp" ||
+                             inst.op == "uitofp" || inst.op == "fptosi" ||
+                             inst.op == "fptoui" || inst.op == "bitcast")
+                        ctx = 0; // source keeps its own (slot/stamped) width
+                    else if (inst.op == "select")
+                        ctx = ai == 0 ? 1 : inst.width;
+                    else if (inst.op == "store")
+                        ctx = ai == 1 ? inst.width : 0;
+                    else if (inst.op == "load" || inst.op == "vload" ||
+                             inst.op == "vstore" || inst.op == "stack" ||
+                             inst.op == "addr" || inst.op == "asm")
+                        ctx = 0; // ptr/integer positions: stoull semantics
+                    else if (in.callee >= 0) {
+                        const auto& params =
+                            module.functions[static_cast<size_t>(in.callee)].params;
+                        ctx = ai < params.size() ? params[ai].width : 0;
+                    }
+                    in.args.push_back(operand(inst.args[ai], inst.at, ctx));
+                }
+                pb.instrs.push_back(std::move(in));
+            }
+            pb.end_kind = block.end.kind;
+            // Only Branch/Return carry a value; reading one off a Jump or
+            // Trap end would parse its (empty) default text as a literal.
+            if (block.end.kind == Kind::Branch)
+                pb.end_value = operand(block.end.value, block.end.at, 1);
+            else if (block.end.kind == Kind::Return)
+                pb.end_value = operand(block.end.value, block.end.at, f.result);
+            for (const auto& edge : block.end.edges) {
+                PreparedEdge pe;
+                const auto target = block_index.find(edge.label);
+                if (target == block_index.end())
+                    block.end.at.fail("jump to unknown block " + edge.label);
+                pe.target = target->second;
+                const auto& target_params = f.blocks[pe.target].params;
+                for (size_t ai = 0; ai < edge.args.size(); ++ai)
+                    pe.args.push_back(operand(
+                        edge.args[ai], block.end.at,
+                        ai < target_params.size() ? target_params[ai].width : 0));
+                pb.edges.push_back(std::move(pe));
+            }
+        }
+        out.fns.push_back(std::move(pf));
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// The machine: explicit frames over the prepared module.
+//
+// Counters keep the old oracle's exact observable meanings:
+//   fuel  — one pool for the whole process, spent per block entered;
+//           exhaustion is the "step budget" error. Never reset per case.
+//   steps — blocks entered, across every observation and call.
+//   memory / next_slot — the toy store and stack-id supply, likewise
+//           process-wide: a sweep's cases observe one continuous store,
+//           exactly as the string-map oracle behaved.
+struct Machine {
+    const Prepared& prepared;
     const Module& module;
     size_t fuel = 200000;
-    uint64_t next_slot = 1; // per-observation stack() ids
-    std::map<uint64_t, uint64_t> memory; // per-observation store/load cells
-    uint64_t steps = 0; // blocks executed across every observation
-    uint64_t run(const Function& f, const vector<uint64_t>& input, unsigned depth) {
-        if (depth > 64)
-            throw std::runtime_error("recursion budget");
-        std::map<std::string, uint64_t> vars;
-        auto bind = [&](const Params& p, const vector<uint64_t>& v) {
-            for (size_t i = 0; i < p.size(); ++i)
-                vars[p[i].name] = v.at(i);
-        };
-        bind(f.params, input);
-        auto get = [&](const Value& v) {
-            return v.text.starts_with('%') ? vars.at(v.text) : std::stoull(v.text);
-        };
-        auto args = [&](const vector<Value>& a) {
-            vector<uint64_t> out;
-            for (auto& v : a)
-                out.push_back(get(v));
-            return out;
-        };
-        auto signed_value = [](uint64_t v, unsigned w) -> int64_t {
-            if (w == 0 || w >= 64)
-                return static_cast<int64_t>(v);
-            v &= (uint64_t{1} << w) - 1;
-            if (v & (uint64_t{1} << (w - 1)))
-                return static_cast<int64_t>(v) - (static_cast<int64_t>(1) << w);
-            return static_cast<int64_t>(v);
-        };
-        auto compute = [&](const Binding& b) {
-            auto a = args(b.args);
-            if (b.op.starts_with('@'))
-                for (auto& callee : module.functions)
-                    if (callee.name == b.op)
-                        return run(callee, a, depth + 1);
-            if (b.op == "eq")
-                return uint64_t(a[0] == a[1]);
-            if (b.op == "ult")
-                return uint64_t(a[0] < a[1]);
-            if (b.op == "slt")
-                return uint64_t(signed_value(a[0], b.width) < signed_value(a[1], b.width));
-            if (b.op == "and")
-                return a[0] & a[1];
-            if (b.op == "or")
-                return a[0] | a[1];
-            if (b.op == "xor")
-                return a[0] ^ a[1];
-            if (b.op == "shl" || b.op == "sar" || b.op == "shr") {
-                uint64_t m = b.width >= 64 ? ~uint64_t{0} : ((uint64_t{1} << b.width) - 1);
-                uint64_t n = a[1] & m;
-                if (b.op == "shl")
-                    return n >= b.width ? 0 : (a[0] << n) & m;
-                if (b.op == "shr")
-                    return n >= b.width ? 0 : (a[0] & m) >> n;
-                return n >= b.width ? (signed_value(a[0], b.width) < 0 ? m : 0)
-                                    : (uint64_t)(signed_value(a[0], b.width) >> n) & m;
-            }
-            uint64_t w = b.args[0].text.starts_with('%') ? b.width : b.width;
-            uint64_t mask = w == 64 ? ~uint64_t{0} : ((uint64_t{1} << w) - 1);
-            if (b.op == "add")
-                return (a[0] + a[1]) & mask;
-            if (b.op == "sub")
-                return (a[0] - a[1]) & mask;
-            if (b.op == "mul")
-                return (a[0] * a[1]) & mask;
-            if (b.op == "trunc")
-                return a[0] & mask;
-            if (b.op == "zext" || b.op == "sext")
-                return a[0]; // values stay pre-masked in vars
-            if (b.op == "stack")
-                return next_slot++;
-            if (b.op == "store") {
-                memory[a[0]] = a[1];
-                return a[1];
-            }
-            if (b.op == "load") {
-                auto found = memory.find(a[0]);
-                return found == memory.end() ? 0 : found->second;
-            }
-            if (b.op == "select")
-                return a[0] ? a[1] : a[2]; // C13: the condition is i1
-            if (b.op == "addr") {
-                // C4: `addr base, index, scale` is `base + index*scale`, so it
-                // lands on the same cell key as the byte-offset form the
-                // multiply would have produced.
-                uint64_t off = a.size() > 2 ? a[1] * a[2] : a[1];
-                return (a[0] << 16) ^ (off & 0xFFFF);
-            }
-            throw std::runtime_error("unknown primitive: " + b.op);
-        };
-        std::map<std::string, std::pair<size_t, const Params*>> targets;
-        if (module.low)
-            for (size_t i = 0; i < f.blocks.size(); ++i)
-                targets[f.blocks[i].label] = {i, &f.blocks[i].params};
-        size_t pc = 0;
-        auto jump = [&](const std::string& label, const vector<uint64_t>& a) {
-            auto t = targets.at(label);
-            pc = t.first;
-            bind(*t.second, a);
-        };
-        while (fuel--) {
-            ++steps;
-            auto& b = f.blocks.at(pc);
-            for (auto& inst : b.bindings)
-                vars[inst.name] = compute(inst);
-            auto& e = b.end;
-            if (e.kind == Kind::Branch) {
-                auto& edge = e.edges.at(get(e.value) ? 0 : 1);
-                jump(edge.label, args(edge.args));
-            } else if (e.kind == Kind::Jump) {
-                jump(e.edges.at(0).label, args(e.edges.at(0).args));
-            } else if (e.kind == Kind::If)
-                pc = get(e.value) ? e.first : e.second;
-            else if (e.kind == Kind::Join) {
-                targets[e.dest] = {e.first, &e.params};
-                pc = e.second;
-            } else if (e.kind == Kind::Cut) {
-                if (e.dest == f.exit)
-                    return get(e.value);
-                jump(e.dest, {get(e.value)}); // cut-to-join transfer
-            }
-            else if (e.kind == Kind::Return)
-                return get(e.value);
-            else if (e.kind == Kind::Trap)
-                throw std::out_of_range("trap");
+    uint64_t next_slot = 1; // stack() ids, handed out in order, never reused
+    std::map<uint64_t, uint64_t> memory; // cell address -> whole stored value
+    uint64_t steps = 0;
+
+    explicit Machine(const Prepared& p, const Module& m) : prepared(p), module(m) {
+        // Defined globals start with their initializer bits (masked to the
+        // declared width when it is an integer width); extern globals are
+        // zero cells owned by another object file, modelled as empty.
+        for (size_t i = 0; i < module.globals.size(); ++i) {
+            const Global& g = module.globals[i];
+            if (g.is_extern)
+                continue;
+            uint64_t bits = literal_bits(g.init.text, g.width);
+            if (is_int_width(g.width))
+                bits &= mask_of(g.width);
+            memory[kGlobalBase + i] = bits;
         }
-        throw std::runtime_error("step budget");
+    }
+
+    struct Frame {
+        const PreparedFn* fn;
+        size_t block = 0;
+        size_t next = 0; // next binding to execute in `block`
+        vector<uint64_t> vars;
+        size_t ret_slot = 0; // caller's result slot, on return
+    };
+
+    uint64_t value_of(const Frame& frame, const Operand& o) const {
+        return o.kind == Operand::Kind::Slot ? frame.vars[o.slot] : o.imm;
+    }
+
+    vector<uint64_t> values_of(const Frame& frame, const vector<Operand>& ops) const {
+        vector<uint64_t> out;
+        out.reserve(ops.size());
+        for (const Operand& o : ops)
+            out.push_back(value_of(frame, o));
+        return out;
+    }
+
+    // Entering a block costs one fuel and counts one step — the same two
+    // counters the recursive oracle incremented at the top of its loop.
+    void enter_block() {
+        if (fuel == 0)
+            throw std::runtime_error("step budget");
+        --fuel;
+        ++steps;
+    }
+
+    Frame make_frame(size_t fn_index, const vector<uint64_t>& input, size_t ret_slot) {
+        const PreparedFn& pf = prepared.fns.at(fn_index);
+        if (pf.blocks.empty())
+            throw std::out_of_range("trap"); // extern callee: no body to run
+        Frame frame{&pf, 0, 0, vector<uint64_t>(pf.slot_widths.size(), 0), ret_slot};
+        for (size_t i = 0; i < input.size() && i < pf.arity; ++i)
+            frame.vars[i] = input[i]; // parameters occupy the first slots
+        return frame;
+    }
+
+    uint64_t run(size_t fn_index, const vector<uint64_t>& input) {
+        vector<Frame> frames;
+        frames.push_back(make_frame(fn_index, input, 0));
+        enter_block();
+        while (!frames.empty()) {
+            Frame& frame = frames.back();
+            const PreparedBlock& block = frame.fn->blocks.at(frame.block);
+            if (frame.next < block.instrs.size()) {
+                const Instr& inst = block.instrs[frame.next++];
+                if (inst.callee >= 0) {
+                    if (frames.size() > 64)
+                        throw std::runtime_error("recursion budget");
+                    vector<uint64_t> argv = values_of(frame, inst.args);
+                    const size_t callee = static_cast<size_t>(inst.callee);
+                    const size_t slot = inst.result;
+                    frames.push_back(make_frame(callee, argv, slot));
+                    enter_block();
+                    continue;
+                }
+                frame.vars[inst.result] = compute(frame, inst);
+                continue;
+            }
+            // End of block: perform the transfer.
+            switch (block.end_kind) {
+            case Kind::Return: {
+                const uint64_t result = value_of(frame, block.end_value);
+                const size_t slot = frame.ret_slot;
+                frames.pop_back();
+                if (frames.empty())
+                    return result;
+                frames.back().vars[slot] = result;
+                break;
+            }
+            case Kind::Trap:
+                throw std::out_of_range("trap");
+            case Kind::Branch: {
+                const size_t way = value_of(frame, block.end_value) != 0 ? 0 : 1;
+                transfer(frame, block.edges.at(way));
+                break;
+            }
+            case Kind::Jump:
+                transfer(frame, block.edges.at(0));
+                break;
+            default:
+                // If/Join/Cut survive only in unlowered AIR; load() lowers
+                // before preparing, so reaching one here means a caller
+                // bypassed load(). Report it as an observation error.
+                throw std::runtime_error("unlowered transfer reached the interpreter");
+            }
+        }
+        throw std::runtime_error("step budget"); // unreachable: Return exits
+    }
+
+    void transfer(Frame& frame, const PreparedEdge& edge) {
+        const PreparedBlock& target = frame.fn->blocks.at(edge.target);
+        // Simultaneous binding: evaluate every argument before assigning
+        // any parameter, so swapping edge operands means what it says.
+        vector<uint64_t> argv = values_of(frame, edge.args);
+        for (size_t i = 0; i < argv.size() && i < target.param_slots.size(); ++i)
+            frame.vars[target.param_slots[i]] = argv[i];
+        frame.block = edge.target;
+        frame.next = 0;
+        enter_block();
+    }
+
+    uint64_t compute(const Frame& frame, const Instr& inst) {
+        const vector<uint64_t> a = values_of(frame, inst.args);
+        const string& op = inst.op;
+        const unsigned w = inst.width;
+        if (op == "eq")
+            return uint64_t(a[0] == a[1]);
+        if (op == "ult")
+            return uint64_t(a[0] < a[1]);
+        if (op == "slt")
+            return uint64_t(signed_value(a[0], w) < signed_value(a[1], w));
+        if (op == "and")
+            return a[0] & a[1];
+        if (op == "or")
+            return a[0] | a[1];
+        if (op == "xor")
+            return a[0] ^ a[1];
+        if (op == "shl" || op == "sar" || op == "shr") {
+            const uint64_t m = mask_of(w);
+            const uint64_t n = a[1] & m;
+            if (op == "shl")
+                return n >= w ? 0 : (a[0] << n) & m;
+            if (op == "shr")
+                return n >= w ? 0 : (a[0] & m) >> n;
+            return n >= w ? (signed_value(a[0], w) < 0 ? m : 0)
+                          : static_cast<uint64_t>(signed_value(a[0], w) >> n) & m;
+        }
+        // `add`/`sub`/`mul` are float ops too when the binding width is
+        // f32/f64 (the verifier resolves the width from the operands); only
+        // fdiv and the float comparisons have float-only spellings.
+        if (op == "add" || op == "sub" || op == "mul") {
+            if (is_float_width(w)) {
+                if (w == kF32Width) {
+                    const float x = float32_of(a[0]), y = float32_of(a[1]);
+                    return float32_bits(op == "add" ? x + y : op == "sub" ? x - y : x * y);
+                }
+                const double x = float64_of(a[0]), y = float64_of(a[1]);
+                return float64_bits(op == "add" ? x + y : op == "sub" ? x - y : x * y);
+            }
+            return op == "add" ? (a[0] + a[1]) & mask_of(w)
+                 : op == "sub" ? (a[0] - a[1]) & mask_of(w)
+                               : (a[0] * a[1]) & mask_of(w);
+        }
+        if (op == "trunc")
+            return a[0] & mask_of(w);
+        if (op == "zext" || op == "sext" || op == "bitcast")
+            return a[0]; // values stay pre-masked in their slots
+        if (op == "select")
+            return a[0] ? a[1] : a[2]; // the condition is i1
+        if (op == "stack")
+            return next_slot++;
+        if (op == "store") {
+            memory[a[0]] = a[1];
+            return a[1];
+        }
+        if (op == "load") {
+            const auto found = memory.find(a[0]);
+            return found == memory.end() ? 0 : found->second;
+        }
+        if (op == "gptr")
+            return a[0]; // prepared to the global's cell address
+        if (op == "addr") {
+            // `addr base, index, scale` is `base + index*scale`, landing on
+            // the same cell key the byte-offset multiply would produce.
+            // Inherited toy-model caveat, kept for observation identity:
+            // packing into 16 offset bits means distant offsets can alias.
+            const uint64_t off = a.size() > 2 ? a[1] * a[2] : a[1];
+            return (a[0] << 16) ^ (off & 0xFFFF);
+        }
+        // fdiv/feq/flt/fle: values are bit patterns in cells; the binding
+        // width (kF32Width/kF64Width) picks the interpretation. Single
+        // precision computes in float so results round once, as stored.
+        if (op == "fdiv" || op == "feq" || op == "flt" || op == "fle") {
+            if (w == kF32Width) {
+                const float x = float32_of(a[0]), y = float32_of(a[1]);
+                if (op == "fdiv") return float32_bits(x / y);
+                if (op == "feq") return uint64_t(x == y);
+                if (op == "flt") return uint64_t(x < y);
+                return uint64_t(x <= y);
+            }
+            const double x = float64_of(a[0]), y = float64_of(a[1]);
+            if (op == "fdiv") return float64_bits(x / y);
+            if (op == "feq") return uint64_t(x == y);
+            if (op == "flt") return uint64_t(x < y);
+            return uint64_t(x <= y);
+        }
+        if (op == "fpext")
+            return float64_bits(static_cast<double>(float32_of(a[0])));
+        if (op == "fptrunc")
+            return float32_bits(static_cast<float>(float64_of(a[0])));
+        if (op == "sitofp" || op == "uitofp") {
+            const unsigned in_width = inst.args[0].width;
+            const double d = op == "sitofp"
+                                 ? static_cast<double>(signed_value(a[0], in_width))
+                                 : static_cast<double>(a[0] & mask_of(in_width));
+            return w == kF32Width ? float32_bits(static_cast<float>(d)) : float64_bits(d);
+        }
+        if (op == "fptosi" || op == "fptoui") {
+            const double d = inst.args[0].width == kF32Width
+                                 ? static_cast<double>(float32_of(a[0]))
+                                 : float64_of(a[0]);
+            if (std::isnan(d))
+                return 0;
+            if (op == "fptosi") {
+                if (w >= 64)
+                    return d >= 9223372036854775808.0 ? static_cast<uint64_t>(INT64_MAX)
+                         : d < -9223372036854775808.0 ? static_cast<uint64_t>(INT64_MIN)
+                                                      : static_cast<uint64_t>(static_cast<int64_t>(d));
+                const double hi = std::ldexp(1.0, int(w) - 1) - 1.0;
+                const double lo = -std::ldexp(1.0, int(w) - 1);
+                return static_cast<uint64_t>(
+                    static_cast<int64_t>(d > hi ? hi : d < lo ? lo : d)) & mask_of(w);
+            }
+            if (d <= 0)
+                return 0;
+            if (w >= 64)
+                return d >= 18446744073709551616.0 ? ~uint64_t{0} : static_cast<uint64_t>(d);
+            const double hi = std::ldexp(1.0, int(w)) - 1.0;
+            return static_cast<uint64_t>(d > hi ? hi : d) & mask_of(w);
+        }
+        throw std::runtime_error("unknown primitive: " + op);
     }
 };
 
@@ -197,7 +605,7 @@ int main(int argc, char** argv) {
      (what `pride-run` does, and what the eight match-dispatch tables pin) and a
      single call with the arguments written out (`--at`). Without the second,
      only programs that happen to expose a unary `i64 -> i64` function can have
-     an expected value at all -- 12 of the 64 in tests/exec.
+     expected values at all -- 12 of the 64 in tests/exec.
 
      The sweep stays the default and keeps its exact output, including the
      checksum, which `make test-run` pins.
@@ -208,7 +616,7 @@ int main(int argc, char** argv) {
         at_mode = true;
         std::string_view list = argc >= 5 ? std::string_view(argv[4]) : std::string_view{};
         while (!list.empty()) {
-            const auto comma = list.find(',');
+            const auto comma = list.find(','); 
             const std::string_view item = list.substr(0, comma);
             at_args.push_back(static_cast<uint64_t>(
                 std::strtoll(std::string(item).c_str(), nullptr, 10)));
@@ -228,36 +636,39 @@ int main(int argc, char** argv) {
     std::stringstream ss;
     ss << in.rdbuf();
     Module m;
+    Prepared prepared;
     try {
         m = load(ss.str());
+        prepared = prepare(m);
     } catch (const std::exception& e) {
         std::cerr << "aireval: " << path << ": " << e.what() << "\n";
         return 1;
     }
-    const Function* fn = nullptr;
-    for (const auto& f : m.functions)
-        if (f.name == want)
-            fn = &f;
-    if (fn == nullptr) {
+    size_t fn_index = m.functions.size();
+    for (size_t i = 0; i < m.functions.size(); ++i)
+        if (m.functions[i].name == want)
+            fn_index = i;
+    if (fn_index == m.functions.size()) {
         std::cerr << "aireval: no function " << want << " in " << path << " (have:";
         for (const auto& f : m.functions)
             std::cerr << ' ' << f.name;
         std::cerr << ")\n";
         return 1;
     }
+    const Function& fn = m.functions[fn_index];
     if (at_mode) {
-        if (at_args.size() != fn->params.size()) {
-            std::cerr << "aireval: " << want << " takes " << fn->params.size()
+        if (at_args.size() != fn.params.size()) {
+            std::cerr << "aireval: " << want << " takes " << fn.params.size()
                       << " parameters; --at was given " << at_args.size() << '\n';
             return 2;
         }
-    } else if (fn->params.size() != 1) {
-        std::cerr << "aireval: " << want << " takes " << fn->params.size()
-                  << " parameters; the sweep form takes one integer parameter"
+    } else if (fn.params.size() != 1) {
+        std::cerr << "aireval: " << want << " takes " << fn.params.size()
+                      << " parameters; the sweep form takes one integer parameter"
                      " (use --at A,B,... for the rest)\n";
         return 2;
     }
-    Oracle o{.module = m};
+    Machine machine(prepared, m); // global initializers were verified literals
     uint64_t checksum = 1469598103934665603ull; // FNV-1a over every observation
     auto mix = [&](uint64_t v) {
         checksum = (checksum ^ v) * 1099511628211ull;
@@ -285,7 +696,7 @@ int main(int argc, char** argv) {
     for (const auto& [label, argv_case] : cases) {
         std::cout << want << '(' << label << ") = ";
         try {
-            const uint64_t y = o.run(*fn, argv_case, 0);
+            const uint64_t y = machine.run(fn_index, argv_case);
             std::cout << static_cast<long long>(y) << '\n';
             mix(1);
             mix(y);
@@ -303,7 +714,7 @@ int main(int argc, char** argv) {
         for (uint64_t a : argv_case)
             mix(a);
     }
-    std::cout << "steps " << o.steps << " checksum 0x" << std::hex << checksum << std::dec;
+    std::cout << "steps " << machine.steps << " checksum 0x" << std::hex << checksum << std::dec;
     if (trapped != 0)
         std::cout << " traps " << trapped;
     std::cout << '\n';

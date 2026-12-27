@@ -110,11 +110,12 @@ syntax-scale: build/air4
 test-syntax-coverage: | build
 	rm -rf build/gcov
 	mkdir build/gcov
-	cp -R Makefile src include tests examples LAIR specs build/gcov/
+	cp -R Makefile src include tests examples specs build/gcov/
+	cp -R ../LAIR build/LAIR
 	$(MAKE) -C build/gcov test CXX=g++ CXXFLAGS='-O0 -g --coverage' LDFLAGS=--coverage
 	cd build/gcov && python3 tests/line_coverage.py
 
-build/spec.inc: src/extract.awk specs/text.md specs/air.md LAIR/README.md | build
+build/spec.inc: src/extract.awk specs/text.md specs/air.md ../LAIR/README.md | build
 	awk -f $^ > $@.tmp && mv $@.tmp $@
 build/syntax/ebnf.o build/san/ebnf.o: build/spec.inc
 

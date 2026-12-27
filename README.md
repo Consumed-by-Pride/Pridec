@@ -70,6 +70,7 @@ The shortest path from a `.pie` file to a number, with the version it is:
 ```bash
 ./pride-run --version                     # 0.0.1-alpha.1 (VERSION at the root)
 ./pride-run examples/fib.pie fib 0 10     # @fib(0) = 0 ... @fib(10) = 55
+./pride-run --optimize examples/fib.pie fib 0 10   # same values via optimized LAIR
 ```
 
 `pride-run` walks the whole compiler as it exists today — front end to AIR 4,
@@ -91,6 +92,11 @@ The pieces, if you want them separately:
 ./pfrontc path/to/file.pie --strict-types # turns sort/type hints into hard errors
 ./pfrontc --help                          # shows the rest of the flags
 ```
+
+**LAIR 4.0** — the lowered, block/SSA form of AIR that `air4 lower` emits
+and `aireval` evaluates — lives in [`LAIR/`](LAIR/README.md) (spec +
+`.lair` examples), implemented in `AIR/src/` (`syntax/lair.cpp`, `lower.cpp`,
+`ir.hpp`).
 
 Every tool reports the same number (`--version`), and `make test-version` fails
 if `VERSION`, the front end's constant and the AIR tools ever disagree.

@@ -1,6 +1,6 @@
 # AIR → LAIR · reference translation for the first slice
 
-**Core draft 0.1.** The input is a verified, closed [AIR module](air.md); the output is a [LAIR module](../LAIR/README.md) with the same module name, function names, visibility, signatures and behavior. This translation is deliberately unoptimized. It gives a second implementation something precise to compare against without demanding identical text.
+**Core draft 0.1.** The input is a verified, closed [AIR module](air.md); the output is a [LAIR module](../../LAIR/README.md) with the same module name, function names, visibility, signatures and behavior. This translation is deliberately unoptimized. It gives a second implementation something precise to compare against without demanding identical text.
 
 The [optional optimizer](optimization.md) may transform verified AIR before this procedure or verified LAIR afterward. Its scratch graphs are not translation inputs. Zero optimization fuel must leave this path available.
 
@@ -24,13 +24,13 @@ The [optional optimizer](optimization.md) may transform verified AIR before this
 | `join ^k(params) { K } in { C }` | Create block `^K(params):`. Translate C **in the current block** and K in the new block with its parameters. Both bodies can jump to K. Declaring a join does not execute it. |
 | `trap;` | Emit `trap;`. No successor or dummy return. |
 
-Every binding not listed above — `vload`, `vstore`, `stack`, `fnptr`, `calli`, `gptr`, `asm`, the float conversions and comparisons — is copied unchanged (lowering moves the binding list wholesale); only its LAIR annotation is re-spelled per the [LAIR rules](../LAIR/README.md#types-and-the-annotation). Extern functions keep their signatures and gain no body; globals copy with bare initializers. Generated block names are `^entry`, then `^b1`, `^b2`, … in allocation order — the hand-named blocks in `LAIR/examples/` are author-chosen equivalents, not lowerer output.
+Every binding not listed above — `vload`, `vstore`, `stack`, `fnptr`, `calli`, `gptr`, `asm`, the float conversions and comparisons — is copied unchanged (lowering moves the binding list wholesale); only its LAIR annotation is re-spelled per the [LAIR rules](../../LAIR/README.md#types-and-the-annotation). Extern functions keep their signatures and gain no body; globals copy with bare initializers. Generated block names are `^entry`, then `^b1`, `^b2`, … in allocation order — the hand-named blocks in `LAIR/examples/` are author-chosen equivalents, not lowerer output.
 
 Well-scoped captures dominate their reachable uses: all incoming edges to a join arise within the scope where its captured values already exist. This property would not hold for arbitrary escaping continuations. Do not apply this rule to a future resumable effect without a separate lowering argument.
 
 ## Worked trace: sum(3)
 
-See [AIR](../examples/sum.air) and [LAIR](../LAIR/examples/sum.lair). The AIR join is a reusable destination for two values; LAIR makes it a block with two parameters. There is no mutable counter or hidden stack of recursive calls.
+See [AIR](../examples/sum.air) and [LAIR](../../LAIR/examples/sum.lair). The AIR join is a reusable destination for two values; LAIR makes it a block with two parameters. There is no mutable counter or hidden stack of recursive calls.
 
 | Entry to `^loop` | `%i` | `%acc` | Next transfer |
 |---|---:|---:|---|

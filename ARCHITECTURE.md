@@ -253,6 +253,10 @@ Active — everything the current pipeline needs:
 
 * `pfront/` the frontend (this document's subject), `runtime/` its C
   runtime, `stdlib/` the Pride standard library.
+* `AIR/` the AIR 4.0 reference tool (`air4`, `aireval`); `LAIR/` its
+  peer **LAIR 4.0** (Lowered AIR) — spec + `.lair` examples. Both
+  languages are implemented in `AIR/src/` (`syntax/lair.cpp` parser,
+  `lower.cpp` AIR→LAIR lowering, `ir.hpp` — `Module.low` marks LAIR).
 * `tests/exec` + `tests/pfront` + `tests/air` + `tests/grown` + `tests/harness`
   + `tests/modsys` + `tests/air3` + `tests/lowering` — the gates.
 * `tools/air` the AIR checker/printer, `docs/specs` + `docs/design` the
@@ -265,12 +269,14 @@ active pipeline step reads them:
 * `legacy/pride1/` the previous monolithic compiler (see below).
 * (deleted) `legacy/pear2/` the second backend attempt (direct AIR → x64/ELF,
   plus its opt driver) and `legacy/lair/` the AIR → LAIR → .ll/.bc slice — both
-  removed with their documentation and gates.
+  removed with their documentation and gates. (Not the live LAIR 4.0 in
+  top-level `LAIR/` above.)
 * `legacy/experiments/` the theory demo corpus (`make test-experiments`).
 * `legacy/bench/` old benchmarking inputs.
 
-The planned successor to the retired backends is a new backend built against
-the `.air` contract in `docs/specs/AIR3.md`. Nothing of it exists yet.
+The current successor slice is AIR 4 → LAIR 4 → `aireval` (tools in
+`AIR/`, LAIR in top-level `LAIR/`); a native backend beyond `.lair` does
+not exist yet.
 
 ## Legacy code
 

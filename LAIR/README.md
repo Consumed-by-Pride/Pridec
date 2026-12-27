@@ -8,17 +8,17 @@ the reference implementation optimizes after lowering
 independent author may write directly — no AIR module, compiler-private type
 environment or particular backend is needed to read one. The header selects
 the language: `lair 4.0;` here, `air 4.0;` for AIR
-([shared text rules](../specs/text.md) define tokens for both).
+([shared text rules](../AIR/specs/text.md) define tokens for both).
 
 This document is normative where the code is. The implementation it
-describes: parser `src/syntax/lair.cpp`, `instructions.cpp`, `values.cpp`,
-`module.cpp`; verifier `src/verify.cpp` over the CFG in `src/cfg.cpp`;
-lowering from AIR in `src/lower.cpp`; printer `src/write.cpp`; the LAIR
-optimizer in `src/optimize.cpp` with range facts in `src/facts.cpp`
+describes: parser `AIR/src/syntax/lair.cpp`, `instructions.cpp`, `values.cpp`,
+`module.cpp`; verifier `AIR/src/verify.cpp` over the CFG in `AIR/src/cfg.cpp`;
+lowering from AIR in `AIR/src/lower.cpp`; printer `AIR/src/write.cpp`; the LAIR
+optimizer in `AIR/src/optimize.cpp` with range facts in `AIR/src/facts.cpp`
 (see [analysis.md](analysis.md)). The grammar fence below is machine-read:
-it is embedded into the `air4 grammar` tool (`src/syntax/ebnf.cpp` via
+it is embedded into the `air4 grammar` tool (`AIR/src/syntax/ebnf.cpp` via
 `build/spec.inc`) and differentially tested against the parser's syntax
-acceptance by `tests/grammar.py`. If the fence and the parser ever
+acceptance by `AIR/tests/grammar.py`. If the fence and the parser ever
 disagree, a test fails — keep them in step.
 
 ## Grammar
@@ -58,7 +58,7 @@ term     = "ret", arg, ";" | "trap", ";" | "jump", edge, ";"
 ```
 
 `type`, `param`, `params` and `paramtail` are the shared productions from
-`specs/text.md`; `global`, `local`, `dest`, `natural`, `decimal` and
+`AIR/specs/text.md`; `global`, `local`, `dest`, `natural`, `decimal` and
 `string` are its lexical tokens. Consequences the parser enforces:
 
 - One module per file, exactly one `4.0` header, nothing after the closing
@@ -85,7 +85,7 @@ term     = "ret", arg, ";" | "trap", ";" | "jump", edge, ";"
 ## Types and the annotation
 
 There is exactly one annotation per binding, and what it names depends on
-the instruction (verifier, `src/verify.cpp`):
+the instruction (verifier, `AIR/src/verify.cpp`):
 
 | Form | Annotation names | Operands | Result bound |
 |---|---|---|---|
@@ -165,7 +165,7 @@ function**: a name is defined at most once anywhere in the function — even
 in disjoint `br` arms — and a second definition is a duplicate-definition
 error, not a shadow. Dominance decides availability: a use is legal only
 when every path from `^entry` to it passes through the definition (checked
-against the dominator tree, `src/cfg.cpp`). Function parameters are
+against the dominator tree, `AIR/src/cfg.cpp`). Function parameters are
 available throughout; block parameters at block entry; edge arguments are
 checked at the **source** terminator, in the environment there — never in
 the target's. Text order after `^entry` means nothing.
@@ -280,8 +280,8 @@ its own width. The verifier enforces the direction rules:
 ## Lowering from AIR
 
 `air4 lower` translates a verified AIR module by copying every binding
-unchanged and rewriting only the transfers (`src/lower.cpp`; full contract
-in [lowering.md](../specs/lowering.md)):
+unchanged and rewriting only the transfers (`AIR/src/lower.cpp`; full contract
+in [lowering.md](../AIR/specs/lowering.md)):
 
 | AIR end | LAIR transfer |
 |---|---|
@@ -305,7 +305,7 @@ creates (e.g. `^b2: jump ^b1(%x);`); removing those is the optimizer's job.
 
 ## Canonical printing
 
-`air4 fmt` verifies, then prints (`src/write.cpp`). Canonical form:
+`air4 fmt` verifies, then prints (`AIR/src/write.cpp`). Canonical form:
 
 - header, then all globals (in declaration order, `pub`/`extern` spelled,
   initializer bare), a blank line, then functions in order, separated by
@@ -318,7 +318,7 @@ creates (e.g. `^b2: jump ^b1(%x);`); removing those is the optimizer's job.
   strings then parenthesized operands. Terminators end with `;`.
 - Comments are dropped; a final newline is emitted.
 
-The checked-in `.lair` files are canonical: `tests/check.sh` requires
+The checked-in `.lair` files are canonical: `AIR/tests/check.sh` requires
 `fmt` to reproduce them byte-for-byte, and `lower`/`optimize` output to
 re-verify and re-print identically.
 
@@ -348,7 +348,7 @@ Verification establishes well-formedness of the graph as written. It does
 **not** establish equivalence to any AIR source — a well-typed LAIR file
 can still implement the wrong function (swap a loop's back-edge operands
 and every check passes). Equivalence is an observable-behavior claim,
-tested separately (`tests/behavior.cpp` evaluates the example pairs);
+tested separately (`AIR/tests/behavior.cpp` evaluates the example pairs);
 lowering carries the simulation obligation, not the verifier.
 
 ## Optimization stage
@@ -360,7 +360,7 @@ exhaustion the candidate is discarded whole and the verified input is kept
 — exhaustion is reported, never silently committed as a partial rewrite.
 Ordinary `check`/`fmt`/`lower` never optimize.
 
-The LAIR pass (`src/optimize.cpp`) repeats rounds of jump threading →
+The LAIR pass (`AIR/src/optimize.cpp`) repeats rounds of jump threading →
 range-facts refresh → per-block cleanup → per-block e-graph → orphan
 deletion until a round makes no progress:
 
@@ -386,7 +386,7 @@ deletion until a round makes no progress:
 Individual passes can be disabled (`OptimizeBudget` flags `no_thread`,
 `no_mem`, `no_trap`, `no_egraph` — used by tests to prove a pass is what
 moved). The structured AIR stage, its budgets, and the corpus gate that
-measures total movement live in [optimization.md](../specs/optimization.md).
+measures total movement live in [optimization.md](../AIR/specs/optimization.md).
 
 ## Commands
 
@@ -411,7 +411,7 @@ From `AIR/` (`build/air4`):
 
 - [examples/sum.lair](examples/sum.lair) — a loop: entry jump into a
   parameterized header block, back-edge with simultaneous arguments. Its
-  AIR pair is `../examples/sum.air`; `sum(3) = 6`.
+  AIR pair is `../AIR/examples/sum.air`; `sum(3) = 6`.
 - [examples/tick.lair](examples/tick.lair) — saturation at 255 by branch,
   not by overflow.
 - [examples/guard.lair](examples/guard.lair) — an unsigned guard that
@@ -420,11 +420,11 @@ From `AIR/` (`build/air4`):
 - [tests/fold.lair](tests/fold.lair), [tests/thread.lair](tests/thread.lair),
   [tests/dead.lair](tests/dead.lair) — optimizer fixtures: `optimize` must
   fold the first to `ret 5;`, thread `^mid` away in the second, and drop
-  `%dead` in the third (`tests/check.sh` pins all three).
+  `%dead` in the third (`AIR/tests/check.sh` pins all three).
 - `make -C AIR test` runs the full gate: canonical-form checks on every
   example and fixture, lowering re-verification, the EBNF differential
   against this fence, and the behavior/facts/optimizer suites
-  (`tests/behavior.cpp`, `tests/facts.cpp`, `tests/optimize.cpp`).
+  (`AIR/tests/behavior.cpp`, `AIR/tests/facts.cpp`, `AIR/tests/optimize.cpp`).
 
 ## Not in LAIR
 
@@ -438,4 +438,4 @@ From `AIR/` (`build/air4`):
   an implicit entry point such as `@main`; implicit fallthrough; shadowing.
 - Dialect operations. An extension must be added to the grammar, parser,
   verifier, printer and optimizer together (see
-  [extensions.md](../specs/extensions.md)) — there is no escape hatch syntax.
+  [extensions.md](../AIR/specs/extensions.md)) — there is no escape hatch syntax.

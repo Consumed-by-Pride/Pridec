@@ -184,7 +184,7 @@ int main() {
         if (tiny.work() > 10)
             throw std::runtime_error("facts meter exceeded its limit");
         for (std::string name : {"guard", "sum", "tick"}) {
-            std::ifstream in("LAIR/examples/" + name + ".lair");
+            std::ifstream in("../LAIR/examples/" + name + ".lair");
             std::string text((std::istreambuf_iterator<char>(in)), {});
             auto m = read(text);
             verify(m);

@@ -74,20 +74,22 @@ jobs:
           ./pride-run examples/fib.pie fib 0 10 | tee pipe.txt
           grep -qx '@fib(10) = 55' pipe.txt
 
-      # Informational while the ladder is still climbing to 495/495: never
-      # blocks a pass, but the number lands in the run summary and artifact.
-      - name: AIR 4 coverage report
-        continue-on-error: true
+      # Blocking gate: coverage.py exits 1 while any valid source in
+      # Pfront/conformance/stdlib is refused or omitted (the corpus meets
+      # it; see test-pfront-air4-coverage). The report lands in the run
+      # summary and artifact either way; the exit code decides the step.
+      - name: AIR 4 coverage
         run: |
-          set +e
-          python3 tests/pfront/air4/coverage.py > coverage.txt 2>&1
-          set -e
+          rc=0
+          python3 tests/pfront/air4/coverage.py > coverage.txt 2>&1 || rc=$?
           {
             echo '## AIR 4 coverage'
             echo '```'
-            grep -E 'AIR4 source coverage|coverage incomplete' coverage.txt
+            grep -E 'AIR4 source coverage|coverage incomplete' coverage.txt || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+          cat coverage.txt
+          exit "$rc"
 
       - name: Upload coverage report
         if: always()

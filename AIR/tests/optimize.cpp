@@ -1490,7 +1490,7 @@ int main() {
         // A loop-carried value must not be folded from its first-iteration
         // bound; sum(3) remains 6 after the fact-aware pass.
         {
-            std::ifstream in("LAIR/examples/sum.lair");
+            std::ifstream in("../LAIR/examples/sum.lair");
             std::string text((std::istreambuf_iterator<char>(in)), {});
             auto mod = read(text);
             verify(mod);
@@ -2959,7 +2959,7 @@ int main() {
         }
         // The reference examples survive the pass.
         for (std::string name : {"tick", "guard", "sum"}) {
-            std::ifstream in("LAIR/examples/" + name + ".lair");
+            std::ifstream in("../LAIR/examples/" + name + ".lair");
             std::string text((std::istreambuf_iterator<char>(in)), {});
             auto l = lower(text);
             auto r = optimize(l);

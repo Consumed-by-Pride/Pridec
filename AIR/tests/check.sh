@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 tool=build/air4
 w=$(mktemp -d)
 trap 'rm -rf "$w"' EXIT
-for f in examples/*.air LAIR/examples/*.lair; do
+for f in examples/*.air ../LAIR/examples/*.lair; do
     "$tool" check "$f"
     "$tool" fmt "$f" | diff -u "$f" -
 done
@@ -15,33 +15,33 @@ for f in examples/*.air; do
 done
 # LAIR-dialect optimizer fixtures: checked-in .lair files whose optimized
 # form must lose the foldable, threadable and dead bindings.
-for f in LAIR/tests/*.lair; do
+for f in ../LAIR/tests/*.lair; do
     "$tool" check "$f"
     "$tool" fmt "$f" | diff -u "$f" -
     "$tool" optimize "$f" | "$tool" check -
 done
-"$tool" optimize LAIR/tests/fold.lair | grep -Fq 'ret 5;'
-if "$tool" optimize LAIR/tests/fold.lair | grep -Fq 'add 2, 3'; then false; fi
-"$tool" optimize LAIR/tests/thread.lair | grep -Fq 'ret %x;'
-if "$tool" optimize LAIR/tests/thread.lair | grep -Fq '^mid'; then false; fi
-if "$tool" optimize LAIR/tests/dead.lair | grep -Fq '%dead'; then false; fi
-"$tool" optimize LAIR/tests/bits.lair | grep -Fq 'ret 8;'
-"$tool" optimize LAIR/tests/bits.lair | grep -Fq 'ret 254;'
-"$tool" optimize LAIR/tests/bits.lair | grep -Fq 'ret 0;'
-if "$tool" optimize LAIR/tests/bits.lair | grep -Fq 'and 12, 10'; then false; fi
+"$tool" optimize ../LAIR/tests/fold.lair | grep -Fq 'ret 5;'
+if "$tool" optimize ../LAIR/tests/fold.lair | grep -Fq 'add 2, 3'; then false; fi
+"$tool" optimize ../LAIR/tests/thread.lair | grep -Fq 'ret %x;'
+if "$tool" optimize ../LAIR/tests/thread.lair | grep -Fq '^mid'; then false; fi
+if "$tool" optimize ../LAIR/tests/dead.lair | grep -Fq '%dead'; then false; fi
+"$tool" optimize ../LAIR/tests/bits.lair | grep -Fq 'ret 8;'
+"$tool" optimize ../LAIR/tests/bits.lair | grep -Fq 'ret 254;'
+"$tool" optimize ../LAIR/tests/bits.lair | grep -Fq 'ret 0;'
+if "$tool" optimize ../LAIR/tests/bits.lair | grep -Fq 'and 12, 10'; then false; fi
 # C12 cost report: per-function histogram on both dialects, and the
 # module line must equal the hand-rolled grep table for the file.
-"$tool" stats LAIR/tests/fold.lair | grep -Fq '@fold_constants: ops=1 {add=1}'
+"$tool" stats ../LAIR/tests/fold.lair | grep -Fq '@fold_constants: ops=1 {add=1}'
 "$tool" stats examples/tick.air | grep -Fq 'module: ops=2 {add=1,eq=1}'
-if "$tool" stats LAIR/tests/fold.lair | grep -Fq 'helpers=1'; then false; fi
+if "$tool" stats ../LAIR/tests/fold.lair | grep -Fq 'helpers=1'; then false; fi
 # -o writes the named file instead of stdout, byte for byte.
 "$tool" lower examples/tick.air -o "$w/tick.lair"
 "$tool" check "$w/tick.lair"
 "$tool" lower examples/tick.air | cmp - "$w/tick.lair"
-"$tool" optimize LAIR/tests/fold.lair -o "$w/folded.lair"
+"$tool" optimize ../LAIR/tests/fold.lair -o "$w/folded.lair"
 "$tool" check "$w/folded.lair"
 grep -Fq 'ret 5;' "$w/folded.lair"
-"$tool" optimize - -o "$w/stdin_opt.lair" < LAIR/tests/thread.lair
+"$tool" optimize - -o "$w/stdin_opt.lair" < ../LAIR/tests/thread.lair
 grep -Fq 'ret %x;' "$w/stdin_opt.lair"
 sed 's/⟨/</g;s/⟩/>/g' examples/tick.air | "$tool" fmt - | cmp examples/tick.air -
 
@@ -59,12 +59,12 @@ sed 's/255:i8/256:i8/' examples/tick.air | reject 'out of range' lower
 sed 's/if %full/if %x/' examples/tick.air | reject 'expected i1,'
 sed 's/jump \^loop(%n/jump ^loop(%i/' examples/sum.air | reject 'non-dominating value %i'
 sed 's/call @square(%y)/call @square()/' examples/guard.air | reject 'argument count'
-sed 's/trap;//' LAIR/examples/guard.lair | reject 'terminator'
-sed 's/ret %acc;/ret %total;/' LAIR/examples/sum.lair | reject 'non-dominating value %total'
-sed 's/%next, %total/%next/' LAIR/examples/sum.lair | reject 'argument count'
-sed 's/255 : i8/255 : i16/' LAIR/examples/tick.lair | reject 'expected i16'
+sed 's/trap;//' ../LAIR/examples/guard.lair | reject 'terminator'
+sed 's/ret %acc;/ret %total;/' ../LAIR/examples/sum.lair | reject 'non-dominating value %total'
+sed 's/%next, %total/%next/' ../LAIR/examples/sum.lair | reject 'argument count'
+sed 's/255 : i8/255 : i16/' ../LAIR/examples/tick.lair | reject 'expected i16'
 reject '4.0' <<< 'air 4.00; module @M {}'
-reject 'requires AIR' lower <LAIR/examples/tick.lair
+reject 'requires AIR' lower <../LAIR/examples/tick.lair
 reject 'unsigned decimal' <<< 'lair 4.0; module @M {fn @f() -> i8 {^entry: ret 01;}}'
 reject 'out of range' <<< 'lair 4.0; module @M {fn @f() -> i64 {^entry: ret 18446744073709551616;}}'
 reject 'duplicate definition' <<< 'air 4.0; module @M {def @f(%x:i8) -> i8 as ^r {let %x = add(%x,%x); trap;}}'
@@ -114,7 +114,7 @@ if "$tool" rename "$w/bad" 20 @g > /dev/null 2>&1; then false; fi
 grep -Fq '%x | ^accept2' "$w/ren2"
 grep -Fq '%result | ^done' "$w/ren2"
 # Block parameters, including their entry edge, follow the same scope rules.
-"$tool" rename LAIR/examples/sum.lair 111 %total2 > "$w/ren3"
+"$tool" rename ../LAIR/examples/sum.lair 111 %total2 > "$w/ren3"
 grep -Fq '^loop(%i: i32, %total2: i32)' "$w/ren3"
 grep -Fq 'ret %total2;' "$w/ren3"
 grep -Fq '%total = add %total2, %i : i32;' "$w/ren3"

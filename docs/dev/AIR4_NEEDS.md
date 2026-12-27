@@ -1221,8 +1221,8 @@ Clearing the freeze audit's must-fix ledger
   `.lair` (the file header stays the dispatch authority); `air4 lower`
   and `air4 optimize` gain `-o <path>`, writing `<name>.lair` at the
   LAIR stage and `<name>.air` at the IR stage (default output is
-  unchanged). Three checked-in fixtures — `AIR/LAIR/tests/{fold,thread,
-  dead}.lair` — ride the existing `AIR/LAIR/tests/*.lair` glob in
+  unchanged). Three checked-in fixtures — `LAIR/tests/{fold,thread,
+  dead}.lair` — ride the existing `LAIR/tests/*.lair` glob in
   `AIR/tests/check.sh`: LAIR passes feed them (fold folds `4+1` to
   `ret 5`, thread drops the `^mid` splice, dead drops `%dead`), fmt
   must print them back byte-identical, and optimize must recheck the

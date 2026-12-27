@@ -1,6 +1,6 @@
 # AIR 4 syntax services
 
-The [AIR](specs/air.md), [LAIR](LAIR/README.md) and [shared lexical](specs/text.md) specifications define the language. These services inspect the current draft. They do **not** extend the grammar, perform verification, or authorize lowering of a partially parsed file. Use `build/air4 check` for a complete module.
+The [AIR](specs/air.md), [LAIR](../LAIR/README.md) and [shared lexical](specs/text.md) specifications define the language. These services inspect the current draft. They do **not** extend the grammar, perform verification, or authorize lowering of a partially parsed file. Use `build/air4 check` for a complete module.
 
 ## Try the parser on a single construct
 
@@ -93,7 +93,7 @@ build/air4 space examples/guard.air          # JSON spacing edits and candidate 
 
 ```sh
 build/air4 optimize examples/sum.air
-build/air4 facts LAIR/examples/guard.lair
+build/air4 facts ../LAIR/examples/guard.lair
 ```
 
 `optimize` applies the optional metered [AIR-then-LAIR pipeline](specs/optimization.md) and prints canonical LAIR. For AIR input, it first propagates constants and aliases through structured scopes, folds and reassociates total arithmetic, reuses dominating pure expressions, and deletes unused pure bindings without flattening `if` or `join`. It then lowers and performs LAIR-local cleanup plus fact-driven comparison and branch simplification. Calls are never removed. LAIR input skips the AIR pass. `facts` prints unsigned-interval facts used by the LAIR stage, one entry per block. Neither command is used by `check`, `fmt` or `lower`.

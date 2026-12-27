@@ -8,6 +8,8 @@
 #
 #   pfrontc FILE.pie -o FILE.air     front end: parse, resolve, type, emit AIR 4
 #   air4 lower FILE.air > FILE.lair  middle end: AIR 4 -> LAIR (verified)
+#   air4 optimize FILE.air > FILE.lair   with --optimize instead: AIR pass,
+#                                        lowering, then the LAIR pass
 #   aireval FILE.lair FN LO HI       evaluate a one-parameter function
 #
 # The value comes from the AIR 4 interpreter, not from native code: there is no
@@ -16,6 +18,8 @@
 #
 # Options before the positional arguments are passed to the front end:
 #   -I DIR        add a module search root (repeatable)
+#   --optimize    produce optimized LAIR (`air4 optimize`) instead of plain
+#                 lowering; same values, fewer bindings (--keep shows both)
 #   --keep        keep the generated .air/.lair and print their paths
 set -euo pipefail
 
@@ -27,11 +31,14 @@ usage() {
 usage: pride-run FILE.pie FN [LO HI] [front-end options]
        pride-run --version
 
-Compiles FILE.pie to AIR 4, lowers it to LAIR, and evaluates FN (one integer
-parameter) over the inclusive sweep LO..HI, printing `FN(x) = value` per input.
+Compiles FILE.pie to AIR 4, lowers it to LAIR (or optimizes it to LAIR with
+--optimize), and evaluates FN (one integer parameter) over the inclusive
+sweep LO..HI, printing `FN(x) = value` per input.
 
 Options before FILE.pie:
   -I DIR      add a module search root, repeatable (defaults: . and ./stdlib)
+  --optimize  emit optimized LAIR (`air4 optimize`: AIR pass + lowering +
+              LAIR pass) instead of plain lowering; values are unchanged
   --keep      keep the generated .air and .lair, and print where they went
   --version   print the version and exit
   --help      this message
@@ -52,11 +59,13 @@ find_tool() { # name
 
 roots=()
 keep=0
+optimize=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --version|-V) printf 'pride-run (Pridec) %s\n' "$version"; exit 0 ;;
     --help|-h) usage; exit 0 ;;
     --keep) keep=1; shift ;;
+    --optimize) optimize=1; shift ;;
     -I) [ $# -ge 2 ] || { echo "pride-run: -I needs a directory" >&2; exit 2; }
         roots+=(-I "$2"); shift 2 ;;
     -I*) roots+=("$1"); shift ;;
@@ -97,9 +106,16 @@ if [ ! -s "$air" ]; then
   exit 1
 fi
 
-if ! "$air4" lower "$air" > "$lair"; then
-  echo "pride-run: air4 could not lower $air" >&2
-  exit 1
+if [ "$optimize" = 1 ]; then
+  if ! "$air4" optimize "$air" > "$lair"; then
+    echo "pride-run: air4 could not optimize $air" >&2
+    exit 1
+  fi
+else
+  if ! "$air4" lower "$air" > "$lair"; then
+    echo "pride-run: air4 could not lower $air" >&2
+    exit 1
+  fi
 fi
 
 if [ "$keep" = 1 ]; then
