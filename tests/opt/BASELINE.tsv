@@ -563,6 +563,8 @@ tests/pfront/air4/sub_u32.pie	1	1	0	0	0	0	0	0
 tests/pfront/air4/temp_collision.pie	1	1	0	0	0	0	0	0
 tests/pfront/air4/ult_u32.pie	1	1	0	0	0	0	0	0
 tests/pfront/bug/fixed/layout_elseif_nest.pie	10	5	1	1	9	8	0	0
+tests/pfront/bug/fixed/multi_continuation_eject.pie	2	1	0	0	0	0	0	0
+tests/pfront/bug/fixed/let_bar_continuation.pie	12	11	0	0	0	0	0	0
 tests/pfront/bug/min/char_classify.pie	13	13	0	0	0	0	0	0
 tests/pfront/bug/min/float_repro.pie	8	7	1	1	4	4	0	0
 tests/pfront/bug/min/if_deep_nest_then.pie	7	7	0	0	0	0	0	0

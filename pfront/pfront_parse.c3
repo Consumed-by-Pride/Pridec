@@ -71,6 +71,10 @@ struct Parser
     // `|` is ambiguous: type-union in a signature vs. clause head. Set while
     // parsing a function signature so parse_type stops at a clause boundary.
     bool  in_fn_sig;
+    // Set while a `let` initializer is parsed: its line is owned by the
+    // statement, so a deeper line-leading `|` continues it (see
+    // Parser.bar_continues).
+    bool  in_let_value;
     // Struct literals `Name { ... }` are ambiguous with `if cond { }`. Suppress
     // them while parsing a control-flow condition.
     bool  no_struct_lit;
@@ -176,6 +180,7 @@ fn void Parser.init(Parser* p, pfront_lex::Lexer* lx, Arena* a,
     p.panicking = false;
     p.depth_reported = false;
     p.in_fn_sig = false;
+    p.in_let_value = false;
     p.no_struct_lit = false;
     p.no_pipe_infix = false;
     p.juxta_apply = false;
@@ -656,9 +661,9 @@ fn void Parser.settle_continuation(Parser* p)
 // Two cheap structural cues decide most cases without deep scanning:
 //   * `|` at the start of a physical line is overwhelmingly an arm head.
 //   * `|` followed by an uppercase constructor and then `(` or `->` is an arm.
-fn bool Parser.pipe_starts_arm(Parser* p)
+fn bool Parser.pipe_starts_arm_at(Parser* p, usz base)
 {
-    Tk n1 = p.peek(1).type;
+    Tk n1 = p.peek(base + 1).type;
 
     // `| ->` is malformed as an operator; assume arm and let the arm parser
     // produce the better error message.
@@ -667,40 +672,99 @@ fn bool Parser.pipe_starts_arm(Parser* p)
     // A wildcard or rest pattern only makes sense as an arm head.
     if (n1 == Tk.TOKEN_WILDCARD)
     {
-        Tk n2 = p.peek(2).type;
-        return n2 == Tk.TOKEN_ARROW || n2 == Tk.TOKEN_ARROW_ASCII;
+        Tk n2 = p.peek(base + 2).type;
+        return p.arm_pattern_end(n2);
     }
 
     // Constructor pattern: `| Some(x) ->` / `| None ->`.
     if (n1 == Tk.TOKEN_TYPEVAR)
     {
-        Tk n2 = p.peek(2).type;
+        Tk n2 = p.peek(base + 2).type;
         if (n2 == Tk.TOKEN_LPAREN) { return true; }
-        if (n2 == Tk.TOKEN_ARROW || n2 == Tk.TOKEN_ARROW_ASCII) { return true; }
+        if (p.arm_pattern_end(n2)) { return true; }
         if (n2 == Tk.TOKEN_DOT) { return true; }
         return false;
     }
 
     // Tuple pattern head: `| (a, b) ->`. A parenthesised expression can also
     // follow bitwise-or, so require the arrow to appear after the group.
-    if (n1 == Tk.TOKEN_LPAREN) { return p.arrow_follows_group(1); }
+    if (n1 == Tk.TOKEN_LPAREN) { return p.arrow_follows_group(base + 1); }
+
+    // Handler arm for the `return` clause: `| return(x) -> ...`.
+    if (n1 == Tk.TOKEN_KW_RETURN) { return p.peek(base + 2).type == Tk.TOKEN_LPAREN; }
+
+    // Record pattern: `| { B } ->` / `| { A: a } ->`.
+    if (n1 == Tk.TOKEN_LBRACE) { return p.arrow_follows_brace_group(base + 1); }
 
     // Simple binder: `| x ->`.
     if (n1 == Tk.TOKEN_IDENT || tok_is_member_name(n1))
     {
-        Tk n2 = p.peek(2).type;
-        return n2 == Tk.TOKEN_ARROW || n2 == Tk.TOKEN_ARROW_ASCII;
+        Tk n2 = p.peek(base + 2).type;
+        return p.arm_pattern_end(n2);
     }
 
     // Literal pattern: `| 0 ->`.
     if (n1 == Tk.TOKEN_LIT_INT || n1 == Tk.TOKEN_LIT_STRING
      || n1 == Tk.TOKEN_LIT_CHAR || n1 == Tk.TOKEN_LIT_BOOL)
     {
-        Tk n2 = p.peek(2).type;
-        return n2 == Tk.TOKEN_ARROW || n2 == Tk.TOKEN_ARROW_ASCII;
+        Tk n2 = p.peek(base + 2).type;
+        return p.arm_pattern_end(n2);
     }
 
     return false;
+}
+
+// What may follow a single pattern that makes the bar an arm head: the arrow
+// (or the rewrite-rule arrow). A comma or `if` is NOT evidence: `f(a | b, c)`
+// is a bitwise-or inside call arguments.
+fn bool Parser.arm_pattern_end(Parser* p, Tk n2)
+{
+    return n2 == Tk.TOKEN_ARROW || n2 == Tk.TOKEN_ARROW_ASCII || n2 == Tk.TOKEN_MAPSTO;
+}
+
+// The arm-or-operator decision for the `|` at the cursor.
+fn bool Parser.pipe_starts_arm(Parser* p) { return p.pipe_starts_arm_at(0); }
+
+// Whether the line-leading `|` at lookahead index `look` continues the
+// expression under way, rather than starting a clause or arm. Inside a clause
+// body in_fn_sig is set for the whole body, so the bar cannot be read as an
+// operator by the flag alone. A `let` initializer owns its line: a bar deeper
+// than the statement and not shaped like an arm continues it,
+//     let low = a
+//       | (b << 8)       -- continues
+// Anywhere else a line-leading bar keeps the arm reading. A one-line arm body
+// does not open a statement, so its bar cannot be judged by column there.
+fn bool Parser.bar_continues(Parser* p, usz look)
+{
+    if (!p.in_let_value) { return false; }
+    return p.peek(look).col - 1 > p.stmt_indent && !p.pipe_starts_arm_at(look);
+}
+
+// True when the physical line after the current NEWLINE opens an infix
+// continuation of the expression that just ended, judged the same way as the
+// line-continuation branch of the Pratt loop:
+//     let low = a + b
+//       | (c << 8)              -- continues: the chain goes on
+// A bar that starts an arm does not continue it, and a leading `+ - * &` at
+// the statement's own column is a new prefix statement, not a continuation.
+fn bool Parser.next_line_continues(Parser* p)
+{
+    usz look = 0;
+    while (look + 1 < LA_SIZE)
+    {
+        Tk lt = p.peek(look).type;
+        if (lt == Tk.TOKEN_NEWLINE || lt == Tk.TOKEN_INDENT) { look = look + 1; continue; }
+        break;
+    }
+    if (look + 1 >= LA_SIZE) { return false; }
+    Tk after = p.peek(look).type;
+    if (after == Tk.TOKEN_PIPE && p.in_fn_sig) { return p.bar_continues(look); }
+    if (after == Tk.TOKEN_STAR || after == Tk.TOKEN_AMP
+        || after == Tk.TOKEN_MINUS || after == Tk.TOKEN_PLUS)
+    {
+        return p.peek(look).col - 1 > p.stmt_indent;
+    }
+    return infix_prec(after) > 0;
 }
 
 // Peek past a balanced parenthesised group starting at lookahead index `from`
@@ -708,6 +772,33 @@ fn bool Parser.pipe_starts_arm(Parser* p)
 // ring, so deeply nested heads fall back to "not an arm" — the conservative
 // choice, since misreading an arm as bitwise-or yields a precise parse error
 // while the reverse silently truncates a function body.
+fn bool Parser.arrow_follows_brace_group(Parser* p, usz from)
+{
+    usz i = from;
+    int depth = 0;
+    while (i < LA_SIZE)
+    {
+        Tk t = p.peek(i).type;
+        if (t == Tk.TOKEN_LBRACE) { depth = depth + 1; }
+        else if (t == Tk.TOKEN_RBRACE)
+        {
+            depth = depth - 1;
+            if (depth == 0)
+            {
+                if (i + 1 < LA_SIZE)
+                {
+                    Tk nx = p.peek(i + 1).type;
+                    return nx == Tk.TOKEN_ARROW || nx == Tk.TOKEN_ARROW_ASCII;
+                }
+                return false;
+            }
+        }
+        else if (t == Tk.TOKEN_EOF) { return false; }
+        i = i + 1;
+    }
+    return false;
+}
+
 fn bool Parser.arrow_follows_group(Parser* p, usz from)
 {
     usz i = from;
@@ -2016,7 +2107,16 @@ fn Node* Parser.parse_expr_prec(Parser* p, int min_prec)
             Tk after = p.peek(look).type;
             int cont_prec = infix_prec(after);
             bool continues = cont_prec != 0 && cont_prec >= min_prec;
-            if (after == Tk.TOKEN_PIPE && p.in_fn_sig) { continues = false; }
+            // A `|` that starts an arm ends the expression. Inside a clause body
+            // in_fn_sig is set for the whole body, so the bar is judged by its
+            // column (a continuation is indented past the statement; an arm is
+            // at the clause's column) and by its shape, not by the flag alone:
+            //     let low = a
+            //       | (b << 8)      -- bitwise-or continuation
+            if (after == Tk.TOKEN_PIPE && p.in_fn_sig)
+            {
+                continues = look + 1 < LA_SIZE && p.bar_continues(look);
+            }
 
             /*
              AMBIGUOUS PREFIX/INFIX OPERATORS AT LINE START.
@@ -2234,7 +2334,8 @@ fn Node* Parser.parse_expr_prec(Parser* p, int min_prec)
     Tk exit_tok = p.ct();
     bool mid_expr = exit_tok == Tk.TOKEN_RPAREN || exit_tok == Tk.TOKEN_RBRACK
                  || exit_tok == Tk.TOKEN_COMMA  || exit_tok == Tk.TOKEN_EQ
-                 || infix_prec(exit_tok) > 0;
+                 || infix_prec(exit_tok) > 0
+                 || (exit_tok == Tk.TOKEN_NEWLINE && p.next_line_continues());
     if (!mid_expr && p.cont_indents > 0 && !p.check(Tk.TOKEN_DEDENT))
     {
         bool dedent_follows = p.check(Tk.TOKEN_NEWLINE)
@@ -4974,6 +5075,21 @@ fn Node* Parser.parse_let(Parser* p)
 // by a line break. Kept separate from parse_block_or_expr because an RHS must
 // not consume a `|` that belongs to an enclosing clause.
 fn Node* Parser.parse_initializer(Parser* p)
+{
+    // An initializer that begins with a construct which owns bar arms
+    // (`let f = rewrite` / `match` / `handle` / `fn`) is not a plain value:
+    // its indented `|` lines are its own arms, not continuations.
+    Tk first = p.cur().type;
+    bool owns_arms = first == Tk.TOKEN_KW_REWRITE || first == Tk.TOKEN_KW_MATCH
+                  || first == Tk.TOKEN_KW_HANDLE || first == Tk.TOKEN_KW_FN;
+    bool saved = p.in_let_value;
+    p.in_let_value = !owns_arms;
+    Node* v = p.parse_initializer_body();
+    p.in_let_value = saved;
+    return v;
+}
+
+fn Node* Parser.parse_initializer_body(Parser* p)
 {
     if (p.layout_then(Tk.TOKEN_INDENT) && !p.check(Tk.TOKEN_INDENT))
     {

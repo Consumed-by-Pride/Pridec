@@ -1,0 +1,26 @@
+-- FIXED: a `let` initializer continued onto lines that start with `|`
+-- (bitwise-or) inside a clause body. The indented bar was read as the start
+-- of a clause arm, so `low` was unbound at its use. Also pins that a bar
+-- inside call arguments on the same line stays bitwise-or, and that the
+-- clause arms that follow still parse as arms.
+-- Expected: clean (no errors).
+
+fn pack : (u64, u8) -> u64
+  | (vector, x) ->
+      let low = vector
+        | (3u64 << 8u64)
+        | (1u64 << 11u64)
+      low + (x as u64)
+
+fn mix : (u64, u64) -> u64
+  | (p, q) -> p + q
+
+fn both : (u64, u64) -> u64
+  | (a, b) -> mix(a | b, 2u64)
+
+fn pick : u64 -> u64
+  | 0 -> 1
+  | n, n > 0 -> n
+
+fn main : () -> u64
+  | () -> pack(1u64, 2u8) + both(4u64, 1u64)

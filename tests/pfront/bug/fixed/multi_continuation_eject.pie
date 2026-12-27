@@ -1,5 +1,7 @@
--- BUG (open): a statement that dedents back to the enclosing block's indent
--- after TWO OR MORE line-continuation lines is parsed OUTSIDE the function.
+-- FIXED (was open): a statement that dedents back to the enclosing block's indent
+-- after TWO OR MORE line-continuation lines was parsed OUTSIDE the function.
+-- The continuation debt is kept while the next line still continues the chain
+-- (Parser.next_line_continues), so the `s` binder stays in the clause body.
 --
 -- Expected: `s` is a local of `t`, and `t` returns it.
 -- Actual:   the block closes after the `let`, and `s` becomes a TOP-LEVEL

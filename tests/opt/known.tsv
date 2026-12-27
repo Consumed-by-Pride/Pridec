@@ -30,7 +30,6 @@ tests/pfront/94_strata.pie	deliberate negative: front-end refuses it (errors>=1)
 tests/pfront/95_mu.pie	deliberate negative: front-end refuses it (errors>=1); must never emit
 tests/pfront/98_ownership_gate.pie	deliberate negative: front-end refuses it (errors>=1); must never emit
 tests/pfront/air4/refuse_undefined.pie	deliberate negative: front-end refuses it (errors>=1); must never emit
-tests/pfront/bug/known/multi_continuation_eject.pie	deliberate negative: front-end refuses it (errors>=1); must never emit
 tests/pfront/fuzz/arrow_no_body.pie	deliberate negative: front-end refuses it (errors>=1); must never emit
 tests/pfront/fuzz/deep_negate.pie	deliberate negative: front-end refuses it (errors>=1); must never emit
 tests/pfront/fuzz/f_irdl_minimal.pie	deliberate negative: front-end refuses it (errors>=1); must never emit
