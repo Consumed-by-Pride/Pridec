@@ -310,7 +310,7 @@ fn lineiter_destroy : *LineIter -> ()
 fn lineiter_next : *LineIter -> (*u8, i64)
   | it ->
     let n = bufreader_read_until(&it.reader, 10u8, it.buf as ptr, it.buf_cap)
-    if n == 0i64 && bufreader_at_eof(&it.reader) then (0 as *u8, 0i64)
+    if n == 0i64 && bufreader_at_eof(&it.reader) then return (0 as *u8, 0i64)
     -- strip trailing \r\n
     let mut len = n
     if len > 0i64 && it.buf[len - 1i64] == 10u8 then len = len - 1i64

@@ -187,22 +187,28 @@ fn void append_str(char* dst, usz cap, char* src)
 
 struct Buf { char* data; usz len; usz cap; }
 
+// Latched by any text-buffer allocation failure. A dropped chunk would otherwise
+// publish a silently truncated .air file, so emit() turns this into a lowering
+// error before anything is written. Reset at the start of every emit().
+bool g_emit_text_oom = false;
+
 fn void buf_init(Buf* b)
 {
     b.cap = 4096;
     b.data = (char*)malloc(b.cap);
     b.len = 0;
-    if (b.data != null) { b.data[0] = 0; }
+    if (b.data == null) { g_emit_text_oom = true; return; }
+    b.data[0] = 0;
 }
 
 fn bool buf_room(Buf* b, usz n)
 {
-    if (b.data == null) { return false; }
+    if (b.data == null) { g_emit_text_oom = true; return false; }
     if (b.len + n + 1 <= b.cap) { return true; }
     usz cap = b.cap;
     while (b.len + n + 1 > cap) { cap = cap * 2; }
     char* nd = (char*)realloc(b.data, cap);
-    if (nd == null) { return false; }
+    if (nd == null) { g_emit_text_oom = true; return false; }
     b.data = nd;
     b.cap = cap;
     return true;
@@ -14895,6 +14901,7 @@ fn int emit(Node* root, pfront_core::Interner* names, char* source_path, char* o
     c.fns = &fns[0];
     c.fn_n = n;
 
+    g_emit_text_oom = false;
     buf_init(&c.out);
     buf_init(&c.gen);
     buf_init(&c.extb);
@@ -14910,6 +14917,7 @@ fn int emit(Node* root, pfront_core::Interner* names, char* source_path, char* o
         buf_add(&c.out, c.extb.data);
     }
     if (c.err == null) { emit_helpers(c); emit_interp_defs(c); emit_s(c, "}\n"); }
+    if (c.err == null && g_emit_text_oom) { fail(c, root, (char*)"out of memory while building AIR text"); }
     if (c.err != null)
     {
         Node* at = c.err_at != null ? c.err_at : root;

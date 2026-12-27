@@ -55,8 +55,12 @@ def is_advisory_gated(source):
     return False
 
 
-def evaluate(source, output, rc):
-    """Return unmet contracts; infrastructure failures are never conformance."""
+def evaluate(source, output, rc, advisory_only=False):
+    """Return unmet contracts; infrastructure failures are never conformance.
+
+    advisory_only=True is the --lint pass for ADVISORY_GATED cases: only the
+    advisory tags are asserted there, because --lint also prints other advice
+    that the EXPECT-CLEAN and unexpected-error checks would reject."""
     if rc not in (0, 1, 2):
         return [f"compiler failed (rc={rc})"]
     diagnostics = []
@@ -79,12 +83,16 @@ def evaluate(source, output, rc):
     reasons = []
     expected_errors = set()
     for line in source.read_text().splitlines():
+        if advisory_only and not (line.startswith("-- EXPECT:") or line.startswith("-- EXPECT-COUNT:")):
+            continue
         if line.startswith("-- EXPECT-CLEAN"):
             if diagnostics:
                 reasons.append(f"expected CLEAN, got {len(diagnostics)} errors/warnings")
         elif line.startswith("-- EXPECT-COUNT:"):
             spec = line.split(":", 1)[1].strip()
             tag, want = spec.split("=", 1)
+            if advisory_only and tag not in ADVISORY_GATED:
+                continue
             want = int(want)
             got = sum(d[0] == tag for d in diagnostics)
             if got != want:
@@ -95,6 +103,8 @@ def evaluate(source, output, rc):
         elif line.startswith("-- EXPECT:"):
             parts = line.split(":", 1)[1].strip().split(maxsplit=2)
             tag, loc = parts[:2]
+            if advisory_only and tag not in ADVISORY_GATED:
+                continue
             text = parts[2] if len(parts) > 2 else ""
             found = [d for d in diagnostics if d[0] == tag and d[1] == loc
                      and d[4] == source.name]
@@ -108,7 +118,7 @@ def evaluate(source, output, rc):
     # zero-count assertions cannot conceal unrelated parse/resolve errors.
     unexpected = [d for i, d in enumerate(diagnostics)
                   if d[3] == "error" and i not in expected_errors]
-    if unexpected:
+    if unexpected and not advisory_only:
         reasons.append(f"{len(unexpected)} unexpected compile errors")
     return reasons
 
@@ -152,8 +162,15 @@ def main():
             run.stdout = run.stdout.decode("utf-8", "replace")
             run.stderr = run.stderr.decode("utf-8", "replace")
             if is_advisory_gated(source):
+                # The advisory contracts only exist under --lint. Evaluate them
+                # there, so a gated case is checked, never counted unexamined.
                 gated.append(source.name)
-                reasons = []
+                lint = subprocess.run([binary, str(source.relative_to(ROOT)), "--plain", "--lint"],
+                                      cwd=ROOT, capture_output=True, timeout=30)
+                lint_out = lint.stdout.decode("utf-8", "replace") + lint.stderr.decode("utf-8", "replace")
+                reasons = evaluate(source, lint_out, lint.returncode, advisory_only=True)
+                if lint.returncode not in (0, 1, 2):
+                    infrastructure_failure = True
             else:
                 reasons = evaluate(source, run.stdout + run.stderr, run.returncode)
             if run.returncode not in (0, 1, 2) or any("compiler/format" in r for r in reasons):
@@ -170,7 +187,7 @@ def main():
     failed = {name for name, reasons in results.items() if reasons}
     passed = len(results) - len(failed)
     print(f"----\nconformance pass={passed} fail={len(failed)} "
-          f"skipped={len(gated)} (current pfront, {len(results)} cases)")
+          f"advisory-linted={len(gated)} (current pfront, {len(results)} cases)")
     if args.report:
         args.report.parent.mkdir(parents=True, exist_ok=True)
         args.report.write_text(json.dumps(results, indent=2) + "\n")

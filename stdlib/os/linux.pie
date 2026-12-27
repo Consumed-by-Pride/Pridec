@@ -2447,7 +2447,9 @@ fn write_all : (i64, ptr, i64) -> i64
     let mut off : i64 = 0i64
     while off < n
       let r = write(fd, (buf as i64 + off) as ptr, n - off)
-      if r < 0i64 then r
+      if r < 0i64 then return r
+      -- a zero-byte write with bytes still pending cannot make progress
+      if r == 0i64 then return -5i64
       off = off + r
     n
 
@@ -2456,14 +2458,16 @@ fn read_all : (i64, ptr, i64) -> i64
     let mut off : i64 = 0i64
     while off < n
       let r = read(fd, (buf as i64 + off) as ptr, n - off)
-      if r <= 0i64 then off
+      if r < 0i64 then return r
+      -- end of file: the bytes read so far are the result
+      if r == 0i64 then return off
       off = off + r
     off
 
 fn read_file : (ptr, ptr, i64) -> i64
   | (path, buf, cap) ->
     let fd = open(path, O_RDONLY, 0i64)
-    if fd < 0i64 then fd
+    if fd < 0i64 then return fd
     let n = read_all(fd, buf, cap)
     close(fd)
     n
@@ -2471,7 +2475,7 @@ fn read_file : (ptr, ptr, i64) -> i64
 fn write_file : (ptr, ptr, i64) -> i64
   | (path, buf, n) ->
     let fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 493i64)
-    if fd < 0i64 then fd
+    if fd < 0i64 then return fd
     let written = write_all(fd, buf, n)
     close(fd)
     written
@@ -2528,25 +2532,25 @@ fn is_dir : ptr -> bool
 fn set_nonblocking : i64 -> i64
   | fd ->
     let flags = fcntl(fd, F_GETFL, 0i64)
-    if flags < 0i64 then flags
+    if flags < 0i64 then return flags
     fcntl(fd, F_SETFL, flags | O_NONBLOCK)
 
 fn set_blocking : i64 -> i64
   | fd ->
     let flags = fcntl(fd, F_GETFL, 0i64)
-    if flags < 0i64 then flags
+    if flags < 0i64 then return flags
     fcntl(fd, F_SETFL, flags & (-1i64 ^ O_NONBLOCK))
 
 fn set_cloexec : i64 -> i64
   | fd ->
     let flags = fcntl(fd, F_GETFD, 0i64)
-    if flags < 0i64 then flags
+    if flags < 0i64 then return flags
     fcntl(fd, F_SETFD, flags | FD_CLOEXEC)
 
 fn clear_cloexec : i64 -> i64
   | fd ->
     let flags = fcntl(fd, F_GETFD, 0i64)
-    if flags < 0i64 then flags
+    if flags < 0i64 then return flags
     fcntl(fd, F_SETFD, flags & (-1i64 ^ FD_CLOEXEC))
 
 -- §54  DERIVED HELPERS — socket options
@@ -2639,14 +2643,18 @@ fn getrandom_exact : (ptr, i64) -> i64
     let mut off : i64 = 0i64
     while off < n
       let r = getrandom((buf as i64 + off) as ptr, n - off, 0i64)
-      if r < 0i64 then r
+      if r < 0i64 then return r
+      if r == 0i64 then return -5i64
       off = off + r
     n
 
+-- Randomness is never allowed to fail open: a zero or garbage value here would
+-- silently weaken every caller (hash keys, temp names). If the kernel cannot
+-- supply entropy the process stops.
 fn random_u64 : () -> u64
   | () ->
     let val : *u64 = malloc(8i64) as *u64
-    getrandom_exact(val as ptr, 8i64)
+    if getrandom_exact(val as ptr, 8i64) < 0i64 then exit_group(1i64)
     let v = val[0i64]; free(val as ptr); v
 
 fn random_u32 : () -> u32
@@ -2654,7 +2662,7 @@ fn random_u32 : () -> u32
 
 fn random_range : (i64, i64) -> i64
   | (lo, hi) ->
-    if lo >= hi then lo
+    if lo >= hi then return lo
     let range = (hi - lo) as u64
     let v = random_u64() % range
     lo + v as i64

@@ -1327,8 +1327,39 @@ fn bool stmt_diverges(Node* s)
         case N_EXPR_UNREACHABLE:
         case N_EXPR_TRAP:
             return true;
+        case N_BLOCK:
+        {
+            // A block diverges when one of its statements does (later ones are
+            // the dead code this lint reports).
+            for (usz i = 0; i < s.child_count; i++)
+            {
+                if (stmt_diverges(s.children[i])) { return true; }
+            }
+            return false;
+        }
+        case N_EXPR_IF:
+        {
+            // `if` diverges only when BOTH arms do. An else-less `if c then
+            // return x` falls through when c is false, so the effect bit that
+            // the then-arm sets must not make the whole statement diverge.
+            // Mirrors FlowAnalysis.flow_of.
+            if (s.child_count < 3) { return false; }
+            return stmt_diverges(s.children[1]) && stmt_diverges(s.children[2]);
+        }
         default:
-            return (s.effects & pfront_core::EFF_DIVERGE) != 0;
+        {
+            // A call always diverges only when its callee does. The effect bit
+            // on a caller is a MAY-diverge union (a function with a conditional
+            // exit carries the bit), so it is not used here. Same rule as
+            // FlowAnalysis.flow_of.
+            if (s.kind == Nk.N_EXPR_CALL && s.child_count > 0)
+            {
+                Node* callee = s.children[0];
+                return callee != null && callee.resolved != null
+                    && (callee.resolved.effects & pfront_core::EFF_DIVERGE) != 0;
+            }
+            return false;
+        }
     }
 }
 

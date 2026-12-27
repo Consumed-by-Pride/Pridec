@@ -677,7 +677,7 @@ fn hex_to_bytes : (ptr, i64, ptr) -> i64
     let mut i : i64 = 0i64; let mut j : i64 = 0i64
     while i + 1i64 < hex_len
       let hi = hex_nibble(hs[i]); let lo = hex_nibble(hs[i + 1i64])
-      if hi < 0i64 || lo < 0i64 then -1i64   -- invalid
+      if hi < 0i64 || lo < 0i64 then return -1i64   -- invalid
       outp[j] = ((hi << 4i64) | lo) as u8
       j = j + 1i64; i = i + 2i64
     j

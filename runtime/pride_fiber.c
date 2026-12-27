@@ -29,6 +29,7 @@ struct pr_fiber {
     void *ret;               /* the value the fiber yielded / returned */
     int started;             /* 0: never resumed; 1: started; 2: finished */
     int released;            /* 1: already returned to the pool (debug aid) */
+    int running;             /* 1: between a resume and the matching yield/finish */
     pr_stack_node *st;       /* the pooled stack this fiber owns */
     struct pr_fiber *prev;   /* the fiber that resumed this one */
 };
@@ -126,6 +127,9 @@ pr_fiber *pr_fiber_spawn(void *(*entry)(void *), void *env) {
 void *pr_fiber_resume(pr_fiber *f, void *value) {
     if (f == NULL) return NULL;
     if (f->started == 2) return f->ret;   /* finished: idempotent result */
+    /* A running fiber cannot be resumed: its context is live on this thread and
+       the caller chain would be overwritten. Refuse rather than corrupt it. */
+    if (f->running) return NULL;
 
     pr_fiber *prev = t_current;
     if (f->started == 0) {
@@ -142,7 +146,9 @@ void *pr_fiber_resume(pr_fiber *f, void *value) {
     f->caller = &here;
     f->prev = prev;
     t_current = f;
+    f->running = 1;
     swapcontext(&here, &f->ctx);
+    f->running = 0;
     t_current = prev;
 
     /* the fiber yielded or finished; both leave the value in f->ret */
@@ -162,6 +168,14 @@ void *pr_fiber_yield(void *value) {
 
 void pr_fiber_release(pr_fiber *f) {
     if (f == NULL) return;
+    /* Releasing a fiber that is running would hand its stack to the pool while
+       frames on that stack are still executing. There is no safe recovery, so
+       stop here with a message rather than corrupt the next fiber. */
+    if (f->running) {
+        static const char msg[] = "pride fiber: release of a running fiber\n";
+        (void)!write(2, msg, sizeof msg - 1);
+        abort();
+    }
     f->released = 1;
     if (f->st != NULL) {
         stack_give(f->st);

@@ -902,7 +902,7 @@ fn bloom_contains : (*BloomFilter, ptr, i64) -> bool
     let mut i : i64 = 0i64
     while i < f.k
       let bit = ((h1 +% (i as u64 *% h2)) % f.bit_count as u64) as i64
-      if !bloom_test_bit(f, bit) then false
+      if !bloom_test_bit(f, bit) then return false
       i = i + 1i64
     true
 
@@ -953,7 +953,7 @@ fn countmap_top_n : (*HashMap, i64, ptr, ptr) -> i64
     let mut idx : i64 = 0i64
     while found < n
       let (k, v, has) = hashmap_iter_next(m, &idx)
-      if !has then found
+      if !has then return found
       -- insert into sorted top-n
       let mut insert_pos = found
       let mut ip : i64 = 0i64

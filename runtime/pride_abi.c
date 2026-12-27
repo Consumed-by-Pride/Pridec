@@ -14,6 +14,10 @@
 #endif
 
 #include "pride_abi.h"
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 /* ---------------------------------------------------------------- syscall */
 
@@ -191,25 +195,37 @@ ABI_ATOMIC(uint32_t, uint32_t, u32)
 ABI_ATOMIC(uint64_t, uint64_t, u64)
 
 /* AIR 4 globals: the kernel has no storage declaration, so each module
- * global's cell lives here. First call copies `sz` bytes from `src` into a
- * freshly allocated cell; later calls ignore `src` and return the cell. */
-#include <stdlib.h>
-#include <string.h>
+ * global's cell lives here. First call for an id copies `sz` bytes from `src`
+ * into a fresh zeroed cell; later calls ignore `src` and return the same cell.
+ *
+ * Several threads may run module initialisers at once, so the table is guarded
+ * by a mutex. A cell that cannot be provided is a fatal error, not a NULL: the
+ * emitted code dereferences the result, so a NULL would only fail later and far
+ * from the cause. */
 #define PRIDE_GCELL_MAX 4096
-static void* pride_gcells[PRIDE_GCELL_MAX];
-static unsigned char pride_gcell_used[PRIDE_GCELL_MAX];
-void* pride_gcell_init(long id, void* src, long sz)
+static void *pride_gcells[PRIDE_GCELL_MAX];
+static pthread_mutex_t pride_gcell_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void pride_gcell_die(const char *msg)
 {
-    if (id < 0 || id >= PRIDE_GCELL_MAX) { return NULL; }
-    if (!pride_gcell_used[id])
+    fprintf(stderr, "pride: %s\n", msg);
+    abort();
+}
+
+void *pride_gcell_init(long id, void *src, long sz)
+{
+    void *cell;
+    if (id < 0 || id >= PRIDE_GCELL_MAX) { pride_gcell_die("global cell id out of range"); }
+    if (sz < 1) { sz = 1; }
+    pthread_mutex_lock(&pride_gcell_lock);
+    if (pride_gcells[id] == NULL)
     {
-        if (sz < 1) { sz = 1; }
-        pride_gcells[id] = calloc(1, (size_t)sz);
-        if (pride_gcells[id] != NULL && src != NULL)
-        {
-            memcpy(pride_gcells[id], src, (size_t)sz);
-        }
-        pride_gcell_used[id] = 1;
+        cell = calloc(1, (size_t)sz);
+        if (cell == NULL) { pride_gcell_die("out of memory for a global"); }
+        if (src != NULL) { memcpy(cell, src, (size_t)sz); }
+        pride_gcells[id] = cell;
     }
-    return pride_gcells[id];
+    cell = pride_gcells[id];
+    pthread_mutex_unlock(&pride_gcell_lock);
+    return cell;
 }

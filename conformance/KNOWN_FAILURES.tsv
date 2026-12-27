@@ -1,13 +1,34 @@
 # Cases expected to fail, one per line: case<TAB>unmet contracts.
 #
-# EMPTY, deliberately. Every one of the 262 cases meets its contracts under
-# the current pfront (--plain), so there is nothing to excuse. This file stays
-# as the place a future known failure is recorded -- visibly, with the exact
-# unmet contract, never hidden in an aggregate count.
+# Each row is a case whose EXPECT contract is measured and NOT met by the current
+# pfront. All are advisory `type-warn` contracts, which run only under --lint.
+# For most, the named diagnostic text appears nowhere in pfront/. For others
+# (25, 26, 27, 70, 82, 83) the text exists but the compiler does not produce it
+# as the case expects: it is missing in --lint mode, or emitted as an error
+# instead of a warning, or at a different position. Those were not diagnosed
+# individually.
 #
-# History: 94 rows on the inherited tree, 90 of which this campaign closed
-# (conformance 172 -> 262). The 29 cases reported as `skipped` are advisory
-# contracts (EXPECT: type-warn) that the suite runs without --lint by design;
-# they are not failures and never belonged here.
+# Counting these as passes was the old bug: the gate reported 262/0 while the
+# contracts were never checked. Fixing one means making the diagnostic match
+# its EXPECT line, then deleting its row. The gate fails on any unlisted failure
+# and on any listed row that starts passing.
 #
-# case<TAB>unmet contracts
+10_field_nonstruct.pie	count type-warn want=1 got=0
+21_generic_constraint_violated.pie	missing type-warn at 5:13
+24_struct_field_mismatch.pie	type-warn@6:27 text!~'struct field value type does not match'
+25_struct_unknown_field.pie	missing type-warn at 5:12
+26_mutate_immutable.pie	type-warn@5:7 text!~'immutable binding'
+27_assign_type_mismatch.pie	type-warn@5:11 text!~'assigned value type does not match'
+28_return_type_mismatch.pie	type-warn@3:10 text!~'clause body type does not match declared return type'
+38_shift_float.pie	missing type-warn at 3:12
+41_matmul_mismatch.pie	type-warn@6:18 text!~'matmul shape mismatch'
+44_if_typed_branch_warns.pie	missing type-warn at 3:10
+56_concrete_field_still_warns.pie	type-warn@6:22 text!~'struct field value type does not match'
+61_aggregate_cmp_warns.pie	missing type-warn at 5:17
+62_bool_order_warns.pie	missing type-warn at 3:17
+64_call_nonfn_warns.pie	missing type-warn at 3:11
+69_tensor_elemwise_mismatch.pie	type-warn@4:11 text!~'elementwise tensor op shape mismatch'
+70_if_assign_hint.pie	missing type-warn at 4:12
+81_clause_guard_typed.pie	missing type-warn at 3:10
+82_xmod_arg_check.pie	missing type-warn at 8:20
+83_xmod_field_check.pie	missing type-warn at 9:12

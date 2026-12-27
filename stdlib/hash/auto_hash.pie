@@ -131,7 +131,8 @@ fn auto_key_init : () -> ()
   | () ->
     if !auto_key_inited
       let k = os.linux.malloc(16i64) as *u64
-      os.linux.getrandom_exact(k as ptr, 16i64)
+      -- Fail closed: an unseeded key would make table hashing predictable.
+      if os.linux.getrandom_exact(k as ptr, 16i64) < 0i64 then os.linux.exit_group(1i64)
       auto_key_k0 = k[0i64]; auto_key_k1 = k[1i64]
       os.linux.free(k as ptr); auto_key_inited = true
 
