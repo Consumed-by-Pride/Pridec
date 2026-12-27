@@ -599,7 +599,13 @@ fn void Parser.settle_continuation(Parser* p)
         p.cont_indents = p.cont_indents - 1;
         p.implicit_block = true;
     }
-    if (p.cont_indents > 0 && !p.check(Tk.TOKEN_DEDENT)) { p.cont_indents = 0; }
+    // A NEWLINE followed by an INDENT is the layout body of this construct.
+    // The continuation's own INDENT is still open: its DEDENT comes after the
+    // body, so the debt is owed (clearing it here ejected the statement that
+    // follows the `if`).
+    bool body_follows = p.check(Tk.TOKEN_INDENT)
+                     || (p.check(Tk.TOKEN_NEWLINE) && p.peek(1).type == Tk.TOKEN_INDENT);
+    if (p.cont_indents > 0 && !p.check(Tk.TOKEN_DEDENT) && !body_follows) { p.cont_indents = 0; }
 
     // The wrapped-condition case, where the lexer REALIGNED its indent stack
     // to the continuation line instead of opening a fresh level:
@@ -2338,8 +2344,13 @@ fn Node* Parser.parse_expr_prec(Parser* p, int min_prec)
                  || (exit_tok == Tk.TOKEN_NEWLINE && p.next_line_continues());
     if (!mid_expr && p.cont_indents > 0 && !p.check(Tk.TOKEN_DEDENT))
     {
-        bool dedent_follows = p.check(Tk.TOKEN_NEWLINE)
-                           && p.peek(1).type == Tk.TOKEN_DEDENT;
+        // A layout INDENT after the NEWLINE is the body of the construct this
+        // expression is the condition of; the continuation's INDENT closes
+        // only after that body, so the debt is still owed.
+        bool dedent_follows = (p.check(Tk.TOKEN_NEWLINE)
+                               && (p.peek(1).type == Tk.TOKEN_DEDENT
+                                   || p.peek(1).type == Tk.TOKEN_INDENT))
+                           || p.check(Tk.TOKEN_INDENT);
         if (!dedent_follows) { p.cont_indents = 0; }
     }
     return left;
@@ -4522,6 +4533,12 @@ fn Node* Parser.parse_indented_block(Parser* p)
     if (!p.expect(Tk.TOKEN_INDENT, 1071, "expected an indented block")) { return b; }
     p.skip_newlines();
     int saved_stmt_indent = p.stmt_indent;
+    // Continuation debt belongs to the construct that opened it, not to the
+    // statements of this block. A statement inside the block must not settle
+    // the outer `if`'s continuation DEDENT (it would take the block's own
+    // DEDENT and leave the outer one to close the enclosing clause).
+    int saved_cont = p.cont_indents;
+    p.cont_indents = 0;
     while (!p.check(Tk.TOKEN_DEDENT) && !p.at_end())
     {
         p.skip_body_doc_comments();
@@ -4552,10 +4569,12 @@ fn Node* Parser.parse_indented_block(Parser* p)
         // parse_if closes exactly this one DEDENT and no other.
         p.deferred_dedents = p.deferred_dedents + 1;
         p.stmt_indent = saved_stmt_indent;
+        p.cont_indents = saved_cont;
         return b;
     }
     p.accept(Tk.TOKEN_DEDENT);
     p.stmt_indent = saved_stmt_indent;
+    p.cont_indents = saved_cont;
     return b;
 }
 
@@ -5373,12 +5392,29 @@ fn Node* Parser.parse_fn_decl(Parser* p, bool is_pub)
             ret = p.parse_type();
         }
         Node* fnty = p.mk(Nk.N_TY_FN, t.line, t.col);
-        p.add(fnty, sig);
-        if (ret != null)
+        // `fn f : ∀R. (T) -> U` is `fn f<R> : (T) -> U`. parse_type already
+        // bound the arrow inside the quantifier, so the binders move onto the
+        // declaration and the signature is the quantifier's function body.
+        if (ret == null && sig != null && sig.kind == Nk.N_TY_FORALL && sig.child_count >= 1 &&
+            sig.children[sig.child_count - 1] != null &&
+            sig.children[sig.child_count - 1].kind == Nk.N_TY_FN)
         {
-            Node* rw = p.mk(Nk.N_TY_CONSTRAINT, t.line, t.col);
-            p.add(rw, ret);
-            p.add(fnty, rw);
+            for (usz qi = 0; qi + 1 < sig.child_count; qi++)
+            {
+                Node* bv = sig.children[qi];
+                if (bv != null && bv.kind == Nk.N_DECL_TYPEPARAM) { p.add(n, bv); }
+            }
+            fnty = sig.children[sig.child_count - 1];
+        }
+        else
+        {
+            p.add(fnty, sig);
+            if (ret != null)
+            {
+                Node* rw = p.mk(Nk.N_TY_CONSTRAINT, t.line, t.col);
+                p.add(rw, ret);
+                p.add(fnty, rw);
+            }
         }
         n.type_ann = fnty;
         if (p.check(Tk.TOKEN_BANG))

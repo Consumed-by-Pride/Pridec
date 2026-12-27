@@ -1,0 +1,47 @@
+-- FIXED: an `if` whose condition continues on a line starting with `&&`,
+-- inside a `while` body, with the clause body indented deeper than the
+-- continuation. The continuation's indent debt leaked into the clause body:
+-- the DEDENT that closes the body was consumed as a continuation close, so
+-- the next statement of the loop was parsed outside the loop. The fix saves
+-- and clears the continuation indent debt on entry to an indented block and
+-- restores it on exit. The body also carries a comment line, which must not
+-- change the layout. Expected: clean (no errors).
+
+mod if_cond_continuation_body_loop
+
+struct Nic
+  bus : u64
+  vendor : u64
+
+fn scan : () -> bool
+  | () ->
+      let mut nic = Nic { bus: 0u64, vendor: 0u64 }
+      let mut bus = 0u64
+      while bus < 4u64
+        let vendor = bus as u64
+        let device = bus as u64
+        if vendor == 0x1AF4u64 as u64
+          && device == 0x1000u64 as u64
+            -- a comment inside the clause body
+            nic.bus = bus
+            nic.vendor = vendor
+            return true
+        bus = bus + 1u64
+      false
+
+fn tail_probe : (u64, u64) -> u64
+  | (vendor, bus) ->
+      let mut acc = 0u64
+      while bus < 4u64
+        if vendor == 1u64
+          && vendor == 2u64
+            acc = 1u64
+            acc = 5u64
+        if vendor == 3u64
+          acc = 2u64
+        acc = acc + bus
+        bus = bus + 1u64
+      acc
+
+fn main : () -> bool
+  | () -> scan() && tail_probe(1u64, 0u64) == 7u64

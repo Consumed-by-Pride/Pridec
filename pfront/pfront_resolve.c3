@@ -2219,6 +2219,24 @@ fn void Resolver.resolve_expr(Resolver* r, Node* e)
     r.expr_depth = r.expr_depth - 1;
 }
 
+// `sizeof(X)` / `alignof(X)` where X is a bare name that is NOT a type but IS a
+// value with a declared type (a static, a const, a typed let): the operand
+// becomes that declared type, so the size is the value's type size. Returns
+// false, leaving the operand a type, in every other case.
+fn bool Resolver.sizeof_value_operand(Resolver* r, Node* e)
+{
+    Node* t = e.type_ann;
+    if (t == null || t.kind != Nk.N_TY_NAME || t.name_id == 0) { return false; }
+    if (r.scopes == null) { return false; }
+    if (r.scopes.lookup(t.name_id, pfront_core::NS_TYPE) != null) { return false; }
+    Sym* s = r.scopes.lookup(t.name_id, pfront_core::NS_VALUE);
+    if (s == null || s.decl == null || s.decl.type_ann == null) { return false; }
+    s.used = true;
+    if (s.decl != null) { s.decl.flags = s.decl.flags | pfront_core::NF_USED; }
+    e.type_ann = s.decl.type_ann;
+    return true;
+}
+
 fn void Resolver.resolve_value_name(Resolver* r, Node* e)
 {
     if (e == null || e.name_id == 0) { return; }
@@ -2590,6 +2608,9 @@ fn void Resolver.resolve_expr_inner(Resolver* r, Node* e)
         case N_EXPR_OFFSETOF:
         case N_EXPR_TRANSMUTE:
         {
+            // `sizeof(buf)` names a VALUE whose declared type gives the size.
+            if ((e.kind == N_EXPR_SIZEOF || e.kind == N_EXPR_ALIGNOF)
+                && r.sizeof_value_operand(e)) { /* operand rebound */ }
             if (e.type_ann != null) { r.resolve_type(e.type_ann); }
             for (usz i = 0; i < e.child_count; i++) { r.resolve_expr(e.children[i]); }
         }

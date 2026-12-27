@@ -1,0 +1,28 @@
+-- FIXED: a multi-line `if` condition whose continuation lines start with an
+-- operator, followed by a body indented deeper than the continuation. The
+-- continuation's layout debt was cleared when the condition ended, so the
+-- DEDENT that closes it ended the clause block and the statement after the
+-- `if` was parsed outside the function. Also pins two deeper continuations
+-- ("x + 1" then a deeper "+ 2") that ejected the following statement.
+-- Expected: clean (no errors).
+
+fn sink : i64 -> i64
+  | v -> v
+
+fn check_two : i64 -> i64
+  | a ->
+      let vendor = a
+      if vendor == 1i64
+        && vendor == 1i64
+          sink(vendor)
+      sink(vendor)
+
+fn chain : i64 -> i64
+  | a ->
+      let s = a
+        + 1i64
+          + 2i64
+      sink(s)
+
+fn main : () -> i64
+  | () -> check_two(1i64) + chain(2i64)

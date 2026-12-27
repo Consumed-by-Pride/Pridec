@@ -11633,6 +11633,54 @@ fn Val lower_asm(Ctx* c, Node* e, char* preferred, TyInfo* exp)
     return val_lit(0, ty_unit(), true);
 }
 
+// The FnEnt for a resolved function declaration, registering it (and an
+// extern, which reaches a value site the same way a local fn does) when the
+// function has not been seen yet. Null for a generic or an unlowerable fn.
+fn FnEnt* fn_entry_for(Ctx* c, Node* rs)
+{
+    for (int i = 0; i < c.fn_n; i++)
+    {
+        if (c.fns[i].decl == rs) { return &c.fns[i]; }
+    }
+    if (decl_is_generic(rs)) { return null; }
+    int nc = register_fn(c, rs, c.fns, c.fn_n);
+    if (nc >= 0) { c.fn_n = nc; }
+    for (int i = 0; i < c.fn_n; i++)
+    {
+        if (c.fns[i].decl == rs) { return &c.fns[i]; }
+    }
+    return null;
+}
+
+// A function named through a module qualifier used as a VALUE (`&sched.on_tick`):
+// the same lowering as a bare reference to the function. A zero-arity fn is
+// called; any other becomes its closure.
+fn Val lower_qualified_fn_value(Ctx* c, Node* e, Node* rs, char* preferred, TyInfo* exp)
+{
+    FnEnt* fe = fn_entry_for(c, rs);
+    if (fe == null)
+    {
+        fail(c, e, (char*)"qualified function reference is not lowered (generic or unregistered)");
+        return val_lit(0, ty_default(), false);
+    }
+    if (fe.ext) { register_extern(c, fe); }
+    if (fe.arity == 0)
+    {
+        if (decl_may_perform(c, fe.decl)) { hose_mark_tagged(c); }
+        char* rname = fresh(c, preferred);
+        if (c.err != null) { return val_lit(0, ty_default(), false); }
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, rname);
+        emit_s(c, " = call @");
+        emit_s(c, fe.name);
+        emit_s(c, "(");
+        emit_s(c, ");\n");
+        return val_name(rname, fe.res);
+    }
+    return to_closure(c, fe, preferred, exp, e);
+}
+
 fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
 {
     if (c.err != null || e == null) { return val_lit(0, ty_default(), false); }
@@ -12131,6 +12179,11 @@ fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
         }
         case Nk.N_EXPR_FIELD:
         {
+            // `mod.fn` used as a value (`&sched.on_tick`): a function, not a field.
+            if (e.resolved != null && e.resolved.kind == Nk.N_DECL_FN)
+            {
+                return lower_qualified_fn_value(c, e, e.resolved, preferred, exp);
+            }
             // `.len` / `.ptr` on an array value (decision 8) — in a
             // helper: lower_val_inner's frame feeds the MAX_NEST deep-call
             // budget, and these locals made x12 overflow before the guard.
