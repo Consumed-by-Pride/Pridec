@@ -49,17 +49,3 @@ fn via_alias : (*Alias) -> i64
 -- the inferencer must not clobber it with a TypeId.
 fn tuple_index : ((i64, i64)) -> i64
   | t -> t.0
-
--- An UNKNOWN field must still be LOOKED UP, and reported as a miss.
---
--- This is the case the `p.aux` collision destroyed: the inferencer cached
--- a TypeId of 1 on the access, the checker read 1 as "numeric tuple
--- index" and returned before looking anything up, so the lookup counter
--- never moved and the miss was never seen. Asserting a MISS is what
--- makes that observable -- a suite that only ever checks hits cannot
--- tell "resolved correctly" from "never asked".
---
--- Pride is untyped, so this is not an error. It is a lint, and the
--- compiler still compiles the program.
-fn unknown_field : (*Small) -> i64
-  | p -> p.nosuchfield

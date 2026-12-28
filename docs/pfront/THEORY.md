@@ -742,14 +742,30 @@ reviewer can check nothing was missed:
 | assignment to a non-`mut` binding         | `E3330` hard error   | accepted; advisory only    |
 | write through a non-`mut` pointer         | `E3332` hard error   | accepted; advisory only    |
 | type mismatch                             | `E3100` under strict | advisory only              |
+| field access on a scalar (`n.x` on `i64`) | silent (no check)    | **error `E3100`**          |
 | wrong argument count                      | `E3102` under strict | advisory only              |
-| unknown field                             | `E3104`/`E3353`      | advisory only              |
+| unknown field on a nominal struct         | advisory / strict-only | **error `E3104`**        |
+| unknown field on a structural row         | `E3353`              | error (unchanged)          |
 | index out of bounds on every path         | `E3360` hard error   | advisory + optimizer fact  |
 | ambiguous overload / method               | `E3340`/`E3341`      | advisory; first match used |
 | duplicate impl / missing interface method | `E3320`/`E3321`      | advisory only              |
 
-Advisories are **off by default** and surface only under `--lint`, always as
-warnings, never as errors. They route through a single chokepoint —
+**Reject by default (phase 2).** Two seams were advisory-only and are now
+hard errors in the default build, because a program that reads a field its
+type does not have must not compile on the hope that nothing reads it:
+
+- *field access* on a value that is not a struct (`E3100`), and
+- *unknown field* on a nominal struct, both in field access and in a struct
+  literal (`E3104`).
+
+Each seam has a fixture that exits 2: `tests/pfront/100_field_miss_struct.pie`,
+`tests/pfront/101_field_scalar.pie` and `tests/pfront/102_struct_literal_unknown.pie`. The miss is still looked up and
+counted, so the suite can tell a rejected miss from a skipped one. Enum variant
+access (`E.B`, `Opt.Some(x)`) parses as a field access on the enum type and
+stays silent: it is not a miss.
+
+Every other advisory is **off by default** and surfaces only under `--lint`,
+always as a warning, never as an error. They route through a single chokepoint —
 `DiagBag.advisory` / `DiagBag.advisory_hint` in `pfront_core.c3` — so it is
 impossible to add a type-policing error by accident: you would have to call
 `.error()` directly and the reviewer would see it.

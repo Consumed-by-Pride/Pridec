@@ -10,8 +10,8 @@ A code whose message is composed at run time (into a buffer, by
 some other statement's string. `help` is the suggestion the call site
 attaches, which is what `--help`-style output prints under the message.
 
-**152 distinct codes**: 111 pass the message literally,
-41 compose it at run time, 34 attach a help note. A code is
+**152 distinct codes**: 112 pass the message literally,
+40 compose it at run time, 36 attach a help note. A code is
 stable; the message is not a contract. Run the compiler on a
 file (`./pfrontc FILE.pie`) to see a code with its line, column,
 snippet and help note.
@@ -45,11 +45,11 @@ snippet and help note.
 | 3040 | resolve | error | binding is used in its own initialiser | the name is not in scope until the `let` completes | 2 |
 | 3050 | resolve | error | this declaration is private to its module | mark it `pub` to export it | 2 |
 | 3051 | resolve | error | public declaration exposes a private type | make the type `pub`, or the declaration private | 1 |
-| 3100 | resolve | error | _(built at run time: `&inf.composed_buf[0]`)_ | — | 10 |
+| 3100 | resolve | error | _(built at run time: `&inf.composed_buf[0]`)_ | only structs have fields; this value is a scalar | 10 |
 | 3101 | resolve | advisory | inferred type refers to itself | an indirection (`*T`) would make the shape finite | 1 |
 | 3102 | resolve | advisory | _(built at run time: `inf.arity_text(at, a, b)`)_ | — | 3 |
 | 3103 | resolve | advisory | tuple index is past the end of the tuple | — | 1 |
-| 3104 | resolve | advisory | _(built at run time: `&mb[0]`)_ | — | 3 |
+| 3104 | resolve | error | the struct declares no field of this name; check the spelling against its declaration | the struct declares no field of this name; check the spelling against its declaration | 3 |
 | 3105 | resolve | advisory | _(built at run time: `&mb[0]`)_ | — | 1 |
 | 3106 | resolve | error | integer literal does not fit its type | — | 1 |
 | 3107 | resolve | error | cast target type could not be inferred | — | 2 |

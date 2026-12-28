@@ -93,6 +93,11 @@ declare -A EXPECT=(
   [75_local_shadows_module]=0 # a local binding shadows a same-named module
   [76_numeric_suffix_hex]=0   # width/sign suffixes on hex literals
   [77_field_types]=0          # struct field types reach the IR
+  [100_field_miss_struct]=1   # reject by default: unknown field on a struct (E3104)
+  [101_field_scalar]=1        # reject by default: field access on a scalar (E3100)
+  [102_struct_literal_unknown]=1  # reject by default: unknown field in a struct literal (E3104)
+  [132_struct_lit_fields]=1   # unknown struct-literal field is an error (E3104); missing field stays advisory
+  [134_struct_pattern_field]=1 # unknown struct-pattern field is an error (E3104)
   [78_inline_then_chain_siblings]=0  # if/then/else-if/then chains don't swallow sibling fns
   [79_trs_scoped]=0           # rewrite rules fire only at `|>`, never elsewhere
   [80_trs_guards]=0           # spec §16: guards, log2 folding, ++, |> and |>*
@@ -1327,9 +1332,12 @@ if [ -x ./pearc ]; then
   # a wide one does not over-claim, and that a tuple index still works.
   ft_out=$(./pfrontc tests/pfront/77_field_types.pie -I stdlib 2>&1)
   ft_look=$(echo "$ft_out" | grep -oE 'field access     : [0-9]+' | grep -oE '[0-9]+$')
-  ft_miss=$(echo "$ft_out" | grep -oE '[0-9]+ miss' | grep -oE '[0-9]+')
-  ft_air=$(./pearc tests/pfront/77_field_types.pie 2>/dev/null)
   ft_hit=$(echo "$ft_out" | grep -oE '\([0-9]+ hit' | grep -oE '[0-9]+')
+  # The miss now lives in its own fixture: an unknown field is rejected, and
+  # the lookup must still be counted as a miss (not skipped).
+  ft_miss_out=$(./pfrontc tests/pfront/100_field_miss_struct.pie -I stdlib 2>&1)
+  ft_miss=$(echo "$ft_miss_out" | grep -oE '[0-9]+ miss' | grep -oE '[0-9]+')
+  ft_air=$(./pearc tests/pfront/77_field_types.pie 2>/dev/null)
   ft_ok=1
   [ "${ft_look:-0}" -ge 4 ] || ft_ok=0
   [ "${ft_hit:-0}" -ge 3 ] || ft_ok=0
@@ -2504,7 +2512,7 @@ fi
 spf=$("$BIN" tests/pfront/134_struct_pattern_field.pie -I stdlib -I . --lint 2>&1)
 spf_ok=1; spf_why=""
 echo "$spf" | grep -q 'no such field on this struct: q' || { spf_ok=0; spf_why="$spf_why unknown pattern field not reported"; }
-echo "$spf" | grep -q 'errors    : 0' || { spf_ok=0; spf_why="$spf_why frontend errors"; }
+echo "$spf" | grep -q 'errors    : 1' || { spf_ok=0; spf_why="$spf_why unknown pattern field not an error"; }
 if [ $spf_ok = 1 ]; then
   pass=$((pass+1)); printf '  PASS  %-26s (unknown struct-pattern field reported)\n' "struct_pattern_field"
 else
@@ -2526,7 +2534,7 @@ slf=$("$BIN" tests/pfront/132_struct_lit_fields.pie -I stdlib -I . --lint 2>&1)
 slf_ok=1; slf_why=""
 echo "$slf" | grep -q 'no such field on this struct: z' || { slf_ok=0; slf_why="$slf_why unknown field not reported"; }
 echo "$slf" | grep -q 'missing a declared field: y' || { slf_ok=0; slf_why="$slf_why missing field not reported"; }
-echo "$slf" | grep -q 'errors    : 0' || { slf_ok=0; slf_why="$slf_why frontend errors"; }
+echo "$slf" | grep -q 'errors    : 1' || { slf_ok=0; slf_why="$slf_why unknown literal field not an error"; }
 if [ $slf_ok = 1 ]; then
   pass=$((pass+1)); printf '  PASS  %-26s (unknown and missing struct-literal fields reported)\n' "struct_lit_fields"
 else

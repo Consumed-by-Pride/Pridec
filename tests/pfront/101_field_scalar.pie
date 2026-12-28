@@ -1,0 +1,8 @@
+-- REJECTED: field access on a scalar value.
+--
+-- Theory policy (reject by default): only structs have fields, so `.field`
+-- on an integer is an error in the default build (exit 2, E3100).
+mod field_scalar
+
+fn read_field : i64 -> i64
+  | n -> n.x

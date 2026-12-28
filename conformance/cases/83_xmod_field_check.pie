@@ -1,4 +1,4 @@
--- EXPECT: type-warn 9:12 unknown field
+-- EXPECT: type-err 9:12 unknown field
 mod geom
   struct Point
     x : i32

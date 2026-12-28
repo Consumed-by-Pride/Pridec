@@ -1448,8 +1448,9 @@ fn int Inferencer.infer_inner(Inferencer* inf, Node* e)
                     mb[0] = 0;
                     obl_copy(&mb[0], 128, &p2, "no such field on this struct: ");
                     if (fnm != null) { obl_copy(&mb[0], 128, &p2, fnm); }
-                    inf.diags.advisory(pfront_core::Phase.PH_RESOLVE, 3104, fi.line, fi.col,
-                                       &mb[0], inf.file);
+                    inf.diags.error_hint(pfront_core::Phase.PH_RESOLVE, 3104, fi.line, fi.col,
+                                       &mb[0],
+                                       "the struct declares no field of this name; check the spelling against its declaration", inf.file);
                 }
             }
             if (sdecl != null && e.resolved != null
@@ -2303,19 +2304,26 @@ fn int Inferencer.infer_field(Inferencer* inf, Node* e)
             e.resolved = f;
             return inf.type_of_decl(f);
         }
-        // The struct is known and has no such field: a real error, reported at
-        // the member name (the node itself sits on the dot).
-        int nl = e.p.name_line > 0 ? e.p.name_line : e.line;
-        int nc = e.p.name_col > 0 ? e.p.name_col : e.col;
-        inf.diags.advisory(pfront_core::Phase.PH_RESOLVE, 3104, nl, nc,
-                           "unknown field: no field with this name is known on the base type", inf.file);
+        // Enum variant access (`E.B`, `Opt.Some(x)`) also lands here: only a
+        // struct's missing field is an error. An enum keeps its silent result.
+        if (sd.kind == Nk.N_DECL_STRUCT)
+        {
+            // The struct is known and has no such field: a real error, reported
+            // at the member name (the node itself sits on the dot).
+            int nl = e.p.name_line > 0 ? e.p.name_line : e.line;
+            int nc = e.p.name_col > 0 ? e.p.name_col : e.col;
+            inf.diags.error_hint(pfront_core::Phase.PH_RESOLVE, 3104, nl, nc,
+                                 "unknown field: no field with this name is known on the base type",
+                                 "the struct declares no field of this name; check the spelling against its declaration", inf.file);
+        }
         return inf.tt.t_error;
     }
     if (bn.kind == TyKind.TY_INT || bn.kind == TyKind.TY_FLOAT
         || bn.kind == TyKind.TY_BOOL || bn.kind == TyKind.TY_CHAR)
     {
-        inf.diags.advisory(pfront_core::Phase.PH_RESOLVE, 3100, e.line, e.col,
-                           "field access on a non-struct value", inf.file);
+        inf.diags.error_hint(pfront_core::Phase.PH_RESOLVE, 3100, e.line, e.col,
+                             "field access on a non-struct value",
+                             "only structs have fields; this value is a scalar", inf.file);
         return inf.tt.t_error;
     }
     return inf.tt.fresh_var(false);
@@ -2915,8 +2923,9 @@ fn void Inferencer.bind_pattern_type(Inferencer* inf, Node* pat, int ty)
                         mb[0] = 0;
                         obl_copy(&mb[0], 128, &p2, "no such field on this struct: ");
                         if (fnm != null) { obl_copy(&mb[0], 128, &p2, fnm); }
-                        inf.diags.advisory(pfront_core::Phase.PH_RESOLVE, 3104, fld.line, fld.col,
-                                           &mb[0], inf.file);
+                        inf.diags.error_hint(pfront_core::Phase.PH_RESOLVE, 3104, fld.line, fld.col,
+                                           &mb[0],
+                                           "the struct declares no field of this name; check the spelling against its declaration", inf.file);
                     }
                 }
                 if (fld.child_count > 0) { inf.bind_pattern_type(fld.children[0], ft); }

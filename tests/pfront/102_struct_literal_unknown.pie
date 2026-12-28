@@ -1,0 +1,12 @@
+-- REJECTED: a struct literal names a field the struct does not declare.
+--
+-- Theory policy (reject by default): an unknown field in a struct literal is
+-- an error in the default build, not an advisory (exit 2, E3104).
+mod struct_literal_unknown
+
+struct Pair
+  x : i64
+  y : i64
+
+fn make : () -> Pair
+  | () -> Pair { x: 1, z: 2 }

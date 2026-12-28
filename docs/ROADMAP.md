@@ -502,8 +502,11 @@ make test-pfront C3C=$HOME/.cache/c3tool/c3c086 C3C_LIB=$HOME/c3lib086
 
 ## 7. Open decisions — the owner must answer these
 
-1. **May the theory layer stop being advisory?** Phase 2 requires it. Without
-   it, the plan tops out ~170k. *Recommend: yes.*
+1. **May the theory layer stop being advisory?** *Answered: yes, reject by
+   default, for field access and struct literals first.* An unknown field on a
+   nominal struct (E3104) and field access on a scalar (E3100) are errors in the
+   default build; each has a fixture that exits 2 (`tests/pfront/100`–`102`).
+   THEORY.md §7 lists the policy. Other advisories stay advisory for now.
 2. **Is `legacy/pride1` (47,187 lines) dead weight to delete, or reference to
    keep?** It is not compiled and not gated. Its presence confuses tooling
    (it inflates every repo-wide grep and every third-party index).

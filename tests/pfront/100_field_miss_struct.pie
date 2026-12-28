@@ -1,0 +1,13 @@
+-- REJECTED: a field that a nominal struct does not declare.
+--
+-- Theory policy (reject by default): an unknown field on a struct is an
+-- error in the default build, not an advisory. The miss is still looked up
+-- and counted as a miss, and the program is refused (exit 2, E3104).
+mod field_miss_struct
+
+struct Pair
+  x : i64
+  y : i64
+
+fn read_z : (*Pair) -> i64
+  | p -> p.z
