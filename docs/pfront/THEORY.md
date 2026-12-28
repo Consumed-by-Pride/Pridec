@@ -764,6 +764,12 @@ counted, so the suite can tell a rejected miss from a skipped one. Enum variant
 access (`E.B`, `Opt.Some(x)`) parses as a field access on the enum type and
 stays silent: it is not a miss.
 
+**Record certificates reject (E4274).** `theory_records` checks its own lattice
+laws. A failed law used to print a count and exit 0. It now raises E4274 and
+exits 2. No source program can trigger it today: the corpus reports zero on
+every counter. So this is a guard against a broken lattice, not a fixture-backed
+seam, and it has no `tests/pfront` fixture. It was checked by forcing the count.
+
 Every other advisory is **off by default** and surfaces only under `--lint`,
 always as a warning, never as an error. They route through a single chokepoint —
 `DiagBag.advisory` / `DiagBag.advisory_hint` in `pfront_core.c3` — so it is

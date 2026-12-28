@@ -874,6 +874,22 @@ fn Node* TheoryPipeline.run(TheoryPipeline* tp, Node* root)
     if (tp.issa != null) { tp.issa.walk_dialects(root, 0); tp.passes_run = tp.passes_run + 1; }
     if (tp.effc != null) { tp.effc.run(root); tp.passes_run = tp.passes_run + 1; }
     if (tp.reclat != null) { tp.reclat.scan(root, 0); tp.passes_run = tp.passes_run + 1; }
+    // The record lattice is a certificate: each failed law check is a
+    // soundness bug in the lattice itself, and a program the lattice cannot
+    // certify must not compile on the strength of a printed count alone.
+    // (Before this, `report` printed the failure counts and exit stayed 0.)
+    if (tp.reclat != null)
+    {
+        usz rec_bad = tp.reclat.n_cert_errors + tp.reclat.n_formula_validation_errors
+                      + tp.reclat.n_type_law_errors;
+        if (rec_bad > 0)
+        {
+            tp.diags.add(pfront_core::Severity.SEV_ERROR, pfront_core::Phase.PH_RESOLVE, 4274,
+                         root.line, root.col,
+                         "record certificate failed: the lattice did not verify its own laws",
+                         null, tp.file);
+        }
+    }
     if (tp.matcher != null) { tp.matcher.emit = tp.emit_dtree; tp.matcher.walk(root, 0); tp.passes_run = tp.passes_run + 1; }
     if (tp.hered != null) { tp.hered.walk_ast(root, 0); tp.passes_run = tp.passes_run + 1; }
     if (tp.meta != null) { tp.meta.scan(root, 0); tp.meta.absorb(tp.hered); tp.passes_run = tp.passes_run + 1; }

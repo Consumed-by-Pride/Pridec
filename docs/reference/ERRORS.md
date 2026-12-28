@@ -10,7 +10,7 @@ A code whose message is composed at run time (into a buffer, by
 some other statement's string. `help` is the suggestion the call site
 attaches, which is what `--help`-style output prints under the message.
 
-**152 distinct codes**: 112 pass the message literally,
+**153 distinct codes**: 113 pass the message literally,
 40 compose it at run time, 36 attach a help note. A code is
 stable; the message is not a contract. Run the compiler on a
 file (`./pfrontc FILE.pie`) to see a code with its line, column,
@@ -170,3 +170,4 @@ snippet and help note.
 | 4271 | resolve | note | _(built at run time: `m`)_ | — | 1 |
 | 4272 | resolve | note | _(built at run time: `m`)_ | — | 1 |
 | 4273 | resolve | note | _(built at run time: `m`)_ | — | 1 |
+| 4274 | resolve | error | record certificate failed: the lattice did not verify its own laws | — | 1 |
