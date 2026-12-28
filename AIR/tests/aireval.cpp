@@ -331,6 +331,14 @@ Prepared prepare(const Module& module) {
     return out;
 }
 
+// Bytes a value of width `w` occupies in memory. Unknown or pointer-sized
+// widths take eight; a 1-bit value takes one byte.
+unsigned mem_bytes(unsigned w) {
+    if (w == 0 || w >= 64)
+        return 8;
+    return w == 1 ? 1 : (w + 7) / 8;
+}
+
 // ---------------------------------------------------------------------------
 // The machine: explicit frames over the prepared module.
 //
@@ -349,8 +357,17 @@ struct Machine {
     // pride_gcell_init(id, ...): one cell per id for the whole run, as the
     // runtime keeps it (pride_abi.c). id -> base key of the cell's window.
     std::map<uint64_t, uint64_t> gcells;
-    std::map<uint64_t, uint64_t> memory; // cell address -> whole stored value
+    // Byte-addressed: each address holds one byte (air.md: `addr` advances by
+    // bytes, globals are one i8 cell per byte). A store writes its value's bytes
+    // little-endian and a load assembles the bytes its width names, so a load
+    // of a narrower type sees the low bytes of a wider store, as the machine does.
+    std::map<uint64_t, uint8_t> memory;
     uint64_t steps = 0;
+
+    void store_bytes(uint64_t addr, uint64_t bits, unsigned n) {
+        for (unsigned j = 0; j < n; ++j)
+            memory[addr + j] = uint8_t(bits >> (8 * j));
+    }
 
     explicit Machine(const Prepared& p, const Module& m) : prepared(p), module(m) {
         // Defined globals start with their initializer bits (masked to the
@@ -371,7 +388,7 @@ struct Machine {
             uint64_t bits = literal_bits(g.init.text, g.width);
             if (is_int_width(g.width))
                 bits &= mask_of(g.width);
-            memory[kGlobalBase + (uint64_t(i) << 16)] = bits;
+            store_bytes(kGlobalBase + (uint64_t(i) << 16), bits, mem_bytes(g.width));
         }
     }
 
@@ -577,12 +594,19 @@ struct Machine {
         // result, and the evaluator models no device, so they access the cell
         // exactly as `store`/`load` do.
         if (op == "store" || op == "vstore") {
-            memory[a[0]] = a[1];
+            const unsigned vw = inst.args.size() > 1 && inst.args[1].width ? inst.args[1].width : w;
+            store_bytes(a[0], a[1], mem_bytes(vw));
             return a[1];
         }
         if (op == "load" || op == "vload") {
-            const auto found = memory.find(a[0]);
-            return found == memory.end() ? 0 : found->second;
+            uint64_t v = 0;
+            const unsigned n = mem_bytes(w);
+            for (unsigned j = 0; j < n; ++j) {
+                const auto found = memory.find(a[0] + j);
+                if (found != memory.end())
+                    v |= uint64_t(found->second) << (8 * j);
+            }
+            return v & mask_of(w);
         }
         if (op == "gptr")
             return a[0]; // prepared to the global's cell address
@@ -592,8 +616,11 @@ struct Machine {
             // and gptr), so the offset goes in the low 16 bits and a load or
             // store through the base alone hits the same cell as addr(base, 0).
             // Offsets past 16 bits still wrap inside the window.
+            // The base may itself carry an offset (addr(tx + 14, 10) is tx + 24),
+            // so the offset is added within the window, not XORed into it.
             const uint64_t off = a.size() > 2 ? a[1] * a[2] : a[1];
-            return a[0] ^ (off & 0xFFFF);
+            const uint64_t window = a[0] & ~uint64_t{0xFFFF};
+            return window | (((a[0] & 0xFFFF) + off) & 0xFFFF);
         }
         // fdiv/feq/flt/fle: values are bit patterns in cells; the binding
         // width (kF32Width/kF64Width) picks the interpretation. Single

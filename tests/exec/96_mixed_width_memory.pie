@@ -1,0 +1,20 @@
+-- Regression: memory is byte-addressed. A u16 store reads back through u8 loads
+-- as its little-endian bytes, a u8 store reads back through a u16 load, and an
+-- index off an unaligned base (p + 3) addresses bytes past that base.
+-- mixed(x) = 52 + 18 + 205 + 171 + 43776 + x = 44222 + x.
+static mut MB : [u8; 8] = [0u8; 8]
+
+fn mixed : (i64) -> i64
+  | (x) ->
+      let p = (&MB[0]) as u64
+      let q = p as *u16
+      q[0] = 0x1234u16
+      let b0 = (p as *u8)[0] as i64
+      let b1 = (p as *u8)[1] as i64
+      let t = (p + 3u64) as *u8
+      t[0] = 0xABu8
+      t[1] = 0xCDu8
+      let v = (p as *u8)[4] as i64
+      let u = (p as *u8)[3] as i64
+      let w = (p + 2u64) as *u16
+      b0 + b1 + v + u + (w[0] as i64) + x
