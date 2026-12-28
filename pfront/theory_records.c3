@@ -814,7 +814,16 @@ fn bool RecordLattice.verify_formula_laws(RecordLattice* rl)
             bool join_ok = rec_formula_atom(&other, (int)j, false);
             if (join_ok) join_ok = rec_formula_union(&joined, &atom, &other);
             bool direct = rl.subtype((int)i, (int)j, 0);
+            usz overflow_before = rl.n_formula_overflow;
             bool formula = join_ok && rl.formula_subtype(&atom, &other);
+            // The two decision procedures must agree on every pair they both
+            // decide. A pair the formula engine could not decide (overflow) is
+            // a skip, not a disagreement.
+            if (join_ok && rl.n_formula_overflow == overflow_before && direct != formula)
+            {
+                rl.n_type_law_errors++;
+                all_ok = false;
+            }
             rec_formula_clear(&other); rec_formula_clear(&joined);
         }
         rec_formula_clear(&atom); rec_formula_clear(&complement); rec_formula_clear(&contradiction);

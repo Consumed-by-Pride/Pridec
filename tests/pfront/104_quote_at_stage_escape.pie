@@ -1,0 +1,7 @@
+-- A stage-0 variable must not escape through a quotation, even with an
+-- `at Stage` clause: the escape is still reported (E3202), and the clause
+-- itself is not mis-read as a call on `x`.
+mod quote_at_stage_escape
+
+fn gen : (i64) -> i64
+  | x -> quote x at Stage 1

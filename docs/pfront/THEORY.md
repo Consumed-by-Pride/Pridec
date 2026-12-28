@@ -776,6 +776,17 @@ exposed a bug: running out of the formula probe budget set the failure flag,
 so a size limit read as a broken law. A skipped budget is now counted only as
 overflow, as the pair budget already was.
 
+`verify_formula_laws` now also compares its two decision procedures (the
+pairwise subtype check and the formula engine) on every pair both decide. A
+disagreement counts as a soundness error and rejects with E4274. A pair the
+formula engine could not decide (overflow) is skipped, not compared.
+
+**Field checks stay in the inferencer.** ROADMAP names `theory_records` as the
+consumer for field access, but `pfront_infer` decides the field now, and the
+record lattice is built after inference. Making the lattice the decider would
+mean reordering the passes. The lattice instead certifies the decisions it can
+see; the rejection itself stays where the field is resolved.
+
 Every other advisory is **off by default** and surfaces only under `--lint`,
 always as a warning, never as an error. They route through a single chokepoint —
 `DiagBag.advisory` / `DiagBag.advisory_hint` in `pfront_core.c3` — so it is

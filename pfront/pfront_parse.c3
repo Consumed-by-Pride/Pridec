@@ -2629,8 +2629,10 @@ fn Node* Parser.parse_postfix(Parser* p)
          `b then` as a juxtaposition call and then `(b then) a` as
          another, leaving `then` unresolved.
         */
+        // `at Stage L` closes a quote fragment (see at_stage_keyword). Inside a
+        // handler arm `x at Stage 1` must not become the call `x(at)`.
         if (p.juxta_apply && tok_is_juxta_arg(t) && e != null
-            && !tok_is_then(p.cur())
+            && !tok_is_then(p.cur()) && !p.at_stage_keyword()
             && p.cur().line == e.line)
         {
             Node* call = p.mk_at(Nk.N_EXPR_CALL, p.cur());

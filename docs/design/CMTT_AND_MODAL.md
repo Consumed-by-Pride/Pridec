@@ -99,7 +99,7 @@ directly without building the full ContTree.
 
 | Feature | Status |
 |---|---|
-| **`box[Γ] expr at Stage L` surface syntax** | Parsed by `parse_modal.c3` but **not wired into the standard parser**. Cannot currently be written in `.pie` files. |
+| **`quote[Γ] expr at Stage L` surface syntax** | Wired into the standard parser (`pfront_parse.c3`). `at Stage` was unreachable inside function clauses until a juxtaposition rule read `at` as an argument; fixed. Fixtures `103` (compiles) and `104` (escape still rejected). |
 | **Open-code pattern matching `case <quote> at L => expr`** | Parse structs exist; no evaluation path. |
 | **Cross-stage variable escape check surfacing** | The `msp_verify_no_escape` function exists in `msp.c3`; it is not called from any pass. |
 | **Full CMTT box type in typecheck** | The checker detects stage errors (quote/splice/ident mismatches) but does not annotate AST nodes with modal types. |

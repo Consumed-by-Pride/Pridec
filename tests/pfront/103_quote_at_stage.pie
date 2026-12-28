@@ -1,0 +1,14 @@
+-- `quote <expr> at Stage L` fixes the target stage of a quotation. The clause
+-- was never reachable from source: a trailing `at Stage` was read as a call on
+-- the body (`x(at)`) inside a function clause. A closed quotation compiles at
+-- every stage form, and the CMTT checker runs on it.
+mod quote_at_stage
+
+fn gen1 : () -> i64
+  | () -> quote 1 + 2 at Stage 1
+
+fn gen_rel : () -> i64
+  | () -> quote 1 + 2 at Stage L
+
+fn main : () -> i64
+  | () -> 2

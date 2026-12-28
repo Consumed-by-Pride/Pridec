@@ -98,6 +98,7 @@ declare -A EXPECT=(
   [102_struct_literal_unknown]=1  # reject by default: unknown field in a struct literal (E3104)
   [132_struct_lit_fields]=1   # unknown struct-literal field is an error (E3104); missing field stays advisory
   [134_struct_pattern_field]=1 # unknown struct-pattern field is an error (E3104)
+  [104_quote_at_stage_escape]=1  # cross-stage escape through `at Stage` (E3202)
   [78_inline_then_chain_siblings]=0  # if/then/else-if/then chains don't swallow sibling fns
   [79_trs_scoped]=0           # rewrite rules fire only at `|>`, never elsewhere
   [80_trs_guards]=0           # spec §16: guards, log2 folding, ++, |> and |>*
