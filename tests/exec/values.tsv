@@ -30,3 +30,12 @@
 90_interpreter.pie	is_digit	46	50	0 0 1 1 1
 90_interpreter.pie	is_digit	57	58	1 0
 test_stage_passthrough.pie	compute	0	3	10 11 12 13
+91_aggregate_cells.pie	local_ptr_store	at	-	3
+91_aggregate_cells.pie	local_ptr_read	at	-	4
+91_aggregate_cells.pie	global_ptr_store	at	-	6
+91_aggregate_cells.pie	field_of_global	at	-	7
+91_aggregate_cells.pie	field_of_elem	at	-	9
+91_aggregate_cells.pie	repeat_distinct	at	-	11
+91_aggregate_cells.pie	repeat_gen	at	-	70
+91_aggregate_cells.pie	cast_ptr_store	at	-	91
+91_aggregate_cells.pie	bool_not_cast	at	-	1010

@@ -2961,7 +2961,7 @@ fn void Inferencer.run(Inferencer* inf, Node* root)
 
 // A cast is a scalar conversion. An aggregate (tuple, array, slice, struct or
 // union) on either side has no conversion to or from a scalar, so `p as u8`
-// for a struct `p` is refused. Runs after solving so both sides are known.
+// for a struct `p` is refused. An array cast to a pointer is the decay. Runs after solving so both sides are known.
 // Enums stay castable: a fieldless enum converts to its integer.
 fn bool Inferencer.cast_side_is_aggregate(Inferencer* inf, int t)
 {
@@ -2984,7 +2984,12 @@ fn void Inferencer.check_casts(Inferencer* inf, Node* n, int depth)
     {
         int src = inf.cached_type(n.children[0]);
         int dst = inf.cached_type(n);
-        if (inf.cast_side_is_aggregate(src) || inf.cast_side_is_aggregate(dst))
+        // An array decays to a pointer to its first element: `[..] as *u8`
+        // is that conversion, not a scalar cast of an aggregate.
+        bool decay = src != pfront_types::NO_TYPE && dst != pfront_types::NO_TYPE
+                     && inf.tt.nodes[inf.tt.find(src)].kind == TyKind.TY_ARRAY
+                     && inf.tt.nodes[inf.tt.find(dst)].kind == TyKind.TY_PTR;
+        if (!decay && (inf.cast_side_is_aggregate(src) || inf.cast_side_is_aggregate(dst)))
         {
             inf.diags.error_hint(pfront_core::Phase.PH_RESOLVE, 3109, n.line, n.col,
                                  "a cast cannot convert to or from an aggregate type; destructure or construct the scalar explicitly", null, inf.file);

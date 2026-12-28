@@ -181,7 +181,7 @@ conformance/cases/255_mutable_globals.pie	48	48	1	1	2	2	0	0
 conformance/cases/256_union_intersect_nested.pie	3	3	0	0	0	0	0	0
 conformance/cases/257_comptime_stage_generic.pie	5	4	1	1	2	2	0	0
 conformance/cases/258_effect_handler_multi_op.pie	39	34	2	0	2	0	0	0
-conformance/cases/259_hybrid_hose_untyped.pie	662	570	31	4	33	8	0	0
+conformance/cases/259_hybrid_hose_untyped.pie	1355	1263	31	4	33	8	0	0
 conformance/cases/25_struct_unknown_field.pie	0	0	0	0	0	0	0	0
 conformance/cases/260_lint_self_assign.pie	1	1	0	0	0	0	0	0
 conformance/cases/261_lint_const_condition.pie	1	1	0	0	0	0	0	0
@@ -285,7 +285,7 @@ examples/irdl_showcase.pie	6	6	0	0	0	0	0	0
 examples/json.pie	68	58	3	0	1	0	0	0
 examples/member_demo.pie	18	17	0	0	0	0	0	0
 examples/micro_c.pie	97	96	11	9	20	18	0	0
-examples/mlcee_contextual_effects_showcase.pie	760	660	36	7	44	14	0	0
+examples/mlcee_contextual_effects_showcase.pie	1453	1353	36	7	44	14	0	0
 examples/operator_demo.pie	46	46	6	6	12	12	0	0
 examples/pgen_demo.pie	0	0	0	0	0	0	0	0
 examples/pride/make_any_computer_nerd_go_crazy.pie	1821	1669	87	52	134	105	17	16
@@ -300,14 +300,14 @@ examples/ssi_demo.pie	5	5	4	3	8	7	0	0
 examples/tensor_demo.pie	0	0	0	0	0	0	0	0
 examples/time_calendar_showcase.pie	103	103	7	7	14	14	0	0
 examples/tokei/c.pie	0	0	0	0	0	0	0	0
-examples/tokei/languages.pie	5055	4994	20	7	24	14	0	0
+examples/tokei/languages.pie	6732	6629	20	7	24	14	0	0
 examples/tokei/main.pie	13497	13307	511	392	910	791	0	0
 examples/tokei/model.pie	2362	2362	16	0	16	0	0	0
 examples/tokei/report.pie	1729	1684	41	12	53	24	0	0
-examples/tokei/scanner.pie	4673	4599	35	19	67	53	0	0
-examples/tokei/selftest.pie	5894	5813	34	19	67	55	0	0
+examples/tokei/scanner.pie	5562	5446	35	19	67	53	0	0
+examples/tokei/selftest.pie	7217	7094	34	19	67	55	0	0
 examples/tokei/stress.pie	3156	3156	350	350	700	700	0	0
-examples/tokei/walker.pie	5391	5272	69	27	113	75	0	0
+examples/tokei/walker.pie	6280	6119	69	27	113	75	0	0
 examples/typecheck_demo.pie	4	4	0	0	0	0	0	0
 examples/union_intersection_showcase.pie	2	2	0	0	0	0	0	0
 examples/vec_math_showcase.pie	131	131	12	10	22	20	0	0
@@ -315,7 +315,7 @@ legacy/tests/air/bounds/loop.pie	27	26	8	2	10	4	0	0
 legacy/tests/air/bounds/nested.pie	18	11	2	0	2	0	0	0
 legacy/tests/air/bounds/unchecked.pie	11	8	2	0	1	0	0	0
 legacy/tests/air3/prog/ag01_wide_struct.pie	256	256	3	3	6	6	0	0
-legacy/tests/air3/prog/ag02_nested_wide_aggregates.pie	408	397	4	0	4	0	0	0
+legacy/tests/air3/prog/ag02_nested_wide_aggregates.pie	608	593	4	0	4	0	0	0
 legacy/tests/air3/prog/ar01_repeat.pie	859	851	10	4	14	8	0	0
 legacy/tests/air3/prog/ar02_array_by_value_200.pie	407	404	6	0	5	0	0	0
 legacy/tests/air3/prog/ar03_long_array_literal.pie	315	304	3	0	3	0	0	0
@@ -472,7 +472,7 @@ tests/pfront/138_non_callable.pie	22	22	9	0	0	0	0	0
 tests/pfront/139_index_base.pie	53	48	5	0	3	0	0	0
 tests/pfront/13_typemismatch.pie	1	1	0	0	0	0	0	0
 tests/pfront/140_for_iterable.pie	33	31	18	4	12	8	0	0
-tests/pfront/141_unary_operands.pie	17	11	2	0	0	0	0	0
+tests/pfront/141_unary_operands.pie	13	10	2	0	0	0	0	0
 tests/pfront/14_arity.pie	1	1	1	0	0	0	0	0
 tests/pfront/16_cast_trunc.pie	0	0	0	0	0	0	0	0
 tests/pfront/17_recursion.pie	11	11	0	0	0	0	0	0
@@ -684,7 +684,7 @@ tests/pfront/bug/fixed/if_cond_continuation_body.pie	11	6	1	1	2	2	0	0
 tests/pfront/bug/fixed/if_cond_continuation_body_loop.pie	25	18	7	4	11	8	0	0
 tests/pfront/air4/addr_static_elem.pie	26	25	0	0	0	0	0	0
 tests/pfront/air4/cstring_rodata.pie	4	4	0	0	0	0	0	0
-tests/pfront/air4/early_return_ptr_index.pie	72	68	5	1	6	2	0	0
+tests/pfront/air4/early_return_ptr_index.pie	171	167	5	1	6	2	0	0
 tests/pfront/air4/erased_row_param.pie	13	13	0	0	0	0	0	0
 tests/pfront/air4/field_through_binding.pie	9	6	0	0	0	0	0	0
 tests/pfront/air4/large_repeat.pie	15	14	2	1	3	2	0	0
@@ -696,3 +696,9 @@ conformance/cases/271_match_missing_variant.pie	2	2	0	0	0	0	0	0
 conformance/cases/272_match_arm_after_wildcard.pie	1	1	0	0	0	0	0	0
 conformance/cases/273_match_guard_not_coverage.pie	4	2	0	0	0	0	0	0
 conformance/cases/274_match_bool_complete.pie	2	2	0	0	0	0	0	0
+conformance/cases/292_elided_struct_literal.pie	18	18	0	0	0	0	0	0
+conformance/cases/294_size_query_forms.pie	0	0	0	0	0	0	0	0
+conformance/cases/295_intlit_mut_no_float.pie	0	0	0	0	0	0	0	0
+conformance/cases/296_intlit_no_float_binding.pie	0	0	0	0	0	0	0	0
+conformance/cases/297_mut_pointer_no_retarget.pie	0	0	0	0	0	0	0	0
+conformance/cases/298_mut_intlit_ok.pie	0	0	0	0	0	0	0	0

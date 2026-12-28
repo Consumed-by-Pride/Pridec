@@ -1,0 +1,91 @@
+-- Aggregate elements and pointer casts, each checked through its own value.
+--
+-- `&arr[i]` of an aggregate element names the element, so reads and stores
+-- through the pointer reach the field. A repeated aggregate initializer gives
+-- every element its own storage. `(a + b) as *u64` lowers its operands in
+-- their own types. `!` on a bool is logical not even under a cast.
+
+struct P
+  a : u64
+  b : u64
+
+struct Slot
+  live : u64
+  gen : u64
+
+static mut PS : [P; 2] = [P { a: 0u64, b: 0u64 }, P { a: 0u64, b: 0u64 }]
+static mut ONE : P = P { a: 0u64, b: 0u64 }
+static mut TB : [Slot; 4] = [Slot { live: 0u64, gen: 0u64 }; 4]
+
+struct Win
+  base: u64
+  len: u64
+
+-- &arr[i] of a local aggregate array: a store through the pointer is visible.
+fn local_ptr_store : () -> u64
+  | () ->
+      let mut arr : [P; 2] = [P { a: 0u64, b: 0u64 }, P { a: 0u64, b: 0u64 }]
+      let p = &arr[0]
+      p[0].a = 3u64
+      arr[0].a
+
+-- A read through &arr[i] sees the element's field, not its cell.
+fn local_ptr_read : () -> u64
+  | () ->
+      let arr : [P; 2] = [P { a: 4u64, b: 0u64 }, P { a: 0u64, b: 0u64 }]
+      let p = &arr[0]
+      p[0].a
+
+-- Global array of aggregates: pointer store and read.
+fn global_ptr_store : () -> u64
+  | () ->
+      let p = &PS[1]
+      p.a = 6u64
+      PS[1].a
+
+-- Field stores on globals and on global elements.
+fn field_of_global : () -> u64
+  | () ->
+      ONE.a = 7u64
+      ONE.a
+
+fn field_of_elem : () -> u64
+  | () ->
+      PS[1].b = 9u64
+      PS[1].b
+
+-- A repeated aggregate initializer: a store to one element leaves the others.
+fn repeat_distinct : () -> u64
+  | () ->
+      TB[2].live = 1u64
+      TB[2].gen = 7u64
+      let mut n = 0u64
+      let mut i = 0u64
+      while i < 4u64
+        if TB[i].live != 0u64 then n = n + 1u64
+        i = i + 1u64
+      n * 10u64 + 1u64
+
+fn repeat_gen : () -> u64
+  | () ->
+      TB[1].gen = 7u64
+      TB[0].gen * 100u64 + TB[1].gen * 10u64 + TB[3].live
+
+-- `(base + off) as *u64` adds two integers, then converts; a volatile store
+-- through it reaches the scratch cell.
+fn cast_ptr_store : () -> u64
+  | () ->
+      let mut scratch : [u64; 4] = [5u64, 6u64, 7u64, 8u64]
+      let w = Win { base: (&scratch[0]) as u64, len: 32u64 }
+      let p = (w.base + 8u64) as *u64
+      volatile *p = 9u64
+      scratch[1] * 10u64 + 1u64
+
+-- `!` of a bool field, cast to u64, is the negation (not a retag of the value).
+fn bool_not_cast : () -> u64
+  | () ->
+      let r = P { a: 0u64, b: 0u64 }
+      let has = r.a == 1u64
+      let a = (!has) as u64
+      let b = (has) as u64
+      a * 1000u64 + b * 100u64 + (!has) as u64 * 10u64

@@ -3058,6 +3058,7 @@ fn Val place_addr_index(Ctx* c, Node* e, char* preferred) @noinline
     if (c.err != null) { return bv; }
     TyInfo elem = ty_unset();
     long es = 1;
+    bool array_base = bv.ty.set && bv.ty.agg != null && bv.ty.agg.arr;
     if (bv.ty.set && bv.ty.agg != null && bv.ty.agg.arr)
     {
         AggInfo* ai = bv.ty.agg;
@@ -3111,6 +3112,21 @@ fn Val place_addr_index(Ctx* c, Node* e, char* preferred) @noinline
     emit_s(c, ", ");
     emit_s(c, &is[0]);
     emit_s(c, ");\n");
+    if (elem.agg != null && array_base)
+    {
+        // An array of aggregates keeps each element as a slot pointer in its
+        // cell (reads load the cell: agg_access). The address of the element
+        // is that slot pointer, not the cell: `&arr[i]` must name the element.
+        char* ev = fresh(c, null);
+        if (c.err != null) { return bv; }
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, ev);
+        emit_s(c, " = load(%");
+        emit_s(c, qn);
+        emit_s(c, ") : ptr;\n");
+        return val_name(ev, ty_agg(c, elem.agg));
+    }
     if (elem.agg != null) { return val_name(qn, ty_agg(c, elem.agg)); }
     return val_name(qn, ty_ptr(c, elem));
 }
@@ -4470,7 +4486,11 @@ fn Val lower_unary(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
     if (e.child_count != 1) { fail(c, e, (char*)"unary operator arity"); return val_lit(0, ty_default(), false); }
     Tk op = (Tk)e.p.op;
     if (op == Tk.TOKEN_PLUS) { return lower_val(c, e.children[0], preferred, exp); }
-    Val v = lower_val(c, e.children[0], null, exp);
+    // `!` yields bool whatever its context: the outer expectation (a cast
+    // target, say) describes the result, not the operand, and widening the
+    // operand first changed what `!` sees (`(!b) as u64` negated a u64).
+    bool logical_not = op == Tk.TOKEN_BANG || op == Tk.TOKEN_NEGATION || op == Tk.TOKEN_KW_NOT;
+    Val v = lower_val(c, e.children[0], null, logical_not ? null : exp);
     if (c.err != null) { return v; }
     if (op == Tk.TOKEN_MINUS)
     {
@@ -4494,7 +4514,23 @@ fn Val lower_unary(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
     if (op == Tk.TOKEN_BANG || op == Tk.TOKEN_NEGATION || op == Tk.TOKEN_KW_NOT)
     {
         if (v.ty.set && same(&v.ty.air[0], "i1")) { return emit_not_i1(c, v, preferred); }
-        return emit_ne0(c, v, preferred);
+        // Logical not of a non-bool: true exactly when the value is zero.
+        if (!v.ty.set) { v.ty = ty_default(); }
+        char* zn = fresh(c, preferred);
+        if (c.err != null) { return v; }
+        char[160] zvs;
+        val_str(&v, &zvs[0], 160);
+        char[64] zz;
+        snprintf(&zz[0], 64, "0:%s", &v.ty.air[0]);
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, zn);
+        emit_s(c, " = eq(");
+        emit_s(c, &zvs[0]);
+        emit_s(c, ", ");
+        emit_s(c, &zz[0]);
+        emit_s(c, ");\n");
+        return val_name(zn, ty_i1());
     }
     if (op == Tk.TOKEN_TILDE)
     {
@@ -11595,6 +11631,37 @@ fn bool coerce_array_to_slice(Ctx* c, Val* v, TyInfo want, Node* e, bool* handle
 // array expectation the length is part of the type and a mismatch is a
 // runtime type error (trap-join); without one the element type is taken
 // from the expectation's element, the first element, or i64.
+// An array-repeat element that may be lowered more than once: a literal, a
+// name, an operator over those, or a struct literal of them. Anything else
+// (a call, an assignment) could run more than once, so it is refused.
+fn bool repeat_pure(Node* n)
+{
+    if (n == null) { return false; }
+    switch (n.kind)
+    {
+        case Nk.N_EXPR_INT:
+        case Nk.N_EXPR_FLOAT:
+        case Nk.N_EXPR_BOOL:
+        case Nk.N_EXPR_CHAR:
+        case Nk.N_EXPR_UNIT:
+        case Nk.N_EXPR_IDENT:
+            return true;
+        case Nk.N_EXPR_UNARY:
+        case Nk.N_EXPR_BINARY:
+        case Nk.N_EXPR_NULL:
+        case Nk.N_EXPR_STRUCT_LIT:
+        case Nk.N_EXPR_FIELD_INIT:
+        case Nk.N_EXPR_ARRAY:
+            for (usz k = 0; k < (usz)n.child_count; k++)
+            {
+                if (!repeat_pure(n.children[k])) { return false; }
+            }
+            return true;
+        default:
+            return false;
+    }
+}
+
 fn Val lower_array_lit(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
 {
     bool rep = e.p.aux == 8; // pfront_parse::ARRAY_REPEAT
@@ -11644,6 +11711,16 @@ fn Val lower_array_lit(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
     val_str(&slot, &ss[0], 160);
     if (rep)
     {
+        // An aggregate element is a slot pointer in each cell. Storing one
+        // lowered value into every cell made all the elements alias one
+        // object (`[Slot {..}; 4]` shared a single Slot), so each element
+        // lowers its own copy. Lowering repeats the expression, so only a
+        // side-effect-free element qualifies.
+        if (elem.agg != null && !repeat_pure(repv))
+        {
+            fail(c, e, (char*)"array repeat of an aggregate needs a side-effect-free element");
+            return val_lit(0, ty_default(), false);
+        }
         Val ev = lower_val(c, repv, null, elem.set ? &elem : null);
         if (c.err != null) { return ev; }
         if (!coerce(c, &ev, elem, repv)) { return ev; }
@@ -11676,6 +11753,13 @@ fn Val lower_array_lit(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
         }
         for (long i = 0; i < cnt; i++)
         {
+            if (elem.agg != null && i > 0)
+            {
+                ev = lower_val(c, repv, null, &elem);
+                if (c.err != null) { return ev; }
+                if (!coerce(c, &ev, elem, repv)) { return ev; }
+                val_str(&ev, &evs[0], 160);
+            }
             char* ap = fresh(c, null);
             if (c.err != null) { return val_lit(0, ty_default(), false); }
             emit_indent(c);
@@ -13088,7 +13172,12 @@ fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
             {
                 return lower_val(c, c0, preferred, &to);
             }
-            Val v = lower_val(c, c0, preferred, to.set ? &to : exp);
+            // A pointer target is not an expectation for the operand: the
+            // operand keeps its own type (`(base + off) as *u64` adds two
+            // integers). Lowering it under a ptr expectation dropped both
+            // operands (add(0, 0)). Literals still take the target above.
+            TyInfo* opexp = to.set && !same(&to.air[0], "ptr") ? &to : exp;
+            Val v = lower_val(c, c0, preferred, opexp);
             if (c.err != null || !to.set) { return v; }
             if (!v.ty.set) { v.ty = to; return v; }
             if (same(&v.ty.air[0], &to.air[0])) { v.ty = to; return v; }
