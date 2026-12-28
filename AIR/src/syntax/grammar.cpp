@@ -61,6 +61,9 @@ void Grammar::air() {
     // reference never initializes storage.
     add(R::GInit, {T::Integer, T::Colon, T::Type});
     add(R::GInit, {{T::Version, U::Decimal}, T::Colon, T::Type});
+    // A byte blob: a string whose bytes fill the global; its type is the
+    // element type (`u8`), and the string carries its own NUL terminator.
+    add(R::GInit, {T::String, T::Colon, T::Type});
     add(R::AirBody, {T::LeftBrace, R::AirCommand, T::RightBrace});
     add(R::AirCommand,
         {T::Let, R::LetNames, T::Equal, R::AirOperation, T::Semicolon, R::AirCommand});
@@ -132,6 +135,7 @@ void Grammar::lair() {
     // initializer is a bare natural or decimal.
     add(R::LairGInit, {T::Integer});
     add(R::LairGInit, {{T::Version, U::Decimal}});
+    add(R::LairGInit, {T::String});
     add(R::LairBody, {T::LeftBrace,
                       {T::Destination, U::Entry},
                       T::Colon,

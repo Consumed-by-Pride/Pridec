@@ -387,6 +387,16 @@ void verify(Module& m) {
             g.at.fail("global name shadows function " + g.name);
         if (g.is_extern)
             continue; // storage lives elsewhere; no initializer to check
+        if (g.blob) {
+            // A byte blob fills its storage with the string's bytes: the
+            // element type is u8, and an empty string cannot carry the NUL
+            // terminator that every blob is written with.
+            if (g.width != 8) g.at.fail("byte blob needs a u8 element type");
+            if (g.init.width != g.width)
+                g.at.fail("initializer type does not match global type " + width_name(g.width));
+            if (g.bytes.empty()) g.at.fail("byte blob without bytes");
+            continue;
+        }
         if (g.init.text.empty()) g.at.fail("global without an initializer");
         if (g.init.width != g.width)
             g.at.fail("initializer type does not match global type " + width_name(g.width));

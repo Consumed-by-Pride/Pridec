@@ -69,7 +69,8 @@ class Scanner {
                 if (input[n] == '\\') {
                     if (n + 1 >= input.size() ||
                         (input[n + 1] != '"' && input[n + 1] != '\\' &&
-                         input[n + 1] != 'n' && input[n + 1] != 't' && input[n + 1] != 'r'))
+                         input[n + 1] != 'n' && input[n + 1] != 't' && input[n + 1] != 'r' &&
+                         input[n + 1] != '0'))
                         fault(line, "unknown EBNF escape; only \\\" \\\\ \\n \\t \\r exist");
                     n += 2;
                     continue;

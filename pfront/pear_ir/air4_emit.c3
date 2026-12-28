@@ -13529,6 +13529,50 @@ fn bool type_mentions_typaram(Node* t, Node* decl)
 // argument's type annotation (tuple / fn / applied-generic structures);
 // plain typaram leaves bind to the aligned sub-type. Flat `bname` is
 // MAX_TPS x 16 bytes; returns false when the shapes do not align.
+// The declared result type node of a function declaration, or null.
+fn Node* fn_result_node(Node* decl)
+{
+    Node* ts = decl.type_ann;
+    if (ts == null || ts.kind != Nk.N_TY_FN || ts.child_count < 2) { return null; }
+    Node* r = ts.children[1];
+    if (r == null || r.kind != Nk.N_TY_CONSTRAINT || r.child_count != 1) { return null; }
+    return r.children[0];
+}
+
+// The type node an argument expression carries. It is read from the
+// expression's own annotation, else from the declaration it names (an
+// annotated binding, or the initializer of an unannotated `let`), else from
+// the declared result of the call that produced it. So an argument bound as
+// `let w = cap_mint(..)` gives its type to a generic parameter the same way
+// an annotated one does: the generic is inferred from a declaration, not
+// from the spelling of the call site.
+fn Node* arg_type_node(Node* e, int depth)
+{
+    if (e == null || depth > 8) { return null; }
+    if (e.type_ann != null) { return e.type_ann; }
+    if (e.kind == Nk.N_EXPR_IDENT && e.resolved != null)
+    {
+        Node* d = e.resolved;
+        if (d.type_ann != null) { return d.type_ann; }
+        // A `let` binds through its pattern: the name resolves to the
+        // pattern binder, whose parent is the `let` carrying the initializer.
+        Node* lt = d;
+        if (d.kind != Nk.N_DECL_LET && d.parent != null && d.parent.kind == Nk.N_DECL_LET) { lt = d.parent; }
+        if (lt.kind == Nk.N_DECL_LET && lt.child_count >= 2) { return arg_type_node(lt.children[1], depth + 1); }
+        return null;
+    }
+    if (e.kind == Nk.N_EXPR_FIELD && e.resolved != null && e.resolved.kind == Nk.N_DECL_FIELD)
+    {
+        return e.resolved.type_ann;
+    }
+    if (e.kind == Nk.N_EXPR_CALL && e.child_count >= 1 && e.children[0] != null &&
+        e.children[0].resolved != null && e.children[0].resolved.kind == Nk.N_DECL_FN)
+    {
+        return fn_result_node(e.children[0].resolved);
+    }
+    return null;
+}
+
 fn bool bind_typaram_shape(Ctx* c, Node* pt, Node* at, Node* decl, char* bname, TyInfo* bty, int* nb)
 {
     if (pt == null) { return true; }
@@ -13560,6 +13604,12 @@ fn bool bind_typaram_shape(Ctx* c, Node* pt, Node* at, Node* decl, char* bname, 
         bty[*nb] = v;
         *nb = *nb + 1;
         return true;
+    }
+    // `*Cap<R>` against `*Cap<Read>`: the pointee is matched structurally.
+    if (pt.kind == Nk.N_TY_PTR)
+    {
+        if (at.kind != Nk.N_TY_PTR || pt.child_count < 1 || at.child_count < 1) { return false; }
+        return bind_typaram_shape(c, pt.children[0], at.children[0], decl, bname, bty, nb);
     }
     if (pt.kind == Nk.N_TY_TUPLE)
     {
@@ -13685,7 +13735,15 @@ fn FnEnt* instantiate_generic(Ctx* c, Node* call, Node* decl, int arg0, TyInfo* 
                     return null;
                 }
                 Node* argnd = call.children[i + arg0];
-                Node* argty = expr_type_ann(argnd);
+                Node* ppt = pt;
+                // `&e` against `*T`: the pointee `T` is matched against `e`.
+                if (ppt != null && ppt.kind == Nk.N_TY_PTR && ppt.child_count >= 1 &&
+                    argnd != null && argnd.kind == Nk.N_EXPR_REF && argnd.child_count >= 1)
+                {
+                    ppt = ppt.children[0];
+                    argnd = argnd.children[0];
+                }
+                Node* argty = arg_type_node(argnd, 0);
                 // A bare fn-value ident (`twice(inc_log, 10)`) carries its
                 // type on the declaration, not on the reference.
                 if (argty == null && argnd != null && argnd.kind == Nk.N_EXPR_IDENT &&
@@ -13696,7 +13754,7 @@ fn FnEnt* instantiate_generic(Ctx* c, Node* call, Node* decl, int arg0, TyInfo* 
                     argty = argnd.resolved.type_ann;
                 }
                 if (argty == null ||
-                    !bind_typaram_shape(c, pt, argty, decl, &bname[0][0], &bty[0], &nb))
+                    !bind_typaram_shape(c, ppt, argty, decl, &bname[0][0], &bty[0], &nb))
                 {
                     fail(c, call, (char*)"cannot infer generic parameter from the call");
                     return null;
@@ -13797,13 +13855,11 @@ fn FnEnt* instantiate_generic(Ctx* c, Node* call, Node* decl, int arg0, TyInfo* 
         if (bi < 0) { fail(c, call, (char*)"cannot infer generic parameter from the call"); return null; }
         res = bty[bi];
     }
-    else if (type_mentions_typaram(constr, decl))
-    {
-        fail(c, call, (char*)"cannot infer generic parameter from the call");
-        return null;
-    }
     else
     {
+        // A result that names a bound parameter (`Cap<R ∩ ¬Write>`) resolves
+        // through the bindings just pushed on the type-parameter table: the
+        // table is restored only after the result is built.
         if (ty_from_node(constr, c, &res) != 0)
         {
             char[160] td;

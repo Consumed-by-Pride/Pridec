@@ -146,10 +146,11 @@ void Lexer::non_ascii() {
             "; only AIR cut brackets may be non-ASCII outside comments");
 }
 
-// A string is a run of bytes between double quotes. Backslash escapes are
-// limited to `\"`, `\\`, `\n`, `\t` and `\r` — exactly what an asm template
-// or constraint list can carry. Strings never span lines; the writer
-// re-escapes on output so read∘write round-trips byte for byte.
+// A string is a run of bytes between double quotes. The escapes are a backslash
+// before a quote, a backslash, n, t, r or 0; 0 is the NUL byte a byte-blob global
+// needs for its terminator. Asm templates and constraint lists use the first five.
+// Strings never span lines; the writer re-escapes on output so read∘write
+// round-trips byte for byte.
 void Lexer::string_literal() {
     const size_t begin = offset++;
     for (;;) {
@@ -175,7 +176,7 @@ void Lexer::string_literal() {
             ++offset;
             char escape = peek();
             if (escape == '"' || escape == '\\' || escape == 'n' || escape == 't' ||
-                escape == 'r') {
+                escape == 'r' || escape == '0') {
                 ++offset;
                 continue;
             }

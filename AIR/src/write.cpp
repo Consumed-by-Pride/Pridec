@@ -128,7 +128,22 @@ string write(const Module& m) {
     for (const auto& g : m.globals) {
         w.out << "  " << (g.exported ? "pub " : "") << (g.is_extern ? "extern " : "")
               << "global " << g.name << " : " << width_name(g.width);
-        if (!g.is_extern) {
+        if (!g.is_extern && g.blob) {
+            w.out << " = \"";
+            for (char c : g.bytes) {
+                switch (c) {
+                case '"': w.out << "\\\""; break;
+                case '\\': w.out << "\\\\"; break;
+                case '\n': w.out << "\\n"; break;
+                case '\t': w.out << "\\t"; break;
+                case '\r': w.out << "\\r"; break;
+                case '\0': w.out << "\\0"; break;
+                default: w.out << c;
+                }
+            }
+            w.out << '"';
+            if (!m.low) w.out << ":" << width_name(g.init.width);
+        } else if (!g.is_extern) {
             w.out << " = " << g.init.text;
             // AIR annotates the literal; LAIR takes the width from the
             // declaration (text.md's value model).

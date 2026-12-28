@@ -357,6 +357,14 @@ struct Machine {
             const Global& g = module.globals[i];
             if (g.is_extern)
                 continue;
+            if (g.blob) {
+                // A byte blob: byte j is the cell at base + j, the address
+                // `addr(gptr(@g), j)` reaches.
+                const uint64_t base = kGlobalBase + (uint64_t(i) << 16);
+                for (size_t j = 0; j < g.bytes.size(); ++j)
+                    memory[base + j] = uint8_t(g.bytes[j]);
+                continue;
+            }
             uint64_t bits = literal_bits(g.init.text, g.width);
             if (is_int_width(g.width))
                 bits &= mask_of(g.width);

@@ -100,6 +100,10 @@ struct Global {
     bool is_extern = false;
     bool exported = false; // `pub global` — an exported definition
     Value init;            // defined globals carry a literal initializer
+    // A byte blob: `global @g : u8 = "..." : u8;`. `bytes` holds the decoded
+    // string (escapes resolved; `\\0` is a NUL byte).
+    bool blob = false;
+    std::string bytes;
 };
 struct Module {
     bool low = false;

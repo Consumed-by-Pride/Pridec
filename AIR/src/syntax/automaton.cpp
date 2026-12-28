@@ -110,10 +110,10 @@ class Builder {
         byte(a, open, '"');
         auto body = vertex();
         link(open, body);
-        // Escaped byte: backslash plus one of the five escape letters.
+        // Escaped byte: backslash plus one of the six escape letters.
         auto esc = vertex();
         byte(body, esc, '\\');
-        for (char c : {'"', '\\', 'n', 't', 'r'})
+        for (char c : {'"', '\\', 'n', 't', 'r', '0'})
             byte(esc, body, c);
         // Plain byte: everything except quote, backslash, CR and LF.
         range(body, body, 1, 9);

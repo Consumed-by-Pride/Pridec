@@ -150,11 +150,25 @@ Global Parser::global_declaration() {
     separator(Tag::Equal, "before global initializer");
     // The initializer is a literal: AIR annotates it, LAIR takes the
     // width from the declaration (text.md's value model).
-    if (!at(Tag::Integer) && !at(Tag::Version))
-        error("P036", "global initializer must be a literal");
+    if (!at(Tag::Integer) && !at(Tag::Version) && !at(Tag::String))
+        error("P036", "global initializer must be a literal or a byte string");
     Rule literal(*this, "literal");
     Value init{position(), {}};
+    const bool blob = at(Tag::String);
     init.text = take_text();
+    if (blob && build_ir) {
+        // Decode the string: the lexer has already checked every escape.
+        const std::string& raw = init.text;
+        for (size_t k = 1; k + 1 < raw.size(); ++k) {
+            char c = raw[k];
+            if (c == '\\' && k + 2 < raw.size()) {
+                char e = raw[++k];
+                c = e == 'n' ? '\n' : e == 't' ? '\t' : e == 'r' ? '\r' : e == '0' ? '\0' : e;
+            }
+            g.bytes.push_back(c);
+        }
+        g.blob = true;
+    }
     if (!low) {
         separator(Tag::Colon, "before initializer type");
         init.width = type();
