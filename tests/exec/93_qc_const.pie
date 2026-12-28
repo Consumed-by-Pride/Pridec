@@ -1,0 +1,8 @@
+-- Regression: a module-qualified global const cast to a narrower integer.
+-- `(qc.HDR + p) as u16` must keep the u64 global and truncate after the add.
+-- Narrowing the global to the cast target opened a join that lost `p`, and the
+-- function trapped at run time.
+use tests.exec.qc_const_mod as qc
+
+fn qc_sum : (i64) -> i64
+  | (p) -> ((qc.HDR + (p as u64)) as u16) as i64

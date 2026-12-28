@@ -12753,9 +12753,11 @@ fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
                 emit_s(c, " = call @");
                 emit_s(c, &rd[0]);
                 emit_s(c, "(\n    );\n");
-                Val gv = val_name(rname, gty);
-                if (exp != null && exp.set) { gv = fit_to(c, gv, *exp, preferred, e); }
-                return gv;
+                // The global keeps its own type, as the bare-ident path does:
+                // fitting it to the expectation narrowed `(cdefs.HDR + p) as
+                // u16` to i16 against a u64 `p`, and the mismatch opened a
+                // join whose producer lost the operand (trap at runtime).
+                return val_name(rname, gty);
             }
             // An aggregate field read: the base lowers to its slot pointer
             // (a `ptr` base points straight at the object), then `addr` +
@@ -15490,20 +15492,32 @@ fn void emit_helper_def(Ctx* c, int kind, int widx)
         hlps(c, "  } else {");
         if (!is_signed)
         {
-            // Unsigned division by doubling. Phase one doubles the divisor
-            // while the double still fits the word and does not pass the
-            // dividend: k doublings, so about log2(a/b) steps. Phase two
-            // walks back down, subtracting each power that fits. The steps
-            // scale with the quotient's size, not with the operand width, so
-            // small quotients stay cheap and large ones no longer cost one
-            // subtraction per unit of the quotient (the old loop).
+            // Unsigned division, dispatched on the quotient's size.
+            //   - a < 8b (quotient < 8): bounded subtraction, at most 8 steps.
+            //   - otherwise: doubling. Phase one doubles the divisor while the
+            //     double still fits and does not pass the dividend (k doublings,
+            //     about log2(a/b) steps); phase two walks back down subtracting
+            //     each power that fits. Steps follow the quotient's size, not the
+            //     operand width.
+            // The dispatch test forms b*8 only when it fits (b's top 3 bits 0).
             int wb = 8;
             if (widx == 1) { wb = 16; }
             else if (widx == 2) { wb = 32; }
             else if (widx == 3) { wb = 64; }
             char* tyn = &ty_s[0];
             char[200] lb;
-            // Phase two (outer join: phase one jumps to it).
+            // Small-quotient loop (outermost join; the dispatch jumps here).
+            snprintf(&lb[0], 200, "    join ^ks(%%sr: %s, %%sq: %s) {", tyn, tyn); hlps(c, &lb[0]);
+            hlps(c, "      let %slt = ult(%sr, %b);");
+            hlps(c, "      if %slt {");
+            snprintf(&lb[0], 200, "        \xe2\x9f\xa8 %s | ^done\xe2\x9f\xa9", is_div ? "%sq" : "%sr"); hlps(c, &lb[0]);
+            hlps(c, "      } else {");
+            snprintf(&lb[0], 200, "        let %%sr1 = sub(%%sr, %%b);"); hlps(c, &lb[0]);
+            snprintf(&lb[0], 200, "        let %%sq1 = add(%%sq, 1:%s);", tyn); hlps(c, &lb[0]);
+            hlps(c, "        jump ^ks(%sr1, %sq1);");
+            hlps(c, "      }");
+            hlps(c, "    } in {");
+            // Phase two.
             snprintf(&lb[0], 200, "    join ^kd(%%r: %s, %%q: %s, %%sh: %s, %%i: %s) {", tyn, tyn, tyn, tyn); hlps(c, &lb[0]);
             hlps(c, "      let %lt = ult(%r, %sh);");
             hlps(c, "      let %rs = sub(%r, %sh);");
@@ -15535,7 +15549,18 @@ fn void emit_helper_def(Ctx* c, int kind, int widx)
             snprintf(&lb[0], 200, "        jump ^kd(%%a, 0:%s, %%as, %%ak);", tyn); hlps(c, &lb[0]);
             hlps(c, "      }");
             hlps(c, "    } in {");
-            snprintf(&lb[0], 200, "      jump ^ka(%%b, 0:%s);", tyn); hlps(c, &lb[0]);
+            // Dispatch: a < 8b (and 8b formed without overflow) takes the small loop.
+            snprintf(&lb[0], 200, "      let %%eb8 = shl(%%b, 3:%s);", tyn); hlps(c, &lb[0]);
+            snprintf(&lb[0], 200, "      let %%ebt = shr(%%b, %d:%s);", wb - 3, tyn); hlps(c, &lb[0]);
+            snprintf(&lb[0], 200, "      let %%ebz = eq(%%ebt, 0:%s);", tyn); hlps(c, &lb[0]);
+            hlps(c, "      let %ebl = ult(%a, %eb8);");
+            hlps(c, "      let %esmall = and(%ebz, %ebl);");
+            hlps(c, "      if %esmall {");
+            snprintf(&lb[0], 200, "        jump ^ks(%%a, 0:%s);", tyn); hlps(c, &lb[0]);
+            hlps(c, "      } else {");
+            snprintf(&lb[0], 200, "        jump ^ka(%%b, 0:%s);", tyn); hlps(c, &lb[0]);
+            hlps(c, "      }");
+            hlps(c, "    }");
             hlps(c, "    }");
             hlps(c, "    }");
         }
