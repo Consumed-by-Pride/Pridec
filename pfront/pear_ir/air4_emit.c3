@@ -1481,6 +1481,8 @@ struct Ctx
     Buf out;
     Buf gen; // generated defs (adapters, lambdas), appended after the fn loop
     Buf extb; // `extern def @name = "sym";` lines, appended after the fn loop
+    Buf rod;  // `global @air4cs_N : i8 = "...\0" : i8;` c-string blobs (.rodata)
+    int rod_n;
     Buf* cur;
     int depth;
     char* err;
@@ -1538,6 +1540,14 @@ struct Ctx
     TyInfo res;
     int arity;
     char*[MAX_PARAMS] slot_src;
+}
+
+// The file a node was parsed from: nodes of an imported module carry that
+// module's path, so a diagnostic names the file that holds the construct.
+fn char* node_file(Node* at, char* entry_path)
+{
+    if (at != null && at.owner != null && at.owner.path != null) { return at.owner.path; }
+    return entry_path;
 }
 
 fn void fail(Ctx* c, Node* at, char* msg)
@@ -3713,6 +3723,10 @@ fn Val lower_index(Ctx* c, Node* e, char* preferred) @noinline
             if (c.err != null) { return idx; }
             int scale = 1;
             TyInfo elem = ty_ptr_elem_of(&bv.ty);
+            // A pointer carrying only its pointee LAYOUT (`let s = &T[i]`
+            // with no recorded element type) indexes that aggregate: the
+            // element is the layout itself, not a byte.
+            if (!elem.set && bv.ty.agg != null) { elem = ty_agg(c, bv.ty.agg); }
             if (elem.set) { scale = (int)elem_bytes(&elem); }
             char[160] ps;
             val_str(&bv, &ps[0], 160);
@@ -11851,6 +11865,44 @@ fn Val lower_qualified_fn_value(Ctx* c, Node* e, Node* rs, char* preferred, TyIn
     return to_closure(c, fe, preferred, exp, e);
 }
 
+// A `c"..."` literal: its bytes and a NUL terminator as a read-only byte blob
+// (`global @air4cs_N : i8 = "...\0" : i8;`, one i8 cell per byte), and the
+// pointer to it (`gptr`). The blob is emitted once per literal, so a pointer to
+// it is valid for the whole program.
+fn Val cstr_blob(Ctx* c, char* dec, usz dl, char* preferred)
+{
+    int k = c.rod_n;
+    c.rod_n = c.rod_n + 1;
+    char[64] nm;
+    snprintf(&nm[0], 64, "air4cs_%d", k);
+    buf_add(&c.rod, "global @");
+    buf_add(&c.rod, &nm[0]);
+    buf_add(&c.rod, " : i8 = \"");
+    for (usz i = 0; i < dl; i++)
+    {
+        char ch0 = dec[i];
+        char[3] one;
+        one[0] = ch0; one[1] = 0; one[2] = 0;
+        if (ch0 == '"') { one[0] = '\\'; one[1] = '"'; }
+        else if (ch0 == '\\') { one[0] = '\\'; one[1] = '\\'; }
+        else if (ch0 == '\n') { one[0] = '\\'; one[1] = 'n'; }
+        else if (ch0 == '\t') { one[0] = '\\'; one[1] = 't'; }
+        else if (ch0 == '\r') { one[0] = '\\'; one[1] = 'r'; }
+        else if (ch0 == 0) { one[0] = '\\'; one[1] = '0'; }
+        buf_add(&c.rod, &one[0]);
+    }
+    buf_add(&c.rod, "\\0\" : i8;\n");
+    char* gn = fresh(c, preferred);
+    if (c.err != null) { return val_lit(0, ty_default(), false); }
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, gn);
+    emit_s(c, " = gptr(@");
+    emit_s(c, &nm[0]);
+    emit_s(c, ") : ptr;\n");
+    return val_name(gn, ty_ptr(c, ty_make((char*)"i8", 8, false)));
+}
+
 fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
 {
     if (c.err != null || e == null) { return val_lit(0, ty_default(), false); }
@@ -12047,6 +12099,13 @@ fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
             if (dec == null) { fail(c, e, (char*)"out of memory"); return val_lit(0, ty_default(), false); }
             usz dl = 0;
             if (sl > 0) { dl = a4_lit_decode(e.p.sptr, sl, dec); }
+            if (e.p.aux == 4)
+            {
+                // `c"..."` is a NUL-terminated read-only constant, not a slot.
+                Val cv = cstr_blob(c, dec, dl, preferred);
+                free(dec);
+                return cv;
+            }
             // Pointer contexts and every C string get a NUL terminator: C
             // reads to the first zero byte, and a raw pointer carries no
             // length. Without it `puts("hi")` read past the five bytes.
@@ -15382,7 +15441,7 @@ fn int emit(Node* root, pfront_core::Interner* names, char* source_path, char* o
     {
         Node* at = c.err_at != null ? c.err_at : root;
         printf("air4: %s:%d:%d: AIR 4 lowering: %s; no AIR 4 file written\n",
-               source_path, at.line, at.col, c.err != null ? c.err : (char*)"unsupported source");
+               node_file(at, source_path), at.line, at.col, c.err != null ? c.err : (char*)"unsupported source");
         if (output_path != null) { (void)remove(output_path); }
         free(c);
         return 1;
@@ -15394,6 +15453,7 @@ fn int emit(Node* root, pfront_core::Interner* names, char* source_path, char* o
     buf_init(&c.out);
     buf_init(&c.gen);
     buf_init(&c.extb);
+    buf_init(&c.rod);
     c.cur = &c.out;
     emit_s(c, "air 4.0;\nmodule @Pfront {\n");
     for (int i = 0; i < c.fn_n && c.err == null; i++) { emit_fn(c, &c.fns[i]); }
@@ -15405,13 +15465,17 @@ fn int emit(Node* root, pfront_core::Interner* names, char* source_path, char* o
     {
         buf_add(&c.out, c.extb.data);
     }
+    if (c.err == null && c.rod.data != null && c.rod.len > 0)
+    {
+        buf_add(&c.out, c.rod.data);
+    }
     if (c.err == null) { emit_helpers(c); emit_fill_helpers(c); emit_interp_defs(c); emit_s(c, "}\n"); }
     if (c.err == null && g_emit_text_oom) { fail(c, root, (char*)"out of memory while building AIR text"); }
     if (c.err != null)
     {
         Node* at = c.err_at != null ? c.err_at : root;
         printf("air4: %s:%d:%d: AIR 4 lowering: %s; no AIR 4 file written\n",
-               source_path, at.line, at.col, c.err);
+               node_file(at, source_path), at.line, at.col, c.err);
         if (output_path != null) { (void)remove(output_path); }
         buf_free(&c.out);
         free(c);

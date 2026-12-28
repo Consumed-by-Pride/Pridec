@@ -1,0 +1,10 @@
+type Slot = struct { live: u64, gen: u64, parent: u64 }
+static mut TBL : [Slot; 8] = [Slot { live: 0u64, gen: 0u64, parent: 8u64 }; 8]
+fn live_of : (u64, u64) -> bool
+  | (slot, depth) ->
+      if depth > 4u64 then return false
+      if slot >= 8u64 then return true
+      let s = &TBL[slot]
+      if s[0].live == 0u64 then return false
+      if s[0].parent >= 8u64 then return true
+      live_of(s[0].parent, depth + 1u64)
