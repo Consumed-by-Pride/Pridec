@@ -162,7 +162,7 @@ snippet and help note.
 | 4240 | resolve | error | _(built at run time: `m`)_ | — | 1 |
 | 4241 | resolve | note | _(built at run time: `m`)_ | — | 1 |
 | 4242 | resolve | note | _(built at run time: `m`)_ | — | 1 |
-| 4243 | resolve | warning | _(built at run time: `m`)_ | — | 1 |
+| 4243 | resolve | error | _(built at run time: `m`)_ | — | 1 |
 | 4250 | resolve | warning | _(built at run time: `m`)_ | — | 1 |
 | 4251 | resolve | note | _(built at run time: `m`)_ | — | 1 |
 | 4260 | resolve | warning | _(built at run time: `m`)_ | — | 1 |

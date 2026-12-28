@@ -778,6 +778,21 @@ effect: `conformance/cases/248_union_field_write.pie` and
 `tests/pfront/98_ownership_gate.pie` (`main` now lists `IO`). `88_handlers`
 keeps its undeclared-perform cases, so its expected error count rose from 0 to 2.
 
+**Non-regular recursion rejects (E4243).** `theory_stratified` finds a generic
+family that refers to itself at a larger instance (`struct Nest<T> { inner :
+*Nest<Box<T>> }`). Each instantiation then needs a new one, so monomorphisation
+cannot terminate. This was a warning (W4243). It is now an error in the default
+build. `List<T>`, which refers to itself at the same instance, stays clean.
+Fixture: `tests/pfront/106_nonregular_type.pie`; `94_strata` expects 4 errors.
+One honest limit: the front end does not hang on the program by itself, since
+it doesn't monomorphise `Nest` to a fixed point. The defect is in the definition.
+
+Two stratification verdicts stay advisory on purpose. A by-value cycle through
+a variant (N4241) is finite whenever another arm is nullary, so it is only a
+hint to box the payload. A negative occurrence (N4242, `fn(D) -> ...`) affects
+the termination proof that `theory_sct` attempts. That proof is itself advisory,
+so rejecting the definition would invent a rule that no consumer applies.
+
 **Record certificates reject (E4274).** `theory_records` checks its own lattice
 laws. A failed law used to print a count and exit 0. It now raises E4274 and
 exits 2. No source program triggers it today: stdlib, examples, conformance and

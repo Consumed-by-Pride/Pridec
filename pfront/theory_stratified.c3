@@ -46,7 +46,9 @@
 //        • NON-REGULAR recursion: a generic family that refers to itself at
 //          a *larger* instance (`struct Nest<T> { inner : *Nest<Box<T>> }`)
 //          needs infinitely many instantiations; monomorphisation cannot
-//          terminate on it (W4243)
+//          terminate on it (E4243, rejected by default). Negative positions stay
+//          advisory (N4242): the termination proof they affect (theory_sct)
+//          is advisory too, so requiring it here would invent a rule.
 //
 //   4. A small census of the quantifier / bound syntax that *is* present
 //      (∀/∃ types, `where T : C` bounds) so the report stays truthful about
@@ -663,7 +665,9 @@ fn void StratChecker.verdicts(StratChecker* sc)
             char* m = sc.msgbuf();
             snprintf(m, 512, "non-regular recursive type: `%s` refers to itself at a larger instance here, so every instantiation needs a fresh one — monomorphisation cannot terminate on it (use an indirection with a non-growing argument, or a dynamic representation)",
                      sc.name(t.name));
-            sc.diags.warn(pfront_core::Phase.PH_RESOLVE, 4243, inst != null ? inst.line : d.line, inst != null ? inst.col : d.col, m, sc.file);
+            // Rejected by default (Phase 2): monomorphisation runs on generic
+            // families, and this one has no finite set of instances.
+            sc.diags.add(pfront_core::Severity.SEV_ERROR, pfront_core::Phase.PH_RESOLVE, 4243, inst != null ? inst.line : d.line, inst != null ? inst.col : d.col, m, null, sc.file);
             sc.n_w4243 = sc.n_w4243 + 1;
         }
         if (t.negative && sc.diags.advisories)

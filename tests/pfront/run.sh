@@ -100,6 +100,7 @@ declare -A EXPECT=(
   [134_struct_pattern_field]=1 # unknown struct-pattern field is an error (E3104)
   [104_quote_at_stage_escape]=1  # cross-stage escape through `at Stage` (E3202)
   [105_effect_row_undeclared]=1  # a written row must list callee effects (E3290), rejected by default
+  [106_nonregular_type]=1     # non-regular generic recursion never terminates under monomorphisation (E4243); List<T> stays clean
   [78_inline_then_chain_siblings]=0  # if/then/else-if/then chains don't swallow sibling fns
   [79_trs_scoped]=0           # rewrite rules fire only at `|>`, never elsewhere
   [80_trs_guards]=0           # spec §16: guards, log2 folding, ++, |> and |>*
@@ -121,7 +122,7 @@ declare -A EXPECT=(
   [89_closures]=0             # closures: free vars by binder, escape, mutable capture boxing, stale capture, arity
   [90_cps]=0                  # CPS: tail verdicts, `tail` misuse, joins, loops as continuations, contification
   [91_matching]=0             # decision trees: complete enum switch, DAG sharing, or-rows, guards, dense switch, verification
-  [94_strata]=3               # type strata: alias cycles are errors (Loop, Ping, Pong); variant/negative/non-regular recursion diagnosed
+  [94_strata]=4               # type strata: alias cycles (Loop, Ping, Pong) and non-regular recursion (Nest) are errors; variant/negative diagnosed
   [93_commute]=0              # commutativity: reductions (counter/maxmin), LWW pins order, FNV mixed monoids, impure call, heap write, NF_INDEPENDENT
   [92_quals]=0                # qualifiers: purity fixpoint, param writes via callees, read-only params, discarded pure results
   [142_self_binding_type]=1    # one unbound `self` expression; two type mismatches are advisory
@@ -2104,7 +2105,7 @@ sneed '94_strata.pie:18:1: error\[E4240\]: type alias `Loop` is defined in terms
 sneed '94_strata.pie:21:1: error\[E4240\]: type alias `Ping` is defined in terms of itself (through `Pong`)' "mutual alias cycle"
 sneed '94_strata.pie:30:15: note\[N4241\]: enum `List` embeds itself by value through a variant payload'      "variant by-value recursion"
 sneed '94_strata.pie:34:17: note\[N4242\]: struct `Handler` occurs in negative position'                     "non-positive"
-sneed '94_strata.pie:44:16: warning\[W4243\]: non-regular recursive type: `Nest`'                            "non-regular"
+sneed '94_strata.pie:44:16: error\[E4243\]: non-regular recursive type: `Nest`'                            "non-regular"
 sneed "^  struct 'Tree' recursive"                                                                          "NF_RECURSIVE_TY on Tree"
 sneed "^  struct 'Link' recursive"                                                                          "NF_RECURSIVE_TY on Link"
 sdeny "^  struct 'Box' recursive"                                                                           "Box marked recursive"

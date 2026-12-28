@@ -1,0 +1,24 @@
+-- Termination of monomorphisation. A generic family that refers to itself at a
+-- LARGER instance has infinitely many instances: `Nest<T>` needs `Nest<Box<T>>`,
+-- which needs `Nest<Box<Box<T>>>`, and so on. This is E4243, one error, exit 2.
+-- `List<T>` refers to itself at the SAME instance, which is regular: clean.
+struct Box<T>
+  v : T
+
+struct Nest<T>
+  x : T
+  inner : *Nest<Box<T>>
+
+struct List<T>
+  head : T
+  tail : *List<T>
+
+fn use_nest : i64 -> i64
+  | n ->
+      let a : Nest<i64> = Nest { x: n }
+      a.x
+
+fn use_list : i64 -> i64
+  | n ->
+      let l : List<i64> = List { head: n }
+      l.head
