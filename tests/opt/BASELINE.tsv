@@ -681,3 +681,8 @@ tests/pfront/air4/large_repeat.pie	15	14	2	1	3	2	0	0
 tests/pfront/air4/struct_result_recursive.pie	19	19	1	1	2	2	0	0
 tests/pfront/bug/fixed/print_src_strings.pie	7	7	0	0	0	0	0	0
 tests/pfront/air4/ptr_int_cast.pie	40	36	0	0	0	0	0	0
+conformance/cases/270_match_exhaustive_clean.pie	13	11	0	0	0	0	0	0
+conformance/cases/271_match_missing_variant.pie	2	2	0	0	0	0	0	0
+conformance/cases/272_match_arm_after_wildcard.pie	1	1	0	0	0	0	0	0
+conformance/cases/273_match_guard_not_coverage.pie	4	2	0	0	0	0	0	0
+conformance/cases/274_match_bool_complete.pie	2	2	0	0	0	0	0	0

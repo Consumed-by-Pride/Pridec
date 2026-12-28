@@ -1,797 +1,554 @@
 // ============================================================================
-// pfront_exhaust.c3 — Maranget-style pattern exhaustiveness / usefulness
+// pfront_exhaust.c3 — match exhaustiveness and unreachable-arm checking
 // ----------------------------------------------------------------------------
-// Replaces the stub ExhaustCheck in pfront_ext with a proper algorithm that
-// can produce witnesses of non-exhaustive matches and detect redundant arms
-// (those that are shadowed by prior arms and will NEVER be taken).
+// Maranget's usefulness algorithm ("Warnings for pattern matching", 2007) over
+// the arms of each `match` expression.
 //
-// Algorithm: Maranget, "Warnings for pattern matching" (2007), simplified
-// for Pride's subset of patterns. We model the problem with pattern matrices:
+//   U(P, q): is the value vector q matched by some value that no row of P
+//   matches? An arm is unreachable iff U(earlier unguarded arms, arm) is
+//   false. A match is non-exhaustive iff U(all unguarded arms, _) is true.
 //
-//     A matrix P is an N x M matrix of patterns (M columns = the M values
-//     being scrutinised; initially M=1, just the scrutinee). Each row
-//     represents one arm.
+// Every pattern and row is allocated for one match and freed when the match
+// is done, so rows never share storage and no fixed pool can overflow.
 //
-// Usefulness: a row vector q (new arm) is USEFUL w.r.t. P iff there exists
-// a value vector matched by q that is NOT matched by any row of P. If q
-// is NOT useful, the arm is redundant.
-//
-// Exhaustiveness: the whole matrix P is EXHAUSTIVE iff adding a wildcard
-// row q = (_, ..., _) is NOT useful. The witness returned from that
-// usefulness call is the counter-example: a value that NONE of the arms
-// matches.
-//
-// The key operations:
-//
-//   S(c, P)     : Specialize matrix P to constructor c. Take every row whose
-//                 column-0 pattern is c(args) -- replace col0 with args, and
-//                 for every wildcard row, add k rows (one per argument of c)
-//                 filled with wildcards, where k = arity of c.  For rows whose
-//                 column-0 pattern is an OR-pat, split into multiple rows.
-//
-//   D(P)        : Default matrix. Take rows whose col0 is a wildcard (or
-//                 variable binding -- those are equivalent to wildcards for
-//                 the purpose of matching).
-//
-// The U(P, q) predicate then:
-//
-//   1. If P has no rows, q is useful (base case: nothing is matched yet).
-//   2. If q starts with a constructor c:
-//        useful iff  U(S(c, P), S(c, q))  (recurse in specialised matrix)
-//   3. If q starts with a wildcard:
-//        If there is ANY constructor c such that U(S(c, P), (_,...,_)) holds
-//        (i.e. there exists a constructor that P does NOT cover fully),
-//        then q is useful.
-//        Otherwise q is useful iff U(D(P), _) is useful (all constructors
-//        are covered, but a wildcard might still be needed for the "all-
-//        wildcards" row).
-//
-// Witness construction: each recursive call threads through a witness vector
-// that gets filled with a ctor-tree describing the unmatched value.
-//
-// Supported patterns:
-//   * Wildcards           (_)
-//   * Variable bindings   (x)            treated as wildcards for matching
-//   * Literals            (1, 'a', true) treated as 0-ary constructors
-//   * Tuple patterns      (a, b, c)      n-ary built-in constructor
-//   * Enum variants       (Ok(x), E::V)  n-ary constructors with identity
-//   * Or-patterns         (A | B)        split into multiple rows
-//   * Wild structs (future)
-//
-// This is a real, useful pass that Rust/ML compilers all implement. It
-// catches bugs that only show up at runtime otherwise, and it produces
-// actionable witnesses ("pattern not covered: None", "pattern not covered:
-// (true, _)").
+// Completeness of a column needs its constructor set. The top column of a
+// match knows its enum (from the scrutinee's declaration), so a variant column
+// there is complete when every variant appears. Nested columns (payloads)
+// carry no type here, so their variant sets are unknown: they count as
+// incomplete, and the analysis records that it is unsure. An unsure analysis
+// never reports non-exhaustiveness, and an unknown pattern (PK_OTHER) is never
+// claimed redundant. Both directions err towards silence.
 // ============================================================================
-
 module pfront_exhaust;
 
-import pfront_lex;
 import pfront_core;
 
 alias Nk   = pfront_core::NodeKind;
 alias Node = pfront_core::PNode;
-alias Arena = pfront_core::Arena;
-alias Tk   = pfront_lex::TokenType;
 
 extern fn void* malloc(usz size);
 extern fn void  free(void* p);
 extern fn int   printf(char* fmt, ...);
 
-// --- Pattern descriptor ----------------------------------------------------
-// We pre-process each pattern arm into a Pat entry, which is a compact
-// descriptor suitable for matrix operations.
+// Work limit per match. Past it the analysis answers "useful" and becomes
+// unsure, so a redundancy claim is never made from an unfinished search.
+const usz STEP_BUDGET = 200000;
+const usz MAX_HEADS   = 256;
+
 enum PatKind : int
 {
-    PK_WILD,        // wildcard / variable binding
-    PK_INT,         // integer literal
-    PK_BOOL,        // boolean literal
-    PK_CHAR,        // char literal
-    PK_TUPLE,       // tuple (p1, p2, ... pn)
-    PK_VARIANT,     // enum variant (id + arity + sub-pats)
-    PK_OR,          // p1 | p2  (split at row-collection time)
-    PK_INVALID,     // sentinel for errors
+    PK_WILD,      // wildcard or binding
+    PK_INT,       // integer literal
+    PK_CHAR,      // character literal
+    PK_BOOL,      // boolean literal (ival 0 or 1)
+    PK_TUPLE,     // tuple (one constructor)
+    PK_VARIANT,   // enum variant, identified by name
+    PK_OR,        // alternatives (subs)
+    PK_OTHER,     // a pattern shape this analysis does not model
 }
-
-// Constructor id: for int/bool/char literals, uses a synthetic per-literal id;
-// for variants the name_id; for tuples a sentinel id based on arity.
-const uint CTOR_TUPLE_BASE = 0x80000000;
-const uint CTOR_INT_BASE   = 0x40000000;
-const uint CTOR_BOOL_TRUE  = 0x40000001;
-const uint CTOR_BOOL_FALSE = 0x40000002;
-const uint CTOR_CHAR_BASE  = 0x20000000;
-const uint CTOR_WILD       = 0;        // never used as an actual ctor
 
 struct Pat
 {
     PatKind kind;
-    uint    ctor;       // constructor id (for PK_VARIANT/INT/BOOL/CHAR/TUPLE)
-    long    ival;       // for INT/CHAR literal value
-    bool    bval;       // for BOOL
-    usz     arity;      // number of sub-patterns
-    Pat**   subs;       // sub-pattern array (arity elements)
-    Node*   node;       // originating AST node (for error reporting)
+    uint    name;    // variant name id (PK_VARIANT)
+    long    ival;    // INT / CHAR value, BOOL 0 or 1
+    usz     arity;   // number of sub-patterns
+    Pat**   subs;    // sub-patterns, arity entries
 }
 
-struct Matrix
+// A matrix of rows, each row `cols` pattern pointers.
+struct Mat
 {
-    Pat*** rows;        // rows[r][c] = Pat*
-    usz    row_count;
-    usz    col_count;
-    usz    row_cap;
-    Arena* arena;
+    Pat*** rows;
+    usz    n;
+    usz    cap;
+    usz    cols;
 }
-
-struct Witness
-{
-    // Witness output: a tree of constructor+children that describes a value
-    // not covered.
-    bool    is_wild;
-    uint    ctor;
-    long    ival;
-    bool    bval;
-    usz     arity;
-    Witness** subs;
-}
-
-const usz MAX_PATS = 4096;
-const usz MAX_ROWS = 4096;
-const usz MAX_WIT  = 4096;
 
 struct Exhaust
 {
-    Arena* arena;
+    DiagBag* diags;
+    char*    file;
 
-    // Diagnostic output.
-    pfront_core::DiagBag* diags;
-    char* file;
+    bool  unsure;          // the current match could not be fully decided
+    usz   steps;           // work done on the current match
 
-    // Pools.
-    Pat[MAX_PATS] pats_arr;
-    usz  pat_count;
+    void** tracked;        // every allocation made for the current match
+    usz    tracked_n;
+    usz    tracked_cap;
 
-    Witness[MAX_WIT] wits_arr;
-    usz    wit_count;
-
-    // Per-pattern sub-pat arrays are allocated in a chunk arena; we use
-    // raw malloc for them and free everything at report() time.
-    Pat**[256] sub_pool;
-    usz    sub_pool_count;
-
-    // Stats.
-    usz    match_count;
-    usz    non_exhaustive;
-    usz    redundant_arms;
-    usz    total_arms;
+    usz match_count;
+    usz total_arms;
+    usz redundant_arms;
+    usz non_exhaustive;
+    usz unsure_matches;
 }
 
-// --- pool helpers ----------------------------------------------------------
-fn Pat* Exhaust.new_pat(Exhaust* e)
+// --- allocation -----------------------------------------------------------
+
+fn void Exhaust.keep(Exhaust* e, void* p)
 {
-    if (e.pat_count >= MAX_PATS) { return null; }
-    Pat* p = &e.pats_arr[e.pat_count++];
-    p.kind = PatKind.PK_WILD;
-    p.ctor = CTOR_WILD;
+    if (p == null) { return; }
+    if (e.tracked_n == e.tracked_cap)
+    {
+        usz ncap = e.tracked_cap == 0 ? 256 : e.tracked_cap * 2;
+        void** nt = (void**)malloc((long)(8 * ncap));
+        if (nt == null) { e.unsure = true; return; }
+        for (usz i = 0; i < e.tracked_n; i++) { nt[i] = e.tracked[i]; }
+        if (e.tracked != null) { free((void*)e.tracked); }
+        e.tracked = nt;
+        e.tracked_cap = ncap;
+    }
+    e.tracked[e.tracked_n] = p;
+    e.tracked_n = e.tracked_n + 1;
+}
+
+fn void Exhaust.release(Exhaust* e)
+{
+    for (usz i = 0; i < e.tracked_n; i++) { free(e.tracked[i]); }
+    e.tracked_n = 0;
+}
+
+fn Pat* Exhaust.mk(Exhaust* e, PatKind k, usz arity)
+{
+    Pat* p = (Pat*)malloc(Pat::size);
+    e.keep((void*)p);
+    p.kind = k;
+    p.name = 0;
     p.ival = 0;
-    p.bval = false;
-    p.arity = 0;
+    p.arity = arity;
     p.subs = null;
-    p.node = null;
+    if (arity > 0)
+    {
+        Pat** subs = (Pat**)malloc((long)(8 * arity));
+        e.keep((void*)subs);
+        for (usz i = 0; i < arity; i++) { subs[i] = null; }
+        p.subs = subs;
+    }
     return p;
 }
 
-fn Witness* Exhaust.new_wit(Exhaust* e)
+fn Pat* Exhaust.wild(Exhaust* e) { return e.mk(PatKind.PK_WILD, 0); }
+
+fn Pat** Exhaust.row(Exhaust* e, usz n)
 {
-    if (e.wit_count >= MAX_WIT) { return null; }
-    Witness* w = &e.wits_arr[e.wit_count++];
-    w.is_wild = true;
-    w.ctor = CTOR_WILD;
-    w.ival = 0;
-    w.bval = false;
-    w.arity = 0;
-    w.subs = null;
-    return w;
+    usz cap = n == 0 ? 1 : n;
+    Pat** r = (Pat**)malloc((long)(8 * cap));
+    e.keep((void*)r);
+    for (usz i = 0; i < cap; i++) { r[i] = null; }
+    return r;
 }
 
-fn Pat** Exhaust.new_subs(Exhaust* e, usz n)
-{
-    Pat** arr = (Pat**)malloc((long)(8 * n));
-    if (arr == null) { return null; }
-    for (usz i = 0; i < n; i++) { arr[i] = null; }
-    if (e.sub_pool_count < 256) { e.sub_pool[e.sub_pool_count++] = arr; }
-    return arr;
-}
+// --- matrices -------------------------------------------------------------
 
-fn Witness** Exhaust.new_wit_subs(Exhaust* e, usz n)
+fn void mat_push(Exhaust* e, Mat* m, Pat** row)
 {
-    Witness** arr = (Witness**)malloc((long)(8 * n));
-    if (arr == null) { return null; }
-    for (usz i = 0; i < n; i++) { arr[i] = null; }
-    if (e.sub_pool_count < 256) { e.sub_pool[e.sub_pool_count++] = (Pat**)arr; }
-    return arr;
-}
-
-// --- Convert AST pattern node to Pat --------------------------------------
-fn Pat* Exhaust.convert_pat(Exhaust* e, Node* n)
-{
-    if (n == null) { return e.new_pat(); }
-    Pat* p = e.new_pat();
-    if (p == null) { return null; }
-    p.node = n;
-    switch (n.kind)
+    if (m.n == m.cap)
     {
-        case Nk.N_PAT_WILDCARD:
-            p.kind = PatKind.PK_WILD;
-            return p;
-        case Nk.N_PAT_IDENT:
-            // variable binding acts as a wildcard (but captures)
-            p.kind = PatKind.PK_WILD;
-            return p;
-        case Nk.N_PAT_LITERAL:
-        {
-            p.kind = PatKind.PK_INT; // placeholder; inspect child
-            if (n.child_count >= 1)
-            {
-                Node* lit = n.children[0];
-                if (lit != null)
-                {
-                    if (lit.kind == Nk.N_EXPR_INT)
-                    {
-                        p.kind = PatKind.PK_INT;
-                        p.ctor = CTOR_INT_BASE | ((uint)lit.p.ival & 0x0FFFFFFF);
-                        p.ival = (long)lit.p.ival;
-                        p.arity = 0;
-                    }
-                    else if (lit.kind == Nk.N_EXPR_BOOL)
-                    {
-                        p.kind = PatKind.PK_BOOL;
-                        p.bval = lit.p.ival != 0;
-                        p.ctor = p.bval ? CTOR_BOOL_TRUE : CTOR_BOOL_FALSE;
-                        p.arity = 0;
-                    }
-                    else if (lit.kind == Nk.N_EXPR_CHAR)
-                    {
-                        p.kind = PatKind.PK_CHAR;
-                        p.ctor = CTOR_CHAR_BASE | ((uint)lit.p.ival & 0x00FFFFFF);
-                        p.ival = (long)lit.p.ival;
-                        p.arity = 0;
-                    }
-                    else
-                    {
-                        p.kind = PatKind.PK_WILD;
-                    }
-                }
-            }
-            return p;
-        }
-        case Nk.N_PAT_TUPLE:
-        {
-            p.kind = PatKind.PK_TUPLE;
-            p.arity = n.child_count;
-            p.ctor = CTOR_TUPLE_BASE | (uint)n.child_count;
-            p.subs = e.new_subs(n.child_count);
-            for (usz i = 0; i < n.child_count; i++)
-            {
-                p.subs[i] = e.convert_pat(n.children[i]);
-            }
-            return p;
-        }
-        case Nk.N_PAT_VARIANT:
-        {
-            p.kind = PatKind.PK_VARIANT;
-            p.ctor = n.name_id;
-            // If there is a payload (child 1 = tuple pat / single pat), arity
-            // is the payload arity.  Child 0 is the variant name path.
-            p.arity = 0;
-            if (n.child_count >= 2 && n.children[1] != null)
-            {
-                Node* pay = n.children[1];
-                if (pay.kind == Nk.N_PAT_TUPLE) { p.arity = pay.child_count; }
-                else { p.arity = 1; }
-                p.subs = e.new_subs(p.arity);
-                if (pay.kind == Nk.N_PAT_TUPLE)
-                {
-                    for (usz i = 0; i < pay.child_count; i++) { p.subs[i] = e.convert_pat(pay.children[i]); }
-                }
-                else { p.subs[0] = e.convert_pat(pay); }
-            }
-            return p;
-        }
-        case Nk.N_PAT_OR:
-        {
-            // We handle OR-pats by row-splitting at matrix-collection time;
-            // here we just tag the pat and stash its sub-pats so collect
-            // can split it.
-            p.kind = PatKind.PK_OR;
-            p.arity = n.child_count;
-            p.subs = e.new_subs(n.child_count);
-            for (usz i = 0; i < n.child_count; i++) { p.subs[i] = e.convert_pat(n.children[i]); }
-            return p;
-        }
-        default:
-            p.kind = PatKind.PK_WILD;
-            return p;
-    }
-}
-
-// --- Matrix operations -----------------------------------------------------
-fn void Matrix.init(Matrix* m, Arena* a, usz cols)
-{
-    m.arena = a;
-    m.row_count = 0;
-    m.col_count = cols;
-    m.row_cap = 64;
-    m.rows = (Pat***)malloc((long)(8 * m.row_cap));
-    for (usz i = 0; i < m.row_cap; i++) { m.rows[i] = null; }
-}
-
-fn void Matrix.add_row(Matrix* m, Pat** row)
-{
-    if (m.row_count >= m.row_cap)
-    {
-        usz nc = m.row_cap * 2;
-        Pat*** nr = (Pat***)malloc((long)(8 * nc));
-        for (usz i = 0; i < nc; i++) { nr[i] = null; }
-        for (usz i = 0; i < m.row_count; i++) { nr[i] = m.rows[i]; }
-        if (m.rows != null) { free((void*)m.rows); }
+        usz ncap = m.cap == 0 ? 8 : m.cap * 2;
+        Pat*** nr = (Pat***)malloc((long)(8 * ncap));
+        e.keep((void*)nr);
+        for (usz i = 0; i < m.n; i++) { nr[i] = m.rows[i]; }
         m.rows = nr;
-        m.row_cap = nc;
+        m.cap = ncap;
     }
-    m.rows[m.row_count++] = row;
+    m.rows[m.n] = row;
+    m.n = m.n + 1;
 }
 
-fn bool pat_is_wild(Pat* p)
+fn Mat mat_new(usz cols)
 {
-    if (p == null) { return true; }
-    return p.kind == PatKind.PK_WILD;
+    Mat m;
+    m.rows = null;
+    m.n = 0;
+    m.cap = 0;
+    m.cols = cols;
+    return m;
 }
 
-fn bool pat_ctors_compat(Pat* p, uint ctor)
-{
-    if (p == null) { return true; } // wild matches any
-    if (p.kind == PatKind.PK_WILD) { return true; }
-    if (p.kind == PatKind.PK_OR) { return false; } // handled separately
-    return p.ctor == ctor;
-}
+// --- pattern conversion ---------------------------------------------------
 
-fn usz ctor_arity(Pat* p)
+fn Pat* Exhaust.convert(Exhaust* e, Node* n)
 {
-    if (p == null) { return 0; }
-    return p.arity;
-}
-
-// Specialize matrix P to constructor c in column 0: returns new matrix.
-fn Matrix Matrix.specialize(Matrix* p, uint ctor, usz arity, Pat* cpat_any)
-{
-    Matrix out;
-    out.init(p.arena, arity + p.col_count - 1);
-    Pat** wild_row = (Pat**)malloc((long)(8 * (arity + p.col_count - 1)));
-    for (usz r = 0; r < p.row_count; r++)
+    if (n == null) { return e.mk(PatKind.PK_OTHER, 0); }
+    if (n.kind == Nk.N_PAT_WILDCARD || n.kind == Nk.N_PAT_IDENT) { return e.wild(); }
+    if (n.kind == Nk.N_PAT_LITERAL)
     {
-        Pat** row = p.rows[r];
-        if (row == null) { continue; }
-        Pat* hd = row[0];
-        if (hd.kind == PatKind.PK_WILD)
+        if (n.child_count < 1 || n.children[0] == null) { return e.mk(PatKind.PK_OTHER, 0); }
+        Node* lit = n.children[0];
+        if (lit.kind == Nk.N_EXPR_INT)
         {
-            // Wildcard: push a row with arity wildcards in col 0..arity-1,
-            // then rest of cols.
-            for (usz i = 0; i < arity + p.col_count - 1; i++) { wild_row[i] = cpat_any; }
-            for (usz i = 1; i < p.col_count; i++) { wild_row[arity + i - 1] = row[i]; }
-            out.add_row(wild_row);
+            Pat* p = e.mk(PatKind.PK_INT, 0);
+            p.ival = (long)lit.p.ival;
+            return p;
         }
-        else if (hd.kind == PatKind.PK_OR)
+        if (lit.kind == Nk.N_EXPR_CHAR)
         {
-            // OR: add one row per alternative, after specialising the alt.
-            for (usz i = 0; i < hd.arity; i++)
+            Pat* p = e.mk(PatKind.PK_CHAR, 0);
+            p.ival = (long)lit.p.ival;
+            return p;
+        }
+        if (lit.kind == Nk.N_EXPR_BOOL)
+        {
+            Pat* p = e.mk(PatKind.PK_BOOL, 0);
+            p.ival = lit.p.ival != 0 ? 1 : 0;
+            return p;
+        }
+        return e.mk(PatKind.PK_OTHER, 0);
+    }
+    if (n.kind == Nk.N_PAT_TUPLE)
+    {
+        Pat* p = e.mk(PatKind.PK_TUPLE, n.child_count);
+        for (usz i = 0; i < n.child_count; i++) { p.subs[i] = e.convert(n.children[i]); }
+        return p;
+    }
+    if (n.kind == Nk.N_PAT_VARIANT)
+    {
+        // children[0] is the variant path; children[1] an optional payload,
+        // a tuple pattern (several fields) or a single pattern.
+        Node* pay = n.child_count >= 2 ? n.children[1] : null;
+        usz arity = 0;
+        if (pay != null) { arity = pay.kind == Nk.N_PAT_TUPLE ? pay.child_count : 1; }
+        Pat* p = e.mk(PatKind.PK_VARIANT, arity);
+        p.name = n.name_id;
+        if (pay != null)
+        {
+            if (pay.kind == Nk.N_PAT_TUPLE)
             {
-                // Synthesise a row where hd is replaced by alt i.
-                Pat** nr = (Pat**)malloc((long)(8 * p.col_count));
-                nr[0] = hd.subs[i];
-                for (usz j = 1; j < p.col_count; j++) { nr[j] = row[j]; }
-                // Recurse through specialize logic for that single row.
-                // (simple approach: push directly if compat, else ignore.)
-                if (pat_ctors_compat(hd.subs[i], ctor))
-                {
-                    Pat* ch = hd.subs[i];
-                    Pat** nr2 = (Pat**)malloc((long)(8 * (arity + p.col_count - 1)));
-                    for (usz k = 0; k < ch.arity; k++) { nr2[k] = (k < ch.arity) ? ch.subs[k] : cpat_any; }
-                    for (usz k = 1; k < p.col_count; k++) { nr2[arity + k - 1] = nr[k]; }
-                    out.add_row(nr2);
-                    free((void*)nr);
-                }
-                else { free((void*)nr); }
+                for (usz i = 0; i < pay.child_count; i++) { p.subs[i] = e.convert(pay.children[i]); }
+            }
+            else { p.subs[0] = e.convert(pay); }
+        }
+        return p;
+    }
+    if (n.kind == Nk.N_PAT_OR)
+    {
+        Pat* p = e.mk(PatKind.PK_OR, n.child_count);
+        for (usz i = 0; i < n.child_count; i++) { p.subs[i] = e.convert(n.children[i]); }
+        return p;
+    }
+    return e.mk(PatKind.PK_OTHER, 0);
+}
+
+// --- constructor sets -----------------------------------------------------
+
+// The enum a match scrutinises, or null when unknown.
+fn Node* scrutinee_enum(Node* scrut)
+{
+    if (scrut == null || scrut.resolved == null) { return null; }
+    Node* d = scrut.resolved;
+    if (d.kind == Nk.N_DECL_ENUM) { return d; }
+    if (d.type_ann != null && d.type_ann.resolved != null
+        && d.type_ann.resolved.kind == Nk.N_DECL_ENUM)
+    {
+        return d.type_ann.resolved;
+    }
+    return null;
+}
+
+// Same constructor: the two heads match the same set of values.
+fn bool same_ctor(Pat* a, Pat* b)
+{
+    if (a.kind != b.kind) { return false; }
+    if (a.kind == PatKind.PK_VARIANT) { return a.name == b.name; }
+    if (a.kind == PatKind.PK_INT || a.kind == PatKind.PK_CHAR || a.kind == PatKind.PK_BOOL)
+    {
+        return a.ival == b.ival;
+    }
+    return a.kind == PatKind.PK_TUPLE;
+}
+
+// Do the distinct heads cover every constructor of the column? `uni` is the
+// enum of a top-level variant column, or null when the type is unknown.
+fn bool complete_signature(Pat** heads, usz hn, Node* uni)
+{
+    if (hn == 0) { return false; }
+    PatKind k = heads[0].kind;
+    if (k == PatKind.PK_TUPLE) { return true; }
+    if (k == PatKind.PK_BOOL)
+    {
+        bool t = false;
+        bool f = false;
+        for (usz i = 0; i < hn; i++)
+        {
+            if (heads[i].ival != 0) { t = true; } else { f = true; }
+        }
+        return t && f;
+    }
+    if (k == PatKind.PK_VARIANT)
+    {
+        if (uni == null) { return false; }
+        usz total = 0;
+        usz covered = 0;
+        for (usz v = 0; v < uni.child_count; v++)
+        {
+            Node* variant = uni.children[v];
+            if (variant == null || variant.kind != Nk.N_DECL_VARIANT) { continue; }
+            total = total + 1;
+            for (usz i = 0; i < hn; i++)
+            {
+                if (heads[i].name == variant.name_id) { covered = covered + 1; break; }
             }
         }
-        else if (pat_ctors_compat(hd, ctor))
-        {
-            Pat** nr = (Pat**)malloc((long)(8 * (arity + p.col_count - 1)));
-            for (usz k = 0; k < hd.arity; k++) { nr[k] = hd.subs[k]; }
-            for (usz k = 1; k < p.col_count; k++) { nr[arity + k - 1] = row[k]; }
-            out.add_row(nr);
-        }
+        return total > 0 && covered == total;
     }
-    free((void*)wild_row);
+    // Integers and characters are infinite domains.
+    return false;
+}
+
+// --- the algorithm --------------------------------------------------------
+
+// Append `row` to `out`, with an OR head split into one row per alternative
+// (recursively, so nested alternatives are expanded too).
+fn void Exhaust.add_expanded(Exhaust* e, Mat* out, Pat** row)
+{
+    if (row[0].kind != PatKind.PK_OR)
+    {
+        mat_push(e, out, row);
+        return;
+    }
+    Pat* alt = row[0];
+    for (usz a = 0; a < alt.arity; a++)
+    {
+        Pat** nr = e.row(out.cols);
+        for (usz c = 0; c < out.cols; c++) { nr[c] = row[c]; }
+        nr[0] = alt.subs[a];
+        e.add_expanded(out, nr);
+    }
+}
+
+fn Mat Exhaust.expand_or(Exhaust* e, Mat* p)
+{
+    Mat out = mat_new(p.cols);
+    for (usz r = 0; r < p.n; r++) { e.add_expanded(&out, p.rows[r]); }
     return out;
 }
 
-// Default matrix: keep rows whose col0 is wildcard (drop ctor rows).
-fn Matrix Matrix.default_mat(Matrix* p, Pat* wild_pat)
+// Rows whose head is `h`'s constructor, with its sub-patterns in front.
+// Wildcard rows contribute wildcards. Rows with an unknown head count as
+// unsure and are dropped, which can only over-report usefulness.
+fn Mat Exhaust.specialize(Exhaust* e, Mat* p, Pat* h)
 {
-    Matrix out;
-    out.init(p.arena, p.col_count - 1);
-    for (usz r = 0; r < p.row_count; r++)
+    usz ar = h.arity;
+    usz nc = ar + p.cols - 1;
+    Mat out = mat_new(nc);
+    for (usz r = 0; r < p.n; r++)
     {
         Pat** row = p.rows[r];
-        if (row == null) { continue; }
         Pat* hd = row[0];
-        if (hd.kind == PatKind.PK_WILD)
+        if (hd.kind == PatKind.PK_OTHER) { e.unsure = true; continue; }
+        if (hd.kind != PatKind.PK_WILD && !same_ctor(hd, h)) { continue; }
+        Pat** nr = e.row(nc);
+        for (usz k = 0; k < ar; k++)
         {
-            Pat** nr = (Pat**)malloc((long)(8 * (p.col_count - 1)));
-            for (usz k = 1; k < p.col_count; k++) { nr[k - 1] = row[k]; }
-            out.add_row(nr);
+            if (hd.kind == PatKind.PK_WILD || k >= hd.arity || hd.subs[k] == null)
+            {
+                nr[k] = e.wild();
+            }
+            else { nr[k] = hd.subs[k]; }
         }
-        else if (hd.kind == PatKind.PK_OR)
-        {
-            // For OR, we add the row only if ALL alternatives are wild, but
-            // in general OR with mixed wild/ctor is tricky. Conservative:
-            // treat OR as covering everything (false positive warning).
-            Pat** nr = (Pat**)malloc((long)(8 * (p.col_count - 1)));
-            nr[0] = wild_pat;
-            for (usz k = 2; k < p.col_count; k++) { nr[k - 1] = row[k]; }
-            out.add_row(nr);
-        }
+        for (usz c = 1; c < p.cols; c++) { nr[ar + c - 1] = row[c]; }
+        mat_push(e, &out, nr);
     }
     return out;
 }
 
-// Collect the set of head constructors appearing in column 0 of P.
-struct CtorSet
+// Default matrix: wildcard-headed rows, with the head dropped.
+fn Mat Exhaust.default_mat(Exhaust* e, Mat* p)
 {
-    uint[64] ctors;
-    usz     count;
-}
-
-fn void CtorSet.add(CtorSet* cs, uint c)
-{
-    for (usz i = 0; i < cs.count; i++) { if (cs.ctors[i] == c) { return; } }
-    if (cs.count < 64) { cs.ctors[cs.count++] = c; }
-}
-
-fn CtorSet Matrix.head_ctors(Matrix* p)
-{
-    CtorSet cs;
-    cs.count = 0;
-    for (usz r = 0; r < p.row_count; r++)
+    Mat out = mat_new(p.cols - 1);
+    for (usz r = 0; r < p.n; r++)
     {
         Pat** row = p.rows[r];
-        if (row == null) { continue; }
         Pat* hd = row[0];
-        if (hd.kind == PatKind.PK_WILD) { continue; }
-        if (hd.kind == PatKind.PK_OR)
-        {
-            for (usz i = 0; i < hd.arity; i++)
-            {
-                if (hd.subs[i] != null && hd.subs[i].kind != PatKind.PK_WILD)
-                {
-                    cs.add(hd.subs[i].ctor);
-                }
-            }
-            continue;
-        }
-        cs.add(hd.ctor);
+        if (hd.kind == PatKind.PK_OTHER) { e.unsure = true; continue; }
+        if (hd.kind != PatKind.PK_WILD) { continue; }
+        Pat** nr = e.row(p.cols - 1);
+        for (usz c = 1; c < p.cols; c++) { nr[c - 1] = row[c]; }
+        mat_push(e, &out, nr);
     }
-    return cs;
+    return out;
 }
 
-fn bool useful_q_ctor(Exhaust* e, Matrix* p, Pat* hd, Pat** q, usz qcols, Witness** out_wit)
+// Is the vector q (cols entries) useful with respect to matrix p? `uni` is
+// the enum of column 0 when that column is a top-level variant column.
+fn bool Exhaust.useful(Exhaust* e, Mat* p, Pat** q, usz cols, Node* uni)
 {
-    // Specialise P and q to c, recurse.
-    uint c = hd.ctor;
-    usz k = hd.arity;
-    Pat* wildp = e.new_pat();
-    Matrix sp = p.specialize(c, k, wildp);
-    // Build specialised q: hd.subs ++ q[1..].
-    usz newcols = k + qcols - 1;
-    Pat** sq = (Pat**)malloc((long)(8 * newcols));
-    for (usz i = 0; i < k; i++) { sq[i] = (i < hd.arity) ? hd.subs[i] : wildp; }
-    for (usz i = 1; i < qcols; i++) { sq[k + i - 1] = q[i]; }
-    Witness* sub_wit = null;
-    bool u = useful(e, &sp, sq, newcols, &sub_wit);
-    free((void*)sq);
-    if (sp.rows != null)
-    {
-        for (usz i = 0; i < sp.row_count; i++) { if (sp.rows[i] != null) free((void*)sp.rows[i]); }
-        free((void*)sp.rows);
-    }
-    if (u)
-    {
-        // Build witness: ctor c applied to sub_wit children.
-        Witness* w = e.new_wit();
-        w.is_wild = false;
-        w.ctor = c;
-        w.ival = hd.ival;
-        w.bval = hd.bval;
-        w.arity = k;
-        w.subs = e.new_wit_subs(k);
-        if (sub_wit != null)
-        {
-            for (usz i = 0; i < k; i++) { w.subs[i] = (i < sub_wit.arity) ? sub_wit.subs[i] : e.new_wit(); }
-        }
-        else { for (usz i = 0; i < k; i++) { w.subs[i] = e.new_wit(); } }
-        *out_wit = w;
-    }
-    return u;
-}
+    e.steps = e.steps + 1;
+    if (e.steps > STEP_BUDGET) { e.unsure = true; return true; }
+    if (cols == 0) { return p.n == 0; }
 
-fn bool useful_q_wild(Exhaust* e, Matrix* p, Pat** q, usz qcols, Witness** out_wit)
-{
-    CtorSet cs = p.head_ctors();
-    Pat* wildp = e.new_pat();
-    // Is there some constructor c NOT in cs that would make U(S(c,P),(_...))
-    // true? For integer/char types the answer is trivially yes (infinite
-    // domain); for bool we must check both true and false; for enum types
-    // we need the complete set. Because we don't have full type info here,
-    // we apply this rule: if the head set is empty OR includes any wildcard
-    // row that covers all, OR the type is obviously non-exhaustive (no bool,
-    // no sealed enum), we conservatively report useful-wild with a wildcard
-    // witness immediately.  That is always sound: we won't claim redundancy
-    // for a wildcard that actually matches something uncovered.
-    //
-    // For the bool case, check both constructors:
-    bool has_t = false; bool has_f = false;
-    usz variants = 0;
-    for (usz i = 0; i < cs.count; i++)
+    Pat* h = q[0];
+    if (h.kind == PatKind.PK_OR)
     {
-        if (cs.ctors[i] == CTOR_BOOL_TRUE)  { has_t = true; }
-        if (cs.ctors[i] == CTOR_BOOL_FALSE) { has_f = true; }
-        if (cs.ctors[i] >= CTOR_TUPLE_BASE) { variants++; }
-        if (cs.ctors[i] < CTOR_CHAR_BASE) { variants++; }
-    }
-    // If not both bools present AND we saw bool constructors, report the missing.
-    if ((has_t || has_f) && !(has_t && has_f))
-    {
-        Witness* w = e.new_wit();
-        w.is_wild = false;
-        w.ctor = has_t ? CTOR_BOOL_FALSE : CTOR_BOOL_TRUE;
-        w.bval = has_t ? false : true;
-        w.arity = 0;
-        w.subs = null;
-        *out_wit = w;
-        return true;
-    }
-    // Infinite domain (int/char): if there is at least one row with a
-    // non-wildcard head but no wildcard row, we can always pick a number
-    // not used as a pattern.
-    if (cs.count > 0)
-    {
-        // Check if a wildcard row exists.
-        bool has_wild = false;
-        for (usz r = 0; r < p.row_count; r++)
+        for (usz a = 0; a < h.arity; a++)
         {
-            if (p.rows[r] == null) { continue; }
-            if (p.rows[r][0].kind == PatKind.PK_WILD) { has_wild = true; break; }
-        }
-        if (!has_wild)
-        {
-            // Integer/char: witness can be a literal not present.
-            // Pick any unused i32 value (e.g. 0 if not used, else 1, ...).
-            long wv = 0;
-            for (long probe = 0; probe < 20; probe++)
-            {
-                bool used = false;
-                for (usz i = 0; i < cs.count; i++)
-                {
-                    if (cs.ctors[i] == (CTOR_INT_BASE | (uint)probe)) { used = true; break; }
-                }
-                if (!used) { wv = probe; break; }
-            }
-            Witness* w = e.new_wit();
-            w.is_wild = false;
-            w.ctor = CTOR_INT_BASE | (uint)wv;
-            w.ival = wv;
-            w.arity = 0;
-            *out_wit = w;
-            return true;
-        }
-    }
-    // Fall through to default matrix.
-    Matrix dm = p.default_mat(wildp);
-    if (dm.col_count == 0)
-    {
-        // No columns left: wildcard is useful only if matrix is empty (i.e.
-        // nothing matches the 'all values' row).
-        bool u = dm.row_count == 0;
-        if (dm.rows != null) free((void*)dm.rows);
-        if (u) { Witness* w = e.new_wit(); w.is_wild = true; *out_wit = w; }
-        return u;
-    }
-    Pat** wq = (Pat**)malloc((long)(8 * dm.col_count));
-    for (usz i = 0; i < dm.col_count; i++) { wq[i] = wildp; }
-    Witness* dw = null;
-    bool u2 = useful(e, &dm, wq, dm.col_count, &dw);
-    free((void*)wq);
-    if (dm.rows != null)
-    {
-        for (usz i = 0; i < dm.row_count; i++) { if (dm.rows[i] != null) free((void*)dm.rows[i]); }
-        free((void*)dm.rows);
-    }
-    if (u2)
-    {
-        // Combine: ctor is wild, tail is dw.
-        Witness* w = e.new_wit();
-        w.is_wild = true;
-        w.arity = dm.col_count;
-        w.subs = e.new_wit_subs(dm.col_count + 1);
-        w.subs[0] = e.new_wit();
-        if (dw != null)
-        {
-            for (usz i = 0; i < dm.col_count; i++) { w.subs[i + 1] = (dw.subs != null && i < dw.arity) ? dw.subs[i] : e.new_wit(); }
-        }
-        *out_wit = w;
-    }
-    return u2;
-}
-
-fn bool useful(Exhaust* e, Matrix* p, Pat** q, usz qcols, Witness** out_wit)
-{
-    if (out_wit != null) { *out_wit = null; }
-    if (p.row_count == 0)
-    {
-        // Empty matrix: any q is useful (nothing matches).
-        Witness* w = e.new_wit();
-        w.is_wild = true;
-        w.arity = qcols;
-        w.subs = e.new_wit_subs(qcols);
-        for (usz i = 0; i < qcols; i++)
-        {
-            Witness* c = e.new_wit();
-            if (q[i] != null && q[i].kind != PatKind.PK_WILD && q[i].kind != PatKind.PK_OR)
-            {
-                c.is_wild = false;
-                c.ctor = q[i].ctor;
-                c.ival = q[i].ival;
-                c.bval = q[i].bval;
-                c.arity = 0;
-            }
-            w.subs[i] = c;
-        }
-        if (out_wit != null) { *out_wit = w; }
-        return true;
-    }
-    if (qcols == 0) { return false; }
-    Pat* hd = q[0];
-    if (hd.kind == PatKind.PK_WILD)
-    {
-        return useful_q_wild(e, p, q, qcols, out_wit);
-    }
-    if (hd.kind == PatKind.PK_OR)
-    {
-        // OR-pattern in q: useful if ANY alternative is useful. First useful
-        // alt provides the witness.
-        for (usz i = 0; i < hd.arity; i++)
-        {
-            Pat** nq = (Pat**)malloc((long)(8 * qcols));
-            nq[0] = hd.subs[i];
-            for (usz j = 1; j < qcols; j++) { nq[j] = q[j]; }
-            Witness* w = null;
-            bool u = useful(e, p, nq, qcols, &w);
-            free((void*)nq);
-            if (u) { if (out_wit != null) *out_wit = w; return true; }
+            Pat** nq = e.row(cols);
+            nq[0] = h.subs[a];
+            for (usz c = 1; c < cols; c++) { nq[c] = q[c]; }
+            if (e.useful(p, nq, cols, uni)) { return true; }
         }
         return false;
     }
-    return useful_q_ctor(e, p, hd, q, qcols, out_wit);
+    if (h.kind == PatKind.PK_OTHER) { return true; }
+
+    Mat pe = e.expand_or(p);
+
+    if (h.kind != PatKind.PK_WILD)
+    {
+        Mat s = e.specialize(&pe, h);
+        usz nc = h.arity + cols - 1;
+        Pat** nq = e.row(nc);
+        for (usz k = 0; k < h.arity; k++) { nq[k] = h.subs[k]; }
+        for (usz c = 1; c < cols; c++) { nq[h.arity + c - 1] = q[c]; }
+        return e.useful(&s, nq, nc, null);
+    }
+
+    // Wildcard head: the distinct constructors that appear in column 0.
+    Pat*[256] heads;
+    usz hn = 0;
+    for (usz r = 0; r < pe.n; r++)
+    {
+        Pat* hd = pe.rows[r][0];
+        if (hd.kind == PatKind.PK_OTHER) { e.unsure = true; continue; }
+        if (hd.kind == PatKind.PK_WILD) { continue; }
+        bool dup = false;
+        for (usz i = 0; i < hn; i++)
+        {
+            if (same_ctor(heads[i], hd)) { dup = true; break; }
+        }
+        if (!dup && hn < MAX_HEADS) { heads[hn] = hd; hn = hn + 1; }
+    }
+
+    if (complete_signature(&heads[0], hn, uni))
+    {
+        // The wildcard is useful iff it is useful for some constructor.
+        for (usz i = 0; i < hn; i++)
+        {
+            Pat* c = heads[i];
+            Mat s = e.specialize(&pe, c);
+            usz nc = c.arity + cols - 1;
+            Pat** nq = e.row(nc);
+            for (usz k = 0; k < c.arity; k++) { nq[k] = e.wild(); }
+            for (usz k = 1; k < cols; k++) { nq[c.arity + k - 1] = q[k]; }
+            if (e.useful(&s, nq, nc, null)) { return true; }
+        }
+        return false;
+    }
+
+    // Incomplete column, or a variant column with an unknown enum: the
+    // default matrix decides. Its answer is at least as "useful" as the
+    // truth, so redundancy is never over-claimed. Missing constructors can
+    // make exhaustiveness uncertain, so an unknown enum marks the match unsure.
+    if (hn > 0 && heads[0].kind == PatKind.PK_VARIANT && uni == null) { e.unsure = true; }
+    Mat d = e.default_mat(&pe);
+    Pat** rest = e.row(cols - 1);
+    for (usz c = 1; c < cols; c++) { rest[c - 1] = q[c]; }
+    return e.useful(&d, rest, cols - 1, null);
 }
 
-// --- Top-level check for one N_EXPR_MATCH ---------------------------------
+// --- entry points ---------------------------------------------------------
+
+fn void Exhaust.init(Exhaust* e, DiagBag* d, char* f)
+{
+    e.diags = d;
+    e.file = f;
+    e.unsure = false;
+    e.steps = 0;
+    e.tracked = null;
+    e.tracked_n = 0;
+    e.tracked_cap = 0;
+    e.match_count = 0;
+    e.total_arms = 0;
+    e.redundant_arms = 0;
+    e.non_exhaustive = 0;
+    e.unsure_matches = 0;
+}
+
 fn void Exhaust.check_match(Exhaust* e, Node* m)
 {
-    if (m == null || m.kind != Nk.N_EXPR_MATCH) { return; }
+    // children[0] is the scrutinee; children[1..] are the arms. An arm's
+    // children are: pattern, optional guard, body.
+    if (m.child_count < 2) { return; }
     e.match_count = e.match_count + 1;
-    // children[0] is scrutinee, children[1..n] are arms.
-    // Each arm: child[0] = pattern, child[1] = guard (optional), child[last] = body.
-    usz arm_count = (m.child_count > 0) ? m.child_count - 1 : 0;
-    Matrix mat;
-    mat.init(e.arena, 1);
-    Pat* wildp = e.new_pat();
-    bool[64] arm_redundant;
-    for (usz a = 0; a < 64; a++) arm_redundant[a] = false;
+    Node* uni = scrutinee_enum(m.children[0]);
 
-    for (usz a = 0; a < arm_count && a < 64; a++)
+    Node*[256] redundant;
+    usz red_n = 0;
+    Mat seen = mat_new(1);
+    e.steps = 0;
+    e.unsure = false;
+
+    for (usz a = 1; a < m.child_count; a++)
     {
-        Node* arm = m.children[a + 1];
-        if (arm == null) { continue; }
-        Node* pat_node = (arm.child_count > 0) ? arm.children[0] : null;
-        Pat* pat = e.convert_pat(pat_node);
+        Node* arm = m.children[a];
+        if (arm == null || arm.child_count == 0) { continue; }
         e.total_arms = e.total_arms + 1;
-        // Is this arm useful w.r.t. the current matrix?
-        Pat** qrow = (Pat**)malloc(8);
-        qrow[0] = pat;
-        Witness* red_wit = null;
-        bool u = useful(e, &mat, qrow, 1, &red_wit);
-        if (!u)
+        Node* pat_node = arm.children[0];
+        bool guarded = arm.child_count >= 3 && arm.children[1] != null
+                       && arm.children[1].kind == Nk.N_GUARD;
+
+        Pat* pat = e.convert(pat_node);
+        Pat** q = e.row(1);
+        q[0] = pat;
+        if (!e.useful(&seen, q, 1, uni))
         {
-            // Redundant arm!
-            arm_redundant[a] = true;
+            if (red_n < 256) { redundant[red_n] = pat_node; red_n = red_n + 1; }
             e.redundant_arms = e.redundant_arms + 1;
-            if (e.diags != null && pat_node != null)
-            {
-                e.diags.add(pfront_core::Severity.SEV_WARNING, pfront_core::Phase.PH_MODULE,
-                            4121, pat_node.line, pat_node.col,
-                            "match arm is unreachable (preceded by an exhaustive set of patterns)",
-                            null, e.file);
-            }
         }
-        free((void*)qrow);
-        // Now add this arm's row(s) to the matrix, expanding OR-patterns.
-        Pat** addrow = (Pat**)malloc(8);
-        addrow[0] = pat;
-        if (pat.kind == PatKind.PK_OR)
+        // A guarded arm may fail at run time, so it covers nothing.
+        if (!guarded)
         {
-            for (usz i = 0; i < pat.arity; i++)
-            {
-                Pat** sub = (Pat**)malloc(8);
-                sub[0] = pat.subs[i];
-                mat.add_row(sub);
-            }
-            free((void*)addrow);
-        }
-        else
-        {
-            mat.add_row(addrow);
+            Pat** r = e.row(1);
+            r[0] = pat;
+            mat_push(e, &seen, r);
         }
     }
 
-    // Exhaustiveness check: add a wildcard arm and see if it's useful.
-    Pat** wild_row = (Pat**)malloc(8);
-    wild_row[0] = wildp;
-    Witness* wit = null;
-    bool is_wild_useful = useful(e, &mat, wild_row, 1, &wit);
-    free((void*)wild_row);
-    if (is_wild_useful)
+    // Exhaustiveness. `missing` true with a decided analysis is a real gap.
+    // An unsure analysis can only over-report "missing", so it is not
+    // diagnosed; and "not missing" is a proof either way, so the match is
+    // flagged NF_EXHAUSTIVE in both cases.
+    e.unsure = false;
+    Pat** wq = e.row(1);
+    wq[0] = e.wild();
+    bool missing = e.useful(&seen, wq, 1, uni);
+    if (e.unsure) { e.unsure_matches = e.unsure_matches + 1; }
+    if (!missing)
     {
+        m.flags = m.flags | pfront_core::NF_EXHAUSTIVE;
+    }
+    else if (!e.unsure)
+    {
+        m.flags = m.flags | pfront_core::NF_MATCH_INEXHAUST;
         e.non_exhaustive = e.non_exhaustive + 1;
         if (e.diags != null)
         {
-            e.diags.add(pfront_core::Severity.SEV_WARNING, pfront_core::Phase.PH_MODULE,
-                        4122, m.line, m.col,
-                        "match is not exhaustive", null, e.file);
+            e.diags.warn(Phase.PH_RESOLVE, 4011, m.line, m.col,
+                         "match is non-exhaustive", e.file);
         }
     }
 
-    // Free matrix rows.
-    if (mat.rows != null)
+    if (e.diags != null)
     {
-        for (usz i = 0; i < mat.row_count; i++) { if (mat.rows[i] != null) free((void*)mat.rows[i]); }
-        free((void*)mat.rows);
+        for (usz i = 0; i < red_n; i++)
+        {
+            e.diags.warn(Phase.PH_RESOLVE, 4013, redundant[i].line, redundant[i].col,
+                         "match arm is unreachable", e.file);
+        }
     }
+    e.release();
 }
 
 fn void Exhaust.walk(Exhaust* e, Node* n, int depth)
 {
-    if (n == null || depth > 100) { return; }
+    if (n == null || depth > 200) { return; }
     if (n.kind == Nk.N_EXPR_MATCH) { e.check_match(n); }
     for (usz i = 0; i < n.child_count; i++) { e.walk(n.children[i], depth + 1); }
 }
 
-fn void Exhaust.init(Exhaust* e, pfront_core::DiagBag* d, char* f)
-{
-    e.arena = null;
-    e.diags = d;
-    e.file = f;
-    e.pat_count = 0;
-    e.wit_count = 0;
-    for (usz i = 0; i < 256; i++) { e.sub_pool[i] = null; }
-    e.sub_pool_count = 0;
-    e.match_count = 0;
-    e.non_exhaustive = 0;
-    e.redundant_arms = 0;
-    e.total_arms = 0;
-}
-
 fn void Exhaust.run(Exhaust* e, Node* root)
 {
-    if (root == null) { return; }
     e.walk(root, 0);
 }
 
@@ -801,7 +558,5 @@ fn void Exhaust.report(Exhaust* e)
     printf("  exhaust arms      : %d\n", (int)e.total_arms);
     printf("  exhaust redundant : %d\n", (int)e.redundant_arms);
     printf("  exhaust missing   : %d\n", (int)e.non_exhaustive);
-    // Free sub-pool allocations.
-    for (usz i = 0; i < e.sub_pool_count; i++) { if (e.sub_pool[i] != null) free((void*)e.sub_pool[i]); }
-    e.sub_pool_count = 0;
+    printf("  exhaust unsure    : %d\n", (int)e.unsure_matches);
 }

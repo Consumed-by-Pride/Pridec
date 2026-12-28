@@ -10,7 +10,7 @@ A code whose message is composed at run time (into a buffer, by
 some other statement's string. `help` is the suggestion the call site
 attaches, which is what `--help`-style output prints under the message.
 
-**151 distinct codes**: 110 pass the message literally,
+**148 distinct codes**: 107 pass the message literally,
 41 compose it at run time, 34 attach a help note. A code is
 stable; the message is not a contract. Run the compiler on a
 file (`./pfrontc FILE.pie`) to see a code with its line, column,
@@ -107,9 +107,8 @@ snippet and help note.
 | 3427 | resolve | error | a `..rest` operand binds only as a call argument: write `f(a, rest)`, not `rest` alone or in a nested value | — | 1 |
 | 4001 | resolve | warning | unused binding (prefix with '_' if intentional) | — | 1 |
 | 4002 | resolve | warning | unreachable code (a previous statement always diverges) | — | 1 |
-| 4010 | resolve | warning | match may not cover every variant of this enum | — | 1 |
 | 4011 | resolve | warning | match is non-exhaustive | — | 1 |
-| 4012 | resolve | warning | match is non-exhaustive | — | 1 |
+| 4013 | resolve | warning | match arm is unreachable | — | 1 |
 | 4020 | resolve | warning | function is never called from any entry point | — | 1 |
 | 4021 | resolve | warning | unreachable statement | — | 1 |
 | 4022 | resolve | warning | function body is empty but a value is expected | — | 1 |
@@ -135,8 +134,6 @@ snippet and help note.
 | 4111 | resolve | warning | quotation has a negative stage level | — | 1 |
 | 4112 | resolve | warning | effect appears after the row tail variable | — | 1 |
 | 4120 | resolve | warning | this condition contradicts what is already known here | — | 1 |
-| 4121 | module | warning | match arm is unreachable (preceded by an exhaustive set of patterns) | — | 1 |
-| 4122 | module | warning | match is not exhaustive | — | 1 |
 | 4130 | resolve | warning | divisor may be zero on some path | — | 2 |
 | 4131 | resolve | warning | value may not fit in the target type | — | 1 |
 | 4132 | resolve | note | _(built at run time: `known_true ? "condition is always true" : "condition is always false"`)_ | — | 1 |

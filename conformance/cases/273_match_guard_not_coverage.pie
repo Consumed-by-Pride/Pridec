@@ -1,0 +1,11 @@
+-- EXPECT: lint-warn 9:7 non-exhaustive
+-- Feature 8: a guarded arm may fail at run time, so it does not cover Red.
+enum Color
+  Red
+  Green
+
+fn name : Color -> u64
+  | c ->
+      match c
+        | Red, c == Green -> 1
+        | Green -> 2

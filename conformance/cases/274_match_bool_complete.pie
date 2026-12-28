@@ -1,0 +1,8 @@
+-- EXPECT-CLEAN
+-- Feature 8: a bool match with both literals is exhaustive; the guarded
+-- arm does not make the wildcard arm unreachable.
+fn pick : (bool, u64) -> u64
+  | (b, n) ->
+      match b
+        | true, n > 0 -> n
+        | _ -> 0

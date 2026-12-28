@@ -31,6 +31,7 @@ import pfront_pureresult;
 import pfront_parse;
 import pfront_resolve;
 import pfront_ext;
+import pfront_exhaust;
 import pfront_sema;
 import pfront_flow;
 import pfront_ovf;
@@ -661,6 +662,16 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
         pfront_ext::ExhaustCheck xc;
         xc.init(diags, path);
         xc.walk(entry.ast, 0);
+
+        // Maranget usefulness: unreachable arms and non-exhaustive matches.
+        // Heap-allocated: the pattern and witness pools are large.
+        pfront_exhaust::Exhaust* mx = (pfront_exhaust::Exhaust*)malloc(pfront_exhaust::Exhaust::size);
+        if (mx != null)
+        {
+            mx.init(diags, path);
+            mx.run(entry.ast);
+            free((void*)mx);
+        }
 
         // ---- semantic analyses (SCC, visibility, usefulness, cycles) ----
         // The SCC graph carries large CSR arrays; heap-allocate it rather

@@ -1448,7 +1448,6 @@ fn void ExhaustCheck.walk(ExhaustCheck* x, Node* n, int depth)
         if (wildcard)
         {
             x.has_wildcard = x.has_wildcard + 1;
-            n.flags = n.flags | pfront_core::NF_EXHAUSTIVE;
         }
         else
         {
@@ -1475,17 +1474,9 @@ fn void ExhaustCheck.walk(ExhaustCheck* x, Node* n, int depth)
                         }
                     }
                 }
-                if (total > 0 && covered < total)
-                {
-                    x.non_exhaustive = x.non_exhaustive + 1;
-                    x.diags.warn(pfront_core::Phase.PH_RESOLVE, 4010, n.line, n.col,
-                                 "match may not cover every variant of this enum",
-                                 x.file);
-                }
-                else if (total > 0)
-                {
-                    n.flags = n.flags | pfront_core::NF_EXHAUSTIVE;
-                }
+                // Coverage is decided by pfront_exhaust (Maranget). This
+                // pass only counts, because a guarded arm is not coverage.
+                if (total > 0 && covered < total) { x.non_exhaustive = x.non_exhaustive + 1; }
             }
         }
     }

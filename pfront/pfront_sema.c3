@@ -1055,29 +1055,10 @@ fn void PatternAnalysis.check_match(PatternAnalysis* a, Node* m)
     bool missing = wildcard_useful(mp, en, 0, &res);
     if (res.depth_reached > a.depth_peak) { a.depth_peak = res.depth_reached; }
 
-    if (missing)
-    {
-        a.non_exhaustive = a.non_exhaustive + 1;
-        m.flags = m.flags | pfront_core::NF_MATCH_INEXHAUST;   // the certificate layer must not warn again
-        if (res.found_witness && res.witness_ctor != 0)
-        {
-            a.witnesses = a.witnesses + 1;
-            char* w = a.interner.text(res.witness_ctor);
-            a.diags.add(pfront_core::Severity.SEV_WARNING,
-                        pfront_core::Phase.PH_RESOLVE, 4011,
-                        m.line, m.col,
-                        "match is non-exhaustive", w, a.file);
-        }
-        else
-        {
-            a.diags.warn(pfront_core::Phase.PH_RESOLVE, 4012, m.line, m.col,
-                         "match is non-exhaustive", a.file);
-        }
-    }
-    else
-    {
-        m.flags = m.flags | pfront_core::NF_EXHAUSTIVE;
-    }
+    // Diagnosis and the NF_EXHAUSTIVE / NF_MATCH_INEXHAUST flags belong to
+    // pfront_exhaust (Maranget), which runs before this pass. This pass keeps
+    // only the arity check above and its counters.
+    if (missing) { a.non_exhaustive = a.non_exhaustive + 1; }
 }
 
 fn void PatternAnalysis.walk(PatternAnalysis* a, Node* n, int depth)

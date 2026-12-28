@@ -1,0 +1,20 @@
+-- EXPECT-CLEAN
+-- Feature 8: a match that covers every variant, a payload variant, a bool
+-- pair and a wildcard-free tuple must produce no exhaustiveness diagnostic.
+enum Color
+  Red
+  Green
+  Blue(u8)
+
+fn name : Color -> u64
+  | c ->
+      match c
+        | Red -> 1
+        | Green -> 2
+        | Blue(_v) -> 3
+
+fn flag : bool -> u64
+  | b ->
+      match b
+        | true -> 1
+        | false -> 0

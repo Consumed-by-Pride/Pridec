@@ -1,0 +1,13 @@
+-- EXPECT-COUNT: lint-warn=2
+-- Feature 8: the arm after `_` can never match (unreachable arm).
+-- The second lint-warn is the clause-level W4040 that a wildcard arm already triggers.
+enum Color
+  Red
+  Green
+
+fn name : Color -> u64
+  | c ->
+      match c
+        | Red -> 1
+        | _ -> 2
+        | Green -> 3

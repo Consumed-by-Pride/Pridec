@@ -1,0 +1,12 @@
+-- EXPECT: lint-warn 10:7 non-exhaustive
+-- Feature 8: Blue is not covered, so the match is non-exhaustive.
+enum Color
+  Red
+  Green
+  Blue
+
+fn name : Color -> u64
+  | c ->
+      match c
+        | Red -> 1
+        | Green -> 2
