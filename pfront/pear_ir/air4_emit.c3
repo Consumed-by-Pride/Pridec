@@ -258,6 +258,9 @@ struct AggField
 
 // Layout of a tuple or named record (decision 4: aggregates are not AIR
 // value types — their values are data-stack slots reached through ptr).
+const int AGG_CAP = 1024;
+const int ARR_MEMO_CAP = 512;
+
 struct AggInfo
 {
     long size;
@@ -480,7 +483,7 @@ fn long agg_size(Ctx* c, Node* tn)
 fn AggInfo* agg_build_tuple(Ctx* c, Node* ty)
 {
     if (c == null) { return null; }
-    if (c.agg_n >= 512) { return null; }
+    if (c.agg_n >= AGG_CAP) { return null; }
     AggInfo* ai = &c.agg_pool[c.agg_n];
     c.agg_n = c.agg_n + 1;
     ai.size = 0;
@@ -517,7 +520,7 @@ fn AggInfo* agg_build_decl(Ctx* c, Node* decl)
             }
         }
     }
-    if (c.agg_n >= 512 || c.agg_map_n >= 512) { return null; }
+    if (c.agg_n >= AGG_CAP || c.agg_map_n >= AGG_CAP) { return null; }
     AggInfo* ai = &c.agg_pool[c.agg_n];
     c.agg_n = c.agg_n + 1;
     c.agg_map_decl[c.agg_map_n] = decl;
@@ -586,7 +589,7 @@ fn AggInfo* agg_build_decl(Ctx* c, Node* decl)
             else
             {
                 // Multi-word payload: a packed tuple region inside the slot.
-                if (c.agg_n >= 512 || c.agg_map_n >= 512) { return ai; }
+                if (c.agg_n >= AGG_CAP || c.agg_map_n >= AGG_CAP) { return ai; }
                 AggInfo* pa = &c.agg_pool[c.agg_n];
                 c.agg_n = c.agg_n + 1;
                 pa.size = 0;
@@ -642,7 +645,7 @@ fn AggInfo* str_agg_of(Ctx* c)
 {
     if (c == null) { return null; }
     if (c.str_ai != null) { return c.str_ai; }
-    if (c.agg_n >= 512) { return null; }
+    if (c.agg_n >= AGG_CAP) { return null; }
     AggInfo* ai = &c.agg_pool[c.agg_n];
     c.agg_n = c.agg_n + 1;
     ai.size = 16;
@@ -667,7 +670,18 @@ fn AggInfo* str_agg_of(Ctx* c)
 fn AggInfo* agg_array_of(Ctx* c, TyInfo elem, long cnt)
 {
     if (c == null || cnt < 0 || cnt > 1000000) { return null; }
-    if (c.agg_n >= 512) { return null; }
+    // Equal element layouts and counts share one record: a module with many
+    // arrays of the same shape must not spend the aggregate pool on copies.
+    for (int m = 0; m < c.arr_memo_n; m++)
+    {
+        TyInfo* me = &c.arr_memo_elem[m];
+        if (c.arr_memo_cnt[m] == cnt && me.set == elem.set && me.width == elem.width &&
+            me.sg == elem.sg && me.agg == elem.agg && same(&me.air[0], &elem.air[0]))
+        {
+            return c.arr_memo_ai[m];
+        }
+    }
+    if (c.agg_n >= AGG_CAP) { return null; }
     long es = 1;
     if (elem.set)
     {
@@ -686,6 +700,13 @@ fn AggInfo* agg_array_of(Ctx* c, TyInfo elem, long cnt)
     ai.f[0].name_id = 0;
     ai.f[0].off = 0;
     ai.f[0].ty = elem;
+    if (c.arr_memo_n < ARR_MEMO_CAP)
+    {
+        c.arr_memo_ai[c.arr_memo_n] = ai;
+        c.arr_memo_elem[c.arr_memo_n] = elem;
+        c.arr_memo_cnt[c.arr_memo_n] = cnt;
+        c.arr_memo_n = c.arr_memo_n + 1;
+    }
     return ai;
 }
 
@@ -706,7 +727,7 @@ fn AggInfo* slice_agg_of(Ctx* c)
 {
     if (c == null) { return null; }
     if (c.slice_ai != null) { return c.slice_ai; }
-    if (c.agg_n >= 512) { return null; }
+    if (c.agg_n >= AGG_CAP) { return null; }
     AggInfo* ai = &c.agg_pool[c.agg_n];
     c.agg_n = c.agg_n + 1;
     ai.size = 16;
@@ -743,7 +764,7 @@ fn AggInfo* dyn_agg_of(Ctx* c, Node* iface)
         if (c.dyn_iface[i] == iface) { return c.dyn_ai[i]; }
     }
     if (c.dyn_n >= 32) { return null; }
-    if (c.agg_n >= 512) { return null; }
+    if (c.agg_n >= AGG_CAP) { return null; }
     AggInfo* ai = &c.agg_pool[c.agg_n];
     c.agg_n = c.agg_n + 1;
     ai.size = 16;
@@ -784,7 +805,7 @@ fn AggInfo* fn_agg_of(Ctx* c, Node* tfn)
         }
     }
     else if (c.fn_ai != null) { return c.fn_ai; }
-    if (c.agg_n >= 512) { return null; }
+    if (c.agg_n >= AGG_CAP) { return null; }
     AggInfo* ai = &c.agg_pool[c.agg_n];
     c.agg_n = c.agg_n + 1;
     ai.size = 16;
@@ -798,7 +819,7 @@ fn AggInfo* fn_agg_of(Ctx* c, Node* tfn)
     ai.f[1].name_id = (uint)c.names.intern((char*)"env", 3);
     ai.f[1].off = 8;
     ai.f[1].ty = ty_ptr(c, ty_unset());
-    if (tfn != null && c.agg_map_n < 512)
+    if (tfn != null && c.agg_map_n < AGG_CAP)
     {
         c.agg_map_decl[c.agg_map_n] = tfn;
         c.agg_map_ai[c.agg_map_n] = ai;
@@ -1414,14 +1435,19 @@ struct Ctx
     // Pointee records for `ptr` types (see ty_ptr); heap-side, so the emitter
     // frame cost of remembering a pointee is one pointer.
     PtrElem[1024] pe_pool;
-    AggInfo[512] agg_pool;
+    AggInfo[AGG_CAP] agg_pool;
     int agg_n;
     // Record declarations already laid out, so a recursive field
     // (`next : *ListNode`) reuses the layout instead of rebuilding it —
     // rebuilding recursed until the pool starved and later functions
     // lost their pointee.
-    Node*[512] agg_map_decl;
-    AggInfo*[512] agg_map_ai;
+    Node*[AGG_CAP] agg_map_decl;
+    AggInfo*[AGG_CAP] agg_map_ai;
+    // Memo for `[T; N]` layouts: one record per (element layout, count).
+    AggInfo*[ARR_MEMO_CAP] arr_memo_ai;
+    TyInfo[ARR_MEMO_CAP] arr_memo_elem;
+    long[ARR_MEMO_CAP] arr_memo_cnt;
+    int arr_memo_n;
     int agg_map_n;
     AggInfo* str_ai; // memoized `str` layout: (ptr, len) (decision 7)
     // `dyn I` trait-object layouts, memoized per interface declaration:
@@ -1442,6 +1468,7 @@ struct Ctx
     char[64][64] op_keys; // "Effect.op" interning: one op id per file
     int op_n;
     Node* k_pat; // the resume-continuation binder of the arm being lowered
+    int cont_inline_n; // nesting of continuation-passing calls being inlined
     int arm_n; // generated handler-arm counter
     // Rung 27 — handler specialization. While a handle body lowers, `hose_n`
     // active frames record their tags; a perform marks the innermost frame
@@ -2588,7 +2615,7 @@ fn TyInfo infer_ty(Ctx* c, Node* e)
             // an `if`/`match` (whose primary type is inferred) still knows
             // the tuple's shape.  Components that do not infer stay unset
             // and the layout is rebuilt once they are lowered.
-            if (e.child_count >= 1 && e.child_count <= 16 && c.agg_n < 512)
+            if (e.child_count >= 1 && e.child_count <= 16 && c.agg_n < AGG_CAP)
             {
                 TyInfo[16] cts;
                 for (usz i = 0; i < e.child_count; i++)
@@ -3716,6 +3743,14 @@ fn Val lower_index(Ctx* c, Node* e, char* preferred) @noinline
         // load as a `ptr`.
         Val bv = lower_val(c, base, null, null);
         if (c.err != null) { return bv; }
+        // An array value reached without an annotation (`q[0].used.ring`
+        // through a pointer field) indexes through its layout, the same
+        // way an annotated array base does; its layout is not a pointee.
+        if (bv.ty.set && bv.ty.agg != null &&
+            (bv.ty.agg.arr || is_slice_ai(c, bv.ty.agg) || is_str_ai(c, bv.ty.agg)))
+        {
+            return agg_access(c, bv, e.children[1], null, false, false, preferred, e);
+        }
         if (bv.ty.set && same(&bv.ty.air[0], "ptr"))
         {
             TyInfo idef = ty_default();
@@ -5167,6 +5202,122 @@ fn Val lower_dyn_cast(Ctx* c, Node* e, TyInfo to, char* preferred, TyInfo* exp)
     return slot;
 }
 
+// A same-module function called with the arm's resume continuation as an
+// argument (`handle ... | Ch.recv c k -> ... handler_fault_zero(k)`). A
+// continuation is not a first-class value in AIR 4; the callee runs in place,
+// its continuation parameter bound to the arm's own `k`, so `k(x)` inside it is
+// the arm's resumption exactly as if written there. Only a single-clause
+// function with simple parameter patterns is inlined.
+fn Val lower_cont_inline(Ctx* c, Node* fd, Node* e, int arg0, char* preferred, TyInfo* exp)
+{
+    if (c.cont_inline_n >= 8) { fail(c, e, (char*)"continuation passed through too many nested calls"); return val_lit(0, ty_default(), false); }
+    Node* clause = null;
+    for (usz i = 0; i < fd.child_count; i++)
+    {
+        Node* ch = fd.children[i];
+        if (ch == null || ch.kind == Nk.N_DECL_TYPEPARAM || ch.kind == Nk.N_DOC) { continue; }
+        if (ch.kind != Nk.N_CLAUSE || clause != null)
+        {
+            fail(c, e, (char*)"continuation argument needs a single-clause function");
+            return val_lit(0, ty_default(), false);
+        }
+        clause = ch;
+    }
+    if (clause == null || clause.child_count < 1)
+    {
+        fail(c, e, (char*)"continuation argument needs a function with a clause");
+        return val_lit(0, ty_default(), false);
+    }
+    Node*[MAX_PARAMS] ppat;
+    int np = 0;
+    if (clause.child_count >= 2)
+    {
+        Node* cp = clause.children[0];
+        if (clause.child_count >= 3 && clause.children[1].kind == Nk.N_GUARD)
+        {
+            fail(c, e, (char*)"guarded continuation callee is not lowered to AIR 4");
+            return val_lit(0, ty_default(), false);
+        }
+        if (cp.kind == Nk.N_PAT_TUPLE)
+        {
+            for (usz i = 0; i < cp.child_count && np < MAX_PARAMS; i++) { ppat[np] = cp.children[i]; np = np + 1; }
+        }
+        else
+        {
+            ppat[0] = cp;
+            np = 1;
+        }
+    }
+    Node* body = clause.children[clause.child_count - 1];
+    int nargs = (int)e.child_count - arg0;
+    if (nargs != np)
+    {
+        fail(c, e, (char*)"continuation call arity does not match the callee");
+        return val_lit(0, ty_default(), false);
+    }
+    Node* outer_k = c.k_pat;
+    Node* inner_k = null;
+    region_push(c);
+    for (int i = 0; i < np; i++)
+    {
+        Node* pat = ppat[i];
+        Node* arg = e.children[i + arg0];
+        bool passes_k = arg != null && arg.kind == Nk.N_EXPR_IDENT && outer_k != null && arg.resolved == outer_k;
+        if (passes_k)
+        {
+            if (pat == null || pat.kind != Nk.N_PAT_IDENT) { region_pop(c); fail(c, e, (char*)"continuation parameter must be a simple name"); return val_lit(0, ty_default(), false); }
+            inner_k = pat;
+            continue;
+        }
+        if (pat == null || pat.kind == Nk.N_PAT_WILDCARD) { continue; }
+        if (pat.kind != Nk.N_PAT_IDENT)
+        {
+            region_pop(c);
+            fail(c, e, (char*)"continuation callee parameter pattern is not lowered to AIR 4");
+            return val_lit(0, ty_default(), false);
+        }
+        TyInfo want = ty_unset();
+        Node* tn = pat.type_ann;
+        if (tn != null && ty_from_node(tn, c, &want) != 0) { want = ty_unset(); }
+        Val a = lower_val(c, arg, null, want.set ? &want : null);
+        if (c.err != null) { region_pop(c); return a; }
+        if (want.set && !coerce(c, &a, want, arg)) { region_pop(c); return val_lit(0, ty_default(), false); }
+        reg_var(c, c.names.text(pat.name_id), a);
+        if (c.err != null) { region_pop(c); return val_lit(0, ty_default(), false); }
+    }
+    c.cont_inline_n = c.cont_inline_n + 1;
+    c.k_pat = inner_k;
+    // A statement body is straight-line code: its leading statements go into
+    // the current stream and only its tail produces the value. Lowering the
+    // whole block as a value would open a join around statements that never
+    // reach it, and the continuation would land after the join's close.
+    Val bv;
+    if (body.kind == Nk.N_BLOCK && body.child_count >= 1)
+    {
+        usz nb = body.child_count;
+        for (usz bi = 0; bi + 1 < nb && c.err == null; bi++)
+        {
+            Node* st = body.children[bi];
+            if (classify(st) != 0)
+            {
+                fail(c, st, (char*)"control flow in an inlined continuation body is not lowered to AIR 4");
+                break;
+            }
+            emit_stmt(c, st);
+            if (c.terminated) { break; }
+        }
+        bv = (c.err != null) ? val_lit(0, ty_default(), false) : lower_val(c, body.children[nb - 1], preferred, exp);
+    }
+    else
+    {
+        bv = lower_val(c, body, preferred, exp);
+    }
+    c.k_pat = outer_k;
+    c.cont_inline_n = c.cont_inline_n - 1;
+    region_pop(c);
+    return bv;
+}
+
 fn Val lower_call_args(Ctx* c, Node* e, Node* callee, int arg0, char* preferred, TyInfo* exp) @noinline
 {
     if (callee == null || e.child_count < (usz)arg0)
@@ -5216,6 +5367,18 @@ fn Val lower_call_args(Ctx* c, Node* e, Node* callee, int arg0, char* preferred,
     if (callee.kind == Nk.N_EXPR_LAMBDA)
     {
         return lower_lambda_call(c, callee, e, arg0, preferred, exp);
+    }
+    // A same-module function handed the arm's continuation: run it in place.
+    if (c.k_pat != null && callee.resolved != null && callee.resolved.kind == Nk.N_DECL_FN)
+    {
+        for (usz i = (usz)arg0; i < e.child_count; i++)
+        {
+            Node* a = e.children[i];
+            if (a != null && a.kind == Nk.N_EXPR_IDENT && a.resolved == c.k_pat)
+            {
+                return lower_cont_inline(c, callee.resolved, e, arg0, preferred, exp);
+            }
+        }
     }
     // Calling a literal (`("nope")()`) is a runtime type error — trap.
     {
@@ -11041,10 +11204,18 @@ fn bool global_accessors(Ctx* c, Node* g, TyInfo* gty, char* rd, char* wr, char*
     {
         tn = g.children[0].type_ann;
     }
-    if (tn != null && (ty_from_node(tn, c, gty) != 0 || !gty.set))
+    if (tn != null)
     {
-        fail(c, g, (char*)"global type is not representable in AIR 4");
-        return false;
+        int tr = ty_from_node(tn, c, gty);
+        if (tr != 0 || !gty.set)
+        {
+            char[160] tmsg;
+            int k0 = tn.child_count > 0 && tn.children[0] != null ? (int)tn.children[0].kind : -1;
+            int k1 = tn.child_count > 1 && tn.children[1] != null ? (int)tn.children[1].kind : -1;
+            snprintf(&tmsg[0], 160, "global type is not representable in AIR 4 (type node kind %d, code %d, children %d/%d)", (int)tn.kind, tr, k0, k1);
+            fail(c, g, &tmsg[0]);
+            return false;
+        }
     }
     snprintf(rd, cap, "air4g_%s_rd", nm);
     snprintf(wr, cap, "air4g_%s_wr", nm);
@@ -12579,7 +12750,13 @@ fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
                 c.terminated = true;
                 return val_lit(0, exp != null && exp.set ? *exp : ty_default(), false);
             }
-            fail(c, e, (char*)"field access is not yet lowered to AIR 4 (aggregates need elaboration)");
+            {
+                char[240] fmsg;
+                int bk = e.child_count > 0 && e.children[0] != null ? (int)e.children[0].kind : -1;
+                int bres = e.child_count > 0 && e.children[0] != null && e.children[0].resolved != null ? (int)e.children[0].resolved.kind : -1;
+                snprintf(&fmsg[0], 240, "field access is not yet lowered to AIR 4 (aggregates need elaboration; base kind %d resolved %d)", bk, bres);
+                fail(c, e, &fmsg[0]);
+            }
             return val_lit(0, ty_default(), false);
         }
         case Nk.N_EXPR_TUPLE:
@@ -12623,7 +12800,7 @@ fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
             {
                 // No annotation: derive the layout from the lowered
                 // components so later field reads agree with the stores.
-                if (c.agg_n >= 512) { fail(c, e, (char*)"too many aggregate layouts"); return val_lit(0, ty_default(), false); }
+                if (c.agg_n >= AGG_CAP) { fail(c, e, (char*)"too many aggregate layouts"); return val_lit(0, ty_default(), false); }
                 AggInfo* ai = &c.agg_pool[c.agg_n];
                 c.agg_n = c.agg_n + 1;
                 ai.size = 0;
@@ -13794,6 +13971,41 @@ fn TyInfo declared_res_of(Ctx* c, Node* decl)
 // `let w = cap_mint(..)` gives its type to a generic parameter the same way
 // an annotated one does: the generic is inferred from a declaration, not
 // from the spelling of the call site.
+// The declared type of field `name` in the struct a type node names, looking
+// through pointers. A field reached through an index (`win[0].rcap`) carries
+// no resolved declaration, so its type comes from the base's annotation.
+fn Node* field_type_node_of(Node* ty, uint name, int depth)
+{
+    if (ty == null || depth > 8) { return null; }
+    if (ty.kind == Nk.N_TY_PTR)
+    {
+        return ty.child_count >= 1 ? field_type_node_of(ty.children[0], name, depth + 1) : null;
+    }
+    if (ty.kind == Nk.N_TY_CONSTRAINT && ty.child_count == 1)
+    {
+        return field_type_node_of(ty.children[0], name, depth + 1);
+    }
+    Node* sd = ty.kind == Nk.N_DECL_STRUCT ? ty : ty.resolved;
+    if (sd == null || sd.kind != Nk.N_DECL_STRUCT) { return null; }
+    for (usz i = 0; i < sd.child_count; i++)
+    {
+        Node* f = sd.children[i];
+        if (f != null && f.kind == Nk.N_DECL_FIELD && f.name_id == name) { return f.type_ann; }
+    }
+    return null;
+}
+
+// The element type a pointer, array, or slice type node names (`s[i]`).
+fn Node* elem_type_node_of(Node* ty)
+{
+    if (ty == null || ty.child_count < 1) { return null; }
+    if (ty.kind == Nk.N_TY_PTR || ty.kind == Nk.N_TY_ARRAY || ty.kind == Nk.N_TY_SLICE)
+    {
+        return ty.children[0];
+    }
+    return null;
+}
+
 fn Node* arg_type_node(Node* e, int depth)
 {
     if (e == null || depth > 8) { return null; }
@@ -13825,6 +14037,16 @@ fn Node* arg_type_node(Node* e, int depth)
     if (e.kind == Nk.N_EXPR_FIELD && e.resolved != null && e.resolved.kind == Nk.N_DECL_FIELD)
     {
         return e.resolved.type_ann;
+    }
+    if (e.kind == Nk.N_EXPR_FIELD && e.resolved == null && e.child_count >= 1)
+    {
+        Node* bt = arg_type_node(e.children[0], depth + 1);
+        Node* ft = field_type_node_of(bt, e.name_id, 0);
+        if (ft != null) { return ft; }
+    }
+    if (e.kind == Nk.N_EXPR_INDEX && e.child_count >= 1)
+    {
+        return elem_type_node_of(arg_type_node(e.children[0], depth + 1));
     }
     if (e.kind == Nk.N_EXPR_CALL && e.child_count >= 1 && e.children[0] != null &&
         e.children[0].resolved != null && e.children[0].resolved.kind == Nk.N_DECL_FN)
