@@ -1,0 +1,18 @@
+-- EXPECT-CLEAN
+-- Feature 6: `as _` takes its target type from the context it appears in: a
+-- return type, an annotated let, an arithmetic operand, or a later use.
+fn narrow : u64 -> u32
+  | x -> x as _
+
+fn annotated : u64 -> u32
+  | x ->
+      let y : u32 = x as _
+      y
+
+fn in_sum : u64 -> u32
+  | x -> (x as _) + 1
+
+fn widen : u8 -> i64
+  | x ->
+      let z = x as _
+      z

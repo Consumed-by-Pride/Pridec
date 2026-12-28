@@ -1,0 +1,19 @@
+-- EXPECT-CLEAN
+-- Feature 7: @size_of / @align_of / @offset_of take a type; sizeof(T) and
+-- alignof(T) keep working. The sizes come from the layout the back end uses,
+-- so the size of a record is the end of its last field (offset + size).
+struct Hdr
+    a : u8
+    b : u64
+
+fn prim_size : () -> u64
+  | () -> @size_of(u8) + @size_of(u64)
+
+fn old_form : () -> u64
+  | () -> sizeof(u16)
+
+fn align_form : () -> u64
+  | () -> @align_of(u64)
+
+fn record_end : () -> u64
+  | () -> @offset_of(Hdr, b) + @size_of(u64)

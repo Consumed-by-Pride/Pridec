@@ -1,0 +1,8 @@
+-- EXPECT-CLEAN
+-- Feature 9: a generic function is instantiated at the call site; the result
+-- has the instantiated type, so u64 arithmetic on it type-checks.
+fn id<T> : T -> T
+  | x -> x
+
+fn use_ : () -> u64
+  | () -> id(3u64) + 1

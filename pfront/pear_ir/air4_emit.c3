@@ -13377,9 +13377,14 @@ fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
             // type_ann (the parser stores the operand type there) and the
             // frontend's layout functions give the same answer any const
             // fold would. The integer adapts to the clause context (u64).
-            long s;
-            if (e.kind == Nk.N_EXPR_SIZEOF) { s = pfront_constfold::size_of_type(e.type_ann); }
-            else { s = pfront_constfold::align_of_type(e.type_ann); }
+            // Sizes come from the same layout the loads and stores use
+            // (agg_size), so `sizeof(T)` and the offsets of T's fields agree.
+            // Alignment is the natural rule on that size: 1, 2, 4 or 8.
+            long s = agg_size(c, e.type_ann);
+            if (e.kind == Nk.N_EXPR_ALIGNOF)
+            {
+                s = s <= 1 ? 1 : (s <= 2 ? 2 : (s <= 4 ? 4 : 8));
+            }
             TyInfo t = ty_unset();
             if (exp != null && exp.set) { t = *exp; }
             return val_lit((ulong)s, t, false);

@@ -1,0 +1,9 @@
+-- EXPECT: type-err 9:11 not a variant of the expected enum
+-- Feature 5: `.Variant` must name a variant of the expected enum; a name the
+-- enum does not declare is refused rather than guessed.
+enum Color
+  Red
+  Green
+
+fn bad : () -> Color
+  | () -> .Blue

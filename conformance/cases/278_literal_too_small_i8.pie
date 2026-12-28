@@ -1,0 +1,4 @@
+-- EXPECT: type-err 4:12 integer literal does not fit its type
+-- Feature 1: -129 is below the i8 minimum; the negated magnitude 129 does not fit.
+fn under8 : () -> i8
+  | () -> -129

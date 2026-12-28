@@ -1,0 +1,6 @@
+-- EXPECT-CLEAN
+-- Feature 10: a u8 index addresses an array directly; the index is zero-
+-- extended, so every value of the u8 range is a valid position for a 256
+-- element array.
+fn ix : (u8, [u64; 256]) -> u64
+  | (i, a) -> a[i]

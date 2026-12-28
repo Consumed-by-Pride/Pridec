@@ -1,0 +1,17 @@
+-- EXPECT-CLEAN
+-- Feature 1: an unsuffixed literal takes its width from context and must fit
+-- it. The largest values of each width, the signed minimum (negated), and an
+-- explicit annotation all pass.
+fn top8 : () -> u8
+  | () -> 255
+
+fn min8 : () -> i8
+  | () -> -128
+
+fn min64 : () -> i64
+  | () -> -9223372036854775808
+
+fn wide : () -> u64
+  | () ->
+      let y : u16 = 300
+      y as u64

@@ -1,0 +1,22 @@
+-- EXPECT-CLEAN
+-- Feature 5: `.Variant` takes its enum from the expected type: a return
+-- position, a typed `let`, and an argument. The lowered program is the same
+-- as the one written with the enum name.
+enum Color
+  Red
+  Green
+
+fn green : () -> Color
+  | () -> .Green
+
+fn pick : () -> Color
+  | () ->
+      let c : Color = .Red
+      c
+
+fn take : Color -> u64
+  | Red -> 1
+  | Green -> 2
+
+fn use_it : () -> u64
+  | () -> take(.Green)

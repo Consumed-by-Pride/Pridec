@@ -543,6 +543,26 @@ fn bool ob_diagnose_numeric(pfront_types::TypeTable* tt, int a, int b,
 // must be BOUND rather than merely compared -- `let mut xs : T = mk()` should
 // solve T, not just report that T is a subtype of itself. SUBTYPE second, for
 // the cases unification cannot express (never <: T, T <: top, unions).
+// Integer widening that loses no value: a narrower integer into a wider one of
+// the same signedness, or an unsigned integer into a wider signed one (u8 fits
+// i16). Narrowing and sign-changing conversions are not widening; they keep
+// needing an explicit `as`.
+fn bool ob_lossless_widening(pfront_types::TypeTable* tt, int a, int b)
+{
+    int ra = tt.find(a);
+    int rb = tt.find(b);
+    if ((usz)ra >= tt.count || (usz)rb >= tt.count) { return false; }
+    pfront_types::TyNode* na = &tt.nodes[ra];
+    pfront_types::TyNode* nb = &tt.nodes[rb];
+    if (na.kind != pfront_types::TyKind.TY_INT || nb.kind != pfront_types::TyKind.TY_INT)
+    {
+        return false;
+    }
+    if (na.bits > nb.bits) { return false; }
+    if (na.is_signed == nb.is_signed) { return true; }
+    return !na.is_signed && nb.is_signed && nb.bits > na.bits;
+}
+
 fn void ObligationSet.solve_subtype(ObligationSet* s, int id)
 {
     Obligation* o = &s.obls[id];
@@ -609,6 +629,17 @@ fn void ObligationSet.solve_subtype(ObligationSet* s, int id)
      naming the algebra. UNKNOWN and SKIP leave everything as it was.
     */
     char* theory_reason = null;
+    // Lossless integer widening is a subtype. The emitter extends the value to
+    // the wider type (fit_to: zext for an unsigned source, sext for a signed).
+    if (u != pfront_types::UnifyResult.UNIFY_OK && ob_lossless_widening(tt, o.a, o.b))
+    {
+        s.commit_trail();
+        o.solved = true;
+        o.fail = ObFail.OB_OK;
+        o.epoch = s.epoch;
+        s.solved = s.solved + 1;
+        return;
+    }
     ObFail f = ob_from_unify(u);
     if (s.bridge != null)
     {

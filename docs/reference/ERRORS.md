@@ -10,7 +10,7 @@ A code whose message is composed at run time (into a buffer, by
 some other statement's string. `help` is the suggestion the call site
 attaches, which is what `--help`-style output prints under the message.
 
-**148 distinct codes**: 107 pass the message literally,
+**151 distinct codes**: 110 pass the message literally,
 41 compose it at run time, 34 attach a help note. A code is
 stable; the message is not a contract. Run the compiler on a
 file (`./pfrontc FILE.pie`) to see a code with its line, column,
@@ -51,6 +51,9 @@ snippet and help note.
 | 3103 | resolve | advisory | tuple index is past the end of the tuple | — | 1 |
 | 3104 | resolve | advisory | _(built at run time: `&mb[0]`)_ | — | 3 |
 | 3105 | resolve | advisory | _(built at run time: `&mb[0]`)_ | — | 1 |
+| 3106 | resolve | error | integer literal does not fit its type | — | 1 |
+| 3107 | resolve | error | cast target type could not be inferred | — | 2 |
+| 3108 | resolve | error | `.Variant` needs an expected enum type | — | 2 |
 | 3200 | resolve | error | quotation nesting exceeds the maximum stage level | — | 1 |
 | 3201 | resolve | error | splice appears outside a quotation | a splice `~e` may only occur inside `<...>` or a box | 1 |
 | 3202 | resolve | error | cross-stage variable escape | capture it in a box environment, or splice it with `~` | 1 |

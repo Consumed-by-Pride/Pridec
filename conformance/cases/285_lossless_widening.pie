@@ -1,0 +1,16 @@
+-- EXPECT-CLEAN
+-- Feature 10: an integer widens to a wider integer of the same signedness,
+-- or an unsigned integer widens to a wider signed one, with no `as`.
+fn to_u64 : u8 -> u64
+  | x -> x
+
+fn to_u32 : u16 -> u32
+  | x ->
+      let y : u32 = x
+      y
+
+fn to_i64 : i8 -> i64
+  | x -> x
+
+fn unsigned_to_signed : u8 -> i16
+  | x -> x

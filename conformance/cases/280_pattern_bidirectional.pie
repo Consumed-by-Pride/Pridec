@@ -1,0 +1,16 @@
+-- EXPECT-CLEAN
+-- Feature 3: patterns are checked against the scrutinee type. A payload
+-- variant binds its field with the field's type, and literal patterns of the
+-- scrutinee's width are accepted.
+enum Opt
+  Some(u64)
+  None
+
+fn val : Opt -> u64
+  | Some(x) -> x
+  | None -> 0
+
+fn small : u8 -> u64
+  | 0 -> 10
+  | 255 -> 20
+  | _ -> 30

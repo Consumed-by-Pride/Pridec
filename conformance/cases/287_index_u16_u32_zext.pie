@@ -1,0 +1,8 @@
+-- EXPECT-CLEAN
+-- Feature 10: u16 and u32 indices are zero-extended to the address width, the
+-- same as u8, so the index keeps its unsigned value when it is used.
+fn ix16 : (u16, [u64; 256]) -> u64
+  | (i, a) -> a[i]
+
+fn ix32 : (u32, [u64; 256]) -> u64
+  | (i, a) -> a[i]

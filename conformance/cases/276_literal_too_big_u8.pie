@@ -1,0 +1,4 @@
+-- EXPECT: type-err 4:11 integer literal does not fit its type
+-- Feature 1: 300 does not fit u8. It used to be truncated without a diagnostic.
+fn over8 : () -> u8
+  | () -> 300

@@ -1,0 +1,5 @@
+-- EXPECT: type-err 5:15 integer width differs
+-- Feature 10: @int(...) makes an integer conversion checked: narrowing is an
+-- error even in permissive mode, where a plain mismatch is only advisory.
+fn narrow : u64 -> u8
+  | x -> @int(x)

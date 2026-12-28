@@ -1,0 +1,8 @@
+-- EXPECT: type-err 8:12 must be a primitive type
+-- Feature 6: `as _` takes its target from context, but only a primitive can be
+-- the target of a cast; a record target is refused where the hole is solved.
+struct P
+  a : u8
+
+fn f : u64 -> P
+  | x -> x as _

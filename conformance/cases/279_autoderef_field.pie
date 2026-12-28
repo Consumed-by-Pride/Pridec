@@ -1,0 +1,17 @@
+-- EXPECT-CLEAN
+-- Feature 2: `.field` through a pointer reads the pointee's field without an
+-- explicit deref, both for a read and for a write through the pointer.
+struct Pt
+    x : u64
+    y : u64
+
+fn getx : *Pt -> u64
+  | p -> p.x
+
+fn sum : *Pt -> u64
+  | p -> p.x + p.y
+
+fn bump : *mut Pt -> u64
+  | p ->
+      p.y = 9
+      p.y

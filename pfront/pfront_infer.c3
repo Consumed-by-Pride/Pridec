@@ -387,7 +387,7 @@ fn void Inferencer.report_mismatch_in(Inferencer* inf, Node* at, Node* construct
     */
     if (have_reason || have_path)
     {
-        if (inf.strict)
+        if (inf.strict || (at != null && (at.flags & pfront_core::NF_STRICT_INT) != 0))
         {
             inf.diags.error_hint(pfront_core::Phase.PH_RESOLVE, 3100, at.line, at.col,
                                  &inf.composed_buf[0], &inf.found_buf[0], inf.file);
@@ -397,7 +397,7 @@ fn void Inferencer.report_mismatch_in(Inferencer* inf, Node* at, Node* construct
                                 &inf.composed_buf[0], &inf.found_buf[0], inf.file);
         return;
     }
-    if (inf.strict)
+    if (inf.strict || (at != null && (at.flags & pfront_core::NF_STRICT_INT) != 0))
     {
         inf.diags.error_hint(pfront_core::Phase.PH_RESOLVE, 3100, at.line, at.col,
                              mt, &inf.found_buf[0], inf.file);
@@ -1257,7 +1257,9 @@ fn int Inferencer.infer_inner(Inferencer* inf, Node* e)
         case N_EXPR_CAST:
         {
             inf.infer(e.child(0));
-            if (e.type_ann != null) { return inf.map_type(e.type_ann); }
+            // `as _`: the target is whatever the context solves to. The hole is
+            // written back after solving (resolve_cast_holes).
+            if (e.type_ann != null && e.type_ann.kind != Nk.N_TY_INFER) { return inf.map_type(e.type_ann); }
             return inf.tt.fresh_var(false);
         }
 
@@ -1658,10 +1660,21 @@ fn int Inferencer.infer_inner(Inferencer* inf, Node* e)
             return inf.tt.t_unit;
         }
 
+        case N_EXPR_ELIDED_VARIANT:
+        {
+            // Reached only where no expected type reached it (check_in rewrites
+            // it when there is one).
+            inf.diags.error_hint(pfront_core::Phase.PH_RESOLVE, 3108, e.line, e.col,
+                                 "`.Variant` needs an expected enum type", null, inf.file);
+            return inf.tt.t_error;
+        }
+
         case N_EXPR_SIZEOF:
         case N_EXPR_ALIGNOF:
         case N_EXPR_OFFSETOF:
-            return inf.tt.t_u64;
+            // An integer literal of unknown width (?IntLit): context picks the
+            // width, and it defaults like any other unsuffixed literal.
+            return inf.tt.fresh_var(true);
 
         case N_EXPR_TRANSMUTE:
         {
@@ -2436,6 +2449,8 @@ fn int Inferencer.infer_arg_for(Inferencer* inf, Node* e, int expected)
             return inf.check(e, expected);
         }
     }
+    // `.Variant` as an argument takes its enum from the parameter type.
+    if (e.kind == Nk.N_EXPR_ELIDED_VARIANT) { return inf.check(e, expected); }
     bool unsuffixed = (e.kind == Nk.N_EXPR_INT && e.p.width == 0)
                    || (e.kind == Nk.N_EXPR_FLOAT && !inf.float_suffixed(e));
     if (!unsuffixed) { return inf.infer(e); }
@@ -2451,6 +2466,19 @@ fn int Inferencer.infer_arg_for(Inferencer* inf, Node* e, int expected)
 }
 
 // ── Checking direction ──────────────────────────────────────────────────────
+// Does an unsuffixed integer literal fit an integer type of `bits` width? A
+// negated literal may reach the signed minimum magnitude 2^(bits-1).
+fn bool literal_fits(ulong value, int bits, bool is_signed, bool negated)
+{
+    if (bits >= 64)
+    {
+        return !is_signed || value <= (negated ? 9223372036854775808 : 9223372036854775807);
+    }
+    ulong limit = is_signed ? ((ulong)1 << (ulong)(bits - 1)) : (((ulong)1 << (ulong)bits) - 1);
+    if (is_signed && !negated) { limit = limit - 1; }
+    return value <= limit;
+}
+
 fn int Inferencer.check(Inferencer* inf, Node* e, int expected)
 {
     return inf.check_in(e, e, expected);
@@ -2464,6 +2492,50 @@ fn int Inferencer.check_in(Inferencer* inf, Node* e, Node* construct, int expect
     if (e == null) { return inf.tt.t_error; }
     if (expected == pfront_types::NO_TYPE) { return inf.infer(e); }
 
+    // `.Variant` takes its enum from the expected type. It becomes the same
+    // identifier a bare variant name produces, bound to that variant.
+    if (e.kind == Nk.N_EXPR_ELIDED_VARIANT)
+    {
+        int vr = inf.tt.find(expected);
+        Node* en = null;
+        if (inf.tt.nodes[vr].kind == TyKind.TY_NAMED && inf.tt.nodes[vr].decl != null
+            && inf.tt.nodes[vr].decl.kind == Nk.N_DECL_ENUM)
+        {
+            en = inf.tt.nodes[vr].decl;
+        }
+        Node* found = null;
+        if (en != null)
+        {
+            for (usz i = 0; i < en.child_count && found == null; i++)
+            {
+                Node* v = en.children[i];
+                if (v != null && v.kind == Nk.N_DECL_VARIANT && v.name_id == e.name_id) { found = v; }
+            }
+        }
+        if (found == null)
+        {
+            inf.diags.error_hint(pfront_core::Phase.PH_RESOLVE, 3108, e.line, e.col,
+                                 "`.Variant` is not a variant of the expected enum type", null, inf.file);
+            return expected;
+        }
+        e.kind = Nk.N_EXPR_IDENT;
+        e.resolved = found;
+        return inf.check_in(e, construct, expected);
+    }
+    // A negated unsuffixed literal takes its type from the literal. Passing the
+    // expected type down is what lets the literal's range check see the sign.
+    if (e.kind == Nk.N_EXPR_UNARY && e.p.op == (int)Tk.TOKEN_MINUS && e.child_count == 1
+        && e.children[0] != null && e.children[0].kind == Nk.N_EXPR_INT && e.children[0].p.width == 0)
+    {
+        int ner = inf.tt.find(expected);
+        TyKind nk = inf.tt.nodes[ner].kind;
+        if (nk == TyKind.TY_INT || nk == TyKind.TY_VAR)
+        {
+            inf.check_in(e.children[0], e.children[0], expected);
+            inf.cache_type(e, expected);
+            return expected;
+        }
+    }
     // Literals adopt the expected type directly when it is compatible; this is
     // the whole point of the checking direction.
     if (e.kind == Nk.N_EXPR_INT && e.p.width == 0)
@@ -2472,6 +2544,15 @@ fn int Inferencer.check_in(Inferencer* inf, Node* e, Node* construct, int expect
         TyKind k = inf.tt.nodes[er].kind;
         if (k == TyKind.TY_INT || k == TyKind.TY_FLOAT || k == TyKind.TY_VAR)
         {
+            // A literal must fit the width it adopts.
+            if (k == TyKind.TY_INT && !literal_fits(e.p.ival, inf.tt.nodes[er].bits,
+                                                    inf.tt.nodes[er].is_signed,
+                                                    (e.flags & pfront_core::NF_NEGATED_LITERAL) != 0))
+            {
+                inf.diags.error_hint(pfront_core::Phase.PH_RESOLVE, 3106, e.line, e.col,
+                                     "integer literal does not fit its type",
+                                     null, inf.file);
+            }
             inf.cache_type(e, expected);
             inf.exprs_typed = inf.exprs_typed + 1;
             return expected;
@@ -2843,6 +2924,58 @@ fn void Inferencer.run(Inferencer* inf, Node* root)
               || d.kind == Nk.N_DECL_STATIC) { inf.infer_stmt(d); }
     }
     inf.defaulted = inf.tt.default_numeric_vars();
+    inf.resolve_cast_holes(root, 0);
+}
+
+// `e as _` takes its target from context. After solving, the hole's type is
+// written back into the annotation as a primitive name, so every later stage
+// reads an ordinary cast. A target that is not a primitive is refused.
+fn void Inferencer.resolve_cast_holes(Inferencer* inf, Node* n, int depth)
+{
+    if (n == null || depth > 400) { return; }
+    if (n.kind == Nk.N_EXPR_CAST && n.type_ann != null && n.type_ann.kind == Nk.N_TY_INFER)
+    {
+        int t = inf.cached_type(n);
+        bool done = false;
+        if (t != pfront_types::NO_TYPE)
+        {
+            int r = inf.tt.find(t);
+            TyKind k = inf.tt.nodes[r].kind;
+            int bits = inf.tt.nodes[r].bits;
+            bool sg = inf.tt.nodes[r].is_signed;
+            uint name = 0;
+            if (k == TyKind.TY_BOOL) { name = inf.interner.intern("bool", 4); }
+            else if (k == TyKind.TY_FLOAT && bits == 32) { name = inf.interner.intern("f32", 3); }
+            else if (k == TyKind.TY_FLOAT && bits == 64) { name = inf.interner.intern("f64", 3); }
+            else if (k == TyKind.TY_INT)
+            {
+                if (bits == 8)  { name = sg ? inf.interner.intern("i8", 2)   : inf.interner.intern("u8", 2); }
+                if (bits == 16) { name = sg ? inf.interner.intern("i16", 3)  : inf.interner.intern("u16", 3); }
+                if (bits == 32) { name = sg ? inf.interner.intern("i32", 3)  : inf.interner.intern("u32", 3); }
+                if (bits == 64) { name = sg ? inf.interner.intern("i64", 3)  : inf.interner.intern("u64", 3); }
+            }
+            if (name != 0)
+            {
+                n.type_ann.kind = Nk.N_TY_NAME;
+                n.type_ann.name_id = name;
+                done = true;
+            }
+        }
+        if (!done)
+        {
+            if (t == pfront_types::NO_TYPE)
+            {
+                inf.diags.error_hint(pfront_core::Phase.PH_RESOLVE, 3107, n.line, n.col,
+                                     "cast target type could not be inferred", null, inf.file);
+            }
+            else
+            {
+                inf.diags.error_hint(pfront_core::Phase.PH_RESOLVE, 3107, n.line, n.col,
+                                     "`as _` target must be a primitive type", null, inf.file);
+            }
+        }
+    }
+    for (usz i = 0; i < n.child_count; i++) { inf.resolve_cast_holes(n.children[i], depth + 1); }
 }
 
 fn void Inferencer.report(Inferencer* inf)

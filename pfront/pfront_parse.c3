@@ -2495,6 +2495,12 @@ fn Node* Parser.parse_unary(Parser* p)
         {
             p.advance();
             Node* operand = p.parse_unary();
+            // `-128` as i8: the literal alone is one past the maximum, so the
+            // literal carries the sign and the checker lets it reach the minimum.
+            if (t.type == Tk.TOKEN_MINUS && operand != null && operand.kind == Nk.N_EXPR_INT)
+            {
+                operand.flags = operand.flags | pfront_core::NF_NEGATED_LITERAL;
+            }
             Node* n = p.mk_at(Nk.N_EXPR_UNARY, t);
             n.p.op = (int)t.type;
             p.add(n, operand);
@@ -3086,6 +3092,37 @@ fn Node* Parser.parse_literal(Parser* p)
     }
 }
 
+// The `(Type, field)` operands of offset_of, after the keyword or `@offset_of`
+// has been consumed. `t` is the token the node is positioned at.
+fn Node* Parser.parse_offsetof_args(Parser* p, Tok t)
+{
+    Node* n = p.mk_at(Nk.N_EXPR_OFFSETOF, t);
+    p.expect(Tk.TOKEN_LPAREN, 1043, "expected '(' after offset_of");
+    n.type_ann = p.parse_type();
+    p.expect(Tk.TOKEN_COMMA, 1043, "expected ',' in offset_of");
+    Tok f = p.cur();
+    if (p.expect(Tk.TOKEN_IDENT, 1043, "expected a field name in offset_of"))
+    {
+        n.name_id = p.interner.intern(f.start, f.len);
+        n.p.sptr = f.start;
+        n.p.slen = f.len;
+    }
+    p.expect(Tk.TOKEN_RPAREN, 1043, "expected ')' after offset_of");
+    return n;
+}
+
+// Does the token's source text equal `s`?
+fn bool tok_text_is(Tok t, char* s)
+{
+    usz i = 0;
+    while (s[i] != 0)
+    {
+        if (i >= t.len || t.start[i] != s[i]) { return false; }
+        i = i + 1;
+    }
+    return i == t.len;
+}
+
 fn Node* Parser.parse_primary(Parser* p)
 {
     Tok t = p.cur();
@@ -3481,19 +3518,76 @@ fn Node* Parser.parse_primary(Parser* p)
         case TOKEN_KW_OFFSETOF:
         {
             p.advance();
-            Node* n = p.mk_at(Nk.N_EXPR_OFFSETOF, t);
-            p.expect(Tk.TOKEN_LPAREN, 1043, "expected '(' after offset_of");
-            n.type_ann = p.parse_type();
-            p.expect(Tk.TOKEN_COMMA, 1043, "expected ',' in offset_of");
-            Tok f = p.cur();
-            if (p.expect(Tk.TOKEN_IDENT, 1043, "expected a field name in offset_of"))
+            return p.parse_offsetof_args(t);
+        }
+
+        case TOKEN_DOT:
+        {
+            // `.Variant`: a variant whose enum the context supplies.
+            Tok nm = p.peek(1);
+            if (nm.type == Tk.TOKEN_TYPEVAR || nm.type == Tk.TOKEN_IDENT)
             {
-                n.name_id = p.interner.intern(f.start, f.len);
-                n.p.sptr = f.start;
-                n.p.slen = f.len;
+                p.advance();
+                p.advance();
+                Node* ev = p.mk_at(Nk.N_EXPR_ELIDED_VARIANT, t);
+                ev.name_id = p.intern_tok(nm);
+                ev.p.sptr = nm.start;
+                ev.p.slen = nm.len;
+                return ev;
             }
-            p.expect(Tk.TOKEN_RPAREN, 1043, "expected ')' after offset_of");
-            return n;
+            p.err(1050, "expected an expression");
+            p.advance();
+            return p.mk_error(t);
+        }
+
+        case TOKEN_AT:
+        {
+            // `@size_of(T)`, `@align_of(T)`, `@offset_of(T, f)`: builtin
+            // spellings of the sizeof/alignof/offset_of nodes. Any other `@`
+            // in expression position is still an error.
+            Tok nm = p.peek(1);
+            if (nm.type == Tk.TOKEN_IDENT && tok_text_is(nm, "size_of"))
+            {
+                p.advance();
+                p.advance();
+                Node* n = p.mk_at(Nk.N_EXPR_SIZEOF, t);
+                p.expect(Tk.TOKEN_LPAREN, 1043, "expected '(' after @size_of");
+                n.type_ann = p.parse_type();
+                p.expect(Tk.TOKEN_RPAREN, 1043, "expected ')' after @size_of operand");
+                return n;
+            }
+            if (nm.type == Tk.TOKEN_IDENT && tok_text_is(nm, "align_of"))
+            {
+                p.advance();
+                p.advance();
+                Node* n = p.mk_at(Nk.N_EXPR_ALIGNOF, t);
+                p.expect(Tk.TOKEN_LPAREN, 1043, "expected '(' after @align_of");
+                n.type_ann = p.parse_type();
+                p.expect(Tk.TOKEN_RPAREN, 1043, "expected ')' after @align_of operand");
+                return n;
+            }
+            if (nm.type == Tk.TOKEN_IDENT && tok_text_is(nm, "int"))
+            {
+                // `@int(e)`: the operand must convert to its context without
+                // loss, and an integer mismatch is an error even in permissive
+                // mode. The operand is the expression itself, flagged.
+                p.advance();
+                p.advance();
+                p.expect(Tk.TOKEN_LPAREN, 1043, "expected '(' after @int");
+                Node* inner = p.parse_expr();
+                p.expect(Tk.TOKEN_RPAREN, 1043, "expected ')' after @int operand");
+                if (inner != null) { inner.flags = inner.flags | pfront_core::NF_STRICT_INT; }
+                return inner;
+            }
+            if (nm.type == Tk.TOKEN_KW_OFFSETOF)
+            {
+                p.advance();
+                p.advance();
+                return p.parse_offsetof_args(t);
+            }
+            p.err(1050, "expected an expression");
+            p.advance();
+            return p.mk_error(t);
         }
 
         case TOKEN_KW_TRANSMUTE:

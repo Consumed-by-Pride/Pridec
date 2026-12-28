@@ -1,0 +1,4 @@
+-- EXPECT: type-err 4:11 integer literal does not fit its type
+-- Feature 1: 128 is one past the i8 maximum; only a negated literal may reach -128.
+fn over8 : () -> i8
+  | () -> 128

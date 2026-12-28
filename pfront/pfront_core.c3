@@ -80,6 +80,8 @@ const uint NF_OPENROW     = 67108864; // structural record with a row tail: `{ x
 const uint NF_HND_INERT   = 134217728; // handle site whose body cannot perform any handled op (theory_cps census; air_low elides the handler)
 const uint NF_HND_PERFORMS = 268435456; // handle site whose body CAN perform a handled op (theory_cps census; pairs with NF_HND_INERT for the cross-model check)
 const uint NF_MATCH_INEXHAUST = 536870912; // match already diagnosed non-exhaustive (pfront_sema): the theory certificate must not repeat it
+const uint NF_NEGATED_LITERAL = 1073741824; // integer literal that is the operand of unary minus: may reach its type's minimum magnitude
+const uint NF_STRICT_INT = 2147483648; // operand of `@int(...)`: an integer mismatch is an error even in permissive mode
 
 // ── AST vocabulary ──────────────────────────────────────────────────────────
 // Grouped so range checks (is_decl / is_expr / is_pattern / is_type) are
@@ -308,6 +310,14 @@ enum NodeKind : int
      the enum like every late kind.
     */
     N_TY_ANYTYPE,
+
+    /*
+     `.Variant` with the enum left to the context (feature 5). The parser emits
+     it with the variant name; the checker rewrites it into an ordinary
+     identifier bound to that variant of the expected enum, so no later pass
+     sees this kind. Appended at the END of the enum.
+    */
+    N_EXPR_ELIDED_VARIANT,
 
     N_KIND_COUNT
 }
@@ -1277,6 +1287,7 @@ fn char* kind_name(NodeKind k)
         case N_EXPR_UNARY:     return "unary";
         case N_EXPR_CALL:      return "call";
         case N_EXPR_GENERIC_CALL: return "generic-call";
+        case N_EXPR_ELIDED_VARIANT: return "elided-variant";
         case N_EXPR_METHOD:    return "method";
         case N_EXPR_FIELD:     return "field-access";
         case N_EXPR_INDEX:     return "index";

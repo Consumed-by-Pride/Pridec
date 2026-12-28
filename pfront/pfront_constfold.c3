@@ -815,97 +815,22 @@ fn bool is_terminator(Node* n)
 // compute sizes conservatively based on the type's kind. Real layout (with
 // padding and alignment) will be done by the backend; the AST-stage answer
 // is a useful approximation for code that uses sizeof in array sizes.
-fn long size_of_type(Node* tn)
-{
-    if (tn == null) { return 8; }
-    switch (tn.kind)
-    {
-        case N_TY_UNIT:     return 0;
-        case N_TY_BOTTOM:   return 0;
-        case N_EXPR_BOOL:   return 1;
-        case N_TY_NAME:
-        case N_TY_PATH:
-            return 8;
-        case N_TY_PTR:
-        case N_TY_REF:      return 8;
-        case N_TY_ARRAY:
-        {
-            if (tn.child_count >= 2)
-            {
-                long elem = size_of_type(tn.children[0]);
-                Node* snd = tn.children[1];
-                long cnt = 1;
-                if (snd != null && snd.kind == N_EXPR_INT) { cnt = (long)snd.p.ival; }
-                return elem * cnt;
-            }
-            return 0;
-        }
-        case N_TY_SLICE:    return 16;
-        case N_TY_TUPLE:
-        {
-            long total = 0;
-            for (usz i = 0; i < tn.child_count; i++)
-            {
-                total = total + size_of_type(tn.children[i]);
-            }
-            return total;
-        }
-        case N_TY_FN:       return 8;
-        default:            return 8;
-    }
-}
-
-fn long align_of_type(Node* tn)
-{
-    if (tn == null) { return 8; }
-    long s = size_of_type(tn);
-    if (s <= 1) return 1;
-    if (s <= 2) return 2;
-    if (s <= 4) return 4;
-    return 8;
-}
-
+// sizeof/alignof/offset_of are not folded here. Their values depend on the
+// layout the back end uses (fields are laid out in declaration order and
+// named types are sized from their declarations), and only the back end
+// holds that layout. The folder leaves these nodes for it.
 fn Node* Folder.fold_sizeof(Folder* f, Node* n)
 {
-    if (n.type_ann == null) { return null; }
-    long s = size_of_type(n.type_ann);
-    f.changed = true;
-    f.folded = f.folded + 1;
-    return f.make_int(n, s);
+    return null;
 }
 
 fn Node* Folder.fold_alignof(Folder* f, Node* n)
 {
-    if (n.type_ann == null) { return null; }
-    long a = align_of_type(n.type_ann);
-    f.changed = true;
-    f.folded = f.folded + 1;
-    return f.make_int(n, a);
+    return null;
 }
 
 fn Node* Folder.fold_offsetof(Folder* f, Node* n)
 {
-    if (n.child_count < 2 || n.type_ann == null) { return null; }
-    Node* tgt = n.type_ann;
-    Node* field = n.children[1];
-    if (field == null) { return null; }
-    uint fname = field.name_id;
-    long off = 0;
-    if (tgt.kind == N_TY_TUPLE)
-    {
-        for (usz i = 0; i < tgt.child_count; i++)
-        {
-            Node* c = tgt.children[i];
-            if (c == null) { continue; }
-            if (c.name_id == fname && fname != 0)
-            {
-                f.changed = true;
-                f.folded = f.folded + 1;
-                return f.make_int(n, off);
-            }
-            off = off + size_of_type(c);
-        }
-    }
     return null;
 }
 

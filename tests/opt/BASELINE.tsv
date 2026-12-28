@@ -187,7 +187,17 @@ conformance/cases/260_lint_self_assign.pie	1	1	0	0	0	0	0	0
 conformance/cases/261_lint_const_condition.pie	1	1	0	0	0	0	0	0
 conformance/cases/262_clean_identities.pie	1	1	0	0	0	0	0	0
 conformance/cases/26_mutate_immutable.pie	0	0	0	0	0	0	0	0
+conformance/cases/275_literal_fits_context.pie	0	0	0	0	0	0	0	0
+conformance/cases/279_autoderef_field.pie	11	10	0	0	0	0	0	0
 conformance/cases/27_assign_type_mismatch.pie	0	0	0	0	0	0	0	0
+conformance/cases/280_pattern_bidirectional.pie	10	10	0	0	0	0	0	0
+conformance/cases/281_generic_identity_u64.pie	2	0	0	0	0	0	0	0
+conformance/cases/282_index_u8_zero_extend.pie	5	3	1	0	1	0	0	0
+conformance/cases/283_cast_hole_from_context.pie	5	5	0	0	0	0	0	0
+conformance/cases/284_sizeof_builtin_forms.pie	2	0	0	0	0	0	0	0
+conformance/cases/285_lossless_widening.pie	4	4	0	0	0	0	0	0
+conformance/cases/287_index_u16_u32_zext.pie	10	8	2	0	2	0	0	0
+conformance/cases/288_elided_variant.pie	3	3	0	0	0	0	0	0
 conformance/cases/28_return_type_mismatch.pie	2	2	0	0	0	0	0	0
 conformance/cases/29_union_subtype_ok.pie	2	2	0	0	0	0	0	0
 conformance/cases/30_union_subtype_bad.pie	2	2	0	0	0	0	0	0
