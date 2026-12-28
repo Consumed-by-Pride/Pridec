@@ -819,10 +819,12 @@ fn bool RecordLattice.verify_formula_laws(RecordLattice* rl)
         }
         rec_formula_clear(&atom); rec_formula_clear(&complement); rec_formula_clear(&contradiction);
     }
+    // Running out of probe budget is a skip, not a failed law: it is reported
+    // as overflow (like the pair budget), and must not count as a certificate
+    // error, or every large program is rejected for hitting a limit.
     if (probes >= REC_MAX_FORMULA_PROBES && rl.n_structs * rl.n_structs > REC_MAX_FORMULA_PROBES)
     {
         rl.n_formula_overflow++;
-        all_ok = false;
     }
     return all_ok;
 }

@@ -766,9 +766,15 @@ stays silent: it is not a miss.
 
 **Record certificates reject (E4274).** `theory_records` checks its own lattice
 laws. A failed law used to print a count and exit 0. It now raises E4274 and
-exits 2. No source program can trigger it today: the corpus reports zero on
-every counter. So this is a guard against a broken lattice, not a fixture-backed
-seam, and it has no `tests/pfront` fixture. It was checked by forcing the count.
+exits 2. No source program triggers it today: stdlib, examples, conformance and
+fixtures all report zero on every counter. So this is a guard against a broken
+lattice, not a fixture-backed seam, and it has no `tests/pfront` fixture. It was
+checked by forcing the count.
+
+The first version of this gate fired on `stdlib/os/linux/structs.pie`, which
+exposed a bug: running out of the formula probe budget set the failure flag,
+so a size limit read as a broken law. A skipped budget is now counted only as
+overflow, as the pair budget already was.
 
 Every other advisory is **off by default** and surfaces only under `--lint`,
 always as a warning, never as an error. They route through a single chokepoint —
