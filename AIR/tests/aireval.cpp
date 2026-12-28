@@ -346,6 +346,9 @@ struct Machine {
     const Module& module;
     size_t fuel = 200000;
     uint64_t next_slot = 1; // stack() ids, handed out in order, never reused
+    // pride_gcell_init(id, ...): one cell per id for the whole run, as the
+    // runtime keeps it (pride_abi.c). id -> base key of the cell's window.
+    std::map<uint64_t, uint64_t> gcells;
     std::map<uint64_t, uint64_t> memory; // cell address -> whole stored value
     uint64_t steps = 0;
 
@@ -447,8 +450,18 @@ struct Machine {
                         // The runtime's global-cell constructor: copy the
                         // initializer cells [p, p+size) into a fresh window
                         // and hand back its base key (the cell address).
+                        // The first call for an id creates the cell and copies the
+                        // initializer into it; later calls return the same
+                        // cell and ignore the initializer, as the runtime does.
+                        const uint64_t id = argv.at(0);
                         const uint64_t from = argv.at(1), size = argv.at(2);
+                        auto found = gcells.find(id);
+                        if (found != gcells.end()) {
+                            frame.vars[slot] = found->second;
+                            continue;
+                        }
                         const uint64_t base = next_slot++ << 16;
+                        gcells[id] = base;
                         std::vector<std::pair<uint64_t, uint64_t>> copies;
                         for (auto it = memory.lower_bound(from);
                              it != memory.end() && it->first < from + size; ++it)
@@ -560,11 +573,14 @@ struct Machine {
             return a[0] ? a[1] : a[2]; // the condition is i1
         if (op == "stack")
             return next_slot++ << 16; // base key: the offset-0 cell of its window
-        if (op == "store") {
+        // `vstore`/`vload` are the volatile forms (air.md): same operands and
+        // result, and the evaluator models no device, so they access the cell
+        // exactly as `store`/`load` do.
+        if (op == "store" || op == "vstore") {
             memory[a[0]] = a[1];
             return a[1];
         }
-        if (op == "load") {
+        if (op == "load" || op == "vload") {
             const auto found = memory.find(a[0]);
             return found == memory.end() ? 0 : found->second;
         }
