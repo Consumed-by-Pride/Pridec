@@ -307,6 +307,9 @@ fn bool path_eq(char* a, char* b)
     return a[i] == 0 && b[i] == 0;
 }
 
+// Upper bound on imported module roots handed to the AIR 4 emitter.
+const usz MAX_IMP = 1024;
+
 // ── Module search roots ─────────────────────────────────────────────────────
 // The loader resolves an import by trying, for each root: <root>/a/b/c.pie,
 // <root>/a/b/c/mod.pie, <root>/a/b/c and the last-segment form. Roots used to
@@ -963,6 +966,18 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
             stg_t = clock();
         }
         bool emit_ok = (diags.error_count == 0);
+        // Every other loaded module's root: the AIR 4 emitter resolves effect
+        // operations declared in an imported module through these.
+        Node*[MAX_IMP] imp_roots;
+        usz imp_n = 0;
+        for (usz mi = 0; mi < ld.module_count && imp_n < MAX_IMP; mi++)
+        {
+            if (ld.modules[mi] != null && ld.modules[mi].ast != null && ld.modules[mi].ast != entry.ast)
+            {
+                imp_roots[imp_n] = ld.modules[mi].ast;
+                imp_n++;
+            }
+        }
         // --print-src is a VIEW: its output (stdout, or -o FILE) IS the
         // result. Since run 14b an explicit -o is also the AIR destination,
         // so emitting here would overwrite the printed source with AIR —
@@ -979,7 +994,7 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
                 // beside the source.
                 if (out_path != null)
                 {
-                    int a4e2 = air4_emit::emit(entry.ast, it, path, out_path);
+                    int a4e2 = air4_emit::emit(entry.ast, it, path, out_path, &imp_roots[0], imp_n);
                     if (a4e2 != 0) { g_air_failed = true; }
                 }
                 else
@@ -1005,7 +1020,7 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
                     for (usz i = 0; i < stem; i++) { air4p[i] = path[i]; }
                     char* suf4 = ".air";
                     for (usz i = 0; i < 5; i++) { air4p[stem + i] = suf4[i]; }
-                    int a4errs = air4_emit::emit(entry.ast, it, path, &air4p[0]);
+                    int a4errs = air4_emit::emit(entry.ast, it, path, &air4p[0], &imp_roots[0], imp_n);
                     if (a4errs != 0) { g_air_failed = true; }
                 }
                 }

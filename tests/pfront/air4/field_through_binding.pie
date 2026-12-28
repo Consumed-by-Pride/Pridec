@@ -1,0 +1,12 @@
+type Slot = struct { off: u64, len: u64 }
+fn mk : (*Slot) -> *Slot
+  | (s) -> s
+fn len_of_bound : (*Slot) -> u64
+  | (s) ->
+    let desc = s
+    desc[0].len
+fn len_of_call : (*Slot) -> u64
+  | (s) ->
+    let desc = mk(s)
+    let l = desc[0].len
+    l

@@ -1,0 +1,7 @@
+static mut POOL : [u64; 4] = [0u64; 4]
+fn target : () -> u64
+  | () -> 7u64
+fn slot_addr : () -> u64
+  | () -> (&POOL[2]) as u64
+fn code_addr : () -> u64
+  | () -> (&target) as u64

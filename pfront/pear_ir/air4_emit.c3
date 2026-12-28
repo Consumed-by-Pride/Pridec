@@ -332,6 +332,16 @@ fn TyInfo ty_ptr_elem_of(TyInfo* pty)
     return t;
 }
 
+// The byte size of one element a pointer steps over. An aggregate element is
+// a slot pointer whose `width` is the pointer placeholder, so its layout size
+// is the scale; a scalar element scales by its width.
+fn long elem_bytes(TyInfo* t)
+{
+    if (t.agg != null && t.agg.size > 0) { return t.agg.size; }
+    if (t.set && t.width > 0) { return (long)(t.width + 7) / 8; }
+    return 1;
+}
+
 fn TyInfo ty_default() { return ty_make((char*)"i64", 64, true); }
 
 // AIR 4's checker knows the integer widths 1..64 only; a 128-bit literal
@@ -1040,7 +1050,14 @@ fn int ty_from_node(Node* type, Ctx* c, TyInfo* out)
         {
             for (int i = 0; i < c.tp_n; i++)
             {
-                if (same(&c.tp_name[i][0], tnm)) { *out = c.tp_ty[i]; return 0; }
+                if (same(&c.tp_name[i][0], tnm))
+                {
+                    // An erased parameter has no value form: a use that needs one
+                    // is not representable.
+                    if (!c.tp_ty[i].set) { return 2; }
+                    *out = c.tp_ty[i];
+                    return 0;
+                }
             }
         }
     }
@@ -1059,6 +1076,30 @@ fn int ty_from_node(Node* type, Ctx* c, TyInfo* out)
         }
         *out = ty_agg(c, ai);
         return 0;
+    }
+    // A declared record/enum whose name the node was not bound to (a type
+    // written in a module other than the one the binding was made for): look
+    // the name up among the program's type declarations, as the path form does.
+    if (type.resolved == null && c != null)
+    {
+        char* tn = c.names.text(type.name_id);
+        if (tn != null)
+        {
+            for (int i = 0; i < c.tydecl_n; i++)
+            {
+                Node* d = c.tydecl_node[i];
+                if (d == null || d.name_id == 0) { continue; }
+                char* dn = c.names.text(d.name_id);
+                if (dn == null || !same(dn, tn)) { continue; }
+                if (d.kind == Nk.N_DECL_STRUCT || d.kind == Nk.N_DECL_UNION)
+                {
+                    AggInfo* ai = agg_build_decl(c, d);
+                    if (ai == null) { return 2; }
+                    *out = ty_agg(c, ai);
+                    return 0;
+                }
+            }
+        }
     }
     // `dyn Shape`: an interface name in type position is the trait
     // object — the {vtable, data} pair slot (parser marks it with aux 77).
@@ -1396,6 +1437,8 @@ struct Ctx
     int tydecl_n;
     AggInfo* fn_ai; // memoized layout-only {fn, env} pair (null-key, decision 5)
     Node* root; // the program, for effect/op declaration lookup (decision 6)
+    Node** imports;   // N_MODULE roots of the program's other loaded modules
+    usz    import_n;  // their count; searched after `root` for effect ops
     char[64][64] op_keys; // "Effect.op" interning: one op id per file
     int op_n;
     Node* k_pat; // the resume-continuation binder of the arm being lowered
@@ -1460,6 +1503,10 @@ struct Ctx
 
     // Bitmask of generated software helpers (see emit_helpers).
     ulong hlp_mask;
+    // Fill helpers a large array repeat calls: one per (element type, size).
+    char[16][16] fill_ty;
+    long[16] fill_es;
+    int fill_n;
     int itm_mask; // interpolation helpers in use: 1=itoa, 2=scop, 4=ccop
     int lam_n; // generated lambda counter (unique across the module)
     char[64][128] gen_names; // adapters already generated
@@ -1545,9 +1592,19 @@ fn bool name_taken(Ctx* c, char* nm)
     return false;
 }
 
+// The function whose lowering minted more than MAX_USED names: the message
+// names it, since a body that size is a lowering blow-up to look at.
+fn void fail_too_many_names(Ctx* c)
+{
+    char[200] tm;
+    char* fnm = c.fn_decl != null ? c.names.text(c.fn_decl.name_id) : null;
+    snprintf(&tm[0], 200, "too many names in function %s (lowering minted %d)", fnm != null ? fnm : "?", c.used_n);
+    fail(c, c.fn_decl, &tm[0]);
+}
+
 fn void mark_name(Ctx* c, char* nm)
 {
-    if (c.used_n >= (int)MAX_USED) { fail(c, c.fn_decl, (char*)"too many locals in function"); return; }
+    if (c.used_n >= (int)MAX_USED) { fail_too_many_names(c); return; }
     copy_str(used_at(c, c.used_n), USED_STRIDE, nm);
     c.used_n++;
 }
@@ -1601,7 +1658,7 @@ fn char* fresh_prefixed(Ctx* c, char* prefix, int* counter)
 // counter still advances.
 fn char* peek_prefixed(Ctx* c, char* prefix, int* counter)
 {
-    if (c.used_n >= (int)MAX_USED) { fail(c, c.fn_decl, (char*)"too many locals in function"); return (char*)""; }
+    if (c.used_n >= (int)MAX_USED) { fail_too_many_names(c); return (char*)""; }
     char* slot = used_at(c, c.used_n);
     for (;;)
     {
@@ -2632,7 +2689,14 @@ fn TyInfo infer_ty(Ctx* c, Node* e)
             if (e.child_count >= 1 && e.children[0].kind == Nk.N_EXPR_IDENT)
             {
                 char* nm = c.names.text(e.children[0].name_id);
-                if (nm != null)
+                Node* cal = e.children[0];
+                if (cal.resolved != null && cal.resolved.kind == Nk.N_DECL_FN)
+                {
+                    // The callee's binding names the declaration: two modules
+                    // may each declare a function of this name.
+                    return declared_res_of(c, cal.resolved);
+                }
+                else if (nm != null)
                 {
                     for (int i = 0; i < c.fn_n; i++)
                     {
@@ -2833,7 +2897,12 @@ fn Node* expr_type_ann(Node* e)
 // since AIR's `ptr` carries none.
 fn bool pointee_ty(Node* pty, Ctx* c, TyInfo* out)
 {
+    // The pointee of an expression: its own annotation, else what its binding
+    // or producing call declares (`let d = p` and `let d = mk()` carry the
+    // pointee of `p` and of `mk`'s result, so `d[0].len` reads the record).
+    Node* src = pty;
     pty = expr_type_ann(pty);
+    if (pty == null) { pty = arg_type_node(src, 0); }
     if (pty != null && pty.kind == Nk.N_TY_PTR && pty.child_count >= 1)
     {
         TyInfo elem = ty_unset();
@@ -2856,8 +2925,7 @@ fn Val lower_ptr_addr(Ctx* c, Node* pn, Node* in, char* preferred) @noinline
     int scale = 1;
     TyInfo elem = ty_unset();
     if (!pointee_ty(pn, c, &elem)) { elem = ty_ptr_elem_of(&p.ty); }
-    if (elem.set && elem.width > 0) { scale = (elem.width + 7) / 8; }
-    else if (elem.set && elem.agg != null && elem.agg.size > 0) { scale = (int)elem.agg.size; }
+    if (elem.set) { scale = (int)elem_bytes(&elem); }
     if (scale != 1)
     {
         char[160] is;
@@ -2912,6 +2980,14 @@ fn Val lower_ptr_load(Ctx* c, Val p, Node* pty_node, Node* e, char* preferred) @
         // load is a byte (the bare `ptr` element type).
         res = ty_make((char*)"i8", 8, false);
     }
+    if (res.agg != null)
+    {
+        // An aggregate lives in place: its value is the address of its slot,
+        // so reading it names that address rather than loading a word.
+        Val av = p;
+        av.ty = ty_agg(c, res.agg);
+        return av;
+    }
     char* rname = fresh(c, preferred);
     if (c.err != null) { return val_lit(0, ty_default(), false); }
     char[160] ps;
@@ -2934,6 +3010,74 @@ fn Val lower_ptr_load(Ctx* c, Val p, Node* pty_node, Node* e, char* preferred) @
 // scalar local is copied into a fresh one-word slot (the copy is the
 // slot; the pointer never escapes the frame).  A non-local operand has no
 // slot to take, so it is a located refusal rather than a new op.
+// The address of element `base[idx]` for an array value (a slot pointer) or
+// a pointer. Addresses are byte offsets from the base, scaled by the element's
+// size, so the result points at the element in place. An aggregate element is
+// returned in its slot-pointer form, the same as reading it.
+fn Val place_addr_index(Ctx* c, Node* e, char* preferred) @noinline
+{
+    Node* base = e.children[0];
+    Val bv = lower_val(c, base, null, null);
+    if (c.err != null) { return bv; }
+    TyInfo elem = ty_unset();
+    long es = 1;
+    if (bv.ty.set && bv.ty.agg != null && bv.ty.agg.arr)
+    {
+        AggInfo* ai = bv.ty.agg;
+        elem = ai.f[0].ty;
+        if (ai.cnt > 0 && ai.size > 0) { es = ai.size / ai.cnt; }
+        else if (elem.set) { es = elem_bytes(&elem); }
+    }
+    else if (bv.ty.set && same(&bv.ty.air[0], "ptr"))
+    {
+        elem = ty_ptr_elem_of(&bv.ty);
+        if (!elem.set) { pointee_ty(base, c, &elem); }
+        if (elem.set) { es = elem_bytes(&elem); }
+    }
+    else
+    {
+        fail(c, e, (char*)"address of an index needs an array or pointer base in AIR 4");
+        return val_lit(0, ty_default(), false);
+    }
+    if (!elem.set) { fail(c, e, (char*)"address of an index needs a known element type in AIR 4"); return bv; }
+    TyInfo idef = ty_make((char*)"i64", 64, true);
+    Val idx = lower_val(c, e.children[1], null, &idef);
+    if (c.err != null) { return idx; }
+    if (!coerce(c, &idx, idef, e.children[1])) { return idx; }
+    char[160] is;
+    val_str(&idx, &is[0], 160);
+    if (es != 1)
+    {
+        char* mn = fresh(c, null);
+        if (c.err != null) { return bv; }
+        char[96] sc;
+        snprintf(&sc[0], 96, "%ld:i64", es);
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, mn);
+        emit_s(c, " = mul(");
+        emit_s(c, &is[0]);
+        emit_s(c, ", ");
+        emit_s(c, &sc[0]);
+        emit_s(c, ");\n");
+        snprintf(&is[0], 160, "%%%s", mn);
+    }
+    char[160] bs;
+    val_str(&bv, &bs[0], 160);
+    char* qn = fresh(c, preferred);
+    if (c.err != null) { return bv; }
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, qn);
+    emit_s(c, " = addr(");
+    emit_s(c, &bs[0]);
+    emit_s(c, ", ");
+    emit_s(c, &is[0]);
+    emit_s(c, ");\n");
+    if (elem.agg != null) { return val_name(qn, ty_agg(c, elem.agg)); }
+    return val_name(qn, ty_ptr(c, elem));
+}
+
 fn Val lower_ref(Ctx* c, Node* e, char* preferred) @noinline
 {
     if (e.child_count < 1)
@@ -2974,6 +3118,23 @@ fn Val lower_ref(Ctx* c, Node* e, char* preferred) @noinline
                 // type from `p = &g` when the annotation is absent.
                 return val_name(rname, ty_ptr(c, gty));
             }
+            // `&f` for a module function: its code address (a `ptr` the way
+            // a function value is carried, decision 5).
+            if (rg != null && rg.kind == Nk.N_DECL_FN)
+            {
+                FnEnt* cfe = fn_entry_for(c, rg);
+                if (c.err != null) { return val_lit(0, ty_default(), false); }
+                if (cfe == null) { return val_lit(0, ty_default(), false); }
+                char* fpn = fresh(c, preferred);
+                if (c.err != null) { return val_lit(0, ty_default(), false); }
+                emit_indent(c);
+                emit_s(c, "let %");
+                emit_s(c, fpn);
+                emit_s(c, " = fnptr(@");
+                emit_s(c, cfe.name);
+                emit_s(c, ") : ptr;\n");
+                return val_name(fpn, ty_ptr(c, ty_unset()));
+            }
             fail(c, e, (char*)"address-of needs a local binding in AIR 4");
             return val_lit(0, ty_default(), false);
         }
@@ -3001,6 +3162,11 @@ fn Val lower_ref(Ctx* c, Node* e, char* preferred) @noinline
         emit_s(c, ");\n");
         slt.ty = ty_ptr(c, bval.ty);
         return slt;
+    }
+    // `&a[i]`: the element's own address, never a copy of it.
+    if (inner.kind == Nk.N_EXPR_INDEX && inner.child_count >= 2)
+    {
+        return place_addr_index(c, inner, preferred);
     }
     // Any other operand: lower to a value; a slot pointer is the address,
     // a scalar is copied into one (same rule as a local).
@@ -3524,43 +3690,6 @@ fn Val lower_index(Ctx* c, Node* e, char* preferred) @noinline
             return agg_access(c, ab, e.children[1], null, false, false, preferred, e);
         }
     }
-    if (bty == null && base.kind == Nk.N_EXPR_IDENT)
-    {
-        // An unannotated local (a pattern binding like `| p ->`): the
-        // lowered value's type is the only type there is.  It indexes as
-        // bytes when nothing narrower is known.
-        char* bsrc = c.names.text(base.name_id);
-        Val* bv = bsrc != null ? lookup_var(c, bsrc) : null;
-        if (bv != null && bv.ty.set && same(&bv.ty.air[0], "ptr"))
-        {
-            TyInfo idef = ty_default();
-            Val idx = lower_val(c, e.children[1], null, &idef);
-            if (c.err != null) { return idx; }
-            Val p = *bv;
-            char[160] ps;
-            val_str(&p, &ps[0], 160);
-            char[160] is;
-            val_str(&idx, &is[0], 160);
-            char* qn = fresh(c, null);
-            if (c.err != null) { return p; }
-            emit_indent(c);
-            emit_s(c, "let %");
-            emit_s(c, qn);
-            emit_s(c, " = addr(");
-            emit_s(c, &ps[0]);
-            emit_s(c, ", ");
-            emit_s(c, &is[0]);
-            emit_s(c, ");\n");
-            Val ap = val_name(qn, ty_ptr(c, ty_make((char*)"i8", 8, false)));
-            TyInfo i8t = ty_make((char*)"i8", 8, false);
-            return lower_ptr_load(c, ap, null, e, preferred);
-        }
-        // Pride is untyped: indexing a non-pointer is a runtime type
-        // error (the frontend warned) — trap-join, like the annotated path.
-        open_trap(c, e);
-        if (c.err != null) { return val_lit(0, ty_default(), false); }
-        return val_lit(0, ty_default(), false);
-    }
     bool is_ptr = bty != null && bty.kind == Nk.N_TY_PTR;
     if (!is_ptr && bty != null)
     {
@@ -3584,7 +3713,7 @@ fn Val lower_index(Ctx* c, Node* e, char* preferred) @noinline
             if (c.err != null) { return idx; }
             int scale = 1;
             TyInfo elem = ty_ptr_elem_of(&bv.ty);
-            if (elem.set && elem.width > 0) { scale = (elem.width + 7) / 8; }
+            if (elem.set) { scale = (int)elem_bytes(&elem); }
             char[160] ps;
             val_str(&bv, &ps[0], 160);
             char[160] is;
@@ -5340,7 +5469,7 @@ fn Val lower_call_args(Ctx* c, Node* e, Node* callee, int arg0, char* preferred,
     // A same-named registered function binds only when the interface
     // paths above did not: an impl method must not be shadowed by an
     // earlier registration of the bare method name (an import stub).
-    if (fe == null && nm != null)
+    if (fe == null && nm != null && (callee.resolved == null || callee.resolved.kind != Nk.N_DECL_FN))
     {
         for (int i = 0; i < c.fn_n; i++)
         {
@@ -5383,7 +5512,7 @@ fn Val lower_call_args(Ctx* c, Node* e, Node* callee, int arg0, char* preferred,
             if (nc >= 0) { c.fn_n = nc; }
             for (int i = 0; i < c.fn_n; i++)
             {
-                if (same(c.fns[i].name, nm)) { fe = &c.fns[i]; break; }
+                if (c.fns[i].decl == callee.resolved) { fe = &c.fns[i]; break; }
             }
         }
     }
@@ -7714,7 +7843,7 @@ fn void emit_store_index(Ctx* c, Node* e, bool vol)
         Val iv = lower_val(c, idx.children[1], null, &idef);
         if (c.err != null) { return; }
         int scale = 1;
-        if (elem.set && elem.width > 0) { scale = (elem.width + 7) / 8; }
+        if (elem.set) { scale = (int)elem_bytes(&elem); }
         char[160] ps;
         val_str(&bv, &ps[0], 160);
         char[160] is;
@@ -8048,6 +8177,14 @@ fn void emit_stmt(Ctx* c, Node* e)
             TyInfo* expp = rc == 0 ? &exp : null;
             Val v = lower_val(c, init, src, expp);
             if (c.err != null) { return; }
+            // An unannotated binding of a pointer keeps the pointee its
+            // initializer names: `let d = p` / `let d = mk()` index and
+            // project through `d` exactly as through `p` or `mk()`.
+            if (v.ty.set && v.ty.air[0] == 'p' && v.ty.ptr_elem == null)
+            {
+                TyInfo pel = ty_unset();
+                if (pointee_ty(init, c, &pel)) { v.ty = ty_ptr(c, pel); }
+            }
             reg_var(c, src, v);
             return;
         }
@@ -10066,7 +10203,15 @@ fn Val lower_handle(Ctx* c, Node* e, char* preferred, TyInfo* exp)
             fail(c, a, (char*)"handler arm is neither an effect operation nor a return arm");
             return val_lit(0, ty_default(), false);
         }
-        Node* op = find_effect_op(c, &effnm[0], &opname[0]);
+        // The resolver binds the arm's operation path to the declaration (an
+        // effect may live in another module); the name search is the fallback.
+        Node* op = null;
+        if (path != null && path.child_count >= 2 && path.children[1] != null &&
+            path.children[1].resolved != null && path.children[1].resolved.kind == Nk.N_DECL_EFFECT_OP)
+        {
+            op = path.children[1].resolved;
+        }
+        if (op == null) { op = find_effect_op(c, &effnm[0], &opname[0]); }
         if (op == null)
         {
             fail(c, a, (char*)"handler arm for an unknown effect operation");
@@ -11319,6 +11464,31 @@ fn Val lower_array_lit(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
         if (!coerce(c, &ev, elem, repv)) { return ev; }
         char[160] evs;
         val_str(&ev, &evs[0], 160);
+        if (cnt > 8 && elem.agg == null && elem.set && elem.width > 0)
+        {
+            // A large repeat of a scalar is a loop, not one store per element
+            // (65536 names for a 32768-entry table): the fill helper walks it.
+            char[40] fname;
+            fill_use(c, elem, es, &fname[0], 40);
+            if (c.err != null) { return val_lit(0, ty_default(), false); }
+            char* fz = fresh(c, null);
+            if (c.err != null) { return val_lit(0, ty_default(), false); }
+            char[48] fb;
+            snprintf(&fb[0], 48, "%ld:i64", cnt * es);
+            emit_indent(c);
+            emit_s(c, "let %");
+            emit_s(c, fz);
+            emit_s(c, " = call @");
+            emit_s(c, &fname[0]);
+            emit_s(c, "(");
+            emit_s(c, &ss[0]);
+            emit_s(c, ", ");
+            emit_s(c, &fb[0]);
+            emit_s(c, ", ");
+            emit_s(c, &evs[0]);
+            emit_s(c, ");\n");
+            return slot;
+        }
         for (long i = 0; i < cnt; i++)
         {
             char* ap = fresh(c, null);
@@ -13539,6 +13709,25 @@ fn Node* fn_result_node(Node* decl)
     return r.children[0];
 }
 
+// The declared result of the function `decl`, for type inference: the registered
+// entry when there is one, else the result written in its signature. This never
+// registers the function, so a self-recursive body cannot re-enter registration.
+fn TyInfo declared_res_of(Ctx* c, Node* decl)
+{
+    for (int i = 0; i < c.fn_n; i++)
+    {
+        if (c.fns[i].decl == decl) { return c.fns[i].res; }
+    }
+    Node* rn = fn_result_node(decl);
+    if (rn == null && decl.type_ann != null && decl.type_ann.kind != Nk.N_TY_FN) { rn = decl.type_ann; }
+    if (rn != null)
+    {
+        TyInfo t = ty_unset();
+        if (ty_from_node(rn, c, &t) == 0) { return t; }
+    }
+    return ty_unset();
+}
+
 // The type node an argument expression carries. It is read from the
 // expression's own annotation, else from the declaration it names (an
 // annotated binding, or the initializer of an unannotated `let`), else from
@@ -13554,8 +13743,21 @@ fn Node* arg_type_node(Node* e, int depth)
     {
         Node* d = e.resolved;
         if (d.type_ann != null) { return d.type_ann; }
+        // A module static or let-global carries its annotation on the
+        // pattern child (`static mut X : T = ...`), as global_accessors reads it.
+        if ((d.kind == Nk.N_DECL_STATIC || d.kind == Nk.N_DECL_LET || d.kind == Nk.N_DECL_CONST) &&
+            d.child_count >= 1 && d.children[0] != null && d.children[0].type_ann != null)
+        {
+            return d.children[0].type_ann;
+        }
         // A `let` binds through its pattern: the name resolves to the
         // pattern binder, whose parent is the `let` carrying the initializer.
+        // A parameter binds through its pattern too; its annotation sits on
+        // the parameter declaration (`fn f : (*T) -> ...`).
+        if (d.parent != null && d.parent.kind == Nk.N_DECL_PARAM && d.parent.type_ann != null)
+        {
+            return d.parent.type_ann;
+        }
         Node* lt = d;
         if (d.kind != Nk.N_DECL_LET && d.parent != null && d.parent.kind == Nk.N_DECL_LET) { lt = d.parent; }
         if (lt.kind == Nk.N_DECL_LET && lt.child_count >= 2) { return arg_type_node(lt.children[1], depth + 1); }
@@ -13573,6 +13775,31 @@ fn Node* arg_type_node(Node* e, int depth)
     return null;
 }
 
+// Bind every type parameter `pt` names, erased, unless it is already bound.
+fn bool bind_erased_names(Ctx* c, Node* pt, Node* decl, char* bname, TyInfo* bty, int* nb)
+{
+    if (pt == null) { return true; }
+    if (pt.kind == Nk.N_TY_NAME && pt.resolved != null && pt.resolved.kind == Nk.N_DECL_TYPEPARAM)
+    {
+        char* tnm = c.names.text(pt.name_id);
+        if (tnm == null) { return false; }
+        for (int k = 0; k < *nb; k++)
+        {
+            if (same(bname + k * 16, tnm)) { return true; }
+        }
+        if (*nb >= MAX_TPS) { return false; }
+        copy_str(bname + (*nb) * 16, 16, tnm);
+        bty[*nb] = ty_unset();
+        *nb = *nb + 1;
+        return true;
+    }
+    for (usz i = 0; i < pt.child_count; i++)
+    {
+        if (!bind_erased_names(c, pt.children[i], decl, bname, bty, nb)) { return false; }
+    }
+    return true;
+}
+
 fn bool bind_typaram_shape(Ctx* c, Node* pt, Node* at, Node* decl, char* bname, TyInfo* bty, int* nb)
 {
     if (pt == null) { return true; }
@@ -13588,10 +13815,13 @@ fn bool bind_typaram_shape(Ctx* c, Node* pt, Node* at, Node* decl, char* bname, 
     if (pt.kind == Nk.N_TY_NAME && pt.resolved != null &&
         pt.resolved.kind == Nk.N_DECL_TYPEPARAM)
     {
+        // An argument with no AIR value form (a capability row such as
+        // `Mem ∩ Read`) binds ERASED: the parameter is known to the type level
+        // only. A layout that never reads it (`Cap<R>`'s fields) is unaffected;
+        // a value of the parameter's type reports the gap at the use.
         TyInfo v = ty_unset();
-        if (ty_from_node(at, c, &v) != 0 || !v.set) { return false; }
+        if (ty_from_node(at, c, &v) != 0 || !v.set) { v = ty_unset(); }
         char* tnm = c.names.text(pt.name_id);
-        if (tnm == null) { return false; }
         for (int k = 0; k < *nb; k++)
         {
             if (same(bname + k * 16, tnm))
@@ -13604,6 +13834,14 @@ fn bool bind_typaram_shape(Ctx* c, Node* pt, Node* at, Node* decl, char* bname, 
         bty[*nb] = v;
         *nb = *nb + 1;
         return true;
+    }
+    // A set-algebra row over a parameter (`R ∩ Write`, `¬R`) cannot be solved
+    // for R from one argument. R names no layout, so the parameters it mentions
+    // bind erased; a value of their type still reports the gap at its use.
+    if (pt.kind == Nk.N_TY_INTERSECT || pt.kind == Nk.N_TY_UNION || pt.kind == Nk.N_TY_NEGATION)
+    {
+        if (!type_mentions_typaram(pt, decl)) { return true; }
+        return bind_erased_names(c, pt, decl, bname, bty, nb);
     }
     // `*Cap<R>` against `*Cap<Read>`: the pointee is matched structurally.
     if (pt.kind == Nk.N_TY_PTR)
@@ -13994,20 +14232,51 @@ fn bool decl_eff(Node* ch)
 fn Node* find_effect_op(Ctx* c, char* effnm, char* opnm)
 {
     if (c == null || c.root == null || effnm == null || opnm == null) { return null; }
+    // An effect declared in another module of the program lives under that
+    // module's node, so the search covers the program's modules as well.
     for (usz i = 0; i < c.root.child_count; i++)
     {
-        Node* ch = c.root.children[i];
-        if (ch == null || ch.kind != Nk.N_DECL_EFFECT) { continue; }
-        char* en = c.names.text(ch.name_id);
-        if (en == null || !same(en, effnm)) { continue; }
-        for (usz j = 0; j < ch.child_count; j++)
+        Node* top = c.root.children[i];
+        if (top == null) { continue; }
+        if (top.kind == Nk.N_MODULE)
         {
-            Node* op = ch.children[j];
-            if (op == null || op.kind != Nk.N_DECL_EFFECT_OP) { continue; }
-            char* on = c.names.text(op.name_id);
-            if (on != null && same(on, opnm)) { return op; }
+            for (usz m = 0; m < top.child_count; m++)
+            {
+                Node* hit = effect_op_in(c, top.children[m], effnm, opnm);
+                if (hit != null) { return hit; }
+            }
+            continue;
         }
-        return null;
+        Node* hit = effect_op_in(c, top, effnm, opnm);
+        if (hit != null) { return hit; }
+    }
+    // Effects declared in an imported module live under that module's own
+    // N_MODULE root, which the entry tree does not contain.
+    for (usz i = 0; i < c.import_n; i++)
+    {
+        Node* mod = c.imports[i];
+        if (mod == null) { continue; }
+        for (usz m = 0; m < mod.child_count; m++)
+        {
+            Node* hit = effect_op_in(c, mod.children[m], effnm, opnm);
+            if (hit != null) { return hit; }
+        }
+    }
+    return null;
+}
+
+// The operation `opnm` of the effect `effnm` declared as `ch`, or null.
+fn Node* effect_op_in(Ctx* c, Node* ch, char* effnm, char* opnm)
+{
+    if (ch == null || ch.kind != Nk.N_DECL_EFFECT) { return null; }
+    char* en = c.names.text(ch.name_id);
+    if (en == null || !same(en, effnm)) { return null; }
+    for (usz j = 0; j < ch.child_count; j++)
+    {
+        Node* op = ch.children[j];
+        if (op == null || op.kind != Nk.N_DECL_EFFECT_OP) { continue; }
+        char* on = c.names.text(op.name_id);
+        if (on != null && same(on, opnm)) { return op; }
     }
     return null;
 }
@@ -14556,7 +14825,10 @@ fn int register_fn(Ctx* c, Node* ch, FnEnt* fns, int count)
             // the float context.
             bool int_body_float_res = res.set && res.air[0] == 'f' &&
                                       body_ty.air[0] == 'i';
-            if (body_ty.set && !disagree && res.set &&
+            // An aggregate result is laid out by its declaration; a body's
+            // scalar guess (an unlowered literal or call) never replaces it.
+            bool agg_res = res.set && (res.agg != null || body_ty.agg != null);
+            if (body_ty.set && !disagree && res.set && !agg_res &&
                 !same(&body_ty.air[0], &res.air[0]) && !int_body_float_res)
             {
                 res = body_ty;
@@ -15017,6 +15289,51 @@ fn void emit_interp_defs(Ctx* c)
     if ((c.itm_mask & 4) != 0) { emit_ccop_def(c); }
 }
 
+// Names the fill helper for a scalar element type and size, and records it so
+// the module carries its definition once.
+fn void fill_use(Ctx* c, TyInfo elem, long es, char* out, usz cap)
+{
+    snprintf(out, cap, "air4_fill_%s_%ld", &elem.air[0], es);
+    for (int i = 0; i < c.fill_n; i++)
+    {
+        if (same(&c.fill_ty[i][0], &elem.air[0]) && c.fill_es[i] == es) { return; }
+    }
+    if (c.fill_n >= 16) { fail(c, c.fn_decl, (char*)"too many repeat element types"); return; }
+    copy_str(&c.fill_ty[c.fill_n][0], 16, &elem.air[0]);
+    c.fill_es[c.fill_n] = es;
+    c.fill_n = c.fill_n + 1;
+}
+
+// `def @air4_fill_<ty>_<es>(%p, %n, %v) -> i64`: store %v at every es bytes of
+// the %n-byte run at %p, and return %n. A join loop, like the division helpers.
+fn void emit_fill_helpers(Ctx* c)
+{
+    for (int i = 0; i < c.fill_n; i++)
+    {
+        char* ty = &c.fill_ty[i][0];
+        long es = c.fill_es[i];
+        char[160] b;
+        hlps(c, (char*)"");
+        snprintf(&b[0], 160, "def @air4_fill_%s_%ld(%%p: ptr, %%n: i64, %%v: %s) -> i64 as ^done {", ty, es, ty);
+        hlps(c, &b[0]);
+        hlps(c, "  join ^k(%i: i64) {");
+        hlps(c, "    let %lt = ult(%i, %n);");
+        hlps(c, "    if %lt {");
+        hlps(c, "      let %a = addr(%p, %i);");
+        hlps(c, "      let %st = store(%a, %v);");
+        snprintf(&b[0], 160, "      let %%ni = add(%%i, %ld:i64);", es);
+        hlps(c, &b[0]);
+        hlps(c, "      jump ^k(%ni);");
+        hlps(c, "    } else {");
+        hlps(c, "      \xe2\x9f\xa8 %n | ^done\xe2\x9f\xa9");
+        hlps(c, "    }");
+        hlps(c, "  } in {");
+        hlps(c, "    jump ^k(0:i64);");
+        hlps(c, "  }");
+        hlps(c, "}");
+    }
+}
+
 fn void emit_helpers(Ctx* c)
 {
     for (int kind = 0; kind < HLP_KINDS; kind++)
@@ -15029,7 +15346,8 @@ fn void emit_helpers(Ctx* c)
     }
 }
 
-fn int emit(Node* root, pfront_core::Interner* names, char* source_path, char* output_path)
+fn int emit(Node* root, pfront_core::Interner* names, char* source_path, char* output_path,
+            Node** imports, usz import_n)
 {
     if (root == null || root.kind != Nk.N_PROGRAM)
     {
@@ -15046,6 +15364,8 @@ fn int emit(Node* root, pfront_core::Interner* names, char* source_path, char* o
     }
     c.names = names;
     c.root = root;
+    c.imports = imports;
+    c.import_n = import_n;
     c.src_path = source_path;
     c.depth = 0;
     c.err = null;
@@ -15053,6 +15373,9 @@ fn int emit(Node* root, pfront_core::Interner* names, char* source_path, char* o
     c.terminated = false;
 
     collect_tydecls(c, root);
+    // Struct/enum layouts declared in an imported module are needed to lower
+    // field access on values of those types.
+    for (usz i = 0; i < import_n; i++) { collect_tydecls(c, imports[i]); }
     FnEnt[MAX_FNS] fns;
     int n = scan_program(c, root, &fns[0]);
     if (n < 0 || c.err != null)
@@ -15082,7 +15405,7 @@ fn int emit(Node* root, pfront_core::Interner* names, char* source_path, char* o
     {
         buf_add(&c.out, c.extb.data);
     }
-    if (c.err == null) { emit_helpers(c); emit_interp_defs(c); emit_s(c, "}\n"); }
+    if (c.err == null) { emit_helpers(c); emit_fill_helpers(c); emit_interp_defs(c); emit_s(c, "}\n"); }
     if (c.err == null && g_emit_text_oom) { fail(c, root, (char*)"out of memory while building AIR text"); }
     if (c.err != null)
     {

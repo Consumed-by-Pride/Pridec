@@ -1,0 +1,12 @@
+type Mem = struct { x: u64 }
+type Read = struct { x: u64 }
+type Write = struct { x: u64 }
+struct Cap<R>
+  slot : u64
+static mut LINE : Cap<Mem ∩ Read> = Cap { slot: 1u64 }
+fn live : ∀R. (*Cap<R>) -> bool
+  | (c) -> c.slot == 1u64
+fn write_ok<R> : (*Cap<R ∩ Write>, u64) -> bool
+  | (c, v) -> c.slot == v
+fn check : () -> bool
+  | () -> live(&LINE)

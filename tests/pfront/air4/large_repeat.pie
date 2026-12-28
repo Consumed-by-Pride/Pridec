@@ -1,0 +1,3 @@
+static mut TABLE : [u64; 32] = [0u64; 32]
+fn table_at : (u64) -> u64
+  | (i) -> TABLE[i]

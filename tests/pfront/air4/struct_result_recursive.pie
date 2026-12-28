@@ -1,0 +1,11 @@
+type Pk = struct { ok: bool, len: u64 }
+fn mk : (u64) -> Pk
+  | (x) -> Pk { ok: x == 0u64, len: x }
+fn chain : (u64) -> Pk
+  | (x) -> if x == 0u64 then Pk { ok: true, len: 0u64 } else chain(x - 1u64)
+fn read_len : (u64) -> u64
+  | (x) ->
+    let p = chain(x)
+    p.len
+fn read_ok : (u64) -> bool
+  | (x) -> mk(x).ok
