@@ -793,6 +793,19 @@ hint to box the payload. A negative occurrence (N4242, `fn(D) -> ...`) affects
 the termination proof that `theory_sct` attempts. That proof is itself advisory,
 so rejecting the definition would invent a rule that no consumer applies.
 
+**The subtype engine does not reject (yet).** `theory_subtype_engine` is
+consulted by the obligation solver only after the flat check and unification
+have failed. Its YES admits the obligation, which is an accept by proof. Its NO
+attaches a reason to a rejection that the flat check already made. The solver
+comment says a set-fragment answer may not condemn a whole type, and that is
+still the design. Two facts block turning NO into a rejecter now. First, a probe
+over the whole corpus (stdlib, examples, conformance, fixtures) found no case
+where the flat check accepts and the engine refutes. Second, the surface parser
+does not accept intersection types (`i64 & u64` is E1012), so the set-theoretic
+cases the engine decides cannot be written in a `.pie` file. Making NO reject
+would therefore be a rule without a witness. Whether Pride should expose
+intersections and negations in source is a language decision, not a seam.
+
 **Record certificates reject (E4274).** `theory_records` checks its own lattice
 laws. A failed law used to print a count and exit 0. It now raises E4274 and
 exits 2. No source program triggers it today: stdlib, examples, conformance and
