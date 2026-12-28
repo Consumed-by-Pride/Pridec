@@ -442,6 +442,22 @@ struct Machine {
                     vector<uint64_t> argv = values_of(frame, inst.args);
                     const size_t callee = static_cast<size_t>(inst.callee);
                     const size_t slot = inst.result;
+                    if (module.functions[callee].is_extern &&
+                        module.functions[callee].name == "@pride_gcell_init") {
+                        // The runtime's global-cell constructor: copy the
+                        // initializer cells [p, p+size) into a fresh window
+                        // and hand back its base key (the cell address).
+                        const uint64_t from = argv.at(1), size = argv.at(2);
+                        const uint64_t base = next_slot++ << 16;
+                        std::vector<std::pair<uint64_t, uint64_t>> copies;
+                        for (auto it = memory.lower_bound(from);
+                             it != memory.end() && it->first < from + size; ++it)
+                            copies.emplace_back(it->first - from, it->second);
+                        for (const auto& c : copies)
+                            memory[base + c.first] = c.second;
+                        frame.vars[slot] = base;
+                        continue;
+                    }
                     frames.push_back(make_frame(callee, argv, slot));
                     enter_block();
                     continue;
