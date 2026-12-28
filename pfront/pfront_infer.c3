@@ -281,6 +281,14 @@ fn void Inferencer.report_mismatch_in(Inferencer* inf, Node* at, Node* construct
                             : (char*)"call result type does not match";
         }
     }
+    else if (mc != null && mc.kind == Nk.N_EXPR_METHOD && mc.child_count > 0
+             && mc.children[0] != null && mc.children[0].resolved != null
+             && mc.children[0].resolved.kind == Nk.N_MODULE)
+    {
+        // `mathx.sq(x)`: a module-qualified call. Its receiver is the module,
+        // not an argument, so any mismatch on the node is an argument mismatch.
+        mt = (char*)"call argument type does not match";
+    }
     else if (mc != null && mc.kind == Nk.N_EXPR_INDEX
              && mc.child_count > 0 && at == mc.children[0])
     {
@@ -1762,11 +1770,17 @@ fn int Inferencer.infer_inner(Inferencer* inf, Node* e)
             if (e.child_count > 0 && e.children[0] != null)
             {
                 Node* r0 = e.children[0];
-                ty_recv = r0.kind == Nk.N_EXPR_IDENT && r0.resolved != null
+                // A module receiver (`mathx.sq(x)`) is a qualifier, not an
+                // argument: counting it made every module call one argument
+                // too many, so its parameter types were never checked.
+                ty_recv = r0.resolved != null
                     && (r0.resolved.kind == Nk.N_DECL_STRUCT
                      || r0.resolved.kind == Nk.N_DECL_TYPE
                      || r0.resolved.kind == Nk.N_DECL_ENUM
-                     || r0.resolved.kind == Nk.N_DECL_UNION);
+                     || r0.resolved.kind == Nk.N_DECL_UNION
+                     || r0.resolved.kind == Nk.N_MODULE)
+                    && (r0.kind == Nk.N_EXPR_IDENT || r0.kind == Nk.N_EXPR_PATH
+                        || r0.kind == Nk.N_MODULE_PATH);
             }
             if (rd != null && (rd.kind == Nk.N_DECL_FN || rd.kind == Nk.N_DECL_EXTERN_FN)
                 && !(rd.parent != null && rd.parent.kind == Nk.N_DECL_INTERFACE))
@@ -2049,6 +2063,41 @@ fn int Inferencer.infer_binary(Inferencer* inf, Node* e)
     }
 }
 
+// `fn f<T : Num> : T -> T`: the built-in numeric bound. A callee whose type
+// parameter carries `Num` takes its argument as a number. An argument of a
+// known non-numeric type is advisory-diagnosed at the call; an argument still
+// unresolved (a variable or an error) is not, so inference gaps do not become
+// false findings. Other bounds are not enforced here: their meaning is not yet
+// fixed in the compiler.
+fn bool Inferencer.bound_is_num(Inferencer* inf, uint name_id)
+{
+    char* s = inf.interner.text(name_id);
+    usz l = inf.interner.text_len(name_id);
+    return s != null && l == 3 && s[0] == 'N' && s[1] == 'u' && s[2] == 'm';
+}
+
+fn void Inferencer.check_num_bound(Inferencer* inf, Node* call, Node* decl, int* args, usz na)
+{
+    if (decl == null || decl.kind != Nk.N_DECL_FN || na == 0) { return; }
+    Node* fty = decl.type_ann;
+    if (fty == null || fty.kind != Nk.N_TY_FN || fty.child_count == 0) { return; }
+    Node* p0 = fty.children[0];
+    if (p0 == null || p0.kind != Nk.N_TY_NAME) { return; }
+    for (usz i = 0; i < decl.child_count; i++)
+    {
+        Node* tp = decl.children[i];
+        if (tp == null || tp.kind != Nk.N_DECL_TYPEPARAM || tp.name_id != p0.name_id) { continue; }
+        Node* bound = tp.type_ann;
+        if (bound == null || bound.kind != Nk.N_TY_NAME || !inf.bound_is_num(bound.name_id)) { return; }
+        int at = inf.tt.find(args[0]);
+        TyKind k = inf.tt.nodes[at].kind;
+        if (k == TyKind.TY_VAR || k == TyKind.TY_ERROR || k == TyKind.TY_INT || k == TyKind.TY_FLOAT) { return; }
+        inf.diags.advisory(pfront_core::Phase.PH_RESOLVE, 3112, call.line, call.col,
+                           "argument does not satisfy the generic constraint Num: a number is required", inf.file);
+        return;
+    }
+}
+
 fn int Inferencer.infer_call(Inferencer* inf, Node* e)
 {
     if (e.child_count == 0) { return inf.tt.t_error; }
@@ -2159,6 +2208,7 @@ fn int Inferencer.infer_call(Inferencer* inf, Node* e)
         args[na] = inf.infer_arg_for(e.children[i + 1], want);
         na = na + 1;
     }
+    if (cn0 != null) { inf.check_num_bound(e, cn0.resolved, &args[0], na); }
 
     if (cn.kind == TyKind.TY_FN)
     {

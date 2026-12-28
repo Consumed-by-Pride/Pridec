@@ -6,7 +6,6 @@ conformance/cases/243_enum_payload_oversize.pie	deliberate negative: front-end r
 conformance/cases/247_effect_arm_outer_assign.pie	deliberate negative: front-end refuses it (errors>=1); must never emit
 conformance/cases/252_enum_pattern_binder_overflow.pie	deliberate negative: front-end refuses it (errors>=1); must never emit
 conformance/cases/47_class_guidance.pie	deliberate negative: front-end refuses it (errors>=1); must never emit
-conformance/cases/70_if_assign_hint.pie	deliberate negative: front-end refuses it (errors>=1); must never emit
 conformance/cases/72_irdl_unknown_opcode.pie	deliberate negative: front-end refuses it (errors>=1); must never emit
 examples/tokei/fixtures/pride.pie	deliberate negative: front-end refuses it (errors>=1); must never emit
 tests/pfront/08_typecycle.pie	deliberate negative: front-end refuses it (errors>=1); must never emit

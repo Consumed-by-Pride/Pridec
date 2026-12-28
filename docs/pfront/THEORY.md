@@ -787,6 +787,20 @@ record lattice is built after inference. Making the lattice the decider would
 mean reordering the passes. The lattice instead certifies the decisions it can
 see; the rejection itself stays where the field is resolved.
 
+**Generic bounds, and the `Num` bound.** A type parameter may carry a bound
+(`fn f<T : Num>`). Only `Num` is enforced, as an advisory (W3112, `--lint`):
+a call whose argument has a known non-numeric type is flagged. An argument that
+is still a variable or an error is not flagged, so an inference gap cannot
+become a finding. Every other bound is parsed and not checked, since its
+meaning is not yet fixed in the compiler.
+
+**Cross-module calls** (`m.f(x)`, the dot form) are argument-checked when the
+function is `pub`. The `::` form (`m::f(x)`) is not yet checked: its path
+resolves to the module, not the function.
+
+**`if x = y`** is a parse recovery (W3110, `--lint`). The `=` is read as `==`,
+so the condition still checks and the hint names the likely intent.
+
 Every other advisory is **off by default** and surfaces only under `--lint`,
 always as a warning, never as an error. They route through a single chokepoint —
 `DiagBag.advisory` / `DiagBag.advisory_hint` in `pfront_core.c3` — so it is

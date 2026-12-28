@@ -4060,6 +4060,22 @@ fn Node* Parser.parse_if(Parser* p)
     bool saved = p.no_struct_lit;
     p.no_struct_lit = true;
     Node* cond = p.parse_expr();
+    // `if n = 5`: a single `=` is assignment, and the author almost always
+    // meant comparison. Recover by reading it as `==` (so the rest of the
+    // file still parses and checks) and say so, instead of an unhelpful
+    // "expected an expression" at the `=`.
+    if (p.check(Tk.TOKEN_EQ))
+    {
+        Tok eq = p.advance();
+        p.diags.advisory(pfront_core::Phase.PH_RESOLVE, 3110, eq.line, eq.col,
+                         "did you mean `==`? `=` assigns, it does not compare", p.filename);
+        Node* rhs = p.parse_expr_prec(6);   // binds like `==` (precedence 5)
+        Node* bin = p.mk_at(Nk.N_EXPR_BINARY, eq);
+        bin.p.op = (int)Tk.TOKEN_EQEQ;
+        p.add(bin, cond);
+        p.add(bin, rhs);
+        cond = bin;
+    }
     p.no_struct_lit = saved;
     p.settle_continuation();
     p.add(n, cond);

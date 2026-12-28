@@ -13,6 +13,4 @@
 # its EXPECT line, then deleting its row. The gate fails on any unlisted failure
 # and on any listed row that starts passing.
 #
-21_generic_constraint_violated.pie	missing type-warn at 5:13
-70_if_assign_hint.pie	missing type-warn at 4:12
-82_xmod_arg_check.pie	missing type-warn at 8:20
+# (none: every advisory type-warn contract is met as of 2026-12-27.)

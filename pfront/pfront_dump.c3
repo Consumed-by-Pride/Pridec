@@ -3112,6 +3112,14 @@ fn void sp_decl(Node* n, pfront_core::Interner* it, SrcOut* o)
                 }
             }
             else { o.tok("prelude"); }
+            // `use a.b as c;` keeps the alias in p.aux (the parser's alias
+            // slot). Without it the reprint drops the name that the body
+            // uses, and `c.x` no longer resolves.
+            if (n.p.aux != 0 && it != null)
+            {
+                char* al = it.text((uint)n.p.aux);
+                if (al != null) { o.tok(" as "); o.tok(al); }
+            }
             o.tok(";");
             o.newline();
         }
