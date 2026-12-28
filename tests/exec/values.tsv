@@ -48,3 +48,5 @@ test_stage_passthrough.pie	compute	0	3	10 11 12 13
 92_division_helpers.pie	sdiv	at	-100,7	-14
 92_division_helpers.pie	smod	at	-100,7	-2
 93_qc_const.pie	qc_sum	65530	65533	14 15 16 17
+94_var_index_field.pie	t_multi	at	-	10016
+95_unsigned_const_fold.pie	uc	0	1	6148914691236517835 6148914691236517836

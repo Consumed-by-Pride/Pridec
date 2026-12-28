@@ -1109,6 +1109,9 @@ struct ConstValue
     double      fval;
     bool        is_float;
     bool        is_bool;
+    // Integer signedness. `ival` holds the two's-complement bits either way;
+    // this flag picks the meaning of `/ % >> < <= > >=` and overflow checks.
+    bool        is_unsigned;
 }
 
 fn ConstValue const_err(ConstStatus s)
@@ -1119,6 +1122,7 @@ fn ConstValue const_err(ConstStatus s)
     v.fval = 0.0;
     v.is_float = false;
     v.is_bool = false;
+    v.is_unsigned = false;
     return v;
 }
 
@@ -1147,6 +1151,7 @@ fn ConstValue const_bool(bool b)
     v.fval = 0.0;
     v.is_float = false;
     v.is_bool = true;
+    v.is_unsigned = false;
     return v;
 }
 
@@ -1158,6 +1163,14 @@ fn ConstValue const_int(long x)
     v.fval = 0.0;
     v.is_float = false;
     v.is_bool = false;
+    v.is_unsigned = false;
+    return v;
+}
+
+fn ConstValue const_uint(long x)
+{
+    ConstValue v = const_int(x);
+    v.is_unsigned = true;
     return v;
 }
 
@@ -1235,6 +1248,8 @@ fn ConstValue ConstEval.eval(ConstEval* c, Node* e, int depth)
     switch (e.kind)
     {
         case N_EXPR_INT:
+            // A `u` suffix makes the literal unsigned (width 0 means no suffix).
+            if (e.p.width != 0 && !e.p.is_signed) { return const_uint((long)e.p.ival); }
             return const_int((long)e.p.ival);
         case N_EXPR_CHAR:
             return const_int((long)e.p.ival);
@@ -1252,6 +1267,7 @@ fn ConstValue ConstEval.eval(ConstEval* c, Node* e, int depth)
             v.fval = e.p.fval;
             v.is_float = true;
             v.is_bool = false;
+            v.is_unsigned = false;
             return v;
         }
         case N_EXPR_IDENT:
@@ -1264,7 +1280,17 @@ fn ConstValue ConstEval.eval(ConstEval* c, Node* e, int depth)
                     Node* init = e.resolved.children[i];
                     if (init != null && pfront_core::is_expr(init.kind))
                     {
-                        return c.eval(init, depth + 1);
+                        // The declared type, when it is an integer, sets the
+                        // signedness of the folded value.
+                        ConstValue cv = c.eval(init, depth + 1);
+                        int dbits = 0;
+                        bool dsg = true;
+                        if (cv.status == ConstStatus.CONST_OK && !cv.is_float &&
+                            c.int_type_of(e.resolved.type_ann, &dbits, &dsg))
+                        {
+                            cv.is_unsigned = !dsg;
+                        }
+                        return cv;
                     }
                 }
             }
@@ -1277,7 +1303,12 @@ fn ConstValue ConstEval.eval(ConstEval* c, Node* e, int depth)
             if (a.is_float) { return const_err(ConstStatus.CONST_NOT_CONST); }
             Tk uop = (Tk)e.p.op;
             if (uop == Tk.TOKEN_BANG || uop == Tk.TOKEN_KW_NOT) { return const_bool(a.ival == 0); }
-            if (uop == Tk.TOKEN_TILDE) { return const_int((long)(~(ulong)a.ival)); }
+            if (uop == Tk.TOKEN_TILDE)
+            {
+                ConstValue t = const_int((long)(~(ulong)a.ival));
+                t.is_unsigned = a.is_unsigned;
+                return t;
+            }
             if (a.ival == -9223372036854775807L - 1)
             {
                 c.overflows = c.overflows + 1;
@@ -1292,7 +1323,17 @@ fn ConstValue ConstEval.eval(ConstEval* c, Node* e, int depth)
             ConstValue b = c.eval(e.child(1), depth + 1);
             if (b.status != ConstStatus.CONST_OK) { return b; }
             if (a.is_float || b.is_float) { return const_err(ConstStatus.CONST_NOT_CONST); }
-            return c.apply_binop(e, a, b);
+            ConstValue r = c.apply_binop(e, a, b);
+            // An integer result of an operation on an unsigned operand is
+            // unsigned (usual arithmetic conversions, simplified to "either").
+            Tk bop = (Tk)e.p.op;
+            bool shift = bop == Tk.TOKEN_LSHIFT || bop == Tk.TOKEN_RSHIFT;
+            bool uns = shift ? a.is_unsigned : (a.is_unsigned || b.is_unsigned);
+            if (r.status == ConstStatus.CONST_OK && !r.is_bool && uns)
+            {
+                r.is_unsigned = true;
+            }
+            return r;
         }
         case N_EXPR_CAST:
         {
@@ -1309,7 +1350,9 @@ fn ConstValue ConstEval.eval(ConstEval* c, Node* e, int depth)
             // a wrong branch into the AIR. Leave it for the runtime cast, which
             // truncates correctly.
             if (!c.int_type_of(e.type_ann, &bits, &sg)) { return const_err(ConstStatus.CONST_NOT_CONST); }
-            return const_int(truncate_to(inner.ival, bits, sg));
+            ConstValue cast = const_int(truncate_to(inner.ival, bits, sg));
+            cast.is_unsigned = !sg;
+            return cast;
         }
         default:
             return const_err(ConstStatus.CONST_NOT_CONST);
@@ -1322,6 +1365,45 @@ fn ConstValue ConstEval.apply_binop(ConstEval* c, Node* e, ConstValue a, ConstVa
     Tk op = (Tk)e.p.op;
     long x = a.ival;
     long y = b.ival;
+
+    // Unsigned operands: the bits are the same, but division, right shift,
+    // ordering and overflow read them as unsigned. Anything not listed here
+    // (bitwise, equality, logical) is sign-independent and falls through.
+    if (a.is_unsigned || b.is_unsigned)
+    {
+        ulong ux = (ulong)x;
+        ulong uy = (ulong)y;
+        if (op == Tk.TOKEN_PLUS)
+        {
+            if (ux + uy < ux) { c.overflows = c.overflows + 1; return const_err(ConstStatus.CONST_OVERFLOW); }
+            return const_uint((long)(ux + uy));
+        }
+        if (op == Tk.TOKEN_MINUS)
+        {
+            if (uy > ux) { c.overflows = c.overflows + 1; return const_err(ConstStatus.CONST_OVERFLOW); }
+            return const_uint((long)(ux - uy));
+        }
+        if (op == Tk.TOKEN_STAR)
+        {
+            if (uy != 0 && (ux * uy) / uy != ux) { c.overflows = c.overflows + 1; return const_err(ConstStatus.CONST_OVERFLOW); }
+            return const_uint((long)(ux * uy));
+        }
+        if (op == Tk.TOKEN_SLASH || op == Tk.TOKEN_PERCENT)
+        {
+            if (uy == 0) { c.note_divz(e); return const_err(ConstStatus.CONST_DIV_ZERO); }
+            if (op == Tk.TOKEN_SLASH) { return const_uint((long)(ux / uy)); }
+            return const_uint((long)(ux % uy));
+        }
+        if (op == Tk.TOKEN_RSHIFT)
+        {
+            if (y < 0 || y > 63) { c.bad_shifts = c.bad_shifts + 1; return const_err(ConstStatus.CONST_BAD_SHIFT); }
+            return const_uint((long)(ux >> uy));
+        }
+        if (op == Tk.TOKEN_LT)   { return const_bool(ux < uy); }
+        if (op == Tk.TOKEN_LTEQ || op == Tk.TOKEN_LEQ_UNI) { return const_bool(ux <= uy); }
+        if (op == Tk.TOKEN_GT)   { return const_bool(ux > uy); }
+        if (op == Tk.TOKEN_GTEQ || op == Tk.TOKEN_GEQ_UNI) { return const_bool(ux >= uy); }
+    }
 
     switch (op)
     {

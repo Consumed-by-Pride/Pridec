@@ -1,0 +1,26 @@
+-- Regression: field stores through a variable index into a static array of
+-- structs. Each element's write must reach only that element.
+-- Expected t_multi() = 10016 (TB0.gen 10, TB3.gen 16, others 0).
+struct Slot { live: u64, gen: u64 }
+static mut TB : [Slot; 4] = [Slot { live: 0u64, gen: 0u64 }; 4]
+
+fn set_live : (u64) -> u64
+  | (i) ->
+      TB[i].live = 1u64
+      TB[i].gen = i + 5u64
+      1u64
+
+fn fill_all : () -> u64
+  | () ->
+      let mut i = 0u64
+      while i < 4u64
+        TB[i].gen = TB[i].gen * 2u64
+        i = i + 1u64
+      0u64
+
+fn t_multi : () -> u64
+  | () ->
+      let a = set_live(0u64)
+      let b = set_live(3u64)
+      let c = fill_all()
+      TB[0].gen * 1000u64 + TB[1].gen * 100u64 + TB[2].live * 10u64 + TB[3].gen

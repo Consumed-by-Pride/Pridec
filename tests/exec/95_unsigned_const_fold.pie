@@ -1,0 +1,11 @@
+-- Regression: constant folding of unsigned operands above 2^63. The folds
+-- must use unsigned division, modulo and right shift, not signed ones.
+-- Expected uc(x) = BIG/3 + BIG%1000 + BIG>>60 + x
+--               = 6148914691236517205 + 615 + 15 + x.
+const BIG : u64 = 18446744073709551615u64
+const Q : u64 = BIG / 3u64
+const R : u64 = BIG % 1000u64
+const SH : u64 = BIG >> 60u64
+
+fn uc : (i64) -> i64
+  | (x) -> (Q as i64) + (R as i64) + (SH as i64) + x

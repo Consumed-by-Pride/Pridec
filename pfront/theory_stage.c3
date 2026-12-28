@@ -743,13 +743,15 @@ fn Value PartialEvaluator.apply_binop(PartialEvaluator* pe, Tk op,
         }
         case TOKEN_SLASH:
         {
-            if (b == 0) { return v_code(site); }
+            // Operands are longs without signedness: a u64 above 2^63 is negative
+            // here. Decline, leaving the runtime division.
+            if (b == 0 || a < 0 || b < 0) { return v_code(site); }
             if (a == -9223372036854775807L - 1 && b == -1) { return v_code(site); }
             return v_int(a / b);
         }
         case TOKEN_PERCENT:
         {
-            if (b == 0) { return v_code(site); }
+            if (b == 0 || a < 0 || b < 0) { return v_code(site); }
             return v_int(a % b);
         }
         case TOKEN_LSHIFT:
@@ -759,7 +761,7 @@ fn Value PartialEvaluator.apply_binop(PartialEvaluator* pe, Tk op,
         }
         case TOKEN_RSHIFT:
         {
-            if (b < 0 || b > 63) { return v_code(site); }
+            if (b < 0 || b > 63 || a < 0) { return v_code(site); }   // longs: u64 above 2^63 is negative
             return v_int(a >> b);
         }
         case TOKEN_AMP:      return v_int((long)((ulong)a & (ulong)b));
@@ -767,10 +769,10 @@ fn Value PartialEvaluator.apply_binop(PartialEvaluator* pe, Tk op,
         case TOKEN_XOR:      return v_int((long)((ulong)a ^ (ulong)b));
         case TOKEN_EQEQ:     return v_bool(a == b);
         case TOKEN_NEQ:      return v_bool(a != b);
-        case TOKEN_LT:       return v_bool(a < b);
-        case TOKEN_LTEQ:     return v_bool(a <= b);
-        case TOKEN_GT:       return v_bool(a > b);
-        case TOKEN_GTEQ:     return v_bool(a >= b);
+        case TOKEN_LT:       return (a < 0 || b < 0) ? v_code(site) : v_bool(a < b);
+        case TOKEN_LTEQ:     return (a < 0 || b < 0) ? v_code(site) : v_bool(a <= b);
+        case TOKEN_GT:       return (a < 0 || b < 0) ? v_code(site) : v_bool(a > b);
+        case TOKEN_GTEQ:     return (a < 0 || b < 0) ? v_code(site) : v_bool(a >= b);
         case TOKEN_AMPAMP:
         case TOKEN_KW_AND:   return v_bool(a != 0 && b != 0);
         case TOKEN_PIPEPIPE:

@@ -38,13 +38,15 @@ struct Lval
     double  fval;
     bool    is_float;
     bool    is_bool;
+    bool    is_unsigned;   // integer signedness: picks / % >> ordering and overflow
 }
 
-fn Lval lv_top()  { Lval v; v.lat = Lattice.LAT_TOP;   v.ival=0; v.fval=0.0; v.is_float=false; v.is_bool=false; return v; }
-fn Lval lv_bot()  { Lval v; v.lat = Lattice.LAT_BOT;   v.ival=0; v.fval=0.0; v.is_float=false; v.is_bool=false; return v; }
-fn Lval lv_iconst(long x)   { Lval v; v.lat=Lattice.LAT_CONST; v.ival=x; v.fval=0.0; v.is_float=false; v.is_bool=false; return v; }
-fn Lval lv_bconst(bool b)   { Lval v; v.lat=Lattice.LAT_CONST; v.ival=b?1:0; v.fval=0.0; v.is_float=false; v.is_bool=true; return v; }
-fn Lval lv_fconst(double x) { Lval v; v.lat=Lattice.LAT_CONST; v.ival=0; v.fval=x; v.is_float=true; v.is_bool=false; return v; }
+fn Lval lv_top()  { Lval v; v.lat = Lattice.LAT_TOP;   v.ival=0; v.fval=0.0; v.is_float=false; v.is_bool=false; v.is_unsigned=false; return v; }
+fn Lval lv_bot()  { Lval v; v.lat = Lattice.LAT_BOT;   v.ival=0; v.fval=0.0; v.is_float=false; v.is_bool=false; v.is_unsigned=false; return v; }
+fn Lval lv_iconst(long x)   { Lval v; v.lat=Lattice.LAT_CONST; v.ival=x; v.fval=0.0; v.is_float=false; v.is_bool=false; v.is_unsigned=false; return v; }
+fn Lval lv_uconst(long x)   { Lval v = lv_iconst(x); v.is_unsigned = true; return v; }
+fn Lval lv_bconst(bool b)   { Lval v; v.lat=Lattice.LAT_CONST; v.ival=b?1:0; v.fval=0.0; v.is_float=false; v.is_bool=true; v.is_unsigned=false; return v; }
+fn Lval lv_fconst(double x) { Lval v; v.lat=Lattice.LAT_CONST; v.ival=0; v.fval=x; v.is_float=true; v.is_bool=false; v.is_unsigned=false; return v; }
 
 fn bool lval_eq(Lval* a, Lval* b)
 {
@@ -52,6 +54,7 @@ fn bool lval_eq(Lval* a, Lval* b)
     if (a.lat != Lattice.LAT_CONST) { return true; }
     if (a.is_float != b.is_float) { return false; }
     if (a.is_bool  != b.is_bool)  { return false; }
+    if (a.is_unsigned != b.is_unsigned) { return false; }
     if (a.is_float) { return a.fval == b.fval; }
     return a.ival == b.ival;
 }
@@ -217,7 +220,10 @@ fn Lval Sccp.eval(Sccp* s, Node* n)
     if (n == null) { return lv_bot(); }
     switch (n.kind)
     {
-        case Nk.N_EXPR_INT:   return lv_iconst((long)n.p.ival);
+        case Nk.N_EXPR_INT:
+            // A written `u` suffix makes the literal unsigned (width 0: no suffix).
+            if (n.p.width != 0 && !n.p.is_signed) { return lv_uconst((long)n.p.ival); }
+            return lv_iconst((long)n.p.ival);
         case Nk.N_EXPR_BOOL:  return lv_bconst(n.p.ival != 0);
         case Nk.N_EXPR_CHAR:  return lv_iconst((long)n.p.ival);
         case Nk.N_EXPR_FLOAT: return lv_fconst(n.p.fval);
@@ -374,6 +380,33 @@ fn Lval Sccp.eval_binary(Sccp* s, Node* n)
     }
     long ia = a.ival;
     long ib = b.ival;
+    // Unsigned operands: division, right shift and ordering read the bits as
+    // unsigned; the result of an arithmetic or bitwise op is unsigned.
+    bool shift_op = op == Tk.TOKEN_LSHIFT || op == Tk.TOKEN_RSHIFT;
+    bool uns = shift_op ? a.is_unsigned : (a.is_unsigned || b.is_unsigned);
+    if (uns)
+    {
+        ulong ux = (ulong)ia;
+        ulong uy = (ulong)ib;
+        switch (op)
+        {
+            case Tk.TOKEN_PLUS:    return lv_uconst((long)(ux + uy));
+            case Tk.TOKEN_MINUS:   return lv_uconst((long)(ux - uy));
+            case Tk.TOKEN_STAR:    return lv_uconst((long)(ux * uy));
+            case Tk.TOKEN_SLASH:   if (uy == 0) { return lv_bot(); } return lv_uconst((long)(ux / uy));
+            case Tk.TOKEN_PERCENT: if (uy == 0) { return lv_bot(); } return lv_uconst((long)(ux % uy));
+            case Tk.TOKEN_RSHIFT:  return lv_uconst((long)(ux >> (uy & 63)));
+            case Tk.TOKEN_LSHIFT:  return lv_uconst((long)(ux << (uy & 63)));
+            case Tk.TOKEN_AMP:     return lv_uconst((long)(ux & uy));
+            case Tk.TOKEN_PIPE:    return lv_uconst((long)(ux | uy));
+            case Tk.TOKEN_XOR:     return lv_uconst((long)(ux ^ uy));
+            case Tk.TOKEN_LT:      return lv_bconst(ux <  uy);
+            case Tk.TOKEN_GT:      return lv_bconst(ux >  uy);
+            case Tk.TOKEN_LTEQ:    return lv_bconst(ux <= uy);
+            case Tk.TOKEN_GTEQ:    return lv_bconst(ux >= uy);
+            default: break;
+        }
+    }
     switch (op)
     {
         case Tk.TOKEN_PLUS:    return lv_iconst(ia + ib);
@@ -639,6 +672,7 @@ fn Node* Sccp.replace_const(Sccp* s, Node* n)
     if (lv.is_bool) { s.substitutions = s.substitutions + 1; return sccp_mk_bool(s.arena, lv.ival != 0, sp); }
     s.substitutions = s.substitutions + 1;
     Node* ri = sccp_mk_int(s.arena, lv.ival, sp);
+    if (ri != null) { ri.p.is_signed = !lv.is_unsigned; }
     char lw_ = 0; bool lsg = true;
     if (ri != null && pfront_constfold::lit_type_of(n, &lw_, &lsg, 0)) { ri.p.width = lw_; ri.p.is_signed = lsg; ri.p.aux = 0; }   // keep the written suffix type (`1i32 - 1023i32`)
     return ri;

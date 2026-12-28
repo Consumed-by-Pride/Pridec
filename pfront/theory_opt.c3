@@ -315,13 +315,13 @@ fn bool fold_int_binop(int op, long a, long b, long* out)
         case TOKEN_MINUS:   *out = a - b; return true;
         case TOKEN_STAR:    *out = a * b; return true;
         case TOKEN_SLASH:
-            if (b == 0) { return false; }
+            if (b == 0 || a < 0 || b < 0) { return false; }   // longs, no signedness
             // INT64_MIN / -1 overflows. Decline rather than fold to a wrong
             // value; the back end knows the target's behaviour.
             if (a == (-9223372036854775807L - 1) && b == -1) { return false; }
             *out = a / b; return true;
         case TOKEN_PERCENT:
-            if (b == 0) { return false; }
+            if (b == 0 || a < 0 || b < 0) { return false; }   // longs, no signedness
             if (a == (-9223372036854775807L - 1) && b == -1) { return false; }
             *out = a % b; return true;
         case TOKEN_AMP:     *out = a & b; return true;
@@ -331,7 +331,7 @@ fn bool fold_int_binop(int op, long a, long b, long* out)
             if (b < 0 || b > 63) { return false; }
             *out = (long)((ulong)a << (ulong)b); return true;
         case TOKEN_RSHIFT:
-            if (b < 0 || b > 63) { return false; }
+            if (b < 0 || b > 63 || a < 0) { return false; }   // longs: a u64 above 2^63 is negative
             *out = a >> b; return true;
         // Wrapping forms are defined to wrap, so they always fold.
         case TOKEN_PLUS_PERCENT:  *out = (long)((ulong)a + (ulong)b); return true;
@@ -348,12 +348,12 @@ fn bool fold_int_cmp(int op, long a, long b, bool* out)
         case TOKEN_EQEQ:    *out = a == b; return true;
         case TOKEN_NEQ:     *out = a != b; return true;
         case TOKEN_NEQ_UNI: *out = a != b; return true;
-        case TOKEN_LT:      *out = a < b;  return true;
-        case TOKEN_GT:      *out = a > b;  return true;
-        case TOKEN_LTEQ:    *out = a <= b; return true;
-        case TOKEN_GTEQ:    *out = a >= b; return true;
-        case TOKEN_LEQ_UNI: *out = a <= b; return true;
-        case TOKEN_GEQ_UNI: *out = a >= b; return true;
+        case TOKEN_LT:       if (a < 0 || b < 0) { return false; } *out = a < b;  return true;
+        case TOKEN_GT:       if (a < 0 || b < 0) { return false; } *out = a > b;  return true;
+        case TOKEN_LTEQ:     if (a < 0 || b < 0) { return false; } *out = a <= b; return true;
+        case TOKEN_GTEQ:     if (a < 0 || b < 0) { return false; } *out = a >= b; return true;
+        case TOKEN_LEQ_UNI:  if (a < 0 || b < 0) { return false; } *out = a <= b; return true;
+        case TOKEN_GEQ_UNI:  if (a < 0 || b < 0) { return false; } *out = a >= b; return true;
         default: return false;
     }
 }

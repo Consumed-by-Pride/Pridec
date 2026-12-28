@@ -153,6 +153,7 @@ fn Node* Folder.make_lit_from(Folder* f, Node* span, ConstValue v)
         n.p.ival = (ulong)v.ival;
         n.p.width = 64;
         n.p.aux = 99;   // folded: the width is a default, not a written suffix
+        n.p.is_signed = !v.is_unsigned;
         n.effects = 0;
         char lw_ = 0; bool lsg = true;
         if (span.kind != N_EXPR_CAST && lit_type_of(span, &lw_, &lsg, 0)) { n.p.width = lw_; n.p.is_signed = lsg; n.p.aux = 0; }   // `1i32 - 1023i32` stays i32

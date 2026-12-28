@@ -278,8 +278,8 @@ fn int SymState.binop(SymState* s, SxKind k, int a, int b)
             case SX_ADD: return s.conc(sat_add(x, y));
             case SX_SUB: return s.conc(sat_add(x, sat_neg(y)));
             case SX_MUL: return s.conc(sat_mul(x, y));
-            case SX_DIV: if (y != 0) { return s.conc(x / y); }
-            case SX_MOD: if (y != 0) { return s.conc(x % y); }
+            case SX_DIV: if (y > 0 && x >= 0) { return s.conc(x / y); }
+            case SX_MOD: if (y > 0 && x >= 0) { return s.conc(x % y); }
             case SX_EQ:  return s.conc(x == y ? 1 : 0);
             case SX_NE:  return s.conc(x != y ? 1 : 0);
             case SX_LT:  return s.conc(x <  y ? 1 : 0);

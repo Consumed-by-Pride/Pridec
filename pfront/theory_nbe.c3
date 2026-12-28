@@ -420,6 +420,10 @@ fn Node* NbeState.delta(NbeState* s, Node* op_node, Node* a, Node* b)
         }
     }
     long x = (long)a.p.ival; long y = (long)b.p.ival;
+    // An unsigned literal (written `u` suffix) holds its bits as the same long:
+    // `-1` as u64 is 2^64-1. Division and ordering on it are not the signed
+    // ones, so leave such operands to the typed evaluator.
+    if ((a.p.width != 0 && !a.p.is_signed) || (b.p.width != 0 && !b.p.is_signed)) { return null; }
     // Stay inside a conservative range so no width-dependent wrap is decided here.
     const long LIM = 1L << 31;
     if (x >= LIM || x <= -LIM || y >= LIM || y <= -LIM) { return null; }

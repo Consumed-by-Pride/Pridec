@@ -122,20 +122,20 @@ fn bool eclass_value_of(EGraph* g, ENode* n, long* out, bool* is_bool)
             case TOKEN_PLUS:    *out = a + b; return true;
             case TOKEN_MINUS:   *out = a - b; return true;
             case TOKEN_STAR:    *out = a * b; return true;
-            case TOKEN_SLASH:   if (b == 0) { return false; } *out = a / b; return true;
-            case TOKEN_PERCENT: if (b == 0) { return false; } *out = a % b; return true;
+            case TOKEN_SLASH:   if (b == 0 || a < 0 || b < 0) { return false; } *out = a / b; return true;
+            case TOKEN_PERCENT: if (b == 0 || a < 0 || b < 0) { return false; } *out = a % b; return true;
             case TOKEN_LSHIFT:     if (b < 0 || b > 40) { return false; } *out = a << b; return true;
-            case TOKEN_RSHIFT:     if (b < 0 || b > 63) { return false; } *out = a >> b; return true;
+            case TOKEN_RSHIFT:     if (b < 0 || b > 63 || a < 0) { return false; } *out = a >> b; return true;
             case TOKEN_AMP:     *out = a & b; return true;
             case TOKEN_PIPE:    *out = a | b; return true;
             case TOKEN_XOR:   *out = a ^ b; return true;
             case TOKEN_EQEQ:    *out = a == b ? 1 : 0; *is_bool = true; return true;
             case TOKEN_NEQ:     *out = a != b ? 1 : 0; *is_bool = true; return true;
             case TOKEN_NEQ_UNI: *out = a != b ? 1 : 0; *is_bool = true; return true;
-            case TOKEN_LT:      *out = a <  b ? 1 : 0; *is_bool = true; return true;
-            case TOKEN_LTEQ:    *out = a <= b ? 1 : 0; *is_bool = true; return true;
-            case TOKEN_GT:      *out = a >  b ? 1 : 0; *is_bool = true; return true;
-            case TOKEN_GTEQ:    *out = a >= b ? 1 : 0; *is_bool = true; return true;
+            case TOKEN_LT:      if (a < 0 || b < 0) { return false; } *out = a < b ? 1 : 0; *is_bool = true; return true;
+            case TOKEN_LTEQ:    if (a < 0 || b < 0) { return false; } *out = a <= b ? 1 : 0; *is_bool = true; return true;
+            case TOKEN_GT:      if (a < 0 || b < 0) { return false; } *out = a > b ? 1 : 0; *is_bool = true; return true;
+            case TOKEN_GTEQ:    if (a < 0 || b < 0) { return false; } *out = a >= b ? 1 : 0; *is_bool = true; return true;
             default: return false;
         }
     }
