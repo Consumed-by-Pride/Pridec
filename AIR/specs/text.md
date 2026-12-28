@@ -56,7 +56,7 @@ Three conversion operators change the width. Each takes one input and names its 
 | `zext` | `iN` | `iM`, M > N | the input in the low N positions, zeros above |
 | `sext` | `iN` | `iM`, M > N | the input with bit N−1 copied into every position at or above N |
 
-A conversion whose result width equals its input width is not a conversion and is rejected (the one exception is `bitcast`, which requires exactly equal bit sizes and reinterprets rather than converts). The three conversions are pure and total like the twelve operators. Signedness is not part of an `iN`: a producer that knows a value is negative chooses `sext`, one that knows it is not chooses `zext`.
+A conversion whose result width equals its input width is not a conversion and is rejected (the one exception is `bitcast`, which requires exactly equal bit sizes and reinterprets rather than converts). A pointer is the one non-integer that converts: `bitcast` between `ptr` and `i64` reads or names the address as its 64-bit value, and is the only pointer/integer conversion. The three conversions are pure and total like the twelve operators. Signedness is not part of an `iN`: a producer that knows a value is negative chooses `sext`, one that knows it is not chooses `zext`.
 
 `ptr` is an opaque address; the IR carries no pointee type. Four memory operations give it meaning, and each is an ordered binding like `call` — its position in the binding list is its order:
 

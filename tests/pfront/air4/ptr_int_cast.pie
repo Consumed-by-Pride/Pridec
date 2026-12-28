@@ -1,0 +1,9 @@
+static mut B : [u64; 4] = [7u64; 4]
+fn top : () -> u64
+  | () -> (&B[0]) as u64 + sizeof(B) - 16u64
+fn low : () -> u32
+  | () -> (&B[1]) as u32
+fn back : (u64) -> u64
+  | (a) -> (a as *u64)[0]
+fn rd : () -> u64
+  | () -> back((&B[2]) as u64)

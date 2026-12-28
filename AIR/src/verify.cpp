@@ -100,7 +100,14 @@ struct Checker {
                 if (inst.args.size() != 1) inst.at.fail("conversion takes exactly one operand");
                 if (!inst.width) inst.at.fail("conversion needs a result type");
                 unsigned in = value(inst.args[0]);
-                if (inst.op == "bitcast") {
+                if (inst.op == "bitcast" && (is_ptr_width(in) || is_ptr_width(inst.width))) {
+                    // A pointer's bits are its address: the one pointer/integer
+                    // conversion is between `ptr` and `i64`.
+                    bool to_addr = is_ptr_width(inst.width) && in == 64;
+                    bool from_addr = is_ptr_width(in) && inst.width == 64;
+                    if (!to_addr && !from_addr)
+                        inst.at.fail("bitcast converts a pointer only to or from i64");
+                } else if (inst.op == "bitcast") {
                     unsigned from = bit_width(in);
                     if (from == 0 || bit_width(inst.width) != from)
                         inst.at.fail("bitcast needs two types of equal bit size");

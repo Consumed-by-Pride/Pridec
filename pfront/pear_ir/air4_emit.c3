@@ -12074,6 +12074,27 @@ fn Val cstr_blob(Ctx* c, char* dec, usz dl, char* preferred)
     return val_name(gn, ty_ptr(c, ty_make((char*)"i8", 8, false)));
 }
 
+// One conversion binding `let %r = OP(%v) : TO;` (trunc, zext, sext, bitcast).
+// Used for pointer/integer casts, which compose a bitcast with width changes.
+fn Val emit_conv_val(Ctx* c, Val v, char* op, TyInfo to, char* preferred)
+{
+    char* rname = fresh(c, preferred);
+    if (c.err != null) { return val_lit(0, ty_default(), false); }
+    char[160] vs;
+    val_str(&v, &vs[0], 160);
+    emit_indent(c);
+    emit_s(c, "let %");
+    emit_s(c, rname);
+    emit_s(c, " = ");
+    emit_s(c, op);
+    emit_s(c, "(");
+    emit_s(c, &vs[0]);
+    emit_s(c, ") : ");
+    emit_s(c, &to.air[0]);
+    emit_s(c, ";\n");
+    return val_name(rname, to);
+}
+
 fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
 {
     if (c.err != null || e == null) { return val_lit(0, ty_default(), false); }
@@ -13087,11 +13108,9 @@ fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
             bool vfloat = v.ty.air[0] == 'f';
             bool tfloat = to.air[0] == 'f';
             if (v.ty.width == to.width && vfloat == tfloat) { v.ty = to; return v; }
-            // Pointer <-> integer casts: the kernel has no conversion
-            // for them (decision 2). The untyped model cuts the path with
-            // a runtime trap instead of refusing — the same shape fit_to
-            // uses — and a pointer-to-pointer cast (including aggregates,
-            // which are also `ptr`) is a plain retag.
+            // Pointer <-> integer casts are `bitcast` to or from i64, with
+            // a width change for narrower integers. A pointer-to-pointer
+            // cast (including aggregates, which are also `ptr`) is a retag.
             if (!vfloat && !tfloat &&
                 (same(&v.ty.air[0], "ptr") || same(&to.air[0], "ptr")))
             {
@@ -13100,9 +13119,23 @@ fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
                     v.ty = to;
                     return v;
                 }
-                open_trap(c, e);
-                if (c.err != null) { return val_lit(0, ty_default(), false); }
-                return val_lit(0, to, true);
+                // AIR 4 converts a pointer only to or from i64 (`bitcast`);
+                // narrower integers compose a width change around it.
+                TyInfo i64t = ty_make((char*)"i64", 64, false);
+                if (same(&v.ty.air[0], "ptr"))
+                {
+                    Val w = emit_conv_val(c, v, (char*)"bitcast", i64t, preferred);
+                    if (c.err != null || to.width == 64) { w.ty = to; return w; }
+                    return emit_conv_val(c, w, (char*)"trunc", to, preferred);
+                }
+                Val w = v;
+                if (v.ty.width < 64)
+                {
+                    char* ext = v.ty.sg ? (char*)"sext" : (char*)"zext";
+                    w = emit_conv_val(c, v, ext, i64t, preferred);
+                    if (c.err != null) { return w; }
+                }
+                return emit_conv_val(c, w, (char*)"bitcast", to, preferred);
             }
             char[16] cop;
             if (vfloat || tfloat)
