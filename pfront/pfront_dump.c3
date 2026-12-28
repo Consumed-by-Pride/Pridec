@@ -881,8 +881,13 @@ fn void sp_expr(Node* n, pfront_core::Interner* it, int min_prec, SrcOut* o)
             o.indent_to_here();
             sp_escaped_bytes(o, n.p.sptr, n.p.slen > 0 ? n.p.slen : 0, '\'');
         case N_EXPR_STRING:
+            // The parser keeps the RAW token text (quotes and escapes as
+            // written; lit_decode reads it), so the printer re-emits it verbatim.
+            // A C string's token starts one byte later (after the `c`), so
+            // that prefix is written back.
             o.indent_to_here();
-            sp_escaped_bytes(o, n.p.sptr, n.p.slen, '"');
+            if (n.p.aux == 4) { o.putb('c'); }
+            o.putn(n.p.sptr, n.p.slen);
         case N_EXPR_BYTES:
             o.tok("b\"");
             o.putn(n.p.sptr, n.p.slen);
