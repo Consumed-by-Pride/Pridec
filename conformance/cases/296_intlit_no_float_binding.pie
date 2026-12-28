@@ -1,0 +1,8 @@
+-- EXPECT: type-warn 7:21 inferred shape differs from the annotation
+-- An integer-literal variable does not flow into an f64 annotation, even
+-- through a second binding.
+fn main : () -> f64
+  | () ->
+      let y = 1
+      let z : f64 = y
+      z

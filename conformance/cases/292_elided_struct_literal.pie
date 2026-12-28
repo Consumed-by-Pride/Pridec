@@ -1,0 +1,20 @@
+-- EXPECT-CLEAN
+-- `.{ f: v }` takes its struct from the expected type: a return position, an
+-- argument, and an annotated let. The fields are checked against that struct.
+struct P
+  x : i64
+  y : i64
+
+fn mk : () -> P
+  | () -> .{ x: 1, y: 2 }
+
+fn px : P -> i64
+  | p -> p.x
+
+fn use_it : () -> i64
+  | () -> px(.{ x: 5, y: 6 })
+
+fn annotated : () -> P
+  | () ->
+      let q : P = .{ x: 3, y: 4 }
+      q

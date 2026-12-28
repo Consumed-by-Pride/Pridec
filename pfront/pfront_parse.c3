@@ -3521,10 +3521,34 @@ fn Node* Parser.parse_primary(Parser* p)
             return p.parse_offsetof_args(t);
         }
 
+        case TOKEN_DOLLAR:
+        {
+            // `$sizeof(T)` and `$alignof(T)` are the same operators as the
+            // keyword forms; `$` only spells them the way C3 does.
+            Tok kw = p.peek(1);
+            if (kw.type == Tk.TOKEN_KW_SIZEOF || kw.type == Tk.TOKEN_KW_ALIGNOF)
+            {
+                p.advance();
+                return p.parse_primary();
+            }
+            p.err(1050, "expected an expression");
+            p.advance();
+            return p.mk_error(t);
+        }
+
         case TOKEN_DOT:
         {
             // `.Variant`: a variant whose enum the context supplies.
             Tok nm = p.peek(1);
+            if (nm.type == Tk.TOKEN_LBRACE)
+            {
+                // `.{ f: v }`: a struct literal whose type the context supplies.
+                // The placeholder child 0 has no name, so the resolver leaves it
+                // alone and the checker fills in e.resolved from the expected type.
+                p.advance();
+                Node* none = p.mk_at(Nk.N_EXPR_UNIT, t);
+                return p.parse_struct_literal(none, t);
+            }
             if (nm.type == Tk.TOKEN_TYPEVAR || nm.type == Tk.TOKEN_IDENT)
             {
                 p.advance();

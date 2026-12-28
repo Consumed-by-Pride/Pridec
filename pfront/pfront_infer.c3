@@ -1162,7 +1162,7 @@ fn int Inferencer.infer_inner(Inferencer* inf, Node* e)
             {
                 return inf.tt.mk_int((int)e.p.width, e.p.is_signed);
             }
-            return inf.tt.fresh_var(true);
+            return inf.tt.fresh_int_lit_var();
         }
         case N_EXPR_FLOAT:
             return e.p.width == 32 ? inf.tt.t_f32 : inf.tt.t_f64;
@@ -1378,6 +1378,12 @@ fn int Inferencer.infer_inner(Inferencer* inf, Node* e)
 
         case N_EXPR_STRUCT_LIT:
         {
+            if (e.resolved == null && inf.elided_struct_lit(e))
+            {
+                inf.diags.error_hint(pfront_core::Phase.PH_RESOLVE, 3108, e.line, e.col,
+                                     "`.{ ... }` needs an expected struct type", null, inf.file);
+                return inf.tt.t_error;
+            }
             /*
              The field's declared type was never consulted: a struct literal
              inferred each value and dropped it, so `P { x: "nope" }` for
@@ -1674,7 +1680,7 @@ fn int Inferencer.infer_inner(Inferencer* inf, Node* e)
         case N_EXPR_OFFSETOF:
             // An integer literal of unknown width (?IntLit): context picks the
             // width, and it defaults like any other unsuffixed literal.
-            return inf.tt.fresh_var(true);
+            return inf.tt.fresh_int_lit_var();
 
         case N_EXPR_TRANSMUTE:
         {
@@ -2430,6 +2436,14 @@ fn bool Inferencer.float_suffixed(Inferencer* inf, Node* e)
  inferred, and its mismatch is reported by the caller's check_type_in so the
  sentence still names the call.
 */
+// Whether a struct literal was written `.{ ... }`: its child 0 is the unnamed
+// placeholder the parser inserts.
+fn bool Inferencer.elided_struct_lit(Inferencer* inf, Node* e)
+{
+    return e.child_count > 0 && e.children[0] != null
+        && e.children[0].kind == Nk.N_EXPR_UNIT && e.children[0].name_id == 0;
+}
+
 fn int Inferencer.infer_arg_for(Inferencer* inf, Node* e, int expected)
 {
     if (e == null) { return inf.tt.t_error; }
@@ -2449,8 +2463,11 @@ fn int Inferencer.infer_arg_for(Inferencer* inf, Node* e, int expected)
             return inf.check(e, expected);
         }
     }
-    // `.Variant` as an argument takes its enum from the parameter type.
-    if (e.kind == Nk.N_EXPR_ELIDED_VARIANT) { return inf.check(e, expected); }
+// `.Variant` as an argument takes its enum from the parameter type.
+    if (e.kind == Nk.N_EXPR_ELIDED_VARIANT || e.kind == Nk.N_EXPR_STRUCT_LIT && inf.elided_struct_lit(e))
+    {
+        return inf.check(e, expected);
+    }
     bool unsuffixed = (e.kind == Nk.N_EXPR_INT && e.p.width == 0)
                    || (e.kind == Nk.N_EXPR_FLOAT && !inf.float_suffixed(e));
     if (!unsuffixed) { return inf.infer(e); }
@@ -2492,6 +2509,20 @@ fn int Inferencer.check_in(Inferencer* inf, Node* e, Node* construct, int expect
     if (e == null) { return inf.tt.t_error; }
     if (expected == pfront_types::NO_TYPE) { return inf.infer(e); }
 
+    // `.{ f: v }` takes its struct from the expected type.
+    if (e.kind == Nk.N_EXPR_STRUCT_LIT && e.resolved == null && inf.elided_struct_lit(e))
+    {
+        int vr = inf.tt.find(expected);
+        if (inf.tt.nodes[vr].kind == TyKind.TY_NAMED && inf.tt.nodes[vr].decl != null
+            && inf.tt.nodes[vr].decl.kind == Nk.N_DECL_STRUCT)
+        {
+            e.resolved = inf.tt.nodes[vr].decl;
+            return inf.check_in(e, construct, expected);
+        }
+        inf.diags.error_hint(pfront_core::Phase.PH_RESOLVE, 3108, e.line, e.col,
+                             "`.{ ... }` is not a struct literal of the expected type", null, inf.file);
+        return expected;
+    }
     // `.Variant` takes its enum from the expected type. It becomes the same
     // identifier a bare variant name produces, bound to that variant.
     if (e.kind == Nk.N_EXPR_ELIDED_VARIANT)
@@ -2925,6 +2956,41 @@ fn void Inferencer.run(Inferencer* inf, Node* root)
     }
     inf.defaulted = inf.tt.default_numeric_vars();
     inf.resolve_cast_holes(root, 0);
+    inf.check_casts(root, 0);
+}
+
+// A cast is a scalar conversion. An aggregate (tuple, array, slice, struct or
+// union) on either side has no conversion to or from a scalar, so `p as u8`
+// for a struct `p` is refused. Runs after solving so both sides are known.
+// Enums stay castable: a fieldless enum converts to its integer.
+fn bool Inferencer.cast_side_is_aggregate(Inferencer* inf, int t)
+{
+    if (t == pfront_types::NO_TYPE) { return false; }
+    int r = inf.tt.find(t);
+    TyKind k = inf.tt.nodes[r].kind;
+    if (k == TyKind.TY_TUPLE || k == TyKind.TY_ARRAY || k == TyKind.TY_SLICE) { return true; }
+    if (k == TyKind.TY_NAMED && inf.tt.nodes[r].decl != null)
+    {
+        Nk dk = inf.tt.nodes[r].decl.kind;
+        return dk == Nk.N_DECL_STRUCT || dk == Nk.N_DECL_UNION;
+    }
+    return false;
+}
+
+fn void Inferencer.check_casts(Inferencer* inf, Node* n, int depth)
+{
+    if (n == null || depth > 400) { return; }
+    if (n.kind == Nk.N_EXPR_CAST && n.child_count > 0)
+    {
+        int src = inf.cached_type(n.children[0]);
+        int dst = inf.cached_type(n);
+        if (inf.cast_side_is_aggregate(src) || inf.cast_side_is_aggregate(dst))
+        {
+            inf.diags.error_hint(pfront_core::Phase.PH_RESOLVE, 3109, n.line, n.col,
+                                 "a cast cannot convert to or from an aggregate type; destructure or construct the scalar explicitly", null, inf.file);
+        }
+    }
+    for (usz i = 0; i < n.child_count; i++) { inf.check_casts(n.children[i], depth + 1); }
 }
 
 // `e as _` takes its target from context. After solving, the hole's type is

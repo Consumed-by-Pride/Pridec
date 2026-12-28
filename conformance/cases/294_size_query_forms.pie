@@ -1,0 +1,22 @@
+-- EXPECT-CLEAN
+-- The size queries also take the spellings `$sizeof(T)`, `$alignof(T)`,
+-- `T.sizeof`, `T.alignof`. Each is the same operator as `sizeof(T)`, so their
+-- values agree: a struct of u8 then u64 is 9 bytes with alignment 8.
+struct H
+  a : u8
+  b : u64
+
+fn by_keyword : () -> u64
+  | () -> sizeof(H)
+
+fn by_dollar : () -> u64
+  | () -> $sizeof(H)
+
+fn by_dot : () -> u64
+  | () -> H.sizeof
+
+fn align_dot : () -> u64
+  | () -> H.alignof
+
+fn align_dollar : () -> u64
+  | () -> $alignof(u64)

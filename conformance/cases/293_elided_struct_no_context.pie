@@ -1,0 +1,11 @@
+-- EXPECT: type-err 10:16 needs an expected struct type
+-- `.{ ... }` has no struct of its own. Without an expected struct type it is
+-- refused rather than guessed.
+struct P
+  x : i64
+  y : i64
+
+fn bad : () -> i64
+  | () ->
+      let _q = .{ x: 3, y: 4 }
+      0

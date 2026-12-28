@@ -2223,6 +2223,31 @@ fn void Resolver.resolve_expr(Resolver* r, Node* e)
 // value with a declared type (a static, a const, a typed let): the operand
 // becomes that declared type, so the size is the value's type size. Returns
 // false, leaving the operand a type, in every other case.
+// Rewrites `T.sizeof` / `T.alignof` into the sizeof / alignof operator on the
+// type T. Only when the base is a type name and not a value, so a field that
+// happens to be called `sizeof` on a value is left alone.
+fn bool Resolver.type_size_query(Resolver* r, Node* e)
+{
+    if (e.child_count == 0 || e.children[0] == null || r.scopes == null) { return false; }
+    Node* base = e.children[0];
+    if (base.kind != Nk.N_EXPR_IDENT || base.name_id == 0) { return false; }
+    char* fname = r.interner.text(e.name_id);
+    usz flen = r.interner.text_len(e.name_id);
+    bool is_size = flen == 6 && fname[0] == 's' && fname[1] == 'i' && fname[2] == 'z' && fname[3] == 'e'
+                && fname[4] == 'o' && fname[5] == 'f';
+    bool is_align = flen == 7 && fname[0] == 'a' && fname[1] == 'l' && fname[2] == 'i' && fname[3] == 'g'
+                 && fname[4] == 'n' && fname[5] == 'o' && fname[6] == 'f';
+    if (!is_size && !is_align) { return false; }
+    if (r.scopes.lookup(base.name_id, pfront_core::NS_TYPE) == null) { return false; }
+    if (r.scopes.lookup(base.name_id, pfront_core::NS_VALUE) != null) { return false; }
+    Node* ty = r.arena.node(Nk.N_TY_NAME, e.line, e.col);
+    ty.name_id = base.name_id;
+    e.kind = is_size ? Nk.N_EXPR_SIZEOF : Nk.N_EXPR_ALIGNOF;
+    e.type_ann = ty;
+    e.child_count = 0;
+    return true;
+}
+
 fn bool Resolver.sizeof_value_operand(Resolver* r, Node* e)
 {
     Node* t = e.type_ann;
@@ -2321,6 +2346,10 @@ fn void Resolver.resolve_expr_inner(Resolver* r, Node* e)
 
         case N_EXPR_FIELD:
         {
+            // `T.sizeof` and `T.alignof`: a type name with a size query. When the
+            // base names a type and not a value, the field access becomes the
+            // sizeof/alignof operator on that type, exactly as `sizeof(T)` is.
+            if (r.type_size_query(e)) { r.resolve_expr(e); break; }
             // `os.linux.malloc` parses as a chain of field accesses, but the
             // prefix may name a MODULE rather than a value. Try to interpret
             // the chain as a qualified name first; only if that fails do we

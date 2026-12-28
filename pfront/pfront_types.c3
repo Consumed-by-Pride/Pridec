@@ -108,6 +108,7 @@ struct TyNode
     int    link;         // union-find parent (NO_TYPE if this is a root)
     int    level;        // binding level, for generalisation
     bool   is_numeric;   // constrained to integers (literal defaulting)
+    bool   is_int_lit;   // came from an unsuffixed integer literal: never a float
     bool   is_tparam;    // a generic type parameter (`T` in `fn f<T>`) mapped here
     uint   var_id;
 }
@@ -250,6 +251,7 @@ fn int TypeTable.intern(TypeTable* t, TyKind k, int bits, bool sg, bool mut_,
     nn.link = NO_TYPE;
     nn.level = 0;
     nn.is_numeric = false;
+    nn.is_int_lit = false;
     nn.is_tparam = false;
     nn.var_id = 0;
     t.next_in_bucket[id] = t.buckets[b];
@@ -424,6 +426,16 @@ fn int TypeTable.mk_negation(TypeTable* t, int inner)
 }
 
 // Type variables are NOT hash-consed: each must be distinct.
+// A variable for an unsuffixed integer literal. Unlike the numeric family (which
+// also covers negation and arithmetic, where a float is legitimate), it never
+// binds to a float: `let mut x = 1; x = 2.5` is refused.
+fn int TypeTable.fresh_int_lit_var(TypeTable* t)
+{
+    int v = t.fresh_var(true);
+    if (v != t.t_error) { t.nodes[(usz)v].is_int_lit = true; }
+    return v;
+}
+
 fn int TypeTable.fresh_var(TypeTable* t, bool numeric)
 {
     if (t.count >= MAX_TYPES) { return t.t_error; }
@@ -441,6 +453,7 @@ fn int TypeTable.fresh_var(TypeTable* t, bool numeric)
     n.link = NO_TYPE;
     n.level = t.current_level;
     n.is_numeric = numeric;
+    n.is_int_lit = false;
     n.is_tparam = false;
     n.var_id = t.next_var_id;
     t.next_var_id = t.next_var_id + 1;
@@ -634,6 +647,26 @@ fn UnifyResult TypeTable.unify(TypeTable* t, int a, int b, int depth)
     if (na.kind == TyKind.TY_VAR && nb.kind == TyKind.TY_VAR)
     {
         // Numeric-ness is contagious; keep the lower level.
+        if (na.is_int_lit && !nb.is_int_lit)
+        {
+            if (t.trail != null)
+            {
+                void* vpi = t.trail;
+                pfront_typetrail::TypeTrail* tri = (pfront_typetrail::TypeTrail*)vpi;
+                tri.note_intlit(rb, nb.is_int_lit);
+            }
+            nb.is_int_lit = true;
+        }
+        if (nb.is_int_lit && !na.is_int_lit)
+        {
+            if (t.trail != null)
+            {
+                void* vpj = t.trail;
+                pfront_typetrail::TypeTrail* trj = (pfront_typetrail::TypeTrail*)vpj;
+                trj.note_intlit(ra, na.is_int_lit);
+            }
+            na.is_int_lit = true;
+        }
         if (na.is_numeric)
         {
             if (t.trail != null && !nb.is_numeric)
@@ -663,6 +696,7 @@ fn UnifyResult TypeTable.unify(TypeTable* t, int a, int b, int depth)
     {
         if (t.occurs(ra, rb, 0)) { t.occurs_failures = t.occurs_failures + 1; return UnifyResult.UNIFY_OCCURS; }
         if (na.is_numeric && !t.is_numeric_type(rb)) { return UnifyResult.UNIFY_MISMATCH; }
+        if (na.is_int_lit && !t.is_int_lit_target(rb)) { return UnifyResult.UNIFY_MISMATCH; }
         t.set_link(ra, rb);
         return UnifyResult.UNIFY_OK;
     }
@@ -670,6 +704,7 @@ fn UnifyResult TypeTable.unify(TypeTable* t, int a, int b, int depth)
     {
         if (t.occurs(rb, ra, 0)) { t.occurs_failures = t.occurs_failures + 1; return UnifyResult.UNIFY_OCCURS; }
         if (nb.is_numeric && !t.is_numeric_type(ra)) { return UnifyResult.UNIFY_MISMATCH; }
+        if (nb.is_int_lit && !t.is_int_lit_target(ra)) { return UnifyResult.UNIFY_MISMATCH; }
         t.set_link(rb, ra);
         return UnifyResult.UNIFY_OK;
     }
@@ -1014,6 +1049,14 @@ fn int TypeTable.join(TypeTable* t, int a, int b)
     int[2] members;
     members[0] = a; members[1] = b;
     return t.mk_union(&members[0], 2);
+}
+
+// What an integer literal may become: an integer, or a variable still open.
+fn bool TypeTable.is_int_lit_target(TypeTable* t, int id)
+{
+    int r = t.find(id);
+    TyKind k = t.nodes[r].kind;
+    return k == TyKind.TY_INT || k == TyKind.TY_VAR;
 }
 
 fn bool TypeTable.is_numeric_type(TypeTable* t, int id)

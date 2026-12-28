@@ -1,0 +1,9 @@
+-- EXPECT: type-warn 8:11 assigned value type does not match
+-- A mutable pointer keeps its pointee type: `p` is a *u8 for its whole life,
+-- so a *u64 cannot be assigned into it.
+fn main : () -> i64
+  | () ->
+      let mut p : *u8 = null
+      let q : *u64 = null
+      p = q
+      0

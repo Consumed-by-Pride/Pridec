@@ -70,7 +70,8 @@ const usz TRAIL_MAX = 65536;
 enum TrailKind : int
 {
     TR_LINK,        // a variable's union-find parent changed
-    TR_NUMERIC      // a variable's numeric constraint was set
+    TR_NUMERIC,     // a variable's numeric constraint was set
+    TR_INTLIT       // a variable's integer-literal constraint was set
 }
 
 struct TrailEntry
@@ -140,6 +141,23 @@ fn void TypeTrail.note_link(TypeTrail* t, int ty, int old_link)
     t.count = t.count + 1;
 }
 
+fn void TypeTrail.note_intlit(TypeTrail* t, int ty, bool old_intlit)
+{
+    if (t.disabled) { return; }
+    if (t.count >= TRAIL_MAX)
+    {
+        t.overflow = true;
+        t.disabled = true;
+        return;
+    }
+    TrailEntry* e = &t.entries[t.count];
+    e.ty = ty;
+    e.kind = TrailKind.TR_INTLIT;
+    e.old_link = pfront_types::NO_TYPE;
+    e.old_numeric = old_intlit;
+    t.count = t.count + 1;
+}
+
 fn void TypeTrail.note_numeric(TypeTrail* t, int ty, bool old_numeric)
 {
     if (t.disabled) { return; }
@@ -190,6 +208,9 @@ fn void TypeTrail.rollback(TypeTrail* t, usz mark)
                 break;
             case TrailKind.TR_NUMERIC:
                 n.is_numeric = e.old_numeric;
+                break;
+            case TrailKind.TR_INTLIT:
+                n.is_int_lit = e.old_numeric;
                 break;
         }
         restored = restored + 1;

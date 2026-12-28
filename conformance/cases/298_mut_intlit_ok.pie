@@ -1,0 +1,11 @@
+-- EXPECT-CLEAN
+-- Control for feature 4: an integer literal's binding stays an integer and
+-- still takes every integer value, and a float binding takes a float literal.
+fn main : () -> f64
+  | () ->
+      let mut x = 1
+      x = 2
+      let f = 0.5
+      let g : f64 = f
+      let _n : i64 = x
+      g

@@ -1,0 +1,8 @@
+-- EXPECT: type-warn 7:11 assigned value type does not match
+-- Value restriction (feature 4): an unsuffixed integer literal is an integer
+-- for the life of its binding. `let mut x = 1` cannot later take a float.
+fn main : () -> i64
+  | () ->
+      let mut x = 1
+      x = 2.5
+      0

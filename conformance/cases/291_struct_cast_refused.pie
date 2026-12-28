@@ -1,0 +1,8 @@
+-- EXPECT: type-err 8:13 cannot convert to or from an aggregate
+-- A cast is a scalar conversion. A struct on either side has none, so
+-- `p as u8` for a struct `p` is refused in both modes.
+struct P
+  a : u8
+
+fn g : P -> u8
+  | p -> (p as u8)
