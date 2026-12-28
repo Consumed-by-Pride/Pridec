@@ -1,0 +1,21 @@
+-- Effect rows are a contract. A function with a written row must list every
+-- effect it performs, including the effects of the functions it calls.
+-- `bad` calls a `! [IO]` function but declares only `! [Alloc]`: E3290, one
+-- error, and the build exits 2. `good` lists IO and is clean. `inferred` has
+-- no written row, so its effects are inferred and nothing is checked.
+extern fn sink : i64 -> () ! [IO]
+
+fn good : i64 -> () ! [IO]
+  | n -> sink(n)
+
+fn bad : i64 -> () ! [Alloc]
+  | n -> sink(n)
+
+fn inferred : i64 -> ()
+  | n -> sink(n)
+
+fn main : () -> () ! [IO, Alloc]
+  | () ->
+      good(1i64)
+      bad(2i64)
+      inferred(3i64)

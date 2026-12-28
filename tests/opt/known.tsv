@@ -151,3 +151,5 @@ tests/pfront/fuzz/unbalanced_close.pie	deliberate negative: front-end refuses it
 tests/pfront/fuzz/unbalanced_paren.pie	deliberate negative: front-end refuses it (errors>=1); must never emit
 tests/pfront/fuzz/unterminated_block.pie	deliberate negative: front-end refuses it (errors>=1); must never emit
 tests/pfront/fuzz/unterminated_str.pie	deliberate negative: front-end refuses it (errors>=1); must never emit
+conformance/cases/15_effect_undeclared.pie	deliberate negative: undeclared effect, E3290 (rejected by default); must never emit
+tests/pfront/88_handlers.pie	deliberate negative: undeclared performs, E3290 x2 (rejected by default); must never emit

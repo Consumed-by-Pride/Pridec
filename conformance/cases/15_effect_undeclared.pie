@@ -11,3 +11,4 @@ fn sink : i32 -> () ! [Log]
   | x ->
       perform Log.log(x)
       perform IO.write(x)
+-- EXPECT-COUNT: effect-err=1

@@ -741,15 +741,16 @@ fn void RowInferencer.infer_fn(RowInferencer* ri, Node* f, int depth)
         int declared = ri.row_from_node(written);
         if (!ri.store.subsumes(declared, inferred))
         {
+            // Rejected by default (Phase 2 policy): a written row is a contract,
+            // and a callee's effects count toward its caller. This used to be
+            // gated on --strict-types, so an undeclared effect was counted and
+            // then accepted.
             ri.signature_errors = ri.signature_errors + 1;
-            if (ri.strict)
-            {
-                ri.diags.error_hint(pfront_core::Phase.PH_RESOLVE, 3290,
-                                    f.line, f.col,
-                                    "function performs effects not listed in its signature",
-                                    "add the missing effects, or handle them internally",
-                                    ri.file);
-            }
+            ri.diags.error_hint(pfront_core::Phase.PH_RESOLVE, 3290,
+                                f.line, f.col,
+                                "function performs effects not listed in its signature",
+                                "add the missing effects, or handle them internally",
+                                ri.file);
         }
     }
     else

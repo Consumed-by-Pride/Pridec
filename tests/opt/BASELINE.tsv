@@ -105,7 +105,6 @@ conformance/cases/156_nested_loop_break.pie	20	20	6	4	10	8	0	0
 conformance/cases/157_do_while_continue.pie	8	7	4	2	6	4	0	0
 conformance/cases/158_alloc_struct.pie	16	16	0	0	0	0	0	0
 conformance/cases/159_while_break_val.pie	5	5	3	2	5	4	0	0
-conformance/cases/15_effect_undeclared.pie	10	9	0	0	0	0	0	0
 conformance/cases/160_for_continue.pie	39	39	8	6	15	13	0	0
 conformance/cases/161_utf8_basics.pie	6	6	3	2	5	4	0	0
 conformance/cases/162_pointer_ops.pie	15	15	3	2	5	4	0	0
@@ -538,7 +537,6 @@ tests/pfront/83_nbe_normalise.pie	52	45	3	0	1	0	3	0
 tests/pfront/84_eclass_analysis.pie	3	3	0	0	0	0	0	0
 tests/pfront/85_ub_poison.pie	23	3	5	0	6	0	0	0
 tests/pfront/86_sct_termination.pie	82	73	20	10	29	21	0	0
-tests/pfront/88_handlers.pie	114	107	13	2	14	4	0	0
 tests/pfront/89_closures.pie	23	22	3	0	0	0	0	0
 tests/pfront/90_cps.pie	70	67	10	7	16	14	0	0
 tests/pfront/91_matching.pie	70	60	0	0	0	0	0	0

@@ -764,6 +764,20 @@ counted, so the suite can tell a rejected miss from a skipped one. Enum variant
 access (`E.B`, `Opt.Some(x)`) parses as a field access on the enum type and
 stays silent: it is not a miss.
 
+**Effect rows reject (E3290).** A function with a written row must list every
+effect it performs, including the effects of the functions it calls. This used
+to be checked only under `--strict-types`, so an undeclared effect was counted
+and then accepted. It is now an error in the default build. The check is
+`theory_rowinfer`'s signature check, and the fixture is
+`tests/pfront/105_effect_row_undeclared.pie` (exits 2). A function with no written
+row has its effects inferred, so nothing is checked for it.
+
+Three fixtures were corrected because their declared rows left out a callee's
+effect: `conformance/cases/248_union_field_write.pie` and
+`tests/exec/26_union_cell_writes.pie` (`main` now lists `Union`), and
+`tests/pfront/98_ownership_gate.pie` (`main` now lists `IO`). `88_handlers`
+keeps its undeclared-perform cases, so its expected error count rose from 0 to 2.
+
 **Record certificates reject (E4274).** `theory_records` checks its own lattice
 laws. A failed law used to print a count and exit 0. It now raises E4274 and
 exits 2. No source program triggers it today: stdlib, examples, conformance and

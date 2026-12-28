@@ -10,7 +10,7 @@ fn poke : *FloatBits -> () ! [Union]
   | p ->
       p.i = 1069547520u32
 
-fn main : () -> () ! [IO, Alloc]
+fn main : () -> () ! [IO, Alloc, Union]
   | () ->
       let mut fb : FloatBits = FloatBits { f: 2.5f32 }
       fb.i = 1077936128u32

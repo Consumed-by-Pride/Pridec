@@ -32,7 +32,7 @@ fn maybe : i64 -> () ! [IO, Alloc]
         free p
       sink(n)
 
-fn main : () -> () ! [Alloc]
+fn main : () -> () ! [Alloc, IO]
   | () ->
       twice()
       leaky()

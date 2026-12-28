@@ -37,7 +37,7 @@ fn bump : *FloatBits -> () ! [Union]
   | p ->
       p.i = 1069547520u32
 
-fn main : () -> () ! [IO, Alloc]
+fn main : () -> () ! [IO, Alloc, Union]
   | () ->
       -- local cell: field write via the by-value rebuild (r53)
       let mut fb : FloatBits = FloatBits { f: 2.5f32 }
