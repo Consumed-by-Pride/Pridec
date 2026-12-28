@@ -1,0 +1,18 @@
+-- Integer division and remainder through the generated helpers.
+--
+-- The unsigned helper doubles the divisor, then subtracts the powers that fit,
+-- so its work follows the quotient's size. Values are hand-derived: the
+-- operands are chosen so the answers are small enough to check by hand, and
+-- one u64 case has its top bit set.
+
+fn udiv : (u64, u64) -> u64
+  | (a, b) -> a / b
+
+fn umod : (u64, u64) -> u64
+  | (a, b) -> a % b
+
+fn sdiv : (i64, i64) -> i64
+  | (a, b) -> a / b
+
+fn smod : (i64, i64) -> i64
+  | (a, b) -> a % b

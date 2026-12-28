@@ -15488,37 +15488,55 @@ fn void emit_helper_def(Ctx* c, int kind, int widx)
         hlps(c, "  if %bz {");
         hlps(c, "    trap;");
         hlps(c, "  } else {");
-        if (!is_signed && is_div)
+        if (!is_signed)
         {
-            snprintf(&b[0], 160, "    join ^k(%%q: %s, %%r: %s) {", &ty_s[0], &ty_s[0]);
-            hlps(c, &b[0]);
-            hlps(c, "      let %lt = ult(%r, %b);");
-            hlps(c, "      if %lt {");
-            hlps(c, "        \xe2\x9f\xa8 %q | ^done\xe2\x9f\xa9");
+            // Unsigned division by doubling. Phase one doubles the divisor
+            // while the double still fits the word and does not pass the
+            // dividend: k doublings, so about log2(a/b) steps. Phase two
+            // walks back down, subtracting each power that fits. The steps
+            // scale with the quotient's size, not with the operand width, so
+            // small quotients stay cheap and large ones no longer cost one
+            // subtraction per unit of the quotient (the old loop).
+            int wb = 8;
+            if (widx == 1) { wb = 16; }
+            else if (widx == 2) { wb = 32; }
+            else if (widx == 3) { wb = 64; }
+            char* tyn = &ty_s[0];
+            char[200] lb;
+            // Phase two (outer join: phase one jumps to it).
+            snprintf(&lb[0], 200, "    join ^kd(%%r: %s, %%q: %s, %%sh: %s, %%i: %s) {", tyn, tyn, tyn, tyn); hlps(c, &lb[0]);
+            hlps(c, "      let %lt = ult(%r, %sh);");
+            hlps(c, "      let %rs = sub(%r, %sh);");
+            hlps(c, "      let %r2 = select(%lt, %r, %rs);");
+            snprintf(&lb[0], 200, "      let %%bit = shl(1:%s, %%i);", tyn); hlps(c, &lb[0]);
+            hlps(c, "      let %qs = or(%q, %bit);");
+            hlps(c, "      let %q2 = select(%lt, %q, %qs);");
+            snprintf(&lb[0], 200, "      let %%sh2 = shr(%%sh, 1:%s);", tyn); hlps(c, &lb[0]);
+            snprintf(&lb[0], 200, "      let %%last = eq(%%i, 0:%s);", tyn); hlps(c, &lb[0]);
+            hlps(c, "      if %last {");
+            snprintf(&lb[0], 200, "        \xe2\x9f\xa8 %s | ^done\xe2\x9f\xa9", is_div ? "%q2" : "%r2"); hlps(c, &lb[0]);
             hlps(c, "      } else {");
-            snprintf(&b[0], 160, "        let %%nq = add(%%q, %s);", &one_s[0]);
-            hlps(c, &b[0]);
-            hlps(c, "        let %nr = sub(%r, %b);");
-            hlps(c, "        jump ^k(%nq, %nr);");
+            snprintf(&lb[0], 200, "        let %%i2 = sub(%%i, 1:%s);", tyn); hlps(c, &lb[0]);
+            hlps(c, "        jump ^kd(%r2, %q2, %sh2, %i2);");
             hlps(c, "      }");
             hlps(c, "    } in {");
-            snprintf(&b[0], 160, "      jump ^k(%s, %%a);", &zero_s[0]);
-            hlps(c, &b[0]);
+            // Phase one.
+            snprintf(&lb[0], 200, "    join ^ka(%%as: %s, %%ak: %s) {", tyn, tyn); hlps(c, &lb[0]);
+            snprintf(&lb[0], 200, "      let %%top = shr(%%as, %d:%s);", wb - 1, tyn); hlps(c, &lb[0]);
+            snprintf(&lb[0], 200, "      let %%topz = eq(%%top, 0:%s);", tyn); hlps(c, &lb[0]);
+            snprintf(&lb[0], 200, "      let %%d2 = shl(%%as, 1:%s);", tyn); hlps(c, &lb[0]);
+            hlps(c, "      let %over = ult(%a, %d2);");
+            hlps(c, "      let %nov = sub(1:i1, %over);");
+            hlps(c, "      let %go = and(%topz, %nov);");
+            hlps(c, "      if %go {");
+            snprintf(&lb[0], 200, "        let %%k2 = add(%%ak, 1:%s);", tyn); hlps(c, &lb[0]);
+            hlps(c, "        jump ^ka(%d2, %k2);");
+            hlps(c, "      } else {");
+            snprintf(&lb[0], 200, "        jump ^kd(%%a, 0:%s, %%as, %%ak);", tyn); hlps(c, &lb[0]);
+            hlps(c, "      }");
+            hlps(c, "    } in {");
+            snprintf(&lb[0], 200, "      jump ^ka(%%b, 0:%s);", tyn); hlps(c, &lb[0]);
             hlps(c, "    }");
-        }
-        else if (!is_signed)
-        {
-            snprintf(&b[0], 160, "    join ^k(%%r: %s) {", &ty_s[0]);
-            hlps(c, &b[0]);
-            hlps(c, "      let %lt = ult(%r, %b);");
-            hlps(c, "      if %lt {");
-            hlps(c, "        \xe2\x9f\xa8 %r | ^done\xe2\x9f\xa9");
-            hlps(c, "      } else {");
-            hlps(c, "        let %nr = sub(%r, %b);");
-            hlps(c, "        jump ^k(%nr);");
-            hlps(c, "      }");
-            hlps(c, "    } in {");
-            hlps(c, "      jump ^k(%a);");
             hlps(c, "    }");
         }
         else if (is_div)
