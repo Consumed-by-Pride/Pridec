@@ -1070,3 +1070,39 @@ compiler-synthesised nodes from source text.
 `--emit-sexp` prints one S-expression per top-level declaration — stable and
 diffable, which is what makes it usable as an optimization regression
 baseline.
+
+## 11. Records in the type table — decision
+
+Phase 2 item 3 asked how a record reaches the subtype engine. Three options
+were on the table; this is the choice, and why.
+
+**Decision.** A record has no kind of its own in `TypeTable`. A structural row
+(`{ x : i64, .. }`) is already one canonical declaration per shape: the
+resolver interns a synthesized `N_DECL_STRUCT` keyed by its field signature,
+flagged `NF_STRUCTURAL` (and `NF_OPENROW` when it ends in `..`). A `TY_NAMED`
+over that declaration is the row's identity. The field types join the table as
+the node's arguments, in declaration order, so the engine's record view is
+derived from `TypeTable` and not from a second store.
+
+- Closed rows become the engine's record (`ST_RECORD`). Their equality is by
+  shape, and field containment is the engine's own rule.
+- Open rows (`..`) stay outside the engine. The engine's contract already says
+  open records are UNKNOWN, and the flat relation decides them.
+- Nominal structs keep identity by name and stay untranslated, as before.
+
+**Why this one.** The alternatives were a fourth `TyKind` (`TY_RECORD`), which
+every exhaustive switch in the front end would have to learn, and a second
+record store, which is the duplication this item exists to remove. A row is a
+contract at a signature (§7); a shape that already has one canonical
+declaration should keep it. Nothing changes for nominal types, and no new
+kind appears in `TypeTable` consumers.
+
+**Status.** Decided here. Not yet implemented. The steps, each with its own
+fixture and full-suite run before commit:
+
+1. Map structural field types into the `TY_NAMED` arguments (mapper and
+   interning, `pfront_types.c3`).
+2. Translate closed structural rows to `ST_RECORD` in the bridge
+   (`pfront_subtypebridge.c3`); keep open rows untranslated.
+3. Decide closed-row subtyping with the engine and fixture the verdicts,
+   including the change a closed row with extra labels makes.
