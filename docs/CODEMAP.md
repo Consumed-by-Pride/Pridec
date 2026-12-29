@@ -88,7 +88,7 @@ Real pass order, from the driver's own `tick()` calls:
  3 stages            14 ub
  4 fcb+cmtt+irdl     15 gradual
  5 cmtt              16 irdlverify
- 6 handlers+rows     17 pglcert
+ 6 handlers           17 pglcert
  7 mono              18 subtype-refine
  8 bidi              19 absint
  9 rowinfer          20 optimizer

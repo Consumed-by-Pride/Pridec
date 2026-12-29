@@ -73,7 +73,7 @@ item is withdrawn.
 | `theory_eclass.c3` | ~260 | E-class constant analysis (egg §4) on the real graph: make/join/modify hooks, δ inside classes, literal materialisation, contradiction → W4034 |
 | `theory_subtype.c3` | 726 | Set-theoretic subtyping by reduction to DNF emptiness |
 | `theory_irdlverify.c3` | 725 | IRDL verification traits: SSA form, dominance, purity, termination |
-| `theory_effects.c3` | 722 | Handler coverage, linearity, effect rows |
+| `theory_effects.c3` | 425 | Handler coverage, monomorphisation (effect rows: `theory_rowinfer`) |
 | `theory_irdl.c3` | 688 | Dialect/opcode registry and lowering |
 | `theory_cmtt.c3` | 616 | Modal judgment `Γ ⊢^E e : □_{Γ'}^{L'} τ at L` |
 | `theory_msp.c3` | 602 | Stage lattice, cross-stage escape, quote hash-consing |

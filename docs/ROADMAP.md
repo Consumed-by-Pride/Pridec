@@ -253,7 +253,7 @@ Wire each theory module to a real consumer. Each seam is 1–3k and converts
 | `theory_subtype_engine` | the `Obligation` solver that typeck calls |
 | `theory_records` | field access and struct-literal checking |
 | `theory_linearity` | ownership of `alloc` only (double free, use after free, leak). **No borrow or escape checker**: withdrawn, see THEORY.md §7 |
-| `theory_effects` | effect-row checking in `pfront_check` |
+| `theory_effects` | handler coverage and monomorphisation. Effect rows: `theory_rowinfer` |
 | `theory_rowinfer` | row inference driven by the type IR |
 | `theory_stratified` | positivity/termination that rejects a bad definition |
 
@@ -350,9 +350,11 @@ a written `∩` or `¬` that the algebra refutes is E3111 (exit 2).
 is `theory_rowinfer`'s signature check and is an error in the default build
 (THEORY.md §7; fixture `105_effect_row_undeclared`).
 
-*Remaining seams (1):* `theory_effects` → effect-row checking in `pfront_check`.
-`theory_effects` already emits E3260 and W4070–4072. Field and struct-literal checks are done in the inferencer
-(E3104, E3100, THEORY.md §7), not through `theory_records`. The borrow/escape
+*`theory_effects` (landed):* its handler checks emit W4070–4072 and its
+monomorphiser emits E3260. Its own row inference only printed counts, duplicated
+`theory_rowinfer`, and is retired; effect rows are checked in one place.
+Field and struct-literal checks are done in the inferencer (E3104, E3100,
+THEORY.md §7), not through `theory_records`. The borrow/escape
 check once listed under `theory_linearity` is withdrawn: Pride does not enforce
 memory discipline in the compiler; the programmer defines it.
 

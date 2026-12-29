@@ -533,7 +533,6 @@ struct TheoryPipeline
     theory_modal::SubtypeCache* subtypes;
     theory_cmtt::JudgmentChecker* cmtt;
     theory_effects::HandlerCheck* handlers;
-    theory_effects::RowInference* rows;
     theory_effects::Monomorphiser* mono;
     theory_verify::Verifier*      verifier;
     theory_egraph::Saturator*     saturator;
@@ -624,7 +623,6 @@ fn bool TheoryPipeline.init(TheoryPipeline* tp, Arena* a, pfront_core::DiagBag* 
     tp.subtypes = (theory_modal::SubtypeCache*)malloc(theory_modal::SubtypeCache::size);
     tp.cmtt = (theory_cmtt::JudgmentChecker*)malloc(theory_cmtt::JudgmentChecker::size);
     tp.handlers = (theory_effects::HandlerCheck*)malloc(theory_effects::HandlerCheck::size);
-    tp.rows = (theory_effects::RowInference*)malloc(theory_effects::RowInference::size);
     tp.mono = (theory_effects::Monomorphiser*)malloc(theory_effects::Monomorphiser::size);
     tp.verifier = (theory_verify::Verifier*)malloc(theory_verify::Verifier::size);
     tp.saturator = (theory_egraph::Saturator*)malloc(theory_egraph::Saturator::size);
@@ -644,7 +642,7 @@ fn bool TheoryPipeline.init(TheoryPipeline* tp, Arena* a, pfront_core::DiagBag* 
     if (tp.hc == null || tp.rules == null || tp.rewriter == null || tp.stages == null
      || tp.dialects == null || tp.pgen == null || tp.effects == null
      || tp.conttree == null || tp.ub == null || tp.subtypes == null
-     || tp.cmtt == null || tp.handlers == null || tp.rows == null
+     || tp.cmtt == null || tp.handlers == null
      || tp.mono == null || tp.verifier == null
      || tp.saturator == null || tp.peval == null || tp.comptime == null
      || tp.rowinfer == null || tp.bidi == null || tp.irdlv == null
@@ -666,7 +664,6 @@ fn bool TheoryPipeline.init(TheoryPipeline* tp, Arena* a, pfront_core::DiagBag* 
     tp.subtypes.init();
     tp.cmtt.init(a, d, it, file);
     tp.handlers.init(d, it, file);
-    tp.rows.init(tp.handlers, d, it, file);
     tp.mono.init(a, d, it, file);
     tp.verifier.init(d, it, file);
     tp.saturator.init(a, tp.rules, d, file);
@@ -770,7 +767,6 @@ fn void TheoryPipeline.destroy(TheoryPipeline* tp)
     if (tp.subtypes != null) { free((void*)tp.subtypes); }
     if (tp.cmtt != null) { free((void*)tp.cmtt); }
     if (tp.handlers != null) { free((void*)tp.handlers); }
-    if (tp.rows != null) { free((void*)tp.rows); }
     if (tp.mono != null) { free((void*)tp.mono); }
     if (tp.verifier != null) { free((void*)tp.verifier); }
     if (tp.saturator != null) { tp.saturator.destroy(); free((void*)tp.saturator); }
@@ -922,11 +918,10 @@ fn Node* TheoryPipeline.run(TheoryPipeline* tp, Node* root)
     t0 = tp.tick("cmtt", t0);
     tp.passes_run = tp.passes_run + 1;
 
-    // 2c. Handler coverage and effect rows.
+    // 2c. Handler coverage. Effect rows are checked in 2e (theory_rowinfer).
     tp.handlers.collect(root, 0);
     tp.handlers.walk(root, 0);
-    tp.rows.walk(root, 0);
-    t0 = tp.tick("handlers+rows", t0);
+    t0 = tp.tick("handlers", t0);
     tp.passes_run = tp.passes_run + 2;
 
     // 2d. Generic instantiation census for the middle end.
@@ -1189,7 +1184,6 @@ fn void TheoryPipeline.report(TheoryPipeline* tp)
     tp.subtypes.report();
     tp.cmtt.report();
     tp.handlers.report();
-    tp.rows.report();
     tp.mono.report();
     tp.gradual.summary();
     tp.bidi.report();
