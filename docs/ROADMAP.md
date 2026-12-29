@@ -346,8 +346,12 @@ two type names. A refuted set relation therefore reads "the set algebra separate
 opinion knows. The bridge itself still only explains. Rejection comes from `report_mismatch_in`:
 a written `∩` or `¬` that the algebra refutes is E3111 (exit 2).
 
-*Remaining seams (2):* `theory_effects` → effect-row checking in `pfront_check`,
-and `theory_rowinfer`. Field and struct-literal checks are done in the inferencer
+*Effects (landed):* E3290, an effect performed but not listed in a written row,
+is `theory_rowinfer`'s signature check and is an error in the default build
+(THEORY.md §7; fixture `105_effect_row_undeclared`).
+
+*Remaining seams (1):* `theory_effects` → effect-row checking in `pfront_check`.
+`theory_effects` already emits E3260 and W4070–4072. Field and struct-literal checks are done in the inferencer
 (E3104, E3100, THEORY.md §7), not through `theory_records`. The borrow/escape
 check once listed under `theory_linearity` is withdrawn: Pride does not enforce
 memory discipline in the compiler; the programmer defines it.
