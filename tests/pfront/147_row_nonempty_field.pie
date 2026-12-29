@@ -1,0 +1,13 @@
+-- ACCEPTED: a field whose set type is equal to a plain type. `i32 ∩ ¬bool` is
+-- `i32` (every i32 is not a bool), so `{ x : i32 }` and `{ x : i32 ∩ ¬bool }`
+-- have the same values. The flat relation sees two distinct declarations and
+-- refuses; the subtype engine, reading the fields as ST_RECORD, accepts.
+
+type Narrow = { x : i32 }
+type Wide = { x : i32 ∩ ¬bool }
+
+fn conv : Narrow -> Wide
+  | a -> a
+
+fn main : () -> () ! []
+  | () -> ()

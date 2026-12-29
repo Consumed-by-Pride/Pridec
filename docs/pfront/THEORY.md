@@ -1105,9 +1105,20 @@ full-suite run before commit:
    names are read from the declaration. Args are added only when every field
    type is ground (`TypeTable.is_ground`), so a generic parameter's variable
    never enters a shared declaration's identity. `has_set_type` does not descend
-   into `TY_NAMED`, so a record's set-ness is unchanged. The bridge still
-   refuses `TY_NAMED`, so no verdict moves.
-2. Translate closed structural rows to `ST_RECORD` in the bridge
-   (`pfront_subtypebridge.c3`); keep open rows untranslated.
+   into `TY_NAMED`, so a record's set-ness is unchanged. No verdict moved
+   at this step: the bridge refused `TY_NAMED` until step 2.
+2. Done. The bridge translates a closed structural row to `ST_RECORD` over its
+   field types in declaration order (`SubtypeBridge.translate_row`). Open rows,
+   nominal structs and rows over 64 fields stay untranslatable. Rows are never
+   cached: their translation depends on the numeric gate. A row answer is
+   reached only through the bridge, which runs after the flat relation fails,
+   so it can only accept what the flat relation refused, or refute with
+   OB_DISJOINT inside a set-shaped query. Fixtures 146 to 148.
+
+   Open, found while probing and present before step 1 (`e8eefff`): two closed
+   rows with different labels, or a plain int field mismatch, in a query with
+   no set type, get no diagnostic at all under `--strict-types` (`fn conv :
+   { x : i64 } -> { x : u64 } | a -> a` is accepted). The bridge does not run
+   there, so this is a flat-relation gap for rows, not a bridge answer.
 3. Decide closed-row subtyping with the engine and fixture the verdicts,
    including the change a closed row with extra labels makes.

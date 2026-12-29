@@ -242,7 +242,11 @@ fn int SubtypeBridge.translate(SubtypeBridge* b, int id, int depth)
         return TSB_NOT_TRANSLATABLE;
     }
 
-    if ((usz)r < TSB_MAP_CAP && b.map[r] != -1)
+    // A named row is not cached: its translation depends on the numeric gate
+    // through its field types, and a cached record would leak a numeric answer
+    // into a later query that the gate had excluded.
+    bool named = b.tt.nodes[(usz)r].kind == pfront_types::TyKind.TY_NAMED;
+    if (!named && (usz)r < TSB_MAP_CAP && b.map[r] != -1)
     {
         return b.map[r];
     }
@@ -294,13 +298,18 @@ fn int SubtypeBridge.translate(SubtypeBridge* b, int id, int depth)
             break;
         }
 
+        case pfront_types::TyKind.TY_NAMED:
+        {
+            result = b.translate_row(n, depth + 1);
+            break;
+        }
+
         case pfront_types::TyKind.TY_PTR:
         case pfront_types::TyKind.TY_REF:
         case pfront_types::TyKind.TY_SLICE:
         case pfront_types::TyKind.TY_ARRAY:
         case pfront_types::TyKind.TY_TUPLE:
         case pfront_types::TyKind.TY_FN:
-        case pfront_types::TyKind.TY_NAMED:
         {
             /*
              Representable in principle, but NOT onto a primitive: ST_PRIM has a
@@ -366,8 +375,59 @@ fn int SubtypeBridge.translate(SubtypeBridge* b, int id, int depth)
         }
     }
 
-    if ((usz)r < TSB_MAP_CAP) { b.map[r] = result; }
+    if (!named && (usz)r < TSB_MAP_CAP) { b.map[r] = result; }
     return result;
+}
+
+// A closed structural row becomes an ST_RECORD over its field types, in the
+// declaration's field names. The engine treats closed records as exact (equal
+// label sets, fieldwise containment), which is the flat relation's rule for two
+// structural rows, so the two agree on the shape. Anything else is not
+// translated: a nominal struct, an open row (`..`), a row with more fields than
+// the buffer holds, or a field the bridge cannot represent. A failed record
+// build returns bottom from the store, so that case is rejected here rather
+// than read as an empty row.
+const usz TSB_ROW_FIELDS = 64;
+
+fn int SubtypeBridge.translate_row(SubtypeBridge* b, pfront_types::TyNode* n, int depth)
+{
+    pfront_core::PNode* d = n.decl;
+    if (d == null || d.kind != pfront_core::NodeKind.N_DECL_STRUCT
+        || (d.flags & pfront_core::NF_STRUCTURAL) == 0 || (d.flags & pfront_core::NF_OPENROW) != 0)
+    {
+        b.stats.untranslatable_kind = b.stats.untranslatable_kind + 1;
+        return TSB_NOT_TRANSLATABLE;
+    }
+    usz nf = 0;
+    for (usz i = 0; i < d.child_count; i++)
+    {
+        pfront_core::PNode* f = d.children[i];
+        if (f != null && f.kind == pfront_core::NodeKind.N_DECL_FIELD) { nf = nf + 1; }
+    }
+    if (nf != (usz)n.arg_count || nf > TSB_ROW_FIELDS)
+    {
+        b.stats.untranslatable_kind = b.stats.untranslatable_kind + 1;
+        return TSB_NOT_TRANSLATABLE;
+    }
+    theory_setops::Field[TSB_ROW_FIELDS] fs;
+    usz k = 0;
+    for (usz i = 0; i < d.child_count; i++)
+    {
+        pfront_core::PNode* f = d.children[i];
+        if (f == null || f.kind != pfront_core::NodeKind.N_DECL_FIELD) { continue; }
+        int c = b.translate(n.args[k], depth + 1);
+        if (c < 0) { return c; }
+        fs[k].name_id = f.name_id;
+        fs[k].child = c;
+        k = k + 1;
+    }
+    int rec = b.ts.mk_record(&fs[0], nf, -1);
+    if (rec == b.ts.bot_idx && nf > 0)
+    {
+        b.stats.untranslatable_kind = b.stats.untranslatable_kind + 1;
+        return TSB_NOT_TRANSLATABLE;
+    }
+    return rec;
 }
 
 // ── The query ───────────────────────────────────────────────────────────────

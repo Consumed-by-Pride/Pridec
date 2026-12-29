@@ -719,3 +719,6 @@ conformance/cases/297_mut_pointer_no_retarget.pie	0	0	0	0	0	0	0	0
 conformance/cases/298_mut_intlit_ok.pie	0	0	0	0	0	0	0	0
 conformance/cases/70_if_assign_hint.pie	1	1	0	0	0	0	0	0
 tests/pfront/103_quote_at_stage.pie	14	14	2	0	0	0	0	0
+tests/pfront/146_row_empty_field.pie	0	0	0	0	0	0	0	0
+tests/pfront/147_row_nonempty_field.pie	0	0	0	0	0	0	0	0
+tests/pfront/148_row_extra_labels_set.pie	0	0	0	0	0	0	0	0

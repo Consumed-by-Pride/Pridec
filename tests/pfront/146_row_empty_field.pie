@@ -1,0 +1,15 @@
+-- ACCEPTED: a closed row with an uninhabited field is a subtype of any row
+-- with the same labels. `{ x : i64 ∩ u64 }` has no value (no integer is both
+-- an i64 and a u64), so no value of it can reach the body, and the flat
+-- relation's refusal of two distinct structural declarations does not apply.
+-- The bridge answers this through the subtype engine (TY_NAMED rows translate
+-- to ST_RECORD; an empty field makes the record empty).
+
+type Empty = { x : i64 ∩ u64 }
+type Target = { x : u8 }
+
+fn conv : Empty -> Target
+  | e -> e
+
+fn main : () -> () ! []
+  | () -> ()

@@ -1,0 +1,15 @@
+-- REJECTED under --strict-types: a closed row with an extra label is not a
+-- subtype of a closed row without it. The subtype engine treats closed records
+-- as exact (equal label sets), so the set-shaped query `{ x : i64, y : u8 }`
+-- against `{ x : i64 ∩ ¬bool }` is refuted (OB_DISJOINT, E3100). Under the
+-- default build this is a warning: HM findings are advisory unless the strict
+-- mode is on.
+
+type Wider = { x : i64, y : u8 }
+type Narrower = { x : i64 ∩ ¬bool }
+
+fn conv : Wider -> Narrower
+  | a -> a
+
+fn main : () -> () ! []
+  | () -> ()
