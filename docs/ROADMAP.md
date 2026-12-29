@@ -252,7 +252,7 @@ Wire each theory module to a real consumer. Each seam is 1–3k and converts
 |---|---|
 | `theory_subtype_engine` | the `Obligation` solver that typeck calls |
 | `theory_records` | field access and struct-literal checking |
-| `theory_linearity` | a real escape/borrow check that can **reject** |
+| `theory_linearity` | ownership of `alloc` only (double free, use after free, leak). **No borrow or escape checker**: withdrawn, see THEORY.md §7 |
 | `theory_effects` | effect-row checking in `pfront_check` |
 | `theory_rowinfer` | row inference driven by the type IR |
 | `theory_stratified` | positivity/termination that rejects a bad definition |
@@ -311,9 +311,10 @@ the obligation, but `TRI_FALSE` does **not** reject on its own — it only
 supplies the reason text. The engine sees a fragment of the type language, and a
 fragment is not entitled to condemn a whole type. `TRI_UNKNOWN` (cap fired,
 uneliminable negation) maps to *defer*, never to *no*. Types containing a
-`TY_VAR`, and all sized ints/floats/pointers/arrays/tuples/functions/named
-types, are **not translated** — one `ST_PRIM` int tag would conflate `i32` with
-`i64` and answer YES across a width the language disallows.
+`TY_VAR`, and pointers, arrays, tuples, functions and named types, are **not
+translated**. Sized ints and floats get their own tag (one per width and
+signedness) only inside a query that contains a set type; ordinary numeric
+checks never reach the engine, so they keep their structural reasons.
 
 *Landed seam #2: `theory_linearity` + `theory_symexe` → `theory_gate`.* `pfront/theory_gate.c3`
 (301 lines) is not a checker: it reads the finished `DiagBag` and decides what a
@@ -342,12 +343,14 @@ analysis joins by naming a code rather than by inventing a standard.
 `o.reason` (`OB_DISJOINT`, code 3716) instead of rebuilding "X is not Y" from the
 two type names. A refuted set relation therefore reads "the set algebra separates
 `str` from `(bool ∪ char)`: they share no value", which is the fact only the third
-opinion knows. The bridge still does not reject on its own — it explains.
+opinion knows. The bridge itself still only explains. Rejection comes from `report_mismatch_in`:
+a written `∩` or `¬` that the algebra refutes is E3111 (exit 2).
 
-*Remaining seams (4):* `theory_records` → field/struct-literal checking,
-`theory_linearity` → an escape check that proves (not just notes) a borrow
-outlives its scope, `theory_effects` → effect-row checking in `pfront_check`,
-`theory_rowinfer`.
+*Remaining seams (2):* `theory_effects` → effect-row checking in `pfront_check`,
+and `theory_rowinfer`. Field and struct-literal checks are done in the inferencer
+(E3104, E3100, THEORY.md §7), not through `theory_records`. The borrow/escape
+check once listed under `theory_linearity` is withdrawn: Pride does not enforce
+memory discipline in the compiler; the programmer defines it.
 
 *Still not done from Phase 1:* `pfront_check.c3` is still not an obligation
 client, and `theory_subtype_engine`'s own parallel union-find is not yet folded
