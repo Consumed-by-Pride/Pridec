@@ -298,14 +298,18 @@ Still open before Phase 2 is complete:
 
 1. **Row inference is not driven by the type IR.** `theory_rowinfer` reads the
    AST, not the `TypeTable`.
-2. **`pfront_check.c3` is not an obligation client.** Its mismatch checks go
-   through the inferencer; the obligation solver has one front door.
+2. **`pfront_check.c3` is only partly an obligation client.** Structural field
+   rows are answered through the solver (`OB_FIELD`, `1c046d3`). Its declaration
+   checks (duplicate names, enum payload width, duplicate discriminants) still
+   report directly; they are structural rules, not type obligations.
 3. **`theory_subtype_engine`'s parallel union-find is not folded into
    `TypeTable`.** The bridge still translates between two stores.
 
 Landed since the audit: module-qualified calls (`mod::f(x)`, `Program.f(x)`)
 are argument-checked, and a C-style variadic declaration accepts any count at
-or above its fixed parameters (`da25555`).
+or above its fixed parameters (`da25555`). A structural-row field miss is one
+decision, recorded by the inferencer and answered by the checker with E3705
+(`1c046d3`).
 
 *Landed: `theory_subtype_engine` → `ObligationSet.solve_subtype`.*
 `pfront/pfront_subtypebridge.c3` (352 lines) translates `TypeTable` ids into
