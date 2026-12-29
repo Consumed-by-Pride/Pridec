@@ -324,6 +324,23 @@ fn int TypeTable.mk_named(TypeTable* t, Node* decl, uint name_id)
     return t.intern(TyKind.TY_NAMED, 0, false, false, 0, decl, name_id, null, 0);
 }
 
+// True when no unification variable is reachable from `id`. A structural row
+// whose field types are not ground is not given field arguments: its
+// declaration still names it, and the args would otherwise pin a generic
+// parameter's per-function variable into the identity of a shared declaration.
+fn bool TypeTable.is_ground(TypeTable* t, int id, int depth)
+{
+    if (depth > 64) { return false; }
+    int root = t.find(id);
+    TyNode* n = &t.nodes[root];
+    if (n.kind == TyKind.TY_VAR) { return false; }
+    for (usz i = 0; i < n.arg_count; i++)
+    {
+        if (!t.is_ground(n.args[i], depth + 1)) { return false; }
+    }
+    return true;
+}
+
 // Flatten nested instances of the same set operator before interning. The
 // caller supplies fixed-capacity storage; MAX_TYPE_ARGS + 1 is the overflow
 // sentinel, so a too-wide source expression becomes TY_ERROR rather than a
@@ -754,6 +771,9 @@ fn bool TypeTable.has_set_type(TypeTable* t, int id, int depth)
     if (depth > 64) { return true; }
     int root = t.find(id);
     TyNode* n = &t.nodes[root];
+    // A named type's set-ness belongs to its declaration. Its arguments (the
+    // field types of a structural row) must not make a record look algebraic.
+    if (n.kind == TyKind.TY_NAMED) { return false; }
     if (n.kind == TyKind.TY_UNION || n.kind == TyKind.TY_INTERSECT
         || n.kind == TyKind.TY_NEGATION || n.kind == TyKind.TY_TOP
         || n.kind == TyKind.TY_NEVER) return true;
@@ -1372,6 +1392,28 @@ fn int TypeMapper.primitive_of(TypeMapper* m, uint name_id)
     return NO_TYPE;
 }
 
+// A structural row `{ x : i64, y : *u8 }` is one TY_NAMED whose arguments are
+// its field types in declaration order. Field NAMES are not in the args: the
+// declaration is canonical per shape (the resolver keys it by name and type),
+// so the names are read from `decl`. Identity stays the declaration; the args
+// are a function of it whenever they are ground.
+fn int TypeMapper.structural_named(TypeMapper* m, Node* d, int depth)
+{
+    int[MAX_TYPE_ARGS] a;
+    usz k = 0;
+    for (usz i = 0; i < d.child_count; i++)
+    {
+        Node* f = d.children[i];
+        if (f == null || f.kind != Nk.N_DECL_FIELD) { continue; }
+        if (k >= MAX_TYPE_ARGS) { return m.tt.mk_named(d, d.name_id); }
+        int ft = m.map(f.type_ann, depth + 1);
+        if (!m.tt.is_ground(ft, 0)) { return m.tt.mk_named(d, d.name_id); }
+        a[k] = ft;
+        k = k + 1;
+    }
+    return m.tt.intern(TyKind.TY_NAMED, 0, false, false, 0, d, d.name_id, &a[0], k);
+}
+
 fn int TypeMapper.map(TypeMapper* m, Node* ty, int depth)
 {
     if (ty == null) { return m.tt.fresh_var(false); }
@@ -1391,6 +1433,10 @@ fn int TypeMapper.map(TypeMapper* m, Node* ty, int depth)
             if (ty.resolved != null)
             {
                 Node* d = ty.resolved;
+                if (d.kind == Nk.N_DECL_STRUCT && (d.flags & pfront_core::NF_STRUCTURAL) != 0)
+                {
+                    return m.structural_named(d, depth);
+                }
                 if (d.kind == Nk.N_DECL_STRUCT || d.kind == Nk.N_DECL_UNION
                  || d.kind == Nk.N_DECL_ENUM || d.kind == Nk.N_DECL_NEWTYPE)
                 {

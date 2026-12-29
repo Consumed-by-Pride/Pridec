@@ -1097,11 +1097,16 @@ contract at a signature (§7); a shape that already has one canonical
 declaration should keep it. Nothing changes for nominal types, and no new
 kind appears in `TypeTable` consumers.
 
-**Status.** Decided here. Not yet implemented. The steps, each with its own
-fixture and full-suite run before commit:
+**Status.** Step 1 is implemented. The steps, each with its own fixture and
+full-suite run before commit:
 
-1. Map structural field types into the `TY_NAMED` arguments (mapper and
-   interning, `pfront_types.c3`).
+1. Done. A structural row's `TY_NAMED` carries its field types as arguments, in
+   declaration order (`TypeMapper.structural_named`, `pfront_types.c3`). Field
+   names are read from the declaration. Args are added only when every field
+   type is ground (`TypeTable.is_ground`), so a generic parameter's variable
+   never enters a shared declaration's identity. `has_set_type` does not descend
+   into `TY_NAMED`, so a record's set-ness is unchanged. The bridge still
+   refuses `TY_NAMED`, so no verdict moves.
 2. Translate closed structural rows to `ST_RECORD` in the bridge
    (`pfront_subtypebridge.c3`); keep open rows untranslated.
 3. Decide closed-row subtyping with the engine and fixture the verdicts,
