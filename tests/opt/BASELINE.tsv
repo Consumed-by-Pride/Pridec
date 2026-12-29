@@ -26,7 +26,7 @@ conformance/cases/106_multi_return.pie	2	2	0	0	0	0	0	0
 conformance/cases/106_mutual_recursion.pie	6	6	0	0	0	0	0	0
 conformance/cases/107_closure_capture.pie	12	12	0	0	0	0	0	0
 conformance/cases/107_tuple_let.pie	7	7	0	0	0	0	0	0
-conformance/cases/108_bitops.pie	58	58	9	9	18	18	0	0
+conformance/cases/108_bitops.pie	7	7	0	0	0	0	0	0
 conformance/cases/108_tuple_destructure.pie	5	5	0	0	0	0	0	0
 conformance/cases/109_struct_update.pie	37	37	0	0	0	0	0	0
 conformance/cases/109_wrapping_arith.pie	2	2	0	0	0	0	0	0

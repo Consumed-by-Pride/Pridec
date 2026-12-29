@@ -282,7 +282,7 @@ equals the number of `error[` lines. Any further module may join either class;
 what must not happen is a fourth mechanism.
 
 **Status (updated 2026-12-29): IN PROGRESS. Exit criterion met; most seams
-landed; four items remain open.**
+landed; three items remain open.**
 
 | Seam | State |
 |---|---|
@@ -302,7 +302,10 @@ Still open before Phase 2 is complete:
    through the inferencer; the obligation solver has one front door.
 3. **`theory_subtype_engine`'s parallel union-find is not folded into
    `TypeTable`.** The bridge still translates between two stores.
-4. **Module-qualified calls (`mod::f(x)`) are not argument-checked.**
+
+Landed since the audit: module-qualified calls (`mod::f(x)`, `Program.f(x)`)
+are argument-checked, and a C-style variadic declaration accepts any count at
+or above its fixed parameters (`da25555`).
 
 *Landed: `theory_subtype_engine` → `ObligationSet.solve_subtype`.*
 `pfront/pfront_subtypebridge.c3` (352 lines) translates `TypeTable` ids into
