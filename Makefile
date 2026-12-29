@@ -4,8 +4,7 @@
 # Pride is a self-hostable untyped systems language with classical-sequent-
 # calculus (λ̄μμ̃) at its core. This Makefile builds `pfrontc`, the current
 # compiler driver. (The previous monolithic `pride` driver that emitted LLVM
-# directly is preserved under legacy/pride1/ for archaeology; it is not built
-# by default.)
+# directly was retired with legacy/pride1/ and survives in git history only.)
 #
 # Requirements:
 #   c3c 0.8.4     — C3 compiler (https://c3-lang.org)
@@ -16,7 +15,6 @@
 #   make c3c          fetch c3c if missing (idempotent)
 #   make test         build + run all test suites
 #   make clean        remove build outputs + temporary AIR files in tmp/
-#   make legacy       build the legacy pride1 compiler under legacy/pride1/
 # ============================================================================
 
 # Toolchain resolution, in order of preference. Every agent wasted real effort

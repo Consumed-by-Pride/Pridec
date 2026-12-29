@@ -26,8 +26,8 @@
  *
  * ── §4a: snapshot-based algebraic effects ──────────────────────────────────
  * One linear C stack; the live region is snapshotted to the heap when the
- * computation performs an operation. Protocol (legacy/pride1/codegen.c3
- * IR_HANDLER / IR_HANDLER_COMPLETE / IR_EFFECT_OP / IR_RESUME):
+ * computation performs an operation. Protocol (the deleted legacy/pride1/codegen.c3,
+ * in git history: IR_HANDLER / IR_HANDLER_COMPLETE / IR_EFFECT_OP / IR_RESUME):
  *
  *   uintptr_t t = __pride_push_handler(frame_id, nops, op_1, ..., op_n);
  *     0        → first return: run the computation

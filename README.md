@@ -53,7 +53,7 @@ Right now, this repo ships pfrontc (the front end), which spits out canonical AI
 ### Prerequisites
 * **c3c 0.8.7+** - the C3 compiler (Pride is written in C3 you know bro). Run `make c3c` if you want it to fetch a static build to `~/c3bin/c3c` for you.
 * **libLLVM 23** - PEAR hits the LLVM-C API directly with LLVM-23 attribute IDs, so older stuff like LLVM 19 won't cut it for optimized native builds.
-* **Linux x86-64** with `ld`, a C compiler, Python 3, and `nm` for the runtime inventory. (The old `legacy/pride1/` LLVM-22 path is still in the repo, just not the default anymore.)
+* **Linux x86-64** with `ld`, a C compiler, Python 3, and `nm` for the runtime inventory. (The previous LLVM-22 path was deleted; it is in git history.)
 
 ### Build the compiler
 

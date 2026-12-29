@@ -10,7 +10,6 @@ What still lives here is history, not pipeline:
 
 | directory   | what it is |
 |-------------|------------|
-| `pride1/`   | the previous monolithic compiler (lex→parse→typecheck→SSI→LLVM 22), superseded by `pfront/` + AIR |
 | `bench/`    | performance fixtures (C vs Pride kernels); the runner scripts expected a backend |
 | `examples/` | retired example programs kept for reference |
 | `experiments/` | theory contract probes (the `test-experiments` make target runs these) |

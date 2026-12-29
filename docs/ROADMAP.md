@@ -115,7 +115,7 @@ fixtures. Do not "fix" them without checking `EXPECT_*` lines first.
 4. **The theory layer** — 47 modules, **45,872 lines**, modelling types,
    records, effects, linearity, subtyping, session types, modal TT, SSA, … in
    47 separate worlds.
-5. **`legacy/pride1`** — the previous compiler, 47,187 lines, still in tree.
+5. **`legacy/pride1`** — the previous compiler, 47,187 lines — deleted at the owner's request (git history only).
 
 Rust has one chain — `source → HIR → MIR → codegen` — and every line serves it.
 That is why 450k lines there are not messy.
@@ -517,8 +517,7 @@ make test-pfront C3C=$HOME/.cache/c3tool/c3c086 C3C_LIB=$HOME/c3lib086
    default build; each has a fixture that exits 2 (`tests/pfront/100`–`102`).
    THEORY.md §7 lists the policy. Other advisories stay advisory for now.
 2. **Is `legacy/pride1` (47,187 lines) dead weight to delete, or reference to
-   keep?** It is not compiled and not gated. Its presence confuses tooling
-   (it inflates every repo-wide grep and every third-party index).
+   keep?** *Answered: deleted (owner, 2026-12-29). Recoverable from git history.*
 3. **Grammar growth.** Phase 3 deliberately does *not* add constructs. If new
    constructs are wanted (an error model, `defer`, richer patterns), that is a
    separate design track and should be specified before it is coded.

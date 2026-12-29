@@ -266,7 +266,8 @@ Active — everything the current pipeline needs:
 Legacy — retired or superseded, kept under `legacy/` for reference; no
 active pipeline step reads them:
 
-* `legacy/pride1/` the previous monolithic compiler (see below).
+* (deleted) `legacy/pride1/` the previous monolithic compiler (lex→parse→typecheck→
+  SSI→LLVM 22); removed, recoverable from git history.
 * (deleted) `legacy/pear2/` the second backend attempt (direct AIR → x64/ELF,
   plus its opt driver) and `legacy/lair/` the AIR → LAIR → .ll/.bc slice — both
   removed with their documentation and gates. (Not the live LAIR 4.0 in
@@ -280,8 +281,6 @@ not exist yet.
 
 ## Legacy code
 
-* `legacy/pride1/` is the previous monolithic compiler (module `pride`,
-  `pride.c3` driver, lex→parse→typecheck→SSI/SASI→LLVM 22 codegen, ~26
-  root-level `.c3` files). It is kept for reference only; it is not built
-  by `make all`. Use `make legacy` to try building it (expects c3c 0.8.1
-  at /tmp/c3/c3c and an LLVM 22 toolchain).
+* (deleted) `legacy/pride1/` (the previous monolithic compiler, lex→parse→typecheck→
+  SSI/SASI→LLVM 22) was deleted at the owner's request. It is recoverable from
+  git history; no build target refers to it.

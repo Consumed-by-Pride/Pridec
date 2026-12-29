@@ -219,8 +219,8 @@ Mechanics the emitter must honor (all verified against `pride_hose.c`):
   (aborting-arm semantics); `complete` pops the top frame only.
 - `get_arm_arg(index)` reads `arm_args[]` (zero-filled at push) — this is
   how arm parameters are unboxed (bitcast for floats, truncation for narrow
-  integers, reinterpret for pointers; reference `legacy/pride1/codegen.c3`
-  :3249+).
+  integers, reinterpret for pointers; reference the deleted `legacy/pride1/codegen.c3`,
+  in git history).
 
 ### Fixed-max call form (arity)
 
