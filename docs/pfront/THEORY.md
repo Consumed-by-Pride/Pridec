@@ -685,7 +685,7 @@ zeroes.
 | Syntax | Node | Consumer |
 |---|---|---|
 | `quote e` / `~Tree e` | `N_EXPR_QUOTE` | msp, cmtt, bidi |
-| `box[Γ] e at Stage L` | `N_EXPR_QUOTE` + env child + `p.aux` | cmtt, bidi |
+| `quote[Γ] e at Stage L` | `N_EXPR_QUOTE` + env child + `p.aux` | cmtt, bidi |
 | `splice e` | `N_EXPR_SPLICE` | msp, cmtt |
 | `stage N { … }` | `N_EXPR_QUOTE` with level | msp, stage |
 | `comptime e` | `N_EXPR_COMPTIME` | stage |

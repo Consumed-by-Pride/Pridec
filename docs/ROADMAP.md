@@ -281,7 +281,28 @@ error. Both end at exit 2, and neither bypasses the harness rule that `errors`
 equals the number of `error[` lines. Any further module may join either class;
 what must not happen is a fourth mechanism.
 
-**Status: IN PROGRESS — 2 of 6 seams landed, exit criterion met.**
+**Status (updated 2026-12-29): IN PROGRESS. Exit criterion met; most seams
+landed; four items remain open.**
+
+| Seam | State |
+|---|---|
+| `theory_subtype_engine` → solver | landed (bridge); intersection and negation types in the surface syntax (E3111) |
+| `theory_linearity` + `theory_symexe` → gate | landed (E4160/61/66, E4055/57) |
+| `theory_mu` → gate | landed (E4250) |
+| `theory_stratified` | landed (E4243 rejects non-regular recursion) |
+| `theory_rowinfer` → E3290 | landed, default build; the duplicate in `theory_effects` retired (`faf7153`) |
+| `theory_records` → field and literal checks | field and literal checks landed in the inferencer (E3104, E3100), per the §7 design decision; `theory_records` still runs for record relations and formulas (E4274) |
+| `at Stage` surface | landed: `quote[Γ] e at Stage L` parses (`58e4cea`); `box` is not a form |
+
+Still open before Phase 2 is complete:
+
+1. **Row inference is not driven by the type IR.** `theory_rowinfer` reads the
+   AST, not the `TypeTable`.
+2. **`pfront_check.c3` is not an obligation client.** Its mismatch checks go
+   through the inferencer; the obligation solver has one front door.
+3. **`theory_subtype_engine`'s parallel union-find is not folded into
+   `TypeTable`.** The bridge still translates between two stores.
+4. **Module-qualified calls (`mod::f(x)`) are not argument-checked.**
 
 *Landed: `theory_subtype_engine` → `ObligationSet.solve_subtype`.*
 `pfront/pfront_subtypebridge.c3` (352 lines) translates `TypeTable` ids into
