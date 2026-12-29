@@ -168,7 +168,7 @@ fn io_uring_init : (i64, *IoUring) -> i64
         ring.sq_array_off   = params.sq_off.array as i64
         -- mmap the CQ ring (may be same as SQ ring if IORING_FEAT_SINGLE_MMAP)
         let cq_sz = params.cq_off.cqes as i64 + params.cq_entries as i64 * 16i64
-        if params.features & os.linux.IORING_FEAT_SINGLE_MMAP != 0u32
+        if params.features & (os.linux.IORING_FEAT_SINGLE_MMAP as u32) != 0u32
           ring.cq_ring = ring.sq_ring
           ring.cq_ring_size = 0i64
         else

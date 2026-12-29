@@ -41,7 +41,10 @@ SEVERITY = {"error": "error", "error_hint": "error", "error_hint_firm": "error",
             "warn": "warning", "warn_hint": "warning",
             "note": "note", "note_hint": "note",
             "advisory": "advisory", "advisory_hint": "advisory",
-            "advisory_note": "advisory"}
+            "advisory_note": "advisory",
+            # HM findings: always a warning in the default build (see
+            # DiagBag.typed in pfront_core.c3); --strict-types promotes them.
+            "typed": "warning", "typed_hint": "warning"}
 CARRIED_ARGUMENT = {"add": 5}   # index of the message argument; 4 for the rest
 
 

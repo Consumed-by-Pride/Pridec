@@ -425,7 +425,7 @@ fn void Inferencer.report_mismatch_in(Inferencer* inf, Node* at, Node* construct
                                  &inf.composed_buf[0], &inf.found_buf[0], inf.file);
             return;
         }
-        inf.diags.advisory_hint(pfront_core::Phase.PH_RESOLVE, 3100, at.line, at.col,
+        inf.diags.typed_hint(pfront_core::Phase.PH_RESOLVE, 3100, at.line, at.col,
                                 &inf.composed_buf[0], &inf.found_buf[0], inf.file);
         return;
     }
@@ -435,7 +435,7 @@ fn void Inferencer.report_mismatch_in(Inferencer* inf, Node* at, Node* construct
                              mt, &inf.found_buf[0], inf.file);
         return;
     }
-    inf.diags.advisory_hint(pfront_core::Phase.PH_RESOLVE, 3100, at.line, at.col,
+    inf.diags.typed_hint(pfront_core::Phase.PH_RESOLVE, 3100, at.line, at.col,
                             mt,
                             &inf.found_buf[0], inf.file);
 }
@@ -627,7 +627,7 @@ fn void Inferencer.unify_at_in(Inferencer* inf, Node* at, Node* construct, int a
             inf.record_failure(pfront_obligation::OblKind.OB_SUBTYPE, at, construct, a, b);
             if (at != null)
             {
-                inf.diags.advisory_hint(pfront_core::Phase.PH_RESOLVE, 3101, at.line, at.col,
+                inf.diags.typed_hint(pfront_core::Phase.PH_RESOLVE, 3101, at.line, at.col,
                                         "inferred type refers to itself",
                                         "an indirection (`*T`) would make the shape finite",
                                         inf.file);
@@ -643,7 +643,7 @@ fn void Inferencer.unify_at_in(Inferencer* inf, Node* at, Node* construct, int a
                 existed; the obligation adds the machine-readable diagnosis
                 (OB_ARITY) rather than replacing the hand-written text, because
                 this one names the construct, which the generic algebra cannot. */
-                inf.diags.advisory(pfront_core::Phase.PH_RESOLVE, 3102, at.line, at.col,
+                inf.diags.typed(pfront_core::Phase.PH_RESOLVE, 3102, at.line, at.col,
                                    inf.arity_text(at, a, b), inf.file);
             }
         }
@@ -701,6 +701,16 @@ fn void Inferencer.check_type_in(Inferencer* inf, Node* at, Node* construct,
      explicitly allows, and one that Low.finish_ret ignores (air_low.c3:5586).
     */
     if (inf.tt.nodes[er].kind == TyKind.TY_UNIT) { return; }
+    /*
+     A string literal is a pointer to a NUL-terminated byte buffer at run time
+     (the backend stores the bytes and yields their address), so `str` is
+     accepted where `*u8` is expected. One way only: `*u8` is not `str`, since
+     a bare pointer carries no guarantee that it is a literal.
+    */
+    if (inf.tt.nodes[ar].kind == TyKind.TY_STRING && inf.tt.nodes[er].kind == TyKind.TY_PTR)
+    {
+        if (inf.tt.find(inf.tt.nodes[er].args[0]) == inf.tt.find(inf.tt.t_u8)) { return; }
+    }
     bool algebraic = inf.tt.has_set_type(er, 0) || inf.tt.has_set_type(ar, 0);
     if (!algebraic)
     {
@@ -752,8 +762,39 @@ fn void Inferencer.check_type_in(Inferencer* inf, Node* at, Node* construct,
     }
 }
 
+// A `null` is a pointer to an unknown target, so `if c then p else null` joins
+// `*T` with `*?t`, and `(null, null)` joins `(*u8, *u8)` with `(*?a, *?b)`.
+// Those are one type, not a union: an open target takes the other arm's
+// target. Walks tuples element by element; anything else is left alone.
+fn void Inferencer.adopt_null_targets(Inferencer* inf, int left, int right, int depth)
+{
+    if (depth > 16) { return; }
+    int jl = inf.tt.find(left);
+    int jr = inf.tt.find(right);
+    TyNode* nl = &inf.tt.nodes[jl];
+    TyNode* nr = &inf.tt.nodes[jr];
+    if (nl.kind == TyKind.TY_PTR && nr.kind == TyKind.TY_PTR && nl.arg_count > 0 && nr.arg_count > 0)
+    {
+        int pl = inf.tt.find(nl.args[0]);
+        int pr = inf.tt.find(nr.args[0]);
+        if (inf.tt.nodes[pl].kind == TyKind.TY_VAR || inf.tt.nodes[pr].kind == TyKind.TY_VAR)
+        {
+            inf.tt.unify(pl, pr, 0);
+        }
+        return;
+    }
+    if (nl.kind == TyKind.TY_TUPLE && nr.kind == TyKind.TY_TUPLE && nl.arg_count == nr.arg_count)
+    {
+        for (usz i = 0; i < nl.arg_count; i++)
+        {
+            inf.adopt_null_targets(nl.args[i], nr.args[i], depth + 1);
+        }
+    }
+}
+
 fn int Inferencer.join_types(Inferencer* inf, int left, int right)
 {
+    inf.adopt_null_targets(left, right, 0);
     bool left_in_right = inf.tt.subtype(left, right, 0);
     bool right_in_left = inf.tt.subtype(right, left, 0);
     if (!left_in_right && !right_in_left) { inf.algebra_joins++; }
@@ -1485,8 +1526,9 @@ fn int Inferencer.infer_inner(Inferencer* inf, Node* e)
                                        "the struct declares no field of this name; check the spelling against its declaration", inf.file);
                 }
             }
-            if (sdecl != null && e.resolved != null
-                && (e.resolved.kind == Nk.N_DECL_STRUCT || e.resolved.kind == Nk.N_DECL_UNION))
+            // A UNION literal names exactly one member by design; only a struct
+            // literal must supply every declared field.
+            if (sdecl != null && e.resolved != null && e.resolved.kind == Nk.N_DECL_STRUCT)
             {
                 for (usz k = 0; k < sdecl.child_count; k++)
                 {
@@ -1505,7 +1547,7 @@ fn int Inferencer.infer_inner(Inferencer* inf, Node* e)
                     mb[0] = 0;
                     obl_copy(&mb[0], 128, &p2, "struct literal is missing a declared field: ");
                     if (fnm != null) { obl_copy(&mb[0], 128, &p2, fnm); }
-                    inf.diags.advisory(pfront_core::Phase.PH_RESOLVE, 3105, e.line, e.col,
+                    inf.diags.typed(pfront_core::Phase.PH_RESOLVE, 3105, e.line, e.col,
                                        &mb[0], inf.file);
                 }
             }
@@ -1879,6 +1921,28 @@ fn int Inferencer.infer_inner(Inferencer* inf, Node* e)
                 ps[np] = pt != null ? inf.map_type(pt) : inf.tt.fresh_var(false);
                 if (np + 1 < pfront_types::MAX_TYPE_ARGS) { np = np + 1; }
             }
+            /*
+             The arm form `fn | (x, y) -> body` declares its parameters as the
+             pattern of its clause, not as N_DECL_PARAM children. Without this,
+             such a lambda got a zero-parameter type and every call to it was
+             reported as "too many arguments".
+            */
+            Node* arm_pat = null;
+            if (np == 0)
+            {
+                for (usz i = 0; i < e.child_count; i++)
+                {
+                    Node* c = e.children[i];
+                    if (c != null && c.kind == Nk.N_CLAUSE) { arm_pat = c.child(0); break; }
+                }
+                if (arm_pat != null)
+                {
+                    usz k = arm_pat.kind == Nk.N_PAT_TUPLE ? arm_pat.child_count : 1;
+                    if (k > pfront_types::MAX_TYPE_ARGS - 1) { k = pfront_types::MAX_TYPE_ARGS - 1; }
+                    for (usz i = 0; i < k; i++) { ps[i] = inf.tt.fresh_var(false); }
+                    np = k;
+                }
+            }
             int rr = e.type_ann != null ? inf.map_type(e.type_ann)
                                         : inf.tt.fresh_var(false);
             int fnty = inf.tt.mk_fn(&ps[0], np, rr);
@@ -1901,6 +1965,19 @@ fn int Inferencer.infer_inner(Inferencer* inf, Node* e)
                 }
                 else if (c.kind == Nk.N_CLAUSE)
                 {
+                    Node* cp = c.child(0);
+                    if (np > 0 && cp != null)
+                    {
+                        if (np == 1)
+                        {
+                            Node* one = (cp.kind == Nk.N_PAT_TUPLE && cp.child_count == 1) ? cp.children[0] : cp;
+                            inf.bind_pattern_type(one, ps[0]);
+                        }
+                        else
+                        {
+                            inf.bind_clause_params(cp, &inf.tt.nodes[inf.tt.find(fnty)]);
+                        }
+                    }
                     for (usz j = 1; j < c.child_count; j++)
                     {
                         Node* body = c.children[j];
@@ -1977,7 +2054,7 @@ fn int Inferencer.infer_binary(Inferencer* inf, Node* e)
                 pfront_types::TyNode* ln = &inf.tt.nodes[inf.tt.find(l)];
                 if (ln.kind == TyKind.TY_BOOL)
                 {
-                    inf.diags.advisory(pfront_core::Phase.PH_RESOLVE, 3100, e.line, e.col,
+                    inf.diags.typed(pfront_core::Phase.PH_RESOLVE, 3100, e.line, e.col,
                                        "ordering operators are not defined for bool", inf.file);
                 }
                 else if (ln.kind == TyKind.TY_TUPLE || ln.kind == TyKind.TY_ARRAY
@@ -1985,7 +2062,7 @@ fn int Inferencer.infer_binary(Inferencer* inf, Node* e)
                          || (ln.kind == TyKind.TY_NAMED && ln.decl != null
                              && ln.decl.kind == Nk.N_DECL_STRUCT))
                 {
-                    inf.diags.advisory(pfront_core::Phase.PH_RESOLVE, 3100, e.line, e.col,
+                    inf.diags.typed(pfront_core::Phase.PH_RESOLVE, 3100, e.line, e.col,
                                        "comparison is not defined for aggregate", inf.file);
                 }
             }
@@ -2055,7 +2132,7 @@ fn int Inferencer.infer_binary(Inferencer* inf, Node* e)
                 if (arow.kind == TyKind.TY_ARRAY && brow.kind == TyKind.TY_ARRAY
                     && arow.length != bn2.length)
                 {
-                    inf.diags.advisory(pfront_core::Phase.PH_RESOLVE, 3100, e.line, e.col,
+                    inf.diags.typed(pfront_core::Phase.PH_RESOLVE, 3100, e.line, e.col,
                                        "matmul shape mismatch: inner dimensions differ", inf.file);
                     return inf.tt.fresh_var(false);
                 }
@@ -2076,7 +2153,7 @@ fn int Inferencer.infer_binary(Inferencer* inf, Node* e)
             if (inf.tt.nodes[lr].kind == TyKind.TY_ARRAY && inf.tt.nodes[rr].kind == TyKind.TY_ARRAY
                 && inf.tt.nodes[lr].length != inf.tt.nodes[rr].length)
             {
-                inf.diags.advisory(pfront_core::Phase.PH_RESOLVE, 3100, e.line, e.col,
+                inf.diags.typed(pfront_core::Phase.PH_RESOLVE, 3100, e.line, e.col,
                                    "elementwise tensor op shape mismatch: operands have different lengths",
                                    inf.file);
                 return l;
@@ -2116,7 +2193,7 @@ fn void Inferencer.check_num_bound(Inferencer* inf, Node* call, Node* decl, int*
         int at = inf.tt.find(args[0]);
         TyKind k = inf.tt.nodes[at].kind;
         if (k == TyKind.TY_VAR || k == TyKind.TY_ERROR || k == TyKind.TY_INT || k == TyKind.TY_FLOAT) { return; }
-        inf.diags.advisory(pfront_core::Phase.PH_RESOLVE, 3112, call.line, call.col,
+        inf.diags.typed(pfront_core::Phase.PH_RESOLVE, 3112, call.line, call.col,
                            "argument does not satisfy the generic constraint Num: a number is required", inf.file);
         return;
     }
@@ -2151,7 +2228,7 @@ fn int Inferencer.infer_call(Inferencer* inf, Node* e)
         if (argc0 != pn)
         {
             inf.arity_errors = inf.arity_errors + 1;
-            inf.diags.advisory(pfront_core::Phase.PH_RESOLVE, 3102, e.line, e.col,
+            inf.diags.typed(pfront_core::Phase.PH_RESOLVE, 3102, e.line, e.col,
                                (char*)(argc0 < pn ? "too few arguments" : (char*)"too many arguments"),
                                inf.file);
             return vret;
@@ -2261,7 +2338,7 @@ fn int Inferencer.infer_call(Inferencer* inf, Node* e)
         if (np != na)
         {
             inf.arity_errors = inf.arity_errors + 1;
-            inf.diags.advisory(pfront_core::Phase.PH_RESOLVE, 3102, e.line, e.col,
+            inf.diags.typed(pfront_core::Phase.PH_RESOLVE, 3102, e.line, e.col,
                                (char*)(na < np ? "too few arguments" : (char*)"too many arguments"),
                                inf.file);
             return ret;
@@ -2334,7 +2411,7 @@ fn int Inferencer.infer_call(Inferencer* inf, Node* e)
         inf.report_mismatch_in(e.children[0], e, want_fn, callee);
         // The call site itself (its `(`) also names the problem, for readers
         // who look at the call rather than at the callee.
-        inf.diags.advisory(pfront_core::Phase.PH_RESOLVE, 3100, e.line, e.col,
+        inf.diags.typed(pfront_core::Phase.PH_RESOLVE, 3100, e.line, e.col,
                            "call of a non-function value", inf.file);
     }
     return inf.tt.fresh_var(false);
@@ -2342,6 +2419,20 @@ fn int Inferencer.infer_call(Inferencer* inf, Node* e)
 
 fn int Inferencer.infer_field(Inferencer* inf, Node* e)
 {
+    /*
+     `module.NAME` for a constant, static or function: the resolver has already
+     bound the node to the declaration, so its declared type is the answer. Left
+     to the base-type path, the module ident has no type and the access became a
+     fresh variable. That variable was only filled by an expected type flowing
+     into a one-line `if`, so a block-form `if` joined `(u32, ?t, bool)` against
+     `(u32, i32, bool)` and reported a false W3100.
+    */
+    if (e.resolved != null && (e.resolved.kind == Nk.N_DECL_CONST
+        || e.resolved.kind == Nk.N_DECL_STATIC || e.resolved.kind == Nk.N_DECL_FN))
+    {
+        inf.infer(e.child(0));
+        return inf.type_of_decl(e.resolved);
+    }
     int base = inf.infer(e.child(0));
     int br = inf.tt.find(base);
     pfront_types::TyNode* bn = &inf.tt.nodes[br];
@@ -2360,7 +2451,7 @@ fn int Inferencer.infer_field(Inferencer* inf, Node* e)
         {
             usz idx = (usz)e.p.ival;
             if (idx < bn.arg_count) { return bn.args[idx]; }
-            inf.diags.advisory(pfront_core::Phase.PH_RESOLVE, 3103, e.line, e.col,
+            inf.diags.typed(pfront_core::Phase.PH_RESOLVE, 3103, e.line, e.col,
                                "tuple index is past the end of the tuple", inf.file);
             return inf.tt.t_error;
         }
@@ -3033,6 +3124,12 @@ fn void Inferencer.run(Inferencer* inf, Node* root)
     {
         Node* d = root.children[i];
         if (d == null) { continue; }
+        // A `pgen` is a rewrite-rule template (parsed as a synthetic function,
+        // aux 2). Its `T` is a metavariable matched against code, not a value
+        // type, so ordinary HM unification over its body is meaningless and
+        // produced a false occurs check. Rule checking lives in the rewrite
+        // theory; the template is not inferred here.
+        if (d.kind == Nk.N_DECL_FN && (d.flags & pfront_core::NF_SYNTHETIC) != 0 && d.p.aux == 2) { continue; }
         if (d.kind == Nk.N_DECL_FN) { inf.check_fn(d); }
         else if (d.kind == Nk.N_DECL_LET || d.kind == Nk.N_DECL_CONST
               || d.kind == Nk.N_DECL_STATIC) { inf.infer_stmt(d); }

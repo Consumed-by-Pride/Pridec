@@ -46,18 +46,18 @@ snippet and help note.
 | 3050 | resolve | error | this declaration is private to its module | mark it `pub` to export it | 2 |
 | 3051 | resolve | error | public declaration exposes a private type | make the type `pub`, or the declaration private | 1 |
 | 3100 | resolve | error | _(built at run time: `&inf.composed_buf[0]`)_ | only structs have fields; this value is a scalar | 10 |
-| 3101 | resolve | advisory | inferred type refers to itself | an indirection (`*T`) would make the shape finite | 1 |
-| 3102 | resolve | advisory | _(built at run time: `inf.arity_text(at, a, b)`)_ | — | 3 |
-| 3103 | resolve | advisory | tuple index is past the end of the tuple | — | 1 |
+| 3101 | resolve | warning | inferred type refers to itself | an indirection (`*T`) would make the shape finite | 1 |
+| 3102 | resolve | warning | _(built at run time: `inf.arity_text(at, a, b)`)_ | — | 3 |
+| 3103 | resolve | warning | tuple index is past the end of the tuple | — | 1 |
 | 3104 | resolve | error | the struct declares no field of this name; check the spelling against its declaration | the struct declares no field of this name; check the spelling against its declaration | 3 |
-| 3105 | resolve | advisory | _(built at run time: `&mb[0]`)_ | — | 1 |
+| 3105 | resolve | warning | _(built at run time: `&mb[0]`)_ | — | 1 |
 | 3106 | resolve | error | integer literal does not fit its type | — | 1 |
 | 3107 | resolve | error | cast target type could not be inferred | — | 2 |
 | 3108 | resolve | error | `.{ ... }` needs an expected struct type | — | 4 |
 | 3109 | resolve | error | a cast cannot convert to or from an aggregate type; destructure or construct the scalar explicitly | — | 1 |
 | 3110 | resolve | advisory | did you mean `==`? `=` assigns, it does not compare | — | 1 |
 | 3111 | resolve | error | value is outside the type it is declared to have: the set algebra proves they share no value | an intersection needs a value of every member; a negation excludes its operand | 1 |
-| 3112 | resolve | advisory | argument does not satisfy the generic constraint Num: a number is required | — | 1 |
+| 3112 | resolve | warning | argument does not satisfy the generic constraint Num: a number is required | — | 1 |
 | 3200 | resolve | error | quotation nesting exceeds the maximum stage level | — | 1 |
 | 3201 | resolve | error | splice appears outside a quotation | a splice `~e` may only occur inside `<...>` or a box | 1 |
 | 3202 | resolve | error | cross-stage variable escape | capture it in a box environment, or splice it with `~` | 1 |

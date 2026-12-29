@@ -56,7 +56,7 @@ fn sha256_hash_bytes : (ptr, i64) -> ptr
       digest[j * 4i64]        = (w >> 24u64) as u8
       digest[j * 4i64 + 1i64] = (w >> 16u64) as u8
       digest[j * 4i64 + 2i64] = (w >> 8u64)  as u8
-      digest[j * 4i64 + 3i64] = (w & 0xFFu64) as u8
+      digest[j * 4i64 + 3i64] = (w & 0xFFu32) as u8
       j = j + 1i64
     sha256_destroy(&ctx)
     digest as ptr

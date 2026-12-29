@@ -1,5 +1,5 @@
 -- EXPECT-CLEAN
-fn align_up : (i64, i64) -> i64
+fn align_up : i64 -> i64
   | n -> (n + 7i64) & (0i64 - 8i64)   -- align to 8 bytes
 
 fn is_aligned8 : i64 -> bool

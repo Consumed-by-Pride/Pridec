@@ -1394,7 +1394,9 @@ fn int TypeMapper.map(TypeMapper* m, Node* ty, int depth)
                 if (d.kind == Nk.N_DECL_STRUCT || d.kind == Nk.N_DECL_UNION
                  || d.kind == Nk.N_DECL_ENUM || d.kind == Nk.N_DECL_NEWTYPE)
                 {
-                    return m.tt.mk_named(d, ty.name_id);
+                    // The declaration names the type, not the spelling: `File`,
+                    // `io.File` (an alias) and `fs.file.File` are one struct.
+                    return m.tt.mk_named(d, d.name_id);
                 }
                 if (d.kind == Nk.N_DECL_TYPE && d.type_ann != null)
                 {
@@ -1480,10 +1482,19 @@ fn int TypeMapper.map(TypeMapper* m, Node* ty, int depth)
                     np = np + 1;
                 }
             }
-            else if (p0 != null && p0.kind != Nk.N_TY_CONSTRAINT)
+            else
             {
-                params[0] = m.map(p0, depth + 1);
-                np = 1;
+                // Unparenthesised parameters are sibling children: `fn(i64, i64)
+                // -> i64` carries i64, i64 and the return constraint. Taking only
+                // child 0 read that as one i64 parameter.
+                for (usz i = 0; i < ty.child_count && np < MAX_TYPE_ARGS - 1; i++)
+                {
+                    Node* c = ty.children[i];
+                    // The return constraint and the effect row are siblings too.
+                    if (c == null || c.kind == Nk.N_TY_CONSTRAINT || c.kind == Nk.N_TY_EFFECT_ROW) { continue; }
+                    params[np] = m.map(c, depth + 1);
+                    np = np + 1;
+                }
             }
             for (usz i = 0; i < ty.child_count; i++)
             {
@@ -1521,7 +1532,14 @@ fn int TypeMapper.map(TypeMapper* m, Node* ty, int depth)
         {
             if (ty.resolved != null)
             {
-                return m.tt.mk_named(ty.resolved, ty.name_id);
+                // A qualified alias (`io.File` for `type File = fs.file.File`)
+                // is the alias's target, not a new nominal type named by the alias.
+                Node* pd = ty.resolved;
+                if (pd.kind == Nk.N_DECL_TYPE && pd.type_ann != null)
+                {
+                    return m.map(pd.type_ann, depth + 1);
+                }
+                return m.tt.mk_named(pd, pd.name_id);
             }
             return m.tt.fresh_var(false);
         }

@@ -1027,6 +1027,21 @@ fn void DiagBag.advisory_hint(DiagBag* d, Phase ph, int code, int line, int col,
     d.add(Severity.SEV_WARNING, ph, code, line, col, msg, hint, file);
 }
 
+// HM findings (type mismatch, arity, numeric bound) are reported by default.
+// They are warnings, never silent: the inferencer is the default checker, and a
+// program it disagrees with is said so. `--strict-types` makes them errors, as
+// before; the advisory helpers above remain for the lints that stay opt-in.
+fn void DiagBag.typed(DiagBag* d, Phase ph, int code, int line, int col, char* msg, char* file)
+{
+    d.add(Severity.SEV_WARNING, ph, code, line, col, msg, null, file);
+}
+
+fn void DiagBag.typed_hint(DiagBag* d, Phase ph, int code, int line, int col,
+                           char* msg, char* hint, char* file)
+{
+    d.add(Severity.SEV_WARNING, ph, code, line, col, msg, hint, file);
+}
+
 fn char* sev_name(Severity s)
 {
     switch (s)

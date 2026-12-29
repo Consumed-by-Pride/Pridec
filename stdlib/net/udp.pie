@@ -23,7 +23,7 @@ fn udp_bind_v4 : *sockaddr.SocketAddrV4 -> (UdpSocket, i64)
       (addr_buf as *u16)[0i64] = AF_INET as u16
       let p = sa.port
       (addr_buf as *u8)[2i64] = (p >> 8u64) as u8
-      (addr_buf as *u8)[3i64] = (p & 0xFFu64) as u8
+      (addr_buf as *u8)[3i64] = (p & 0xFFu16) as u8
       (addr_buf as *u8)[4i64] = sa.ip.a
       (addr_buf as *u8)[5i64] = sa.ip.b
       (addr_buf as *u8)[6i64] = sa.ip.c
@@ -45,7 +45,7 @@ fn udp_send_to_v4 : (*UdpSocket, ptr, i64, *sockaddr.SocketAddrV4) -> i64
       (addr_buf as *u16)[0i64] = AF_INET as u16
       let p = sa.port
       (addr_buf as *u8)[2i64] = (p >> 8u64) as u8
-      (addr_buf as *u8)[3i64] = (p & 0xFFu64) as u8
+      (addr_buf as *u8)[3i64] = (p & 0xFFu16) as u8
       (addr_buf as *u8)[4i64] = sa.ip.a
       (addr_buf as *u8)[5i64] = sa.ip.b
       (addr_buf as *u8)[6i64] = sa.ip.c
