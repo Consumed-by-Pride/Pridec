@@ -1267,8 +1267,9 @@ fn void print_usage()
     printf("  --dump-cfg        print the control-flow graph of every function\n");
     printf("  --context <n>     lines of context around each diagnostic (max 8)\n");
     printf("  --plain           one-line diagnostics (no snippets)\n");
-    printf("  --strict-types    report type mismatches as errors\n");
+    printf("  --strict-types    report type mismatches as errors (also implies --refuse)\n");
     printf("  --deny-leaks      a provable leak fails the build (exit 2), not just a warning\n");
+    printf("  --refuse          proven theory findings (E3100, E3104, E3111, E3290, E40xx gate, E4240, E4243, E4274) fail the build (exit 2); default is to report them as warnings\n");
     printf("  --dead-code       warn about functions no entry point reaches\n");
     printf("                    main/pub/extern are roots; no roots means a library (no warning)\n");
     printf("  --strict-vis      enforce pub/private across module boundaries\n");
@@ -1394,7 +1395,7 @@ fn int main(String[] args)
         else if (streq(a, "--theory-metadata-selftest")) { theory_metadata_selftest = true; }
         else if (streq(a, "--no-verify")) { verify = false; }
         else if (streq(a, "--plain"))     { rich = false; }
-        else if (streq(a, "--strict-types")) { strict_types = true; }
+        else if (streq(a, "--strict-types")) { strict_types = true; pfront_core::g_theory_refuse = true; }
         else if (streq(a, "--dead-code"))    { report_dead = true; }
         else if (streq(a, "--strict-vis"))   { strict_vis = true; }
         else if (streq(a, "--no-theory"))    { run_theory = false; }
@@ -1403,6 +1404,7 @@ fn int main(String[] args)
         // being asked. A leak is wasteful rather than undefined: it is reported
         // either way, but only fails the build when the owner says so.
         else if (streq(a, "--deny-leaks"))   { deny_leaks = true; }
+        else if (streq(a, "--refuse"))       { pfront_core::g_theory_refuse = true; }
         else if (streq(a, "--lint"))         { lint = true; }
         else if (streq(a, "--emit-ast"))     { emit_ast = true; }
         else if (streq(a, "--emit-sexp"))    { emit_ast = true; emit_sexp = true; }

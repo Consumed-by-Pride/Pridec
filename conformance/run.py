@@ -55,6 +55,20 @@ def is_advisory_gated(source):
     return False
 
 
+# Contracts that assert a REFUSAL (exit 2). The default build is sovereign and
+# reports proven theory findings as warnings, so these cases run with --refuse.
+REFUSAL_CONTRACTS = ("type-err", "effect-err")
+
+
+def refusal_flags(source):
+    for line in source.read_text().splitlines():
+        if line.startswith(("-- EXPECT:", "-- EXPECT-COUNT:")):
+            body = line.split(":", 1)[1].strip()
+            if body.startswith(REFUSAL_CONTRACTS):
+                return ["--refuse"]
+    return []
+
+
 def evaluate(source, output, rc, advisory_only=False):
     """Return unmet contracts; infrastructure failures are never conformance.
 
@@ -157,7 +171,7 @@ def main():
             # the 24 remaining type contracts but make ~30 EXPECT-CLEAN fixtures
             # fail on true-but-unrequested advice, and advice is not a defect.
             # The type contracts are therefore gated by ADVISORY_GATED below.
-            run = subprocess.run([binary, str(source.relative_to(ROOT)), "--plain"],
+            run = subprocess.run([binary, str(source.relative_to(ROOT)), "--plain", *refusal_flags(source)],
                                  cwd=ROOT, capture_output=True, timeout=30)
             run.stdout = run.stdout.decode("utf-8", "replace")
             run.stderr = run.stderr.decode("utf-8", "replace")
@@ -165,7 +179,7 @@ def main():
                 # The advisory contracts only exist under --lint. Evaluate them
                 # there, so a gated case is checked, never counted unexamined.
                 gated.append(source.name)
-                lint = subprocess.run([binary, str(source.relative_to(ROOT)), "--plain", "--lint"],
+                lint = subprocess.run([binary, str(source.relative_to(ROOT)), "--plain", "--lint", *refusal_flags(source)],
                                       cwd=ROOT, capture_output=True, timeout=30)
                 lint_out = lint.stdout.decode("utf-8", "replace") + lint.stderr.decode("utf-8", "replace")
                 reasons = evaluate(source, lint_out, lint.returncode, advisory_only=True)

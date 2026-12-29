@@ -12,7 +12,12 @@ unreachable.
 
 Read this before adding a pass.
 
-**Pride is untyped. No analysis in this directory may reject a program.**
+**Pride is sovereign. The programmer is assumed to mean what they wrote.** No
+analysis in this directory fails a build by default. A proof the theory layer
+makes is reported as a warning. The owner may ask for refusals: `--refuse` makes
+every proof an error (exit 2), `--deny-leaks` makes the provable leak alone one,
+and `--strict-types` implies `--refuse`. The escape hatches (`--no-theory`,
+`--no-verify`, `--no-opt`, `unsafe`, `asm`, `transmute`) remain.
 
 That is not a style preference — it changes what an analysis is *for*. A
 conventional compiler computes facts in order to refuse bad programs. Pride
@@ -750,15 +755,16 @@ reviewer can check nothing was missed:
 | ambiguous overload / method               | `E3340`/`E3341`      | advisory; first match used |
 | duplicate impl / missing interface method | `E3320`/`E3321`      | advisory only              |
 
-**Reject by default (phase 2).** Two seams were advisory-only and are now
-hard errors in the default build, because a program that reads a field its
-type does not have must not compile on the hope that nothing reads it:
+**Refused under `--refuse` (phase 2).** Two seams were advisory-only and are
+now errors when the owner asks for refusals (`--refuse`). By default they are
+warnings. A program that reads a field its type does not have is flagged, and
+the owner decides whether it stops the build:
 
 - *field access* on a value that is not a struct (`E3100`), and
 - *unknown field* on a nominal struct, both in field access and in a struct
   literal (`E3104`).
 
-Each seam has a fixture that exits 2: `tests/pfront/100_field_miss_struct.pie`,
+Each seam has a fixture that exits 2 under `--refuse`: `tests/pfront/100_field_miss_struct.pie`,
 `tests/pfront/101_field_scalar.pie` and `tests/pfront/102_struct_literal_unknown.pie`. The miss is still looked up and
 counted, so the suite can tell a rejected miss from a skipped one. Enum variant
 access (`E.B`, `Opt.Some(x)`) parses as a field access on the enum type and
@@ -769,7 +775,7 @@ effect it performs, including the effects of the functions it calls. This used
 to be checked only under `--strict-types`, so an undeclared effect was counted
 and then accepted. It is now an error in the default build. The check is
 `theory_rowinfer`'s signature check, and the fixture is
-`tests/pfront/105_effect_row_undeclared.pie` (exits 2). A function with no written
+`tests/pfront/105_effect_row_undeclared.pie` (exits 2 under `--refuse`). A function with no written
 row has its effects inferred, so nothing is checked for it.
 
 Three fixtures were corrected because their declared rows left out a callee's
@@ -799,20 +805,20 @@ check and unification have failed. Its YES admits the obligation, which is an
 accept by proof. Its NO is a rejection only when the author wrote the expected
 type as an intersection (`∩`) or a negation (`¬`), because the surface syntax
 does accept those forms. For those, a value the algebra proves outside the type
-is E3111 and exits 2. The rule does not fire for inferred unions (the join of
+is E3111, which exits 2 under `--refuse` and is a warning by default. The rule does not fire for inferred unions (the join of
 `if` branches), and shape-only mismatches stay advisory, as the header of
 `report_mismatch_in` says. To make the engine's NO reachable for integers, each
 fixed integer and float width and signedness has its own `PrimTag`, appended so
 the existing ordinals do not move. Without that, `i64` and `u64` would share one
 tag, and the engine could not separate them. The corpus scan found E3111 only in
 the deliberate negatives `102_semantic_types` and `107_uninhabited_let`, which
-now exit 2 (EXPECT in `tests/pfront/run.sh`). Numeric tags apply only to a query
+now exit 2 under `--refuse` (EXPECT in `tests/pfront/run.sh`). Numeric tags apply only to a query
 that contains a set type, so ordinary integer mismatches keep their precise
 reasons (`integer width differs`, `signedness differs`).
 
 **Record certificates reject (E4274).** `theory_records` checks its own lattice
 laws. A failed law used to print a count and exit 0. It now raises E4274 and
-exits 2. No source program triggers it today: stdlib, examples, conformance and
+exits 2 under `--refuse`. No source program triggers it today: stdlib, examples, conformance and
 fixtures all report zero on every counter. So this is a guard against a broken
 lattice, not a fixture-backed seam, and it has no `tests/pfront` fixture. It was
 checked by forcing the count.

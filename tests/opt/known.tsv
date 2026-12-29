@@ -13,7 +13,6 @@ tests/pfront/11_const_divzero.pie	deliberate negative: front-end refuses it (err
 tests/pfront/12_utf8_cols.pie	deliberate negative: front-end refuses it (errors>=1); must never emit
 tests/pfront/142_self_binding_type.pie	deliberate negative: front-end refuses it (errors>=1); must never emit
 tests/pfront/143_with_binding_type.pie	deliberate negative: front-end refuses it (errors>=1); must never emit
-tests/pfront/144_air_refusal_not_published.pie	deliberate negative: front-end refuses it (errors>=1); must never emit
 tests/pfront/15_array_cycle.pie	deliberate negative: front-end refuses it (errors>=1); must never emit
 tests/pfront/19_selfinit.pie	deliberate negative: front-end refuses it (errors>=1); must never emit
 tests/pfront/27_ub_outside_unsafe.pie	deliberate negative: front-end refuses it (errors>=1); must never emit
@@ -22,12 +21,6 @@ tests/pfront/29_splice_stage0.pie	deliberate negative: front-end refuses it (err
 tests/pfront/32_irdl_dialect.pie	deliberate negative: front-end refuses it (errors>=1); must never emit
 tests/pfront/36_dup_field.pie	deliberate negative: front-end refuses it (errors>=1); must never emit
 tests/pfront/37_dup_discriminant.pie	deliberate negative: front-end refuses it (errors>=1); must never emit
-tests/pfront/40_interval_divzero.pie	deliberate negative: front-end refuses it (errors>=1); must never emit
-tests/pfront/82_symexe_paths.pie	deliberate negative: front-end refuses it (errors>=1); must never emit
-tests/pfront/87_ownership.pie	deliberate negative: front-end refuses it (errors>=1); must never emit
-tests/pfront/94_strata.pie	deliberate negative: front-end refuses it (errors>=1); must never emit
-tests/pfront/95_mu.pie	deliberate negative: front-end refuses it (errors>=1); must never emit
-tests/pfront/98_ownership_gate.pie	deliberate negative: front-end refuses it (errors>=1); must never emit
 tests/pfront/air4/refuse_undefined.pie	deliberate negative: front-end refuses it (errors>=1); must never emit
 tests/pfront/fuzz/arrow_no_body.pie	deliberate negative: front-end refuses it (errors>=1); must never emit
 tests/pfront/fuzz/deep_negate.pie	deliberate negative: front-end refuses it (errors>=1); must never emit
@@ -144,12 +137,9 @@ tests/pfront/fuzz/interp_pattern.pie	deliberate negative: front-end refuses it (
 tests/pfront/fuzz/lone_arrow.pie	deliberate negative: front-end refuses it (errors>=1); must never emit
 tests/pfront/fuzz/lone_pipe.pie	deliberate negative: front-end refuses it (errors>=1); must never emit
 tests/pfront/fuzz/null_byte.pie	deliberate negative: front-end refuses it (errors>=1); must never emit
-tests/pfront/fuzz/recursive_type.pie	deliberate negative: front-end refuses it (errors>=1); must never emit
 tests/pfront/fuzz/self_struct.pie	deliberate negative: front-end refuses it (errors>=1); must never emit
 tests/pfront/fuzz/tabs_mixed.pie	deliberate negative: front-end refuses it (errors>=1); must never emit
 tests/pfront/fuzz/unbalanced_close.pie	deliberate negative: front-end refuses it (errors>=1); must never emit
 tests/pfront/fuzz/unbalanced_paren.pie	deliberate negative: front-end refuses it (errors>=1); must never emit
 tests/pfront/fuzz/unterminated_block.pie	deliberate negative: front-end refuses it (errors>=1); must never emit
 tests/pfront/fuzz/unterminated_str.pie	deliberate negative: front-end refuses it (errors>=1); must never emit
-conformance/cases/15_effect_undeclared.pie	deliberate negative: undeclared effect, E3290 (rejected by default); must never emit
-tests/pfront/88_handlers.pie	deliberate negative: undeclared performs, E3290 x2 (rejected by default); must never emit

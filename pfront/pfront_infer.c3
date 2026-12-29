@@ -421,7 +421,7 @@ fn void Inferencer.report_mismatch_in(Inferencer* inf, Node* at, Node* construct
     {
         if (inf.strict || (at != null && (at.flags & pfront_core::NF_STRICT_INT) != 0))
         {
-            inf.diags.error_hint(pfront_core::Phase.PH_RESOLVE, 3100, at.line, at.col,
+            inf.diags.error_hint_firm(pfront_core::Phase.PH_RESOLVE, 3100, at.line, at.col,
                                  &inf.composed_buf[0], &inf.found_buf[0], inf.file);
             return;
         }
@@ -431,7 +431,7 @@ fn void Inferencer.report_mismatch_in(Inferencer* inf, Node* at, Node* construct
     }
     if (inf.strict || (at != null && (at.flags & pfront_core::NF_STRICT_INT) != 0))
     {
-        inf.diags.error_hint(pfront_core::Phase.PH_RESOLVE, 3100, at.line, at.col,
+        inf.diags.error_hint_firm(pfront_core::Phase.PH_RESOLVE, 3100, at.line, at.col,
                              mt, &inf.found_buf[0], inf.file);
         return;
     }

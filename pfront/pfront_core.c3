@@ -899,10 +899,45 @@ fn void DiagBag.init(DiagBag* d)
     d.pool_used = 0;
 }
 
+// ── Sovereignty: which findings may stop a build ───────────────────────────
+// Pride assumes the programmer means what they wrote. The theory layer still
+// PROVES things, and each proof is reported, but by default a proof is a
+// warning: it never changes the exit status. `--refuse` restores the refusals
+// (exit 2) for owners who want the compiler to enforce them. `--deny-leaks`
+// remains an explicit per-class opt-in and is honoured in either mode.
+bool g_theory_refuse = false;
+
+fn bool theory_refusal_code(int code)
+{
+    switch (code)
+    {
+        case 3100: return true;   // field access on a non-struct value
+        case 3104: return true;   // unknown field on a nominal struct
+        case 3111: return true;   // written set type refuted by the algebra
+        case 3290: return true;   // effect reaches an undeclared handler
+        case 4055: return true;   // proven division by zero (via the gate)
+        case 4057: return true;   // proven assertion failure (via the gate)
+        case 4160: return true;   // double free (via the gate)
+        case 4161: return true;   // use after free (via the gate)
+        case 4166: return true;   // overwrite of an owning binding (via the gate)
+        case 4240: return true;   // stratified definition error
+        case 4243: return true;   // non-regular generic recursion
+        case 4250: return true;   // uninhabited recursive type (via the gate)
+        case 4274: return true;   // record certificate / lattice law failure
+        default:   return false;
+    }
+}
+
 fn void DiagBag.add(DiagBag* d, Severity sev, Phase ph, int code,
                     int line, int col, char* msg, char* hint, char* file)
 {
     if (d.suppress) { return; }
+    // Sovereignty: a proven theory finding is advice unless the owner asked
+    // for refusals (`--refuse`). See g_theory_refuse above.
+    if (sev == Severity.SEV_ERROR && !g_theory_refuse && theory_refusal_code(code))
+    {
+        sev = Severity.SEV_WARNING;
+    }
     if (sev == Severity.SEV_ERROR) { d.error_count = d.error_count + 1; }
     if (sev == Severity.SEV_WARNING) { d.warning_count = d.warning_count + 1; }
     if (d.count >= MAX_DIAGS) { d.overflow = true; return; }
@@ -916,6 +951,18 @@ fn void DiagBag.add(DiagBag* d, Severity sev, Phase ph, int code,
     it.hint = d.pool_dup(hint);
     it.file = file;
     d.count = d.count + 1;
+}
+
+// An error the SITE asked for: a checked conversion (`@int`) or a strict-mode
+// mismatch. Sovereignty governs proofs the programmer did not ask to refuse; it
+// must not silently weaken a check the programmer wrote on purpose.
+fn void DiagBag.error_hint_firm(DiagBag* d, Phase ph, int code, int line, int col,
+                                char* msg, char* hint, char* file)
+{
+    bool saved = g_theory_refuse;
+    g_theory_refuse = true;
+    d.add(Severity.SEV_ERROR, ph, code, line, col, msg, hint, file);
+    g_theory_refuse = saved;
 }
 
 fn void DiagBag.error(DiagBag* d, Phase ph, int code, int line, int col, char* msg, char* file)

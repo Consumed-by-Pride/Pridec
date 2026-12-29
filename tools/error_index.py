@@ -37,7 +37,7 @@ LITERAL = re.compile(r'"((?:[^"\\]|\\.)*)"')
 # file)` that they all forward to. `add` carries the severity as its first
 # argument, so it is read from the call rather than from the method name — the
 # index used to print `add` in the severity column for its eleven sites.
-SEVERITY = {"error": "error", "error_hint": "error",
+SEVERITY = {"error": "error", "error_hint": "error", "error_hint_firm": "error",
             "warn": "warning", "warn_hint": "warning",
             "note": "note", "note_hint": "note",
             "advisory": "advisory", "advisory_hint": "advisory",

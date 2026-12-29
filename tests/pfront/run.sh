@@ -192,7 +192,9 @@ for f in tests/pfront/*.pie; do
   # (exit 0 clean, 1 or 2 for reported diagnostics, a well-formed summary whose
   # counts match the diagnostics actually printed) and refuses to score a run
   # that did not finish.
-  pf_out=$("$BIN" "$f" -I tests/pfront -I stdlib -I . 2>&1); rc=$?
+  # --refuse: these expectations are the refusal contract (exit 2). The default
+  # build is sovereign and reports proofs as warnings; that is checked below.
+  pf_out=$("$BIN" "$f" -I tests/pfront -I stdlib -I . --refuse 2>&1); rc=$?
   if ! pfront_check_case_result "$pf_out" "$rc" "$f"; then
     fail=$((fail+1)); printf '  FAIL  %-26s %s\n' "$name" "$PFRONT_CASE_FAILURE"
     continue
@@ -202,6 +204,25 @@ for f in tests/pfront/*.pie; do
     pass=$((pass+1)); printf '  PASS  %-26s (%s errors)\n' "$name" "$got"
   else
     fail=$((fail+1)); printf '  FAIL  %-26s expected %s, got %s\n' "$name" "$want" "$got"
+  fi
+done
+
+# Sovereign default: a fixture whose only findings are theory proofs exits 1
+# (warnings) with no error lines when `--refuse` is not given. The same fixture
+# exits 2 under --refuse (the loop above). Fixtures with a syntax, structure or
+# const-eval error are not listed: those stay errors by default.
+SOVEREIGN=(100_field_miss_struct 101_field_scalar 102_semantic_types 102_struct_literal_unknown
+  105_effect_row_undeclared 106_nonregular_type 107_uninhabited_let 108_set_intersect_reject
+  113_set_negation_reject 132_struct_lit_fields 134_struct_pattern_field 40_interval_divzero
+  82_symexe_paths 87_ownership 88_handlers 94_strata 95_mu 98_ownership_gate
+  144_air_refusal_not_published)
+for name in "${SOVEREIGN[@]}"; do
+  out=$("$BIN" "tests/pfront/$name.pie" -I tests/pfront -I stdlib -I . 2>&1); rc=$?
+  errs=$(printf '%s\n' "$out" | grep -c "error\[")
+  if [ "$rc" = 1 ] && [ "$errs" = 0 ]; then
+    pass=$((pass+1)); printf '  PASS  %-26s (sovereign: warnings, rc 1)\n' "$name"
+  else
+    fail=$((fail+1)); printf '  FAIL  %-26s sovereign: expected rc 1 and 0 errors, got rc %s and %s errors\n' "$name" "$rc" "$errs"
   fi
 done
 
@@ -1652,7 +1673,7 @@ fi
 # Symbolic execution + the two sibling flow analyses (narrow, absint) on
 # tests/pfront/82_symexe_paths.pie. Every line below is a TRUTH about that
 # file: what must be said, and — just as important — what must stay silent.
-sx=$("$BIN" tests/pfront/82_symexe_paths.pie -I stdlib -I . 2>&1)
+sx=$("$BIN" tests/pfront/82_symexe_paths.pie -I stdlib -I . --refuse 2>&1)
 sx_ok=1
 sx_why=""
 need() { echo "$sx" | grep -q "$1" || { sx_ok=0; sx_why="$sx_why missing[$2]"; }; }
@@ -1780,7 +1801,7 @@ fi
 # Ownership of `alloc`-ed blocks: exactly one `free` on every path, nothing
 # after it. Aliases share the resource; escapes (call arg, return) are not
 # leaks; defer releases at scope exit; a loop body re-frees an outer block.
-own=$("$BIN" tests/pfront/87_ownership.pie -I stdlib -I . 2>&1)
+own=$("$BIN" tests/pfront/87_ownership.pie -I stdlib -I . --refuse 2>&1)
 own_ok=1; own_why=""
 oneed() { echo "$own" | grep -q "$1" || { own_ok=0; own_why="$own_why missing[$2]"; }; }
 odeny() { echo "$own" | grep -q "$1" && { own_ok=0; own_why="$own_why noise[$2]"; }; }
@@ -1801,7 +1822,7 @@ oneed 'ownership-bugs   : 2 double free, 3 use-after-free, 1 leaks, 1 overwritte
 # so they are errors, exit is 2, and the leak is withheld by name because a leak
 # is defined. If this line says "clean" the gate lost its findings; if it says
 # "0 withheld" it promoted something it should not have.
-oneed 'theory-gate      : reject (2 double free, 3 use-after-free, 0 leak, 1 overwrite, 0 div-zero, 0 assert-fail, 0 uninhabited; 4 withheld: 1 leaks, 3 notes, 0 outside-fn, 0 duplicate)' "gate verdict"
+oneed 'theory-gate      : reject (2 double free, 3 use-after-free, 0 leak, 1 overwrite, 0 div-zero, 0 assert-fail, 0 uninhabited; 0 advised: warnings, --refuse makes them errors; 4 withheld: 1 leaks, 3 notes, 0 outside-fn, 0 duplicate)' "gate verdict"
 if [ $own_ok = 1 ]; then
   pass=$((pass+1)); printf '  PASS  %-26s (double free / UAF / leak / defer / alias / loop / overwrite; escapes and params quiet)\n' "ownership"
 else
@@ -1814,42 +1835,44 @@ fi
 
 # The ownership gate's POLICY, which is the part that has to be right.
 #
-# One source, two invocations, opposite verdicts. Default: the double free is an
-# error (undefined), the leak is a warning (wasteful) and the path-dependent note
-# stays a note. `--deny-leaks`: the same leak becomes a second error. Nothing
-# else moves -- same messages, same codes, same spans -- because the gate changes
-# severity and never text.
+# One source, three invocations. Default (sovereign): every proof is a warning,
+# the build passes with rc 1. `--deny-leaks`: the provable leak alone becomes an
+# error (rc 2); the other proofs stay warnings. `--refuse`: every proof is an
+# error (rc 2). The gate moves severity and never text.
 og_default=$("$BIN" tests/pfront/98_ownership_gate.pie -I stdlib -I . 2>&1); og_rc=$?
 og_deny=$("$BIN" tests/pfront/98_ownership_gate.pie -I stdlib -I . --deny-leaks 2>&1); og_drc=$?
+og_refuse=$("$BIN" tests/pfront/98_ownership_gate.pie -I stdlib -I . --refuse 2>&1); og_frc=$?
 og_ok=1; og_why=""
 ogreq() { echo "$1" | grep -q "$2" || { og_ok=0; og_why="$og_why missing[$3]"; }; }
 ogdeny() { echo "$1" | grep -q "$2" && { og_ok=0; og_why="$og_why noise[$3]"; }; }
-[ "$og_rc" = 2 ] || { og_ok=0; og_why="$og_why default-exit($og_rc)"; }
+[ "$og_rc" = 1 ] || { og_ok=0; og_why="$og_why default-exit($og_rc)"; }
 [ "$og_drc" = 2 ] || { og_ok=0; og_why="$og_why deny-exit($og_drc)"; }
-ogreq "$og_default" 'theory-gate      : reject (1 double free, 0 use-after-free, 0 leak, 0 overwrite, 1 div-zero, 0 assert-fail, 1 uninhabited; 2 withheld: 1 leaks, 1 notes' "default verdict"
-ogreq "$og_deny"    'theory-gate      : reject (1 double free, 0 use-after-free, 1 leak, 0 overwrite, 1 div-zero, 0 assert-fail, 1 uninhabited; 1 withheld: 0 leaks, 1 notes' "deny-leaks verdict"
+[ "$og_frc" = 2 ] || { og_ok=0; og_why="$og_why refuse-exit($og_frc)"; }
+ogreq "$og_default" 'theory-gate      : quiet (1 double free, 0 use-after-free, 0 leak, 0 overwrite, 1 div-zero, 0 assert-fail, 1 uninhabited; 3 advised' "default verdict"
+ogreq "$og_deny"    'theory-gate      : reject (1 double free, 0 use-after-free, 1 leak, 0 overwrite, 1 div-zero, 0 assert-fail, 1 uninhabited; 3 advised' "deny-leaks verdict"
 ogreq "$og_deny"    '\[deny-leaks\]' "the flag is named in the report"
-# The double free is an error in BOTH modes; the leak differs between them and
-# is the only thing that does.
-ogreq "$og_default" '98_ownership_gate.pie:17:7: error\[E4160\]'  "default double free is an error"
-ogreq "$og_deny"    '98_ownership_gate.pie:17:7: error\[E4160\]'  "deny double free is an error"
+ogreq "$og_refuse"  'theory-gate      : reject (1 double free, 0 use-after-free, 0 leak, 0 overwrite, 1 div-zero, 0 assert-fail, 1 uninhabited; 0 advised' "refuse verdict"
+# Default: the proofs are warnings, so there is no error at all.
+ogdeny "$og_default" 'error\[' "default build has an error"
+ogreq "$og_default" '98_ownership_gate.pie:17:7: warning\[W4160\]' "default double free is a warning"
 ogreq "$og_default" '98_ownership_gate.pie:23:12: warning\[W4162\]' "default leak is a warning"
+# --deny-leaks: only the leak is promoted.
 ogreq "$og_deny"    '98_ownership_gate.pie:23:12: error\[E4162\]'   "deny leak is an error"
-# A note is never promoted, in either mode: it is a possibility, not a proof.
+ogreq "$og_deny"    '98_ownership_gate.pie:17:7: warning\[W4160\]'  "deny-leaks keeps the double free a warning"
+ogdeny "$og_deny"   'error\[E4160\]' "deny-leaks promoted a double free"
+# --refuse: every proof is an error.
+ogreq "$og_refuse"  '98_ownership_gate.pie:17:7: error\[E4160\]'  "refuse double free is an error"
+ogreq "$og_refuse"  '98_ownership_gate.pie:50:12: error\[E4055\]' "refuse symexe promoted"
+ogreq "$og_refuse"  '98_ownership_gate.pie:56:1: error\[E4250\]'  "refuse mu-type promoted"
+ogdeny "$og_refuse" 'error\[E4162\]' "refuse promoted the leak without --deny-leaks"
+# A note is never promoted, in any mode: it is a possibility, not a proof.
 ogreq "$og_default" 'note\[N4165\]' "default keeps the note"
 ogreq "$og_deny"    'note\[N4165\]' "deny keeps the note"
-ogdeny "$og_default" 'error\[E416[2-3]\]' "promoted a note or leak without being asked"
-ogdeny "$og_deny"    'error\[E416[3-5]\]' "promoted a note"
-# The summary must agree with the lines above it, in both modes: the gate moves
-# severity and the counters together, so the harness contract still holds.
-ogreq "$og_default" 'errors    : 3' "default summary errors"
-ogreq "$og_deny"    'errors    : 4' "deny summary errors"
-# Two DIFFERENT theory modules promote through the same table: the ownership
-# analysis (E4160) and symbolic execution (E4055). The second one never calls
-# the gate -- it just names a code the class table knows.
-ogreq "$og_default" '98_ownership_gate.pie:17:7: error\[E4160\]' "ownership module promoted"
-ogreq "$og_default" '98_ownership_gate.pie:50:12: error\[E4055\]' "symexe module promoted"
-ogreq "$og_default" '98_ownership_gate.pie:56:1: error\[E4250\]' "mu-type module promoted"
+ogreq "$og_refuse"  'note\[N4165\]' "refuse keeps the note"
+# The summary must agree with the lines above it, in every mode.
+ogreq "$og_default" 'errors    : 0' "default summary errors"
+ogreq "$og_deny"    'errors    : 1' "deny summary errors"
+ogreq "$og_refuse"  'errors    : 3' "refuse summary errors"
 if [ $og_ok = 1 ]; then
   pass=$((pass+1)); printf '  PASS  %-26s (undefined rejects; leak needs --deny-leaks; notes never promote)\n' "ownership_gate"
 else
@@ -1870,7 +1893,7 @@ for freshness in fresh stale; do
   if [ "$freshness" = stale ]; then
     printf 'stale artifact\n' > "$pg_dir/refusal.air"
   fi
-  "$BIN" "$pg_src" --plain > "$pg_dir/air-$freshness.log" 2>&1
+  "$BIN" "$pg_src" --plain --refuse > "$pg_dir/air-$freshness.log" 2>&1
   pg_rc=$?
   [ "$pg_rc" = 2 ] || { pg_ok=0; pg_why="$pg_why air-$freshness-exit($pg_rc)"; }
   grep -q 'E4160' "$pg_dir/air-$freshness.log" || { pg_ok=0; pg_why="$pg_why air-$freshness-missing-E4160"; }
@@ -1878,7 +1901,7 @@ for freshness in fresh stale; do
 done
 # Quiet mode changes presentation, not the contract decision.
 rm -f "$pg_dir/refusal.air"
-"$BIN" "$pg_src" --quiet > "$pg_dir/quiet.log" 2>&1
+"$BIN" "$pg_src" --quiet --refuse > "$pg_dir/quiet.log" 2>&1
 pg_rc=$?
 [ "$pg_rc" = 2 ] || { pg_ok=0; pg_why="$pg_why quiet-exit($pg_rc)"; }
 [ ! -e "$pg_dir/refusal.air" ] || { pg_ok=0; pg_why="$pg_why quiet-published-artifact"; }
@@ -2102,7 +2125,7 @@ fi
 # Type strata: alias cycles rejected (also the fuzz case `type T = T`),
 # recursive decls flagged for the backend, by-value recursion through a
 # variant / negative occurrence / non-regular generic recursion each named.
-sa=$("$BIN" tests/pfront/94_strata.pie -I stdlib -I . --lint --emit-ast 2>&1)
+sa=$("$BIN" tests/pfront/94_strata.pie -I stdlib -I . --lint --emit-ast --refuse 2>&1)
 sa_ok=1; sa_why=""
 sneed() { echo "$sa" | grep -q "$1" || { sa_ok=0; sa_why="$sa_why missing[$2]"; }; }
 sdeny() { echo "$sa" | grep -q "$1" && { sa_ok=0; sa_why="$sa_why noise[$2]"; }; }
@@ -2122,10 +2145,10 @@ sdeny "Link.*W4243"                                                             
 # stratified emits its own Severity.SEV_ERROR directly. Two mechanisms, one
 # contract: an error is an error.
 printf '%s\n' "$sa" | grep -q 'error\[E4240\]' || { sa_ok=0; sa_why="$sa_why missing[E4240 severity]"; }
-"$BIN" tests/pfront/94_strata.pie -I stdlib -I . >/dev/null 2>&1
+"$BIN" tests/pfront/94_strata.pie -I stdlib -I . --refuse >/dev/null 2>&1
 [ $? -eq 2 ] || { sa_ok=0; sa_why="$sa_why strata did not exit 2"; }
 sneed 'strata           : 13 type decls in 11 strata (depth 1): 11 recursive (7 guarded, 1 by value, 1 via variant), 3 alias cycles, 1 non-regular, 1 non-positive' "census"
-fz=$("$BIN" tests/pfront/fuzz/recursive_type.pie 2>&1)
+fz=$("$BIN" tests/pfront/fuzz/recursive_type.pie --refuse 2>&1)
 echo "$fz" | grep -q 'error\[E4240\]: type alias `T` is defined in terms of itself' || { sa_ok=0; sa_why="$sa_why missing[fuzz type T = T]"; }
 if [ $sa_ok = 1 ]; then
   pass=$((pass+1)); printf '  PASS  %-26s (alias cycles E4240 incl. fuzz `type T = T`, recursive flags, variant/negative/non-regular named, regular generics quiet)\n' "strata"
@@ -2149,7 +2172,7 @@ fi
 # Set-algebra types are first-class in inference, not merely analyzed by the
 # later theory checker: values flow into unions/complements, branches join to
 # unions, and disjoint/empty assignments are counted as rejected.
-set_sem=$("$BIN" tests/pfront/102_semantic_types.pie -I stdlib -I . 2>&1)
+set_sem=$("$BIN" tests/pfront/102_semantic_types.pie -I stdlib -I . --refuse 2>&1)
 set_lint=$("$BIN" tests/pfront/102_semantic_types.pie -I stdlib -I . --strict-types --lint 2>&1)
 set_ok=1; set_why=""
 echo "$set_sem" | grep -q 'type mismatches  : 3 ' || { set_ok=0; set_why="$set_why mismatch boundary"; }
@@ -2519,7 +2542,7 @@ else
   fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "array_length" "$alen_why"
 fi
 
-spf=$("$BIN" tests/pfront/134_struct_pattern_field.pie -I stdlib -I . --lint 2>&1)
+spf=$("$BIN" tests/pfront/134_struct_pattern_field.pie -I stdlib -I . --lint --refuse 2>&1)
 spf_ok=1; spf_why=""
 echo "$spf" | grep -q 'no such field on this struct: q' || { spf_ok=0; spf_why="$spf_why unknown pattern field not reported"; }
 echo "$spf" | grep -q 'errors    : 1' || { spf_ok=0; spf_why="$spf_why unknown pattern field not an error"; }
@@ -2540,7 +2563,7 @@ else
   fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "variant_payload" "$vp_why"
 fi
 
-slf=$("$BIN" tests/pfront/132_struct_lit_fields.pie -I stdlib -I . --lint 2>&1)
+slf=$("$BIN" tests/pfront/132_struct_lit_fields.pie -I stdlib -I . --lint --refuse 2>&1)
 slf_ok=1; slf_why=""
 echo "$slf" | grep -q 'no such field on this struct: z' || { slf_ok=0; slf_why="$slf_why unknown field not reported"; }
 echo "$slf" | grep -q 'missing a declared field: y' || { slf_ok=0; slf_why="$slf_why missing field not reported"; }

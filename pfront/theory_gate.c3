@@ -70,6 +70,7 @@ struct GateTally
     usz deferred_leak;   // provable leaks withheld because --deny-leaks is off
     usz outside_fn;      // no enclosing function: top-level, not executed
     usz duplicate;       // the diagnostic bag already holds this site
+    usz advised;         // proven, reported as a warning: sovereign default (--refuse makes it an error)
 }
 
 struct Gate
@@ -250,7 +251,18 @@ fn GateVerdict Gate.promote(Gate* g)
             g.tally.notes_only = g.tally.notes_only + 1;
             continue;
         }
-        if (!gate_class_proves(c, g.deny_leaks))
+        // Sovereignty: without `--refuse` only a leak the owner asked for
+        // (`--deny-leaks`) is promoted. Every other proof stays a warning.
+        bool sovereign_keeps = !pfront_core::g_theory_refuse && c != GateClass.GC_LEAK;
+        if (sovereign_keeps && gate_class_proves(c, g.deny_leaks))
+        {
+            // A proof the owner did not ask to refuse: counted and reported
+            // as advice, never promoted. The report says so.
+            g.count(c);
+            g.tally.advised = g.tally.advised + 1;
+            continue;
+        }
+        if (sovereign_keeps || !gate_class_proves(c, g.deny_leaks))
         {
             if (c == GateClass.GC_LEAK) { g.tally.deferred_leak = g.tally.deferred_leak + 1; }
             else { g.tally.notes_only = g.tally.notes_only + 1; }
@@ -308,11 +320,12 @@ fn char* gate_verdict_name(GateVerdict v)
 */
 fn void Gate.report(Gate* g, GateVerdict v)
 {
-    printf("  theory-gate      : %s (%d double free, %d use-after-free, %d leak, %d overwrite, %d div-zero, %d assert-fail, %d uninhabited; %d withheld: %d leaks, %d notes, %d outside-fn, %d duplicate)%s\n",
+    printf("  theory-gate      : %s (%d double free, %d use-after-free, %d leak, %d overwrite, %d div-zero, %d assert-fail, %d uninhabited; %d advised: warnings, --refuse makes them errors; %d withheld: %d leaks, %d notes, %d outside-fn, %d duplicate)%s\n",
            gate_verdict_name(v),
            (int)g.tally.double_free, (int)g.tally.use_after_free,
            (int)g.tally.leak, (int)g.tally.overwrite,
            (int)g.tally.div_zero, (int)g.tally.assert_fail, (int)g.tally.uninhabited,
+           (int)g.tally.advised,
            (int)g.dropped(), (int)g.tally.deferred_leak, (int)g.tally.notes_only,
            (int)g.tally.outside_fn, (int)g.tally.duplicate,
            g.deny_leaks ? " [deny-leaks]" : "");
