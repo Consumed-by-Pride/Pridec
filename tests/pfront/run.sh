@@ -98,6 +98,7 @@ declare -A EXPECT=(
   [102_struct_literal_unknown]=1  # reject by default: unknown field in a struct literal (E3104)
   [132_struct_lit_fields]=1   # unknown struct-literal field is an error (E3104); missing field stays advisory
   [134_struct_pattern_field]=1 # unknown struct-pattern field is an error (E3104)
+  [145_row_field_miss]=1      # structural row miss: one error (E3705), decided by the checker
   [104_quote_at_stage_escape]=1  # cross-stage escape through `at Stage` (E3202)
   [105_effect_row_undeclared]=1  # a written row must list callee effects (E3290), rejected by default
   [106_nonregular_type]=1     # non-regular generic recursion never terminates under monomorphisation (E4243); List<T> stays clean

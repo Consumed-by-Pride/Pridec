@@ -28,6 +28,7 @@ import pfront_core;
 import air_util;
 import pfront_types;
 import pfront_narrow;
+import pfront_obligation;
 
 alias Tk     = pfront_lex::TokenType;
 alias Node   = pfront_core::PNode;
@@ -944,6 +945,9 @@ struct Checker
     pfront_core::Interner* interner;
     Arena*                 arena;
     char*                  file;
+    // The inferencer's decision log. Structural field misses are answered here,
+    // through the field table, rather than decided in two places.
+    pfront_obligation::ObligationSet* obls;
 
     usz exprs;
     usz stmts;
@@ -967,6 +971,7 @@ fn void Checker.init(Checker* ck, Arena* a, Types* t, pfront_core::DiagBag* d,
     ck.interner = it;
     ck.arena = a;
     ck.file = file;
+    ck.obls = null;
     ck.exprs = 0;
     ck.stmts = 0;
     ck.decls = 0;
@@ -1230,8 +1235,23 @@ fn void Checker.check_expr(Checker* ck, Node* e, int depth)
             {
                 usz idx = 0;
                 Node* f = ck.access.lookup_field(bdecl, e.name_id, &idx);
+                int oid = ck.obls == null ? pfront_obligation::OB_NO_ID : ck.obls.find_field(e);
                 if (f != null) { e.resolved = f; }
-                else if (bdecl != null && (bdecl.flags & pfront_core::NF_STRUCTURAL) != 0)
+                if (f != null && oid != pfront_obligation::OB_NO_ID) { ck.obls.report_field(oid, true, true); }
+                else if (f == null && oid != pfront_obligation::OB_NO_ID)
+                {
+                    // The row has no such field: the solver's failure code for it.
+                    ck.obls.report_field(oid, false, true);
+                    ck.errors = ck.errors + 1;
+                    ck.diags.error_hint(pfront_core::Phase.PH_RESOLVE,
+                                        pfront_obligation::ob_fail_code(pfront_obligation::ObFail.OB_NO_FIELD,
+                                                                        pfront_obligation::OblKind.OB_FIELD),
+                                        e.line, e.col,
+                                        "no field with this name is known on the required row",
+                                        "name it in the row type { x : i64, .. } at the fn signature",
+                                        ck.file);
+                }
+                else if (f == null && bdecl != null && (bdecl.flags & pfront_core::NF_STRUCTURAL) != 0)
                 {
                     // A structural parameter's field list IS the contract:
                     // the callee sees exactly the written fields, and the

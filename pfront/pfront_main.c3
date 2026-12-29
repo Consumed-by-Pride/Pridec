@@ -692,6 +692,7 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
         // ---- type inference (fills type_slot / NF_TYPED) ----
         pfront_types::TypeTable* tt =
             (pfront_types::TypeTable*)malloc(pfront_types::TypeTable::size);
+        pfront_obligation::ObligationSet* obls_check = null;
         pfront_infer::Inferencer* inf = null;
         if (tt != null)
         {
@@ -718,6 +719,7 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
             {
                 obls.init(tt);
                 if (trail != null) { obls.trail = trail; }
+                obls_check = obls;
             }
             /*
              Attach the theory-backed second opinion. It owns a TypeStore and an
@@ -752,6 +754,7 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
         if (ckr != null && tt != null)
         {
             ckr.init(arena, tt, diags, it, path);
+            ckr.obls = obls_check;
             ckr.strict = strict_types;
             ckr.run(entry.ast);
         }

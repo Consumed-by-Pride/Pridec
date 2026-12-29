@@ -351,6 +351,22 @@ fn int ObligationSet.make_field(ObligationSet* s, int a, uint name_id, int field
     return id;
 }
 
+// The open OB_FIELD obligation recorded for this access node, or OB_NO_ID. The
+// inferencer records one only when a structural row misses; the checker looks
+// it up by node and answers it through report_field.
+fn int ObligationSet.find_field(ObligationSet* s, Node* at)
+{
+    for (usz i = s.count; i > 0; i--)
+    {
+        Obligation* o = &s.obls[i - 1];
+        if (o.kind == OblKind.OB_FIELD && o.at == at && !o.solved && o.fail == ObFail.OB_OK)
+        {
+            return (int)(i - 1);
+        }
+    }
+    return OB_NO_ID;
+}
+
 // Mark an obligation as derived from another, so a cascade reports once at the
 // root cause and stays quiet about the consequences.
 fn void ObligationSet.derived_from(ObligationSet* s, int id, int cause)

@@ -2517,6 +2517,18 @@ fn int Inferencer.infer_field(Inferencer* inf, Node* e)
         }
         // Enum variant access (`E.B`, `Opt.Some(x)`) also lands here: only a
         // struct's missing field is an error. An enum keeps its silent result.
+        if (sd.kind == Nk.N_DECL_STRUCT && (sd.flags & pfront_core::NF_STRUCTURAL) != 0 && inf.obls != null)
+        {
+            /*
+             A structural row (`{ x : i64, .. }`) is a contract the checker owns:
+             its field table answers the question, and a miss is an error in every
+             mode. Reporting here as well printed the same miss twice, once as a
+             warning at the member and once as E3353 at the dot. Record the
+             question instead; pfront_check answers it through report_field.
+            */
+            inf.obls.make_field(br, e.name_id, inf.tt.t_error, e);
+            return inf.tt.t_error;
+        }
         if (sd.kind == Nk.N_DECL_STRUCT)
         {
             // The struct is known and has no such field: a real error, reported

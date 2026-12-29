@@ -1,0 +1,17 @@
+-- REJECTED: a field that a structural row does not name.
+--
+-- A structural row `{ x : i64, .. }` is a contract at the fn signature. The
+-- field table of the checker answers every access against it, and a miss is an
+-- error in every mode. Before the obligation seam this one miss was reported
+-- twice: a warning at the member name (the inferencer) and E3353 at the dot
+-- (the checker). It is now one decision, recorded as an OB_FIELD obligation and
+-- answered by the checker, with the solver's code E3705.
+
+fn getx : { x : i64, .. } -> i64
+  | r -> r.x
+
+fn gety : { x : i64, .. } -> i64
+  | r -> r.y
+
+fn main : () -> () ! []
+  | () -> ()
