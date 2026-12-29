@@ -38,7 +38,7 @@ pfront_resolve.c3   ModuleLoader + Resolver:
   pfront_sema       ModuleGraph (SCC), VisibilityCheck, PatternAnalysis,
                     ConstEval, TypeCycleCheck
   pfront_types      TypeTable allocation
-  pfront_infer      Hindley-Milner inference (opt-in; Pride is untyped by default)
+  pfront_infer      Hindley-Milner inference (default checker; findings are warnings unless --strict-types)
   pfront_narrow     Coercion insertion
   pfront_check      Traits, access checks, coercion validation
   pfront_flow       CallGraph → reachability → recursion SCCs →

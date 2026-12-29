@@ -721,8 +721,9 @@ are documented and enforced in `theory_bridge.c3`.
   model stays dynamic.
 - **Monomorphisation is a census**, not an instantiation: it records what the
   middle end will need without duplicating bodies.
-- **Row inference does not yet feed the HM type inferencer**; the two run
-  side by side rather than as one solver.
+- **Effect rows are not solved by the HM inferencer.** They are checked once,
+  by `theory_rowinfer` (E3290). The duplicate row counter in `theory_effects`
+  was retired (`faf7153`).
 - **Liveness is intra-procedural.** A store to a variable captured by a
   closure, or reachable through a pointer, is conservatively kept.
 - **CSE reports redundancy, it does not rewrite.** Introducing a temporary
@@ -746,14 +747,20 @@ reviewer can check nothing was missed:
 |------------------------------------------|----------------------|----------------------------|
 | assignment to a non-`mut` binding         | `E3330` hard error   | accepted; advisory only    |
 | write through a non-`mut` pointer         | `E3332` hard error   | accepted; advisory only    |
-| type mismatch                             | `E3100` under strict | advisory only              |
-| field access on a scalar (`n.x` on `i64`) | silent (no check)    | **error `E3100`**          |
-| wrong argument count                      | `E3102` under strict | advisory only              |
-| unknown field on a nominal struct         | advisory / strict-only | **error `E3104`**        |
+| type mismatch (HM, `W3100`)               | `E3100` under strict | warning; error under `--strict-types` |
+| field access on a scalar (`n.x` on `i64`) | silent (no check)    | `E3100`: warning; error under `--refuse` |
+| wrong argument count (HM, `W3102`)        | `E3102` under strict | warning; error under `--strict-types` |
+| unknown field on a nominal struct         | advisory / strict-only | `E3104`: warning; error under `--refuse` |
 | unknown field on a structural row         | `E3353`              | error (unchanged)          |
 | index out of bounds on every path         | `E3360` hard error   | advisory + optimizer fact  |
 | ambiguous overload / method               | `E3340`/`E3341`      | advisory; first match used |
 | duplicate impl / missing interface method | `E3320`/`E3321`      | advisory only              |
+
+**The type checker is Hindley-Milner inference (`pfront_infer`).** It is on by
+default. Its findings, codes W3100–W3105 and W3112, are warnings. They become
+errors under `--strict-types`. `--refuse` does not change them; it refuses only
+the field-access seams (E3104, E3100) listed above. A mismatch the inferencer
+cannot model stays permissive: an unknown type is a variable, never an error.
 
 **Refused under `--refuse` (phase 2).** Two seams were advisory-only and are
 now errors when the owner asks for refusals (`--refuse`). By default they are

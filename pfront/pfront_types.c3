@@ -1518,12 +1518,23 @@ fn int TypeMapper.map(TypeMapper* m, Node* ty, int depth)
         {
             if (ty.child_count > MAX_TYPE_ARGS) { return m.tt.t_error; }
             int[MAX_TYPE_ARGS] members;
+            usz nm = 0;
             for (usz i = 0; i < ty.child_count; i++)
             {
-                members[i] = m.map(ty.children[i], depth + 1);
+                /*
+                 A refinement such as `(== 0)` in `u64 ∩ (== 0)` is intent only:
+                 the checker does not model numeric predicates (PRIDE.md §5.1). It
+                 must not become a fresh variable, or HM reports `u64 ∩ ?t` against
+                 `u64`. Only the non-refinement members take part.
+                */
+                if (ty.children[i] != null && ty.children[i].kind == Nk.N_TY_REFINE) { continue; }
+                members[nm] = m.map(ty.children[i], depth + 1);
+                nm = nm + 1;
             }
-            if (ty.kind == Nk.N_TY_UNION) return m.tt.mk_union(&members[0], ty.child_count);
-            return m.tt.mk_intersect(&members[0], ty.child_count);
+            if (nm == 0) { return m.tt.t_error; }
+            if (ty.kind == Nk.N_TY_UNION) return m.tt.mk_union(&members[0], nm);
+            if (nm == 1) { return members[0]; }
+            return m.tt.mk_intersect(&members[0], nm);
         }
         case N_TY_NEGATION:
             if (ty.child_count != 1) { return m.tt.t_error; }
