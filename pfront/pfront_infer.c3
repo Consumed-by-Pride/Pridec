@@ -1839,14 +1839,17 @@ fn int Inferencer.infer_inner(Inferencer* inf, Node* e)
                 // A module receiver (`mathx.sq(x)`) is a qualifier, not an
                 // argument: counting it made every module call one argument
                 // too many, so its parameter types were never checked.
-                ty_recv = r0.resolved != null
+                // A module qualifier counts whatever node spells it: `m.f`, `a.b.f`
+                // (a field-access chain resolved to a program) and `m::f`.
+                bool mod_recv = r0.resolved != null
+                    && (r0.resolved.kind == Nk.N_MODULE || r0.resolved.kind == Nk.N_PROGRAM);
+                ty_recv = mod_recv || (r0.resolved != null
                     && (r0.resolved.kind == Nk.N_DECL_STRUCT
                      || r0.resolved.kind == Nk.N_DECL_TYPE
                      || r0.resolved.kind == Nk.N_DECL_ENUM
-                     || r0.resolved.kind == Nk.N_DECL_UNION
-                     || r0.resolved.kind == Nk.N_MODULE)
+                     || r0.resolved.kind == Nk.N_DECL_UNION)
                     && (r0.kind == Nk.N_EXPR_IDENT || r0.kind == Nk.N_EXPR_PATH
-                        || r0.kind == Nk.N_MODULE_PATH);
+                        || r0.kind == Nk.N_MODULE_PATH));
             }
             if (rd != null && (rd.kind == Nk.N_DECL_FN || rd.kind == Nk.N_DECL_EXTERN_FN)
                 && !(rd.parent != null && rd.parent.kind == Nk.N_DECL_INTERFACE))
@@ -1861,6 +1864,9 @@ fn int Inferencer.infer_inner(Inferencer* inf, Node* e)
                 if (cn.kind == TyKind.TY_FN)
                 {
                     usz np = cn.arg_count > 0 ? cn.arg_count - 1 : 0;
+                    // `() -> R` is one unit parameter in the type, but no argument
+                    // (the same rule infer_call applies as `unit_only`).
+                    if (np == 1 && inf.tt.find(cn.args[0]) == inf.tt.find(inf.tt.t_unit)) { np = 0; }
                     int ret = cn.arg_count > 0 ? cn.args[cn.arg_count - 1] : inf.tt.t_unit;
                     // Argument nodes in call order: receiver (unless a type
                     // name), then children[1..].
@@ -1883,12 +1889,29 @@ fn int Inferencer.infer_inner(Inferencer* inf, Node* e)
                         }
                         narg = narg + 1;
                     }
-                    if (narg == np)
+                    bool va = np >= 1 && inf.is_variadic_decl(rd);
+                    if (va && narg >= np - 1)
+                    {
+                        for (usz i = 0; i + 1 < np; i++)
+                        {
+                            inf.check_type_in(an[i], e, cn.args[i], av[i]);
+                        }
+                    }
+                    else if (narg == np)
                     {
                         for (usz i = 0; i < narg; i++)
                         {
                             inf.check_type_in(an[i], e, cn.args[i], av[i]);
                         }
+                    }
+                    else
+                    {
+                        // A wrong argument count was silently accepted here, so
+                        // `mathx::sq(a, b)` and `mathx::sq()` passed unreported.
+                        inf.arity_errors = inf.arity_errors + 1;
+                        inf.diags.typed(pfront_core::Phase.PH_RESOLVE, 3102, e.line, e.col,
+                                           (char*)(narg < np ? "too few arguments" : (char*)"too many arguments"),
+                                           inf.file);
                     }
                     return ret;
                 }
@@ -2199,6 +2222,20 @@ fn void Inferencer.check_num_bound(Inferencer* inf, Node* call, Node* decl, int*
     }
 }
 
+// A C-style variadic declaration `fn f : (ptr, u64, ...) -> i32` parses its
+// `...` as a trailing `ty-infer` parameter. Its arguments after the fixed ones
+// are not checked against anything, so the count is open-ended.
+fn bool Inferencer.is_variadic_decl(Inferencer* inf, Node* d)
+{
+    if (d == null || d.type_ann == null) { return false; }
+    Node* ft = d.type_ann;
+    if (ft.kind != Nk.N_TY_FN || ft.child_count == 0) { return false; }
+    Node* p0 = ft.children[0];
+    if (p0 == null || p0.kind != Nk.N_TY_TUPLE || p0.child_count == 0) { return false; }
+    Node* last = p0.children[p0.child_count - 1];
+    return last != null && last.kind == Nk.N_TY_INFER;
+}
+
 fn int Inferencer.infer_call(Inferencer* inf, Node* e)
 {
     if (e.child_count == 0) { return inf.tt.t_error; }
@@ -2334,6 +2371,15 @@ fn int Inferencer.infer_call(Inferencer* inf, Node* e)
                     return ret;
                 }
             }
+        }
+        if (np >= 1 && cn0 != null && cn0.resolved != null && inf.is_variadic_decl(cn0.resolved)
+            && na >= np - 1)
+        {
+            for (usz i = 0; i + 1 < np; i++)
+            {
+                inf.check_type_in(e.children[i + 1], e, cn.args[i], args[i]);
+            }
+            return ret;
         }
         if (np != na)
         {

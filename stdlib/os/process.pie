@@ -26,7 +26,7 @@ fn process_spawn : (ptr, ptr, ptr) -> (Process, i64)
       -- Child process
       os.linux.execve(pathname, argv, envp)
       -- If execve returns, it failed — exit immediately with error code 127
-      os.linux.exit(127i64)
+      os.linux.exit(127i32)
       (Process { pid: 0i64 }, 0i64)
     else
       (Process { pid: pid }, 0i64)
@@ -46,7 +46,7 @@ fn process_wait : *Process -> (ExitStatus, i64)
     else
       let st_ptr = os.linux.malloc(8i64) as *i32
       st_ptr[0i64] = 0i32
-      let r = os.linux.wait4(p.pid, st_ptr, 0i64, 0 as ptr)
+      let r = os.linux.wait4(p.pid, st_ptr as *u8, 0i64, 0 as ptr)
       let parsed = parse_wait_status(st_ptr[0i64])
       os.linux.free(st_ptr as ptr)
       (parsed, r)

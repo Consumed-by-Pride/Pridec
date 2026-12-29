@@ -741,11 +741,11 @@ fn multimap_push : (*HashMap, ptr, i64) -> ()
     let (existing, found) = hashmap_get(m, key)
     if found
       let v = existing as *mem.Vec
-      mem.vec_push(v, &value)
+      mem.vec_push(v, &value as *u8)
     else
       let v = os.linux.malloc(64i64) as *mem.Vec
       v[0i64] = mem.vec_new(8i64)
-      mem.vec_push(v, &value)
+      mem.vec_push(v, &value as *u8)
       hashmap_set(m, key, v as i64)
 
 fn multimap_get_vec : (*HashMap, ptr) -> *mem.Vec

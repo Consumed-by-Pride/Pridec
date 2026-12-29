@@ -15,7 +15,7 @@ const O_NONBLOCK : i64 = 2048i64
 fn pipe_new : () -> (Pipe, i64)
   | () ->
     let fds = os.linux.malloc(16i64) as *i32
-    let r = os.linux.pipe2(fds, O_CLOEXEC)
+    let r = os.linux.pipe2(fds as *u8, O_CLOEXEC)
     if r < 0i64
       os.linux.free(fds as ptr)
       (Pipe { read_fd: -1i64, write_fd: -1i64 }, r)

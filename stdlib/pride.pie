@@ -42,7 +42,7 @@ fn is_in_scope : i64 -> bool                           | p -> effects.is_in_scop
 fn scoped_yield_in : (i64, i64, i64) -> i64            | (p, o, v) -> effects.scoped_yield_in(p, o, v) as i64
 fn scoped_yield_out : (i64, i64, i64) -> i64           | (p, o, v) -> effects.scoped_yield_out(p, o, v) as i64
 fn cont_split : ptr -> effects.Continuation            | k -> effects.Continuation { raw: effects.cont_split(k) }
-fn cont_fuse : *effects.Continuation -> ptr            | c -> effects.cont_fuse(c)
+fn cont_fuse : *effects.Continuation -> ptr            | c -> effects.cont_fuse(c as *u8)
 fn cont_verify_fusion_law : (*effects.Continuation, i64) -> bool | (c, v) -> effects.cont_verify_fusion_law(c, v)
 fn dynamic_wind_push : (i64, ptr, ptr, ptr) -> ()      | (p, i, o, e) -> effects.dynamic_wind_push(p, i, o, e)
 fn dynamic_wind_pop : i64 -> ()                        | p -> effects.dynamic_wind_pop(p)
