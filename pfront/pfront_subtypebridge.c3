@@ -113,6 +113,10 @@ struct SubtypeBridge
 
     BridgeStats stats;
     bool failed;   // the store or engine could not be allocated
+    // True only while asking about a query that contains a set type (`∩`/`¬`).
+    // Integer and float widths are translated to their own tags only then, so
+    // ordinary numeric mismatches keep their precise structural reasons.
+    bool numeric_ok;
 }
 
 fn void SubtypeBridge.init(SubtypeBridge* b, pfront_types::TypeTable* tt)
@@ -121,6 +125,7 @@ fn void SubtypeBridge.init(SubtypeBridge* b, pfront_types::TypeTable* tt)
     b.ts = null;
     b.eng = null;
     b.failed = false;
+    b.numeric_ok = false;
     b.stats.asked = 0;
     b.stats.yes = 0;
     b.stats.no = 0;
@@ -156,6 +161,34 @@ fn bool SubtypeBridge.attach(SubtypeBridge* b)
 // bridge decides the SET-KIND questions (unions, intersections, complement,
 // bottom, top, unit) and defers the rest to the flat relation, which is where
 // width and signedness live.
+// One tag per fixed integer or float width and signedness (see PrimTag). A
+// width with no tag returns -1, and the bridge skips it rather than guess.
+fn int tsb_numeric_tag(pfront_types::TyNode* n)
+{
+    if (n.kind == pfront_types::TyKind.TY_FLOAT)
+    {
+        if (n.bits == 32) { return theory_setops::PrimTag.PRIM_F32.ordinal; }
+        if (n.bits == 64) { return theory_setops::PrimTag.PRIM_F64.ordinal; }
+        return -1;
+    }
+    if (n.kind != pfront_types::TyKind.TY_INT) { return -1; }
+    if (n.is_signed)
+    {
+        if (n.bits == 8)   { return theory_setops::PrimTag.PRIM_I8.ordinal; }
+        if (n.bits == 16)  { return theory_setops::PrimTag.PRIM_I16.ordinal; }
+        if (n.bits == 32)  { return theory_setops::PrimTag.PRIM_I32.ordinal; }
+        if (n.bits == 64)  { return theory_setops::PrimTag.PRIM_I64.ordinal; }
+        if (n.bits == 128) { return theory_setops::PrimTag.PRIM_I128.ordinal; }
+        return -1;
+    }
+    if (n.bits == 8)   { return theory_setops::PrimTag.PRIM_U8.ordinal; }
+    if (n.bits == 16)  { return theory_setops::PrimTag.PRIM_U16.ordinal; }
+    if (n.bits == 32)  { return theory_setops::PrimTag.PRIM_U32.ordinal; }
+    if (n.bits == 64)  { return theory_setops::PrimTag.PRIM_U64.ordinal; }
+    if (n.bits == 128) { return theory_setops::PrimTag.PRIM_U128.ordinal; }
+    return -1;
+}
+
 fn int tsb_prim_of(pfront_types::TyNode* n)
 {
     switch (n.kind)
@@ -174,12 +207,40 @@ fn int tsb_prim_of(pfront_types::TyNode* n)
 //
 // Depth-capped and cycle-safe. A TY_VAR anywhere in the tree makes the whole
 // type untranslatable -- see the header for why bottom would be a disaster here.
+// Does the type tree under `id` contain an intersection or a negation?
+fn bool tsb_has_set(SubtypeBridge* b, int id, int depth)
+{
+    if (id <= 0) { return false; }
+    int r = b.tt.find(id);
+    if (r <= 0 || (usz)r >= b.tt.count) { return false; }
+    if (depth > 24) { return false; }
+    pfront_types::TyNode* n = &b.tt.nodes[(usz)r];
+    if (n.kind == pfront_types::TyKind.TY_INTERSECT || n.kind == pfront_types::TyKind.TY_NEGATION)
+    {
+        return true;
+    }
+    for (usz i = 0; i < n.arg_count; i++)
+    {
+        if (tsb_has_set(b, n.args[i], depth + 1)) { return true; }
+    }
+    return false;
+}
+
 fn int SubtypeBridge.translate(SubtypeBridge* b, int id, int depth)
 {
     if (id <= 0) { return TSB_NOT_TRANSLATABLE; }
     int r = b.tt.find(id);
     if (r <= 0 || (usz)r >= b.tt.count) { return TSB_NOT_TRANSLATABLE; }
     if (depth > 24) { return TSB_NOT_TRANSLATABLE; }
+
+    // Numeric kinds are gated before the cache: a tag cached during a set query
+    // must not leak into a later query that has no set type.
+    pfront_types::TyKind gk = b.tt.nodes[(usz)r].kind;
+    if (!b.numeric_ok && (gk == pfront_types::TyKind.TY_INT || gk == pfront_types::TyKind.TY_FLOAT))
+    {
+        b.stats.untranslatable_kind = b.stats.untranslatable_kind + 1;
+        return TSB_NOT_TRANSLATABLE;
+    }
 
     if ((usz)r < TSB_MAP_CAP && b.map[r] != -1)
     {
@@ -216,6 +277,23 @@ fn int SubtypeBridge.translate(SubtypeBridge* b, int id, int depth)
 
         case pfront_types::TyKind.TY_INT:
         case pfront_types::TyKind.TY_FLOAT:
+        {
+            // Fixed widths get their own tag, so the engine can refute an
+            // intersection of two integer types (`i64 ∩ u64`). Other widths
+            // stay skipped.
+            int tag = tsb_numeric_tag(n);
+            if (tag < 0)
+            {
+                b.stats.untranslatable_kind = b.stats.untranslatable_kind + 1;
+                result = TSB_NOT_TRANSLATABLE;
+            }
+            else
+            {
+                result = b.ts.mk_prim((theory_setops::PrimTag)tag);
+            }
+            break;
+        }
+
         case pfront_types::TyKind.TY_PTR:
         case pfront_types::TyKind.TY_REF:
         case pfront_types::TyKind.TY_SLICE:
@@ -299,6 +377,7 @@ fn BridgeResult SubtypeBridge.ask(SubtypeBridge* b, int a, int bb)
     if (b.failed || b.ts == null || b.eng == null) { return BridgeResult.BR_SKIP; }
     b.stats.asked = b.stats.asked + 1;
 
+    b.numeric_ok = tsb_has_set(b, a, 0) || tsb_has_set(b, bb, 0);
     int ta = b.translate(a, 0);
     int tb = b.translate(bb, 0);
     if (ta < 0 || tb < 0)

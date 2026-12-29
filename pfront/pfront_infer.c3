@@ -97,6 +97,7 @@ struct Inferencer
     usz   occurs_errors;
     usz   arity_errors;
     usz   defaulted;
+    usz   set_rejects;      // mismatches the set algebra proved, rejected (E3111)
     usz   suppressed;       // errors withheld because a subterm already failed
     usz   algebra_checks;
     usz   algebra_accepts;
@@ -215,6 +216,29 @@ fn void Inferencer.report_mismatch_in(Inferencer* inf, Node* at, Node* construct
     }
 
     if (at == null) { return; }
+
+    /*
+     Phase 2 seam (theory_subtype_engine). A value the algebra PROVES is outside
+     a type the author wrote as an intersection or a negation is rejected: the
+     engine's NO is the decision here, not a hint. Only the two forms the author
+     writes are in scope. Inferred unions (the join of `if` branches) are not
+     declarations, so a mismatch against one stays advisory. Shape mismatches
+     also stay advisory, as the header above says.
+    */
+    if (inf.obls != null && inf.last_obligation != pfront_obligation::OB_NO_ID
+        && inf.obls.obls[inf.last_obligation].fail == pfront_obligation::ObFail.OB_DISJOINT)
+    {
+        pfront_types::TyKind ek = inf.tt.nodes[inf.tt.find(expected)].kind;
+        if (ek == pfront_types::TyKind.TY_INTERSECT || ek == pfront_types::TyKind.TY_NEGATION)
+        {
+            inf.set_rejects = inf.set_rejects + 1;
+            inf.diags.error_hint(pfront_core::Phase.PH_RESOLVE, 3111, at.line, at.col,
+                                 "value is outside the type it is declared to have: the set algebra proves they share no value",
+                                 "an intersection needs a value of every member; a negation excludes its operand", inf.file);
+            return;
+        }
+    }
+
     char[TYPE_BUF] be;
     char[TYPE_BUF] bf;
     usz pe = 0;

@@ -329,7 +329,7 @@ fn bool valid_type_node(TypeStore* ts, int type)
         case St.ST_PRIM:
             arity_ok = node.child_count == 0
                 && (int)node.prim >= (int)PrimTag.PRIM_INT
-                && (int)node.prim <= (int)PrimTag.PRIM_NEVER;
+                && (int)node.prim <= (int)PrimTag.PRIM_F64;
             break;
         case St.ST_NOMINAL:
             arity_ok = node.child_count == 0;

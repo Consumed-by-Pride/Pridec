@@ -94,7 +94,14 @@ fn char* st_kind_name(StKind k)
 // ── Primitive type tags ─────────────────────────────────────────────────────
 enum PrimTag : int
 {
-    PRIM_INT, PRIM_FLOAT, PRIM_BOOL, PRIM_CHAR, PRIM_STRING, PRIM_UNIT, PRIM_NEVER
+    PRIM_INT, PRIM_FLOAT, PRIM_BOOL, PRIM_CHAR, PRIM_STRING, PRIM_UNIT, PRIM_NEVER,
+    // Appended, so the ordinals above do not move. The bridge gives each fixed
+    // integer width and signedness its own tag: the checker's subtyping for
+    // integers is identity on (width, signedness), so distinct tags are disjoint
+    // exactly where the checker says they are. PRIM_INT stays the generic int.
+    PRIM_I8, PRIM_I16, PRIM_I32, PRIM_I64, PRIM_I128,
+    PRIM_U8, PRIM_U16, PRIM_U32, PRIM_U64, PRIM_U128,
+    PRIM_F32, PRIM_F64
 }
 
 // ── Fields for records ──────────────────────────────────────────────────────

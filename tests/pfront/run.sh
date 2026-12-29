@@ -101,6 +101,10 @@ declare -A EXPECT=(
   [104_quote_at_stage_escape]=1  # cross-stage escape through `at Stage` (E3202)
   [105_effect_row_undeclared]=1  # a written row must list callee effects (E3290), rejected by default
   [106_nonregular_type]=1     # non-regular generic recursion never terminates under monomorphisation (E4243); List<T> stays clean
+  [102_semantic_types]=2      # written-type assignments the set algebra refutes (E3111); reject by default
+  [107_uninhabited_let]=2     # provably empty written intersections/negations (E3111); reject by default
+  [108_set_intersect_reject]=1  # u64 returned as (i64 ∩ u64): the algebra proves it empty (E3111)
+  [113_set_negation_reject]=1   # 5i64 passed as ¬i64: the algebra proves it excluded (E3111)
   [78_inline_then_chain_siblings]=0  # if/then/else-if/then chains don't swallow sibling fns
   [79_trs_scoped]=0           # rewrite rules fire only at `|>`, never elsewhere
   [80_trs_guards]=0           # spec §16: guards, log2 folding, ++, |> and |>*
@@ -1617,7 +1621,8 @@ fi
 
 # The production set engine follows resolved transparent primitive aliases,
 # but must preserve unknown through unsupported forms beneath negation. The
-# result is advisory only under --lint.
+# unknown-form result is advisory only under --lint; the two written cases the
+# algebra refutes are E3111 by default (EXPECT, reject by default).
 sub=$("$BIN" tests/pfront/107_uninhabited_let.pie -I stdlib -I . --no-opt --lint 2>&1)
 sub_default=$("$BIN" tests/pfront/107_uninhabited_let.pie -I stdlib -I . --no-opt 2>&1)
 sub_w=$(echo "$sub" | grep -c 'warning\[W3292\]')
@@ -2151,13 +2156,15 @@ echo "$set_sem" | grep -q 'type mismatches  : 3 ' || { set_ok=0; set_why="$set_w
 echo "$set_sem" | grep -q 'set algebra .*15 assignability checks (12 accepted, 3 rejected), 1 inferred union joins' || { set_ok=0; set_why="$set_why lattice inference"; }
 echo "$set_lint" | grep -q 'set algebra .*15 assignability checks (12 accepted, 3 rejected), 1 inferred union joins' || { set_ok=0; set_why="$set_why strict lattice inference"; }
 # Under --strict-types the same three sentences are E3100, not W3100. The count
-# is the invariant; the severity is policy. Counting only W3100 made this check
+# is the invariant; the severity is policy. A written intersection or
+# negation the algebra refutes is E3111 (reject by default), so the count also
+# takes that code. Counting only W3100 made this check
 # silently depend on --strict-types being a no-op.
-set_type_notes=$(echo "$set_lint" | grep -c '\[[EW]3100\]')
+set_type_notes=$(echo "$set_lint" | grep -c '\[[EW]\(3100\|3111\)\]')
 set_empty_notes=$(echo "$set_lint" | grep -c '\[W3291\]')
 [ "$set_type_notes" = 3 ] || { set_ok=0; set_why="$set_why subtype advice"; }
 [ "$set_empty_notes" = 1 ] || { set_ok=0; set_why="$set_why empty-type note"; }
-echo "$set_sem" | grep -q 'errors    : 0' || { set_ok=0; set_why="$set_why frontend errors"; }
+echo "$set_sem" | grep -q 'errors    : 2' || { set_ok=0; set_why="$set_why frontend errors"; }
 if [ $set_ok = 1 ]; then
   pass=$((pass+1)); printf '  PASS  %-26s (union/complement/top/bottom assignments, call checking, branch joins, advice)\n' "semantic_type_values"
 else

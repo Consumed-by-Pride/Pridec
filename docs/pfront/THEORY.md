@@ -793,18 +793,22 @@ hint to box the payload. A negative occurrence (N4242, `fn(D) -> ...`) affects
 the termination proof that `theory_sct` attempts. That proof is itself advisory,
 so rejecting the definition would invent a rule that no consumer applies.
 
-**The subtype engine does not reject (yet).** `theory_subtype_engine` is
-consulted by the obligation solver only after the flat check and unification
-have failed. Its YES admits the obligation, which is an accept by proof. Its NO
-attaches a reason to a rejection that the flat check already made. The solver
-comment says a set-fragment answer may not condemn a whole type, and that is
-still the design. Two facts block turning NO into a rejecter now. First, a probe
-over the whole corpus (stdlib, examples, conformance, fixtures) found no case
-where the flat check accepts and the engine refutes. Second, the surface parser
-does not accept intersection types (`i64 & u64` is E1012), so the set-theoretic
-cases the engine decides cannot be written in a `.pie` file. Making NO reject
-would therefore be a rule without a witness. Whether Pride should expose
-intersections and negations in source is a language decision, not a seam.
+**The subtype engine rejects written set types (E3111).**
+`theory_subtype_engine` is consulted by the obligation solver only after the flat
+check and unification have failed. Its YES admits the obligation, which is an
+accept by proof. Its NO is a rejection only when the author wrote the expected
+type as an intersection (`∩`) or a negation (`¬`), because the surface syntax
+does accept those forms. For those, a value the algebra proves outside the type
+is E3111 and exits 2. The rule does not fire for inferred unions (the join of
+`if` branches), and shape-only mismatches stay advisory, as the header of
+`report_mismatch_in` says. To make the engine's NO reachable for integers, each
+fixed integer and float width and signedness has its own `PrimTag`, appended so
+the existing ordinals do not move. Without that, `i64` and `u64` would share one
+tag, and the engine could not separate them. The corpus scan found E3111 only in
+the deliberate negatives `102_semantic_types` and `107_uninhabited_let`, which
+now exit 2 (EXPECT in `tests/pfront/run.sh`). Numeric tags apply only to a query
+that contains a set type, so ordinary integer mismatches keep their precise
+reasons (`integer width differs`, `signedness differs`).
 
 **Record certificates reject (E4274).** `theory_records` checks its own lattice
 laws. A failed law used to print a count and exit 0. It now raises E4274 and

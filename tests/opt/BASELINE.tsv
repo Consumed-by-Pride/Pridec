@@ -433,8 +433,6 @@ tests/pfront/07_crossmod.pie	2	2	0	0	0	0	0	0
 tests/pfront/09_nonexhaustive.pie	2	2	0	0	0	0	0	0
 tests/pfront/100_records_semantics.pie	0	0	0	0	0	0	0	0
 tests/pfront/101_records_wide.pie	0	0	0	0	0	0	0	0
-tests/pfront/102_semantic_types.pie	1	1	3	0	1	0	0	0
-tests/pfront/107_uninhabited_let.pie	0	0	0	0	0	0	0	0
 tests/pfront/109_null_singleton.pie	0	0	1	0	0	0	0	0
 tests/pfront/10_consteval.pie	0	0	0	0	0	0	0	0
 tests/pfront/110_builtin_type_coverage.pie	0	0	0	0	0	0	0	0

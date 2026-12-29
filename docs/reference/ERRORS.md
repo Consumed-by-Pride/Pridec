@@ -10,8 +10,8 @@ A code whose message is composed at run time (into a buffer, by
 some other statement's string. `help` is the suggestion the call site
 attaches, which is what `--help`-style output prints under the message.
 
-**155 distinct codes**: 115 pass the message literally,
-40 compose it at run time, 36 attach a help note. A code is
+**156 distinct codes**: 116 pass the message literally,
+40 compose it at run time, 37 attach a help note. A code is
 stable; the message is not a contract. Run the compiler on a
 file (`./pfrontc FILE.pie`) to see a code with its line, column,
 snippet and help note.
@@ -56,6 +56,7 @@ snippet and help note.
 | 3108 | resolve | error | `.{ ... }` needs an expected struct type | — | 4 |
 | 3109 | resolve | error | a cast cannot convert to or from an aggregate type; destructure or construct the scalar explicitly | — | 1 |
 | 3110 | resolve | advisory | did you mean `==`? `=` assigns, it does not compare | — | 1 |
+| 3111 | resolve | error | value is outside the type it is declared to have: the set algebra proves they share no value | an intersection needs a value of every member; a negation excludes its operand | 1 |
 | 3112 | resolve | advisory | argument does not satisfy the generic constraint Num: a number is required | — | 1 |
 | 3200 | resolve | error | quotation nesting exceeds the maximum stage level | — | 1 |
 | 3201 | resolve | error | splice appears outside a quotation | a splice `~e` may only occur inside `<...>` or a box | 1 |

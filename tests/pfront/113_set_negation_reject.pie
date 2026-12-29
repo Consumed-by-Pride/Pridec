@@ -1,0 +1,4 @@
+-- A written negation the set algebra refutes: 5i64 is an i64, so it is not in ¬i64.
+fn g(x: ¬i64) -> i64 { return 0; }
+
+fn main(_) -> i64 { return g(5i64); }

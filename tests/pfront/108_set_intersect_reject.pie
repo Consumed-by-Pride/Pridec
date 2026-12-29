@@ -1,0 +1,6 @@
+-- A written intersection the set algebra refutes: no value is both an i64 and a u64.
+fn f(x: u64) -> (i64 ∩ u64) {
+    return x;
+}
+
+fn main(_) -> i64 { return 0; }
