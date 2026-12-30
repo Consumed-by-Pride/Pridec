@@ -1054,6 +1054,47 @@ fn bool TypeTable.disjoint(TypeTable* t, int a, int b, int depth)
     }
 }
 
+// Two closed structural rows (no open tail) with the same labels in the same
+// order: `R ≤ S` when every field of R is a subtype of the matching field of S.
+// This is the row reasoning the bridge's engine already does (ST_RECORD); the
+// flat relation refused two distinct declarations before.
+fn bool TypeTable.closed_row_subtype(TypeTable* t, TyNode* na, TyNode* nb, int depth)
+{
+    Node* da = na.decl; Node* db = nb.decl;
+    if (da == null || db == null) { return false; }
+    if (da.kind != NodeKind.N_DECL_STRUCT || db.kind != NodeKind.N_DECL_STRUCT) { return false; }
+    if ((da.flags & pfront_core::NF_STRUCTURAL) == 0 || (da.flags & pfront_core::NF_OPENROW) != 0) { return false; }
+    // A closed row with an uninhabited field has no values: it is a subtype of
+    // any type (fixture 152, which has different labels on the two sides).
+    for (usz i = 0; i < na.arg_count && i < 64; i++)
+    {
+        if (t.is_empty(na.args[i], depth + 1)) { return true; }
+    }
+    if ((db.flags & pfront_core::NF_STRUCTURAL) == 0 || (db.flags & pfront_core::NF_OPENROW) != 0) { return false; }
+    if (na.arg_count != nb.arg_count || na.arg_count > 64) { return false; }
+    usz k = 0;
+    for (usz i = 0; i < da.child_count; i++)
+    {
+        Node* fa = da.children[i];
+        if (fa == null || fa.kind != NodeKind.N_DECL_FIELD) { continue; }
+        // The k-th field of the other declaration must carry the same label.
+        usz seen = 0;
+        uint lb = 0;
+        bool found = false;
+        for (usz j = 0; j < db.child_count; j++)
+        {
+            Node* fb = db.children[j];
+            if (fb == null || fb.kind != NodeKind.N_DECL_FIELD) { continue; }
+            if (seen == k) { lb = fb.name_id; found = true; break; }
+            seen = seen + 1;
+        }
+        if (!found || fa.name_id != lb) { return false; }
+        if (!t.subtype(na.args[k], nb.args[k], depth + 1)) { return false; }
+        k = k + 1;
+    }
+    return k == na.arg_count;
+}
+
 fn bool TypeTable.subtype(TypeTable* t, int a, int b, int depth)
 {
     if (depth > 64) { return false; }
@@ -1174,7 +1215,7 @@ fn bool TypeTable.subtype(TypeTable* t, int a, int b, int depth)
     switch (na.kind)
     {
         case TyKind.TY_NAMED:
-            return na.decl == nb.decl;
+            return na.decl == nb.decl || t.closed_row_subtype(na, nb, depth);
         case TyKind.TY_INT:
             return na.bits == nb.bits && na.is_signed == nb.is_signed;
         case TyKind.TY_FLOAT:
@@ -1220,14 +1261,17 @@ fn bool TypeTable.overlaps(TypeTable* t, int a, int b, int depth)
     return !t.disjoint(a, b, depth);
 }
 
-// `a` and `b` are complements: one is ¬x and the other is x. Their intersection
-// is empty. `disjoint` does not decide negations, so this case is checked here.
-fn bool TypeTable.complementary(TypeTable* t, int a, int b)
+// `a ∩ b` is empty when one of them is a negation ¬x and the other lies inside x:
+// `a ∩ ¬x = ∅` iff `a ≤ x`. The identity case (a is x) is the same test. Found by
+// the stage-1 shape pool: `[i64; 2] ∩ ¬[i64]` is empty (an array is a slice), and the
+// flat relation kept it as inhabited.
+fn bool TypeTable.contradicts(TypeTable* t, int a, int b, int depth)
 {
+    if (depth > 64) { return false; }
     int ra = t.find(a); int rb = t.find(b);
     TyNode* na = &t.nodes[ra]; TyNode* nb = &t.nodes[rb];
-    if (nb.kind == TyKind.TY_NEGATION && nb.arg_count == 1 && t.find(nb.args[0]) == ra) { return true; }
-    if (na.kind == TyKind.TY_NEGATION && na.arg_count == 1 && t.find(na.args[0]) == rb) { return true; }
+    if (nb.kind == TyKind.TY_NEGATION && nb.arg_count == 1 && t.subtype(ra, nb.args[0], depth + 1)) { return true; }
+    if (na.kind == TyKind.TY_NEGATION && na.arg_count == 1 && t.subtype(rb, na.args[0], depth + 1)) { return true; }
     return false;
 }
 
@@ -1253,7 +1297,7 @@ fn bool TypeTable.is_empty(TypeTable* t, int id, int depth)
             for (usz j = i + 1; j < n.arg_count; j++)
             {
                 if (t.disjoint(n.args[i], n.args[j], depth + 1)) return true;
-                if (t.complementary(n.args[i], n.args[j])) return true;
+                if (t.contradicts(n.args[i], n.args[j], depth + 1)) return true;
             }
         }
         return false;

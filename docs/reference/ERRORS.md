@@ -10,8 +10,8 @@ A code whose message is composed at run time (into a buffer, by
 some other statement's string. `help` is the suggestion the call site
 attaches, which is what `--help`-style output prints under the message.
 
-**157 distinct codes**: 117 pass the message literally,
-40 compose it at run time, 37 attach a help note. A code is
+**158 distinct codes**: 118 pass the message literally,
+40 compose it at run time, 38 attach a help note. A code is
 stable; the message is not a contract. Run the compiler on a
 file (`./pfrontc FILE.pie`) to see a code with its line, column,
 snippet and help note.
@@ -113,6 +113,7 @@ snippet and help note.
 | 3424 | resolve | error | a guard needs operands to decide over: write `D.op [x, y], guard ↦ action` | — | 3 |
 | 3426 | resolve | error | a `..rest` operand must be the last operand of an irdl rule | — | 1 |
 | 3427 | resolve | error | a `..rest` operand binds only as a call argument: write `f(a, rest)`, not `rest` alone or in a nested value | — | 1 |
+| 3800 | resolve | error | type or obligation table is full: checks were dropped | split the program into smaller modules | 1 |
 | 4001 | resolve | warning | unused binding (prefix with '_' if intentional) | — | 1 |
 | 4002 | resolve | warning | unreachable code (a previous statement always diverges) | — | 1 |
 | 4011 | resolve | warning | match is non-exhaustive | — | 1 |

@@ -266,6 +266,8 @@ test-pfront: $(BINARY)
 	python3 tests/pfront/test_depth_limit.py
 	@echo "==> printer operator coverage"
 	python3 tests/pfront/test_printer_operators.py
+	@echo "==> tests/pfront scale (name table)"
+	bash tests/pfront/scale.sh
 	@echo "==> tests/pfront regression"
 	bash tests/pfront/run.sh
 	@echo "==> --emit-api contract view"

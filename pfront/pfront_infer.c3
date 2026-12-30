@@ -182,7 +182,10 @@ fn void Inferencer.report_mismatch_in(Inferencer* inf, Node* at, Node* construct
         int oid = inf.obls.make(pfront_obligation::OblKind.OB_SUBTYPE, found, expected, at, construct);
         inf.obligations_asked = inf.obligations_asked + 1;
         inf.last_obligation = oid;
-        bool compatible = inf.obls.ask(oid);
+        // A full obligation table returns OB_NO_ID. That is no proof either way, so
+        // the mismatch is reported as a plain one: ask(OB_NO_ID) would say "compatible"
+        // and suppress a real error, and indexing obls[OB_NO_ID] crashed.
+        bool compatible = oid != pfront_obligation::OB_NO_ID && inf.obls.ask(oid);
         /*
          DEFERRED IS CHECKED FIRST, and the previous order was unreachable.
 
@@ -202,7 +205,7 @@ fn void Inferencer.report_mismatch_in(Inferencer* inf, Node* at, Node* construct
          suppressed (not an error, per OWNER_ANSWERS.md answer 4: an unresolved
          proof is information), and it must not claim the types agreed.
         */
-        if (inf.obls.obls[oid].deferred)
+        if (oid != pfront_obligation::OB_NO_ID && inf.obls.obls[oid].deferred)
         {
             inf.mismatches = inf.mismatches - 1;
             inf.suppressed = inf.suppressed + 1;

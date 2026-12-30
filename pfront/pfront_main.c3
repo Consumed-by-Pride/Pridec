@@ -759,6 +759,19 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
             ckr.run(entry.ast);
         }
 
+        // A full type table or obligation set drops checks silently (intern returns
+        // the error type, add returns OB_NO_ID). That is an unsound result, so it
+        // is an error: the program was not fully checked.
+        bool tt_full = tt != null && tt.count >= pfront_types::MAX_TYPES;
+        bool obl_full = obls_check != null && obls_check.overflow;
+        bool name_full = pfront_core::g_intern_overflow;
+        if (tt_full || obl_full || name_full)
+        {
+            diags.error_hint(pfront_core::Phase.PH_RESOLVE, 3800, 1, 1,
+                             "type or obligation table is full: checks were dropped",
+                             "split the program into smaller modules", path);
+        }
+
         pfront_sema::ConstEval ce;
         ce.init(diags, path);
         ce.walk(entry.ast, 0);

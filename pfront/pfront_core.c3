@@ -733,8 +733,13 @@ fn PNode* PNode.child(PNode* n, usz i)
 
 // ── String interner ─────────────────────────────────────────────────────────
 // FNV-1a into open-addressed buckets. Ids are 1-based so 0 means "no name".
-const usz INTERN_BUCKETS = 16384;
+// The bucket table must stay at most half full: INTERN_MAX names live in it, and
+// a probe that finds no empty bucket used to return 0 silently at 16384 names
+// (a 25k-function file lost its prelude import and reported E3001 at 0:0).
+const usz INTERN_BUCKETS = 131072;
 const usz INTERN_MAX     = 65536;
+// Set when an intern past INTERN_MAX returned 0 (no name). The front end reports it.
+bool g_intern_overflow = false;
 
 struct InternEntry
 {
@@ -797,7 +802,7 @@ fn uint Interner.intern(Interner* it, char* s, usz len)
         InternEntry* e = &it.buckets[idx];
         if (e.ptr == null)
         {
-            if ((usz)it.count + 1 >= INTERN_MAX) { return 0; }
+            if ((usz)it.count + 1 >= INTERN_MAX) { g_intern_overflow = true; return 0; }
             char* copy = it.arena.dup(s, len);
             if (copy == null) { return 0; }
             it.count = it.count + 1;
@@ -813,6 +818,7 @@ fn uint Interner.intern(Interner* it, char* s, usz len)
         if (e.hash == h && span_eq(e.ptr, e.len, s, len)) { return e.id; }
         idx = (idx + 1) & (INTERN_BUCKETS - 1);
     }
+    g_intern_overflow = true;   // no empty bucket: the table is full, not a missing name
     return 0;
 }
 

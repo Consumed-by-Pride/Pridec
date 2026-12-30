@@ -36,6 +36,7 @@ const int CK_NEG     = 4;   // ¬ with one argument
 const int CK_PRIM    = 5;   // a primitive atom
 const int CK_RECORD  = 6;   // a closed structural row atom
 const int CK_UNKNOWN = 7;   // anything else: not decided here
+const int CK_SHAPE   = 8;   // a shaped atom: tuple, array, slice, fn, ref, ptr, or a nominal non-record
 
 struct TtLit
 {
@@ -198,8 +199,15 @@ fn int tt_classify(pfront_types::TypeTable* tt, int root)
         case pfront_types::TyKind.TY_NAMED:
         {
             if (tt_is_closed_row(n)) { return CK_RECORD; }
-            return CK_UNKNOWN;
+            return CK_SHAPE;
         }
+        case pfront_types::TyKind.TY_TUPLE:
+        case pfront_types::TyKind.TY_ARRAY:
+        case pfront_types::TyKind.TY_SLICE:
+        case pfront_types::TyKind.TY_FN:
+        case pfront_types::TyKind.TY_REF:
+        case pfront_types::TyKind.TY_PTR:
+            return CK_SHAPE;
         default:
         {
             if (tt_prim_key(n) >= 0) { return CK_PRIM; }
@@ -331,6 +339,8 @@ fn int tt_clause_sat(pfront_types::TypeTable* tt, TtClause* c, int depth)
     int[TT_MAX_LITS] prims_neg;  usz nnp = 0;
     int[TT_MAX_LITS] rec_pos;    usz nr = 0;
     int[TT_MAX_LITS] rec_neg;    usz nnr = 0;
+    int[TT_MAX_LITS] shp_pos;    usz nsp = 0;
+    int[TT_MAX_LITS] shp_neg;    usz nsn = 0;
     bool unknown = false;
     bool empty = false;
 
@@ -354,6 +364,10 @@ fn int tt_clause_sat(pfront_types::TypeTable* tt, TtClause* c, int depth)
             case CK_RECORD:
                 if (neg) { rec_neg[nnr] = ty; nnr = nnr + 1; }
                 else     { rec_pos[nr] = ty;  nr = nr + 1; }
+                break;
+            case CK_SHAPE:
+                if (neg) { shp_neg[nsn] = ty; nsn = nsn + 1; }
+                else     { shp_pos[nsp] = ty; nsp = nsp + 1; }
                 break;
             default:
                 unknown = true;
@@ -432,6 +446,24 @@ fn int tt_clause_sat(pfront_types::TypeTable* tt, TtClause* c, int depth)
             if (contained && !partial) { empty = true; }
             if (contained && partial) { unknown = true; }
         }
+    }
+
+    // ── shapes: a positive shape inside a negative one makes the clause empty
+    //    (P ∧ ¬N = ∅ when P ≤ N, by the flat relation). That proof holds whatever
+    //    the other literals are. Any other shape literal leaves the clause unknown:
+    //    no witness is built for shapes, so the procedure never answers "no" here. ──
+    if (nsp > 0 || nsn > 0)
+    {
+        bool covered = false;
+        for (usz i = 0; i < nsp && !covered; i++)
+        {
+            for (usz j = 0; j < nsn && !covered; j++)
+            {
+                if (tt.subtype(shp_pos[i], shp_neg[j], 0)) { covered = true; }
+            }
+        }
+        if (covered) { empty = true; }
+        else { unknown = true; }
     }
 
     // Two families at once (a primitive and a row, say) is not decided here: the
