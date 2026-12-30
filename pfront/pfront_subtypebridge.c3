@@ -101,6 +101,9 @@ struct BridgeStats
     usz tt_agree;
     usz tt_mismatch;
     usz tt_unknown;
+    usz flat_agree;
+    usz flat_mismatch;
+    usz flat_unknown;
 }
 
 struct SubtypeBridge
@@ -436,10 +439,37 @@ fn int SubtypeBridge.translate_row(SubtypeBridge* b, pfront_types::TyNode* n, in
 
 // ── The query ───────────────────────────────────────────────────────────────
 
+// Stage-1 differential against the flat relation (TypeTable.subtype), which the
+// solver consults for every shaped type. It runs on every query, including the
+// ones the translation skips, so it covers tuples, functions, and arrays too.
+// Counted and printed only; the answer used is still the engine's.
+fn void SubtypeBridge.flat_diff(SubtypeBridge* b, int a, int bb)
+{
+    int tt_verdict = theory_subtype_tt::tt_subtype(b.tt, a, bb);
+    if (tt_verdict == theory_subtype_engine::TRI_UNKNOWN)
+    {
+        b.stats.flat_unknown = b.stats.flat_unknown + 1;
+        if (pfront_core::g_subtype_tt_diff) { printf("SUBTYPE-FLAT CMP unknown\n"); }
+        return;
+    }
+    int flat = b.tt.subtype(a, bb, 0) ? theory_subtype_engine::TRI_TRUE : theory_subtype_engine::TRI_FALSE;
+    if (flat == tt_verdict)
+    {
+        b.stats.flat_agree = b.stats.flat_agree + 1;
+        if (pfront_core::g_subtype_tt_diff) { printf("SUBTYPE-FLAT CMP agree tt=%d\n", tt_verdict); }
+    }
+    else
+    {
+        b.stats.flat_mismatch = b.stats.flat_mismatch + 1;
+        printf("SUBTYPE-FLAT MISMATCH a=%d b=%d flat=%d tt=%d\n", a, bb, flat, tt_verdict);
+    }
+}
+
 fn BridgeResult SubtypeBridge.ask(SubtypeBridge* b, int a, int bb)
 {
     if (b.failed || b.ts == null || b.eng == null) { return BridgeResult.BR_SKIP; }
     b.stats.asked = b.stats.asked + 1;
+    b.flat_diff(a, bb);
 
     b.numeric_ok = tsb_has_set(b, a, 0) || tsb_has_set(b, bb, 0);
     int ta = b.translate(a, 0);

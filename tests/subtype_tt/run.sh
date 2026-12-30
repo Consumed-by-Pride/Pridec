@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Stage-1 gate: the TypeTable subtype procedure (theory_subtype_tt) must agree
-# with the existing engine on every query the bridge asks.
+# with the existing engine on every query the bridge asks, and with the flat
+# relation on every decided query.
 #
 # The compiler runs with --subtype-tt-diff, which prints one
 # "SUBTYPE-TT CMP <agree|unknown>" line per comparison and a
@@ -27,8 +28,21 @@ if [ "$mism" -ne 0 ]; then
     echo "subtype-tt: FAIL — $mism disagreement(s) between the engine and theory_subtype_tt"
     exit 1
 fi
+# The flat relation (TypeTable.subtype, which the solver consults for every shaped
+# type) is the second oracle: it must agree with the procedure on every decided pair.
+fmism=$(printf '%s\n' "$out" | grep -c "SUBTYPE-FLAT MISMATCH")
+fcmp=$(printf '%s\n' "$out" | grep -c "SUBTYPE-FLAT CMP")
+if [ "$fmism" -ne 0 ]; then
+    printf '%s\n' "$out" | grep "SUBTYPE-FLAT MISMATCH" | head -20
+    echo "subtype-tt: FAIL — $fmism disagreement(s) between the flat relation and theory_subtype_tt"
+    exit 1
+fi
+if [ "$fcmp" -eq 0 ]; then
+    echo "subtype-tt: FAIL — no flat-relation comparisons ran"
+    exit 1
+fi
 if [ "$cmp" -eq 0 ]; then
     echo "subtype-tt: FAIL — no bridge comparisons ran (the bridge stopped asking)"
     exit 1
 fi
-echo "subtype-tt: engine and theory_subtype_tt agree on all $cmp bridge comparisons ($unk unknown, stride 5)"
+echo "subtype-tt: engine and theory_subtype_tt agree on all $cmp bridge comparisons ($unk unknown); flat relation agrees on all $fcmp comparisons (stride 5)"

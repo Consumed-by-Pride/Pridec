@@ -340,18 +340,36 @@ named, tuple, function, array), cross-checked on every query the bridge already
 answers; (2) add record, option, and mu kinds to `TypeTable`; (3) move the
 remaining engine modules; (4) delete `TypeStore` and the bridge translation.
 
-*Stage 1 status (2027-01-01).* `pfront/theory_subtype_tt.c3` decides the
-core fragment over `TypeTable` nodes (`tt_subtype`: bottom, top, union,
-intersection, negation, primitives, closed rows). `SubtypeBridge.ask` runs it
-beside the engine on every query both translations accept and reports any
-disagreement; the answer used is still the engine's. The gate is
-`make test-subtype-tt` (`tests/subtype_tt/run.sh`). It compiles a stride-5
-sample of every ordered pair of set-type expressions over the primitive and
-closed-record pool with `--subtype-tt-diff`, and fails on any disagreement or
-on zero comparisons. Measured: 804 comparisons, 0 disagreements, 0 unknowns.
-The full stride-1 set (4,070 comparisons) also agrees. Mutation check: inverting `tt_subtype` makes the gate fail with 804
-disagreements. Stage 1 is not finished: it does not yet cover named, tuple,
-function, or array types. That extension is next.
+*Stage 1 status (2027-01-01).* `pfront/theory_subtype_tt.c3` decides the core
+fragment over `TypeTable` nodes (`tt_subtype`: bottom, top, union, intersection,
+negation, primitives, closed rows). Two oracles check it:
+
+- The engine, through `SubtypeBridge.ask`, on every query both translations
+  accept. The engine's answer is still the one used.
+- The flat relation (`TypeTable.subtype`), which the solver consults for every
+  shaped type, on every query. It covers tuples, functions, and arrays, which the
+  bridge refuses to translate.
+
+`make test-subtype-tt` (`tests/subtype_tt/run.sh`) compiles a stride-5 sample of
+every ordered pair of set-type expressions over the primitive and closed-record
+pool with `--subtype-tt-diff`. It fails on any disagreement, and when either
+oracle sees no comparisons. Measured: 741 engine comparisons and 2,580 flat
+comparisons, 0 disagreements. The full stride-1 set (4,070 engine comparisons)
+agreed before the flat leg was added.
+
+The flat leg found real gaps in the flat relation, now fixed in
+`pfront_types.c3`: distinct integer widths and signedness were not disjoint
+(`i64 ∩ u64` was not empty); a negation on the left was refused (`¬u64 ≤
+¬(i64 ∩ u64)`); an intersection holding `A` and `¬A` was not empty; and a union on
+the right was tested only member by member. Each rule is a Boolean-algebra
+identity. The flat relation still disagrees on four corpus queries (fixtures
+146, 147, 152, 155): distinct structural declarations that the bridge accepts by
+row reasoning, which the flat relation does not do. Those are not new.
+
+Stage 1 is not finished. The named, tuple, function, and array kinds are still
+`CK_UNKNOWN` in the procedure. The engine does not translate them, so only the
+flat relation can check them. Functions and arrays need a new theory before they
+can be decided here. That is the next step.
 
 *Landed: `theory_subtype_engine` → `ObligationSet.solve_subtype`.*
 `pfront/pfront_subtypebridge.c3` (352 lines) translates `TypeTable` ids into

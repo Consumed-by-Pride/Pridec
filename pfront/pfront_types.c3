@@ -1012,6 +1012,12 @@ fn bool TypeTable.disjoint(TypeTable* t, int a, int b, int depth)
     {
         case TyKind.TY_NAMED:
             return na.decl != nb.decl;
+        case TyKind.TY_INT:
+            // Distinct widths or signedness share no value: i64 and u64 are
+            // disjoint, as the set algebra treats them (fixture 107).
+            return na.bits != nb.bits || na.is_signed != nb.is_signed;
+        case TyKind.TY_FLOAT:
+            return na.bits != nb.bits;
         case TyKind.TY_PTR:
             // ptr(never) is the null pointer: no addressable value, so it
             // shares no value with a pointer into a real type. This is what
@@ -1096,6 +1102,22 @@ fn bool TypeTable.subtype(TypeTable* t, int a, int b, int depth)
         {
             if (t.subtype(ra, nb.args[i], depth + 1)) return true;
         }
+        // No single member contains `a`, but the union may: a ≤ (b₁ ∪ … ∪ bₙ) iff
+        // a ∩ ¬b₁ ∩ … ∩ ¬bₙ₋₁ ≤ bₙ. Exact in the Boolean algebra; it is what
+        // proves `¬i32 ≤ (i64 ∪ ¬i64)`. The depth guard bounds the recursion.
+        if (nb.arg_count >= 2)
+        {
+            int last = nb.args[nb.arg_count - 1];
+            int acc = ra;
+            for (usz i = 0; i + 1 < nb.arg_count; i++)
+            {
+                int[2] pair;
+                pair[0] = acc;
+                pair[1] = t.mk_negation(nb.args[i]);
+                acc = t.mk_intersect(&pair[0], 2);
+            }
+            return t.subtype(acc, last, depth + 1);
+        }
         return false;
     }
     if (nb.kind == TyKind.TY_INTERSECT)
@@ -1113,6 +1135,23 @@ fn bool TypeTable.subtype(TypeTable* t, int a, int b, int depth)
             if (t.subtype(na.args[i], rb, depth + 1)) return true;
         }
         return false;
+    }
+    /*
+     Negation on the left, by complement (exact in the Boolean algebra):
+       ¬x ≤ ¬y  iff  y ≤ x          (antitone)
+       ¬x ≤ b   iff  ¬b ≤ x         (b is not a negation here)
+     Without these, `¬u64 ≤ ¬(i64 ∩ u64)` was refused although the right side is ⊤.
+    */
+    if (na.kind == TyKind.TY_NEGATION)
+    {
+        if (na.arg_count != 1) { return false; }
+        if (nb.kind == TyKind.TY_NEGATION)
+        {
+            if (nb.arg_count != 1) { return false; }
+            return t.subtype(nb.args[0], na.args[0], depth + 1);
+        }
+        int not_b = t.mk_negation(rb);
+        return t.subtype(not_b, na.args[0], depth + 1);
     }
     if (nb.kind == TyKind.TY_NEGATION)
     {
@@ -1181,6 +1220,17 @@ fn bool TypeTable.overlaps(TypeTable* t, int a, int b, int depth)
     return !t.disjoint(a, b, depth);
 }
 
+// `a` and `b` are complements: one is ¬x and the other is x. Their intersection
+// is empty. `disjoint` does not decide negations, so this case is checked here.
+fn bool TypeTable.complementary(TypeTable* t, int a, int b)
+{
+    int ra = t.find(a); int rb = t.find(b);
+    TyNode* na = &t.nodes[ra]; TyNode* nb = &t.nodes[rb];
+    if (nb.kind == TyKind.TY_NEGATION && nb.arg_count == 1 && t.find(nb.args[0]) == ra) { return true; }
+    if (na.kind == TyKind.TY_NEGATION && na.arg_count == 1 && t.find(na.args[0]) == rb) { return true; }
+    return false;
+}
+
 fn bool TypeTable.is_empty(TypeTable* t, int id, int depth)
 {
     if (depth > 64) { return false; }
@@ -1203,6 +1253,7 @@ fn bool TypeTable.is_empty(TypeTable* t, int id, int depth)
             for (usz j = i + 1; j < n.arg_count; j++)
             {
                 if (t.disjoint(n.args[i], n.args[j], depth + 1)) return true;
+                if (t.complementary(n.args[i], n.args[j])) return true;
             }
         }
         return false;
