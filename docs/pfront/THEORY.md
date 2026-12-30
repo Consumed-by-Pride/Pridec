@@ -756,6 +756,26 @@ reviewer can check nothing was missed:
 | ambiguous overload / method               | `E3340`/`E3341`      | advisory; first match used |
 | duplicate impl / missing interface method | `E3320`/`E3321`      | advisory only              |
 
+**Effect rows in the type IR (Phase 2 item 1).** The decision is that a function
+type carries its effect row, so HM and the row rules share one representation.
+
+- *Slice 1 (done, verdict-neutral).* `TypeTable` keeps a side table of effect
+  rows (`EffRow`, interned by content: labels sorted by name id, plus an open
+  tail for `..r`). A `TY_FN` node names its row by a 1-based index (`eff`),
+  which is part of its hash-consed identity. `! []` (an explicit empty row) is a
+  row distinct from no row (0). The mapper fills the index from the written row.
+  Unification and printing do not read it yet, so no verdict changes. Limit: a
+  row with more than 16 labels, or a full table, interns as 0, which means
+  *unknown to the type table*. Slice 2 must not read 0 as pure.
+- *Slice 2 (next, needs a design first).* Row unification. HM's unify is
+  symmetric, but an effect row is checked in one direction: a declared
+  `! [IO]` parameter must accept a pure argument, and a function that performs
+  an undeclared effect must be rejected. Unifying rows as equal would reject
+  the pure argument, so this needs the variance of each position, which HM does
+  not track today. The design for that is the open question.
+- *Slice 3.* `theory_rowinfer` reads the rows from `TY_FN` instead of the AST,
+  and E3290 keeps its current verdicts. Until then the AST solver stays.
+
 **Declaration checks stay direct.** The checker still reports duplicate field
 names (E3350), duplicate variant names (E3351), duplicate discriminants (E3352)
 and an enum payload that does not fit one word (E3353) itself, without the

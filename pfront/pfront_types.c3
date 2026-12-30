@@ -92,6 +92,21 @@ enum TyKind : int
 
 // A type node. `args` indexes back into the table, so the whole universe is a
 // flat array — no pointer chasing, and TypeId is stable across reallocation.
+// Effect rows (Phase 2 item 1). A written row `! [IO, Alloc, ..r]` is interned
+// once per distinct content; a function type names its row by a 1-based index
+// into `TypeTable.eff_rows` (0 = no row written). Labels are sorted by name id,
+// so one set written in two orders is one row. `! []` (an explicit empty row)
+// is a row, distinct from no row at all.
+const usz MAX_EFF_ROWS   = 1024;
+const usz MAX_EFF_LABELS = 16;
+
+struct EffRow
+{
+    uint[MAX_EFF_LABELS] labels;
+    usz  count;
+    bool open;     // the row ends in a tail variable (`..r`)
+}
+
 struct TyNode
 {
     TyKind kind;
@@ -103,6 +118,7 @@ struct TyNode
     uint   name_id;
     int[MAX_TYPE_ARGS] args;
     usz    arg_count;
+    int    eff;          // TY_FN: 1-based index into eff_rows, 0 = no row written
 
     // TY_VAR only.
     int    link;         // union-find parent (NO_TYPE if this is a root)
@@ -120,6 +136,10 @@ struct TypeTable
 
     // Structural hash-consing buckets.
     int[TYPE_HASH_SIZE] buckets;
+
+    // Interned effect rows (see EffRow).
+    EffRow[MAX_EFF_ROWS] eff_rows;
+    usz                  eff_count;
     int[MAX_TYPES]      next_in_bucket;
 
     // Cached primitives.
@@ -177,7 +197,7 @@ struct TypeTable
     usz  occurs_failures;
 }
 
-fn uint ty_hash(TyKind k, int bits, bool sg, ulong len, Node* decl, int* args, usz n)
+fn uint ty_hash(TyKind k, int bits, bool sg, ulong len, Node* decl, int* args, usz n, int eff)
 {
     uint h = 2166136261u;
     h = (h ^ (uint)(int)k) * 16777619u;
@@ -186,12 +206,14 @@ fn uint ty_hash(TyKind k, int bits, bool sg, ulong len, Node* decl, int* args, u
     h = (h ^ (uint)(len & 0xFFFFFFFFu)) * 16777619u;
     h = (h ^ (uint)((ulong)decl & 0xFFFFFFFFu)) * 16777619u;
     for (usz i = 0; i < n; i++) { h = (h ^ (uint)args[i]) * 16777619u; }
+    h = (h ^ (uint)eff) * 16777619u;
     return h;
 }
 
 fn void TypeTable.init(TypeTable* t)
 {
     t.count = 1;              // index 0 is reserved as "no type"
+    t.eff_count = 0;
     for (usz i = 0; i < TYPE_HASH_SIZE; i++) { t.buckets[i] = 0; }
     t.next_var_id = 1;
     t.current_level = 0;
@@ -220,14 +242,20 @@ fn void TypeTable.init(TypeTable* t)
 fn int TypeTable.intern(TypeTable* t, TyKind k, int bits, bool sg, bool mut_,
                         ulong len, Node* decl, uint name_id, int* args, usz n)
 {
-    uint h = ty_hash(k, bits, sg, len, decl, args, n);
+    return t.intern_eff(k, bits, sg, mut_, len, decl, name_id, args, n, 0);
+}
+
+fn int TypeTable.intern_eff(TypeTable* t, TyKind k, int bits, bool sg, bool mut_,
+                            ulong len, Node* decl, uint name_id, int* args, usz n, int eff)
+{
+    uint h = ty_hash(k, bits, sg, len, decl, args, n, eff);
     usz b = (usz)(h & (uint)(TYPE_HASH_SIZE - 1));
     int cur = t.buckets[b];
     while (cur != 0)
     {
         TyNode* c = &t.nodes[cur];
         if (c.kind == k && c.bits == bits && c.is_signed == sg && c.is_mut == mut_
-            && c.length == len && c.decl == decl && c.arg_count == n)
+            && c.length == len && c.decl == decl && c.arg_count == n && c.eff == eff)
         {
             bool same = true;
             for (usz i = 0; i < n; i++) { if (c.args[i] != args[i]) { same = false; break; } }
@@ -249,6 +277,7 @@ fn int TypeTable.intern(TypeTable* t, TyKind k, int bits, bool sg, bool mut_,
     nn.arg_count = n < MAX_TYPE_ARGS ? n : MAX_TYPE_ARGS;
     for (usz i = 0; i < nn.arg_count; i++) { nn.args[i] = args[i]; }
     nn.link = NO_TYPE;
+    nn.eff = eff;
     nn.level = 0;
     nn.is_numeric = false;
     nn.is_int_lit = false;
@@ -311,12 +340,61 @@ fn int TypeTable.mk_tuple(TypeTable* t, int* elems, usz n)
 // Function type: args[0..n-1] are parameters, args[n] is the result.
 fn int TypeTable.mk_fn(TypeTable* t, int* params, usz n, int ret)
 {
+    return t.mk_fn_eff(params, n, ret, 0);
+}
+
+// A function type with its written effect row (0 = none). See EffRow.
+fn int TypeTable.mk_fn_eff(TypeTable* t, int* params, usz n, int ret, int eff)
+{
     int[MAX_TYPE_ARGS] a;
     usz k = 0;
     for (usz i = 0; i < n && k + 1 < MAX_TYPE_ARGS; i++) { a[k] = params[i]; k = k + 1; }
     a[k] = ret;
     k = k + 1;
-    return t.intern(TyKind.TY_FN, 0, false, false, 0, null, 0, &a[0], k);
+    return t.intern_eff(TyKind.TY_FN, 0, false, false, 0, null, 0, &a[0], k, eff);
+}
+
+// Interns an effect row: labels in any order, `open` for a `..r` tail. Returns
+// the 1-based index, or 0 when the row cannot be represented (more than
+// MAX_EFF_LABELS labels, or the table is full). 0 is NOT a pure row: it means
+// the row is unknown to the type table, and a later consumer must not read it
+// as `! []`.
+fn int TypeTable.intern_row(TypeTable* t, uint* labels, usz n, bool open)
+{
+    if (n > MAX_EFF_LABELS) { return 0; }
+    uint[MAX_EFF_LABELS] s;
+    for (usz i = 0; i < n; i++) { s[i] = labels[i]; }
+    for (usz i = 1; i < n; i++)
+    {
+        uint key = s[i];
+        usz j = i;
+        while (j > 0 && s[j - 1] > key)
+        {
+            s[j] = s[j - 1];
+            j = j - 1;
+        }
+        s[j] = key;
+    }
+    usz m = 0;
+    for (usz i = 0; i < n; i++)
+    {
+        if (m == 0 || s[m - 1] != s[i]) { s[m] = s[i]; m = m + 1; }
+    }
+    for (usz r = 0; r < t.eff_count; r++)
+    {
+        EffRow* e = &t.eff_rows[r];
+        if (e.count != m || e.open != open) { continue; }
+        bool same = true;
+        for (usz i = 0; i < m; i++) { if (e.labels[i] != s[i]) { same = false; break; } }
+        if (same) { return (int)(r + 1); }
+    }
+    if (t.eff_count >= MAX_EFF_ROWS) { return 0; }
+    EffRow* ne = &t.eff_rows[t.eff_count];
+    ne.count = m;
+    ne.open = open;
+    for (usz i = 0; i < m; i++) { ne.labels[i] = s[i]; }
+    t.eff_count = t.eff_count + 1;
+    return (int)t.eff_count;
 }
 
 fn int TypeTable.mk_named(TypeTable* t, Node* decl, uint name_id)
@@ -1550,7 +1628,30 @@ fn int TypeMapper.map(TypeMapper* m, Node* ty, int depth)
                     ret = m.map(c.children[0], depth + 1);
                 }
             }
-            return m.tt.mk_fn(&params[0], np, ret);
+            // The written effect row, if any: its labels are interned, and the
+            // function type names it. Its absence leaves eff = 0.
+            int eff = 0;
+            for (usz i = 0; i < ty.child_count; i++)
+            {
+                Node* row = ty.children[i];
+                if (row == null || row.kind != Nk.N_TY_EFFECT_ROW) { continue; }
+                uint[MAX_EFF_LABELS] labs;
+                usz nl = 0;
+                bool tail = false;
+                bool over = false;
+                for (usz k = 0; k < row.child_count; k++)
+                {
+                    Node* el = row.children[k];
+                    if (el == null || el.kind != Nk.N_TY_EFFECT_ELEM) { continue; }
+                    if (el.p.aux == 1) { tail = true; continue; }
+                    if (nl >= MAX_EFF_LABELS) { over = true; break; }
+                    labs[nl] = el.name_id;
+                    nl = nl + 1;
+                }
+                eff = m.tt.intern_row(&labs[0], over ? MAX_EFF_LABELS + 1 : nl, tail);
+                break;
+            }
+            return m.tt.mk_fn_eff(&params[0], np, ret, eff);
         }
         case N_TY_GENERIC:
         {
