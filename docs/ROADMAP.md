@@ -320,8 +320,12 @@ expected row omits is E3293 (slice 2; warning by default, error under
 through an unannotated local is found (E3290 / W3290). The clause-body `let`
 gap found in slice 2 is closed: such a `let` is type-checked (fixture 161).
 Declaration typing now carries a parameter-list function's row to its type, and
-`() -> R` has zero parameters. Next: folding the subtype union-find into
-`TypeTable` (needs its definition first).
+`() -> R` has zero parameters. Next: Phase 2 item 3's "parallel union-find" premise does
+not match the code. `theory_subtype_engine.c3` and `theory_setops.c3` have no
+union-find; their "union" is set union over `TypeStore` nodes. The only
+union-find is `TypeTable`'s variable links. The remaining question is whether
+the engine should work on `TypeTable` nodes directly (a design change, not a
+fold), so this item needs a decision before code.
 
 *Landed: `theory_subtype_engine` → `ObligationSet.solve_subtype`.*
 `pfront/pfront_subtypebridge.c3` (352 lines) translates `TypeTable` ids into
