@@ -751,10 +751,20 @@ reviewer can check nothing was missed:
 | field access on a scalar (`n.x` on `i64`) | silent (no check)    | `E3100`: warning; error under `--refuse` |
 | wrong argument count (HM, `W3102`)        | `E3102` under strict | warning; error under `--strict-types` |
 | unknown field on a nominal struct         | advisory / strict-only | `E3104`: warning; error under `--refuse` |
-| unknown field on a structural row         | `E3353`              | error (unchanged)          |
+| unknown field on a structural row         | `E3353` (a clash: also the enum payload rule) | `E3705`: error in every mode, answered by the checker through the solver (`OB_FIELD`) |
 | index out of bounds on every path         | `E3360` hard error   | advisory + optimizer fact  |
 | ambiguous overload / method               | `E3340`/`E3341`      | advisory; first match used |
 | duplicate impl / missing interface method | `E3320`/`E3321`      | advisory only              |
+
+**Declaration checks stay direct.** The checker still reports duplicate field
+names (E3350), duplicate variant names (E3351), duplicate discriminants (E3352)
+and an enum payload that does not fit one word (E3353) itself, without the
+solver. They ask about one declaration's own shape and make no type relation,
+so there is no obligation to record. The payload check is representation (a
+payload is an i64-valued word), not subtyping. E3353 had a second meaning in the
+checker, a structural-row field miss and a strict nominal miss; both are now the
+codes their decisions belong to (E3705, and E3104 from the inferencer), so E3353
+means only the payload rule.
 
 **The type checker is Hindley-Milner inference (`pfront_infer`).** It is on by
 default. Its findings, codes W3100–W3105 and W3112, are warnings. They become

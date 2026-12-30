@@ -169,6 +169,8 @@ declare -A OPT_MIN=(
 # proves the permissive default stays quiet and the strict mode actually fires.
 declare -A STRICT=(
   [14_arity]=0               # UNTYPED: arity is advice, never an error
+  [100_field_miss_struct]=1  # unknown field on a nominal struct: ONE E3104 under --strict-types (the inferencer's; was doubled)
+  [145_row_field_miss]=1     # structural row miss: ONE E3705 under --strict-types (was E3104 + E3705)
   [148_row_extra_labels_set]=1  # closed rows with different labels, set-shaped query: E3100 under --strict-types only
   [149_row_field_type_mismatch]=1  # same field name, different primitive field type: E3100 under --strict-types (was silent)
   [153_row_width_up]=1        # closed rows are exact: adding a label is a different shape, E3100 under --strict-types

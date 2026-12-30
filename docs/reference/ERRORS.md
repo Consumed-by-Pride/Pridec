@@ -11,7 +11,7 @@ some other statement's string. `help` is the suggestion the call site
 attaches, which is what `--help`-style output prints under the message.
 
 **156 distinct codes**: 116 pass the message literally,
-40 compose it at run time, 37 attach a help note. A code is
+40 compose it at run time, 36 attach a help note. A code is
 stable; the message is not a contract. Run the compiler on a
 file (`./pfrontc FILE.pie`) to see a code with its line, column,
 snippet and help note.
@@ -95,7 +95,7 @@ snippet and help note.
 | 3350 | resolve | error | duplicate field name in this type | — | 1 |
 | 3351 | resolve | error | duplicate variant name in this enum | — | 1 |
 | 3352 | resolve | error | two variants share the same discriminant | — | 1 |
-| 3353 | resolve | error | enum payload field must be a single word: enum payloads are i64-valued (a scalar, a pointer, or the enum itself) -- box an array, tuple or struct behind *T | name it in the row type { x : i64, .. } at the fn signature | 3 |
+| 3353 | resolve | error | enum payload field must be a single word: enum payloads are i64-valued (a scalar, a pointer, or the enum itself) -- box an array, tuple or struct behind *T | — | 1 |
 | 3354 | resolve | error | _(built at run time: `binders > payloads ? "variant pattern has more binders than the variant has payloads (the repr holds one payload cell)" : "variant pattern has fewer binders than the variant has payloads"`)_ | — | 1 |
 | 3360 | resolve | error | effect handler arm assigns an outer local: handler frames do not persist outer state (the write is dropped between performs) -- accumulate through the resume value or the computation's dataflow | — | 2 |
 | 3412 | resolve | error | dialect opcode has no lowering rule for these operands, so it has no executable meaning | — | 1 |

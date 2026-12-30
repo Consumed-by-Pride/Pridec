@@ -298,10 +298,12 @@ Still open before Phase 2 is complete:
 
 1. **Row inference is not driven by the type IR.** `theory_rowinfer` reads the
    AST, not the `TypeTable`.
-2. **`pfront_check.c3` is only partly an obligation client.** Structural field
-   rows are answered through the solver (`OB_FIELD`, `1c046d3`). Its declaration
-   checks (duplicate names, enum payload width, duplicate discriminants) still
-   report directly; they are structural rules, not type obligations.
+2. **`pfront_check.c3` as an obligation client: decided and closed.** Field
+   misses are answered through the solver (`OB_FIELD`, `1c046d3`). The checker's
+   declaration checks (duplicate names, enum payload width, duplicate
+   discriminants) stay direct: they are structural rules, not type relations
+   (THEORY.md §7). The field-miss fallbacks that duplicated the inferencer are
+   removed, and E3353 now means only the enum payload rule.
 3. **`theory_subtype_engine`'s parallel union-find is not folded into
    `TypeTable`.** The bridge still translates between two stores.
 
