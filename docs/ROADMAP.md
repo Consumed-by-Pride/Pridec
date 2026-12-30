@@ -313,6 +313,12 @@ or above its fixed parameters (`da25555`). A structural-row field miss is one
 decision, recorded by the inferencer and answered by the checker with E3705
 (`1c046d3`).
 
+Item 1 progress: the effect row is part of a function type's identity in
+the `TypeTable` (slice 1), and a function value that performs effects its
+expected row omits is E3293 (slice 2; warning by default, error under
+`--refuse`). Row inference driven by the type IR (the rest of item 1) is still
+open. The open `let`-as-clause-body gap is recorded in THEORY.md §7.
+
 *Landed: `theory_subtype_engine` → `ObligationSet.solve_subtype`.*
 `pfront/pfront_subtypebridge.c3` (352 lines) translates `TypeTable` ids into
 `theory_setops::TypeStore` and asks `theory_subtype_engine::Engine.decide_le`.

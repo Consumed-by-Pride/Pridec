@@ -1272,7 +1272,7 @@ fn void print_usage()
     printf("  --plain           one-line diagnostics (no snippets)\n");
     printf("  --strict-types    report type mismatches as errors (also implies --refuse)\n");
     printf("  --deny-leaks      a provable leak fails the build (exit 2), not just a warning\n");
-    printf("  --refuse          proven theory findings (E3100, E3104, E3111, E3290, E40xx gate, E4240, E4243, E4274) fail the build (exit 2); default is to report them as warnings\n");
+    printf("  --refuse          proven theory findings (E3100, E3104, E3111, E3290, E3293, E40xx gate, E4240, E4243, E4274) fail the build (exit 2); default is to report them as warnings\n");
     printf("  --dead-code       warn about functions no entry point reaches\n");
     printf("                    main/pub/extern are roots; no roots means a library (no warning)\n");
     printf("  --strict-vis      enforce pub/private across module boundaries\n");

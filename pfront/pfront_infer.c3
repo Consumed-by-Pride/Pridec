@@ -96,6 +96,7 @@ struct Inferencer
     usz   mismatches;
     usz   occurs_errors;
     usz   arity_errors;
+    usz   row_escapes;      // value-flow effect-row escapes (E3293)
     usz   defaulted;
     usz   set_rejects;      // mismatches the set algebra proved, rejected (E3111)
     usz   suppressed;       // errors withheld because a subterm already failed
@@ -128,6 +129,7 @@ fn void Inferencer.init(Inferencer* inf, Types* tt, pfront_core::DiagBag* d,
     inf.mismatches = 0;
     inf.occurs_errors = 0;
     inf.arity_errors = 0;
+    inf.row_escapes = 0;
     inf.defaulted = 0;
     inf.suppressed = 0;
     inf.algebra_checks = 0;
@@ -652,6 +654,21 @@ fn void Inferencer.unify_at_in(Inferencer* inf, Node* at, Node* construct, int a
     }
 }
 
+// Effect-row flow (Phase 2 item 1, slice 2). See TypeTable.row_escapes. The
+// finding is E3293: a warning by default, an error under --refuse (listed in
+// theory_refusal_code). `construct` names the construct so the message can say
+// where the value was used.
+fn void Inferencer.check_row_flow(Inferencer* inf, Node* at, Node* construct, int expected, int actual)
+{
+    if (at == null) { return; }
+    if (!inf.tt.row_escapes(actual, expected)) { return; }
+    inf.row_escapes = inf.row_escapes + 1;
+    inf.diags.error_hint(pfront_core::Phase.PH_RESOLVE, 3293, at.line, at.col,
+                         "function value performs an effect its expected type does not list",
+                         "the expected function type's `! [...]` row must list every effect the value performs (or be open with `..r`)",
+                         inf.file);
+}
+
 // Record what was being asked, without answering it.
 //
 // The inferencer makes its decision at the call site, but the REASON has to
@@ -714,7 +731,12 @@ fn void Inferencer.check_type_in(Inferencer* inf, Node* at, Node* construct,
     bool algebraic = inf.tt.has_set_type(er, 0) || inf.tt.has_set_type(ar, 0);
     if (!algebraic)
     {
+        // Row flow runs only when the shapes already agreed: a mismatch reported
+        // by unification is the answer, and a second finding about the same pair
+        // would be noise.
+        usz before = inf.mismatches;
         inf.unify_at_in(at, construct, er, ar);
+        if (inf.mismatches == before) { inf.check_row_flow(at, construct, er, ar); }
         return;
     }
     inf.algebra_checks++;

@@ -915,6 +915,7 @@ fn bool theory_refusal_code(int code)
         case 3104: return true;   // unknown field on a nominal struct
         case 3111: return true;   // written set type refuted by the algebra
         case 3290: return true;   // effect reaches an undeclared handler
+        case 3293: return true;   // function value performs effects its expected row does not list
         case 4055: return true;   // proven division by zero (via the gate)
         case 4057: return true;   // proven assertion failure (via the gate)
         case 4160: return true;   // double free (via the gate)

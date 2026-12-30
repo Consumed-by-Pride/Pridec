@@ -101,6 +101,8 @@ declare -A EXPECT=(
   [145_row_field_miss]=1      # structural row miss: one error (E3705), decided by the checker
   [104_quote_at_stage_escape]=1  # cross-stage escape through `at Stage` (E3202)
   [105_effect_row_undeclared]=1  # a written row must list callee effects (E3290), rejected by default
+  [157_row_value_escape]=1    # a function value performing effects its expected row does not list (E3293): warning by default, error under --refuse
+  [158_row_value_ok]=0        # the same flow with rows contained, open, or unwritten: no finding
   [106_nonregular_type]=1     # non-regular generic recursion never terminates under monomorphisation (E4243); List<T> stays clean
   [102_semantic_types]=2      # written-type assignments the set algebra refutes (E3111); reject by default
   [107_uninhabited_let]=2     # provably empty written intersections/negations (E3111); reject by default
@@ -226,7 +228,7 @@ done
 # exits 2 under --refuse (the loop above). Fixtures with a syntax, structure or
 # const-eval error are not listed: those stay errors by default.
 SOVEREIGN=(100_field_miss_struct 101_field_scalar 102_semantic_types 102_struct_literal_unknown
-  105_effect_row_undeclared 106_nonregular_type 107_uninhabited_let 108_set_intersect_reject 148_row_extra_labels_set 149_row_field_type_mismatch
+  105_effect_row_undeclared 157_row_value_escape 106_nonregular_type 107_uninhabited_let 108_set_intersect_reject 148_row_extra_labels_set 149_row_field_type_mismatch
   153_row_width_up 154_row_width_down 156_row_order_type_mismatch
   113_set_negation_reject 132_struct_lit_fields 134_struct_pattern_field 40_interval_divzero
   82_symexe_paths 87_ownership 88_handlers 94_strata 95_mu 98_ownership_gate

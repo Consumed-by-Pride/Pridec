@@ -10,8 +10,8 @@ A code whose message is composed at run time (into a buffer, by
 some other statement's string. `help` is the suggestion the call site
 attaches, which is what `--help`-style output prints under the message.
 
-**156 distinct codes**: 116 pass the message literally,
-40 compose it at run time, 36 attach a help note. A code is
+**157 distinct codes**: 117 pass the message literally,
+40 compose it at run time, 37 attach a help note. A code is
 stable; the message is not a contract. Run the compiler on a
 file (`./pfrontc FILE.pie`) to see a code with its line, column,
 snippet and help note.
@@ -78,6 +78,7 @@ snippet and help note.
 | 3290 | resolve | error | function performs effects not listed in its signature | add the missing effects, or handle them internally | 1 |
 | 3291 | resolve | note | effects reach the entry point unhandled | an intersection of disjoint sets reduces to the empty set | 2 |
 | 3292 | resolve | advisory | binding is annotated with an uninhabited type | no value can satisfy this type annotation | 1 |
+| 3293 | resolve | error | function value performs an effect its expected type does not list | the expected function type's `! [...]` row must list every effect the value performs (or be open with `..r`) | 1 |
 | 3300 | resolve | error | box environment is not available here | the current scope lacks a variable the box captured | 1 |
 | 3301 | resolve | error | modal type mismatch | — | 1 |
 | 3302 | resolve | error | cannot run an open code fragment | the box still depends on captured variables; splice it instead | 1 |

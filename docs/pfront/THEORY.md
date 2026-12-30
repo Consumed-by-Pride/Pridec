@@ -815,6 +815,25 @@ and then accepted. It is now an error in the default build. The check is
 `tests/pfront/105_effect_row_undeclared.pie` (exits 2 under `--refuse`). A function with no written
 row has its effects inferred, so nothing is checked for it.
 
+**Function values keep their rows (E3293).** A function value whose written row
+performs an effect that the expected function type's row does not list is an
+escape: the value does something its consumer was not promised. The check is
+`TypeTable.row_escapes`, run by the inferencer where two function types have
+already matched by shape. Unification ignores rows (a row is not part of a
+function's shape), so the check cannot live in unify. It is decided only when
+both rows are written and closed. An absent row is unknown, and an open row
+(`..r`) on either side is not decided here. The finding is a warning by
+default and an error under `--refuse`. Fixture 157 forwards an IO function into
+a pure-row parameter (one error under `--refuse`); fixture 158 covers the
+accepted shapes and expects nothing. The check needed the row to survive
+instantiation: `subst_tparams` rebuilt every callee signature with no row, so
+call-site parameters lost theirs.
+
+A limit found while testing this: a `let` written directly as a clause body
+(`| n -> let h : T = n`, with no block) is not type-checked at all, so its
+annotation is not checked. The same `let` inside a block is checked. This is
+pre-existing and is recorded as an open item, not fixed here.
+
 Three fixtures were corrected because their declared rows left out a callee's
 effect: `conformance/cases/248_union_field_write.pie` and
 `tests/exec/26_union_cell_writes.pie` (`main` now lists `Union`), and

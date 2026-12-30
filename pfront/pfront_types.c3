@@ -397,6 +397,42 @@ fn int TypeTable.intern_row(TypeTable* t, uint* labels, usz n, bool open)
     return (int)t.eff_count;
 }
 
+// Effect-row flow (Phase 2 item 1, slice 2). A function VALUE whose row performs
+// an effect the EXPECTED function type does not list is an escape: the value
+// was written to perform effects its consumer was promised it would not. This is
+// the check that unification cannot make, because unify ignores `eff` (a row is
+// identity on the function node, not part of its shape), so it runs only where
+// two function types have already been matched by shape.
+//
+// Decided only when both rows are written and closed. A row that is absent (0)
+// is unknown, not `! []`. An open row (`..r`) can absorb or perform anything, so
+// containment is not decidable there and the check says nothing. Only the top
+// level of the function type is compared; nested function types are not.
+fn bool TypeTable.row_escapes(TypeTable* t, int actual, int expected)
+{
+    int a = t.find(actual);
+    int e = t.find(expected);
+    if (t.nodes[a].kind != TyKind.TY_FN || t.nodes[e].kind != TyKind.TY_FN) { return false; }
+    if (t.nodes[a].arg_count != t.nodes[e].arg_count) { return false; }
+    int ra = t.nodes[a].eff;
+    int re = t.nodes[e].eff;
+    if (ra <= 0 || re <= 0) { return false; }
+    if ((usz)ra > t.eff_count || (usz)re > t.eff_count) { return false; }
+    EffRow* have = &t.eff_rows[ra - 1];
+    EffRow* need = &t.eff_rows[re - 1];
+    if (have.open || need.open) { return false; }
+    for (usz i = 0; i < have.count; i++)
+    {
+        bool listed = false;
+        for (usz j = 0; j < need.count; j++)
+        {
+            if (need.labels[j] == have.labels[i]) { listed = true; break; }
+        }
+        if (!listed) { return true; }
+    }
+    return false;
+}
+
 fn int TypeTable.mk_named(TypeTable* t, Node* decl, uint name_id)
 {
     return t.intern(TyKind.TY_NAMED, 0, false, false, 0, decl, name_id, null, 0);
@@ -603,6 +639,15 @@ fn int TypeTable.subst_tparams(TypeTable* t, int id, int* from, int* to,
     for (usz i = 0; i < ac; i++)
     {
         a[i] = t.subst_tparams(n0.args[i], from, to, n, depth + 1);
+    }
+    // A function type keeps its written effect row through substitution. Plain
+    // `intern` writes eff = 0, which erased the row of every instantiated
+    // signature (so a parameter `(i64 -> () ! [])` was seen as row-less at the
+    // call site).
+    if (n0.kind == TyKind.TY_FN)
+    {
+        return t.intern_eff(n0.kind, n0.bits, n0.is_signed, n0.is_mut, n0.length,
+                            n0.decl, n0.name_id, &a[0], ac, n0.eff);
     }
     return t.intern(n0.kind, n0.bits, n0.is_signed, n0.is_mut, n0.length,
                     n0.decl, n0.name_id, &a[0], ac);
