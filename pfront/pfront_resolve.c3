@@ -1335,22 +1335,26 @@ fn void Resolver.resolve_type(Resolver* r, Node* t)
             // structural signature: every field name and its full type shape.
             // Openness is part of the shape: `{ x : i64, .. }` and the closed
             // `{ x : i64 }` are different parameters and never share a decl.
-            char[512] kb; usz kn = 0;
-            if ((t.flags & pfront_core::NF_OPENROW) != 0 && kn + 1 < 480) { kb[kn] = '.'; kn++; kb[kn] = '.'; kn++; }
-            for (usz i = 0; i < t.child_count && kn < 480; i++)
+            char[4096] kb; usz kn = 0;
+            if ((t.flags & pfront_core::NF_OPENROW) != 0 && kn + 1 < 4000) { kb[kn] = '.'; kn++; kb[kn] = '.'; kn++; }
+            for (usz i = 0; i < t.child_count && kn < 4000; i++)
             {
                 Node* f = t.children[i];
                 if (f == null) { continue; }
                 char* fnm = r.interner.text(f.name_id);
-                for (usz j = 0; fnm != null && fnm[j] != 0 && kn < 480; j++) { kb[kn] = fnm[j]; kn++; }
-                if (kn < 480) { kb[kn] = ':'; kn++; }
-                kn = r.ty_sig(f.type_ann, &kb[0], kn, 480, 0);
-                if (kn < 480) { kb[kn] = ';'; kn++; }
+                for (usz j = 0; fnm != null && fnm[j] != 0 && kn < 4000; j++) { kb[kn] = fnm[j]; kn++; }
+                if (kn < 4000) { kb[kn] = ':'; kn++; }
+                kn = r.ty_sig(f.type_ann, &kb[0], kn, 4000, 0);
+                if (kn < 4000) { kb[kn] = ';'; kn++; }
             }
-            kb[kn < 512 ? kn : 511] = 0;
+            kb[kn < 4096 ? kn : 4095] = 0;
+            // A signature that reached the buffer cap is incomplete, so two
+            // different rows could agree on its prefix. Such a row gets its own
+            // declaration and is never shared.
+            bool shareable = kn < 3990;
             // already synthesized for this shape?
             PNode* decl = null;
-            for (usz i = 0; i < pfront_core::g_anon_n; i++)
+            for (usz i = 0; shareable && i < pfront_core::g_anon_n; i++)
             {
                 char* en = r.interner.text(pfront_core::g_anon_decl[i].name_id);
                 if (en != null && air_text::streq(en, &kb[0])) { decl = pfront_core::g_anon_decl[i]; break; }
@@ -1411,11 +1415,27 @@ fn usz Resolver.ty_sig(Resolver* r, Node* ty, char* buf, usz kn, usz cap, int de
 {
     if (ty == null || depth > 12) { if (kn < cap) { buf[kn] = '?'; kn++; } return kn; }
     if (kn >= cap - 2) { return kn; }
+    /*
+     An alias is its target: `{ a : Alias }` and `{ a : i64 }` are one shape,
+     because the mapper reads an alias through its type annotation.
+    */
+    if (ty.kind == Nk.N_TY_NAME && ty.resolved != null
+        && ty.resolved.kind == Nk.N_DECL_TYPE && ty.resolved.type_ann != null)
+    {
+        return r.ty_sig(ty.resolved.type_ann, buf, kn, cap, depth + 1);
+    }
     buf[kn] = (char)('('); kn++;
     buf[kn] = (char)((int)ty.kind & 0xFF); kn++;
-    if (ty.kind == Nk.N_TY_NAME && ty.resolved != null)
+    if (ty.kind == Nk.N_TY_NAME)
     {
-        char* tn = r.interner.text(ty.resolved.name_id);
+        /*
+         A primitive has no resolved declaration, so its name is the only thing
+         that tells `i64` from `bool`. Writing nothing for it gave every row of
+         the same field names one key: `{ x : i64 }` and `{ x : bool }` shared a
+         declaration and unified (E3100 was silent for them).
+        */
+        uint nid = ty.resolved != null ? ty.resolved.name_id : ty.name_id;
+        char* tn = r.interner.text(nid);
         for (usz j = 0; tn != null && tn[j] != 0 && kn < cap; j++) { buf[kn] = tn[j]; kn++; }
     }
     for (usz i = 0; i < ty.child_count && kn < cap; i++)

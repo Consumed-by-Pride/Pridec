@@ -722,3 +722,5 @@ tests/pfront/103_quote_at_stage.pie	14	14	2	0	0	0	0	0
 tests/pfront/146_row_empty_field.pie	0	0	0	0	0	0	0	0
 tests/pfront/147_row_nonempty_field.pie	0	0	0	0	0	0	0	0
 tests/pfront/148_row_extra_labels_set.pie	0	0	0	0	0	0	0	0
+tests/pfront/149_row_field_type_mismatch.pie	0	0	0	0	0	0	0	0
+tests/pfront/150_row_alias_shape.pie	0	0	0	0	0	0	0	0

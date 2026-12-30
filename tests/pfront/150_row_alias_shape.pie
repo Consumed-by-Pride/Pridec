@@ -1,0 +1,17 @@
+-- ACCEPTED: an alias is its target inside a structural row. `{ x : Al }` with
+-- `type Al = i64` is the same shape as `{ x : i64 }`, so the two rows are one
+-- type and the return check passes. Guards the signature fix against making an
+-- alias a distinct field type.
+
+type Al = i64
+type Named = { x : Al }
+type Plain = { x : i64 }
+
+fn conv : Named -> Plain
+  | a -> a
+
+fn same : Plain -> Plain
+  | a -> a
+
+fn main : () -> () ! []
+  | () -> ()

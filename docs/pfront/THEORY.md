@@ -1115,10 +1115,12 @@ full-suite run before commit:
    so it can only accept what the flat relation refused, or refute with
    OB_DISJOINT inside a set-shaped query. Fixtures 146 to 148.
 
-   Open, found while probing and present before step 1 (`e8eefff`): two closed
-   rows with different labels, or a plain int field mismatch, in a query with
-   no set type, get no diagnostic at all under `--strict-types` (`fn conv :
-   { x : i64 } -> { x : u64 } | a -> a` is accepted). The bridge does not run
-   there, so this is a flat-relation gap for rows, not a bridge answer.
+   Found while probing, and fixed (fixtures 149, 150). The row signature that
+   the resolver interns on wrote the name of a resolved field type but nothing
+   for a primitive, so `{ x : i64 }` and `{ x : bool }` shared one declaration:
+   they unified, and the mismatch was silent in every mode. The signature now
+   carries every primitive name, reads an alias through its target, and a row
+   whose signature reaches the buffer cap gets its own declaration. The buffer
+   is 4096 bytes. Nominal structs were never affected.
 3. Decide closed-row subtyping with the engine and fixture the verdicts,
    including the change a closed row with extra labels makes.

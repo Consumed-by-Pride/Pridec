@@ -1,0 +1,18 @@
+-- REJECTED under --strict-types: two closed structural rows with the same field
+-- name and different field types are different types.
+--
+-- The resolver interns a structural row by its signature, and a primitive field
+-- type used to contribute nothing to that signature. `{ x : i64 }` and
+-- `{ x : bool }` therefore shared one declaration, unified, and the mismatch
+-- was silent in every mode. The signature now carries every field's type, so
+-- the two rows are distinct and the return check reports E3100. The default
+-- build reports the same mismatch as a warning, as it does for any HM finding.
+
+type Int = { x : i64 }
+type Flag = { x : bool }
+
+fn conv : Int -> Flag
+  | a -> a
+
+fn main : () -> () ! []
+  | () -> ()

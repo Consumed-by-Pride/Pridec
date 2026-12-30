@@ -106,6 +106,7 @@ declare -A EXPECT=(
   [107_uninhabited_let]=2     # provably empty written intersections/negations (E3111); reject by default
   [146_row_empty_field]=0     # closed row with an uninhabited field <: any row with the same labels (engine, via ST_RECORD)
   [147_row_nonempty_field]=0  # {x : i32} and {x : i32 ∩ ¬bool} are the same values: accepted (engine)
+  [150_row_alias_shape]=0     # an alias inside a row is its target: { x : Al } is { x : i64 }
   [108_set_intersect_reject]=1  # u64 returned as (i64 ∩ u64): the algebra proves it empty (E3111)
   [113_set_negation_reject]=1   # 5i64 passed as ¬i64: the algebra proves it excluded (E3111)
   [78_inline_then_chain_siblings]=0  # if/then/else-if/then chains don't swallow sibling fns
@@ -166,6 +167,7 @@ declare -A OPT_MIN=(
 declare -A STRICT=(
   [14_arity]=0               # UNTYPED: arity is advice, never an error
   [148_row_extra_labels_set]=1  # closed rows with different labels, set-shaped query: E3100 under --strict-types only
+  [149_row_field_type_mismatch]=1  # same field name, different primitive field type: E3100 under --strict-types (was silent)
 )
 
 # ---------------------------------------------------------------------------
@@ -216,7 +218,7 @@ done
 # exits 2 under --refuse (the loop above). Fixtures with a syntax, structure or
 # const-eval error are not listed: those stay errors by default.
 SOVEREIGN=(100_field_miss_struct 101_field_scalar 102_semantic_types 102_struct_literal_unknown
-  105_effect_row_undeclared 106_nonregular_type 107_uninhabited_let 108_set_intersect_reject 148_row_extra_labels_set
+  105_effect_row_undeclared 106_nonregular_type 107_uninhabited_let 108_set_intersect_reject 148_row_extra_labels_set 149_row_field_type_mismatch
   113_set_negation_reject 132_struct_lit_fields 134_struct_pattern_field 40_interval_divzero
   82_symexe_paths 87_ownership 88_handlers 94_strata 95_mu 98_ownership_gate
   144_air_refusal_not_published)
