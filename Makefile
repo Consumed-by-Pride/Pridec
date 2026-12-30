@@ -91,7 +91,7 @@ PEAR_IR   := $(AIR_CORE) $(AIR4_EMIT)
 SOURCES   := $(PFRONT) $(PEAR_IR) $(THEORY)
 
 # ── Top-level targets ───────────────────────────────────────────────────
-.PHONY: all toolchain codes test-stdlib c3c lint-pride test test-exec test-pfront test-roundtrip test-conform test-fmt test-bounty test-grown test-tokei test-harness test-experiments test-subtype test-type-store test-runtime test-abi-gate test-opt-gate air-baseline air4-checker pieparser clean
+.PHONY: all toolchain codes test-stdlib c3c lint-pride test test-exec test-pfront test-roundtrip test-conform test-fmt test-bounty test-grown test-tokei test-harness test-experiments test-subtype test-subtype-tt test-type-store test-runtime test-abi-gate test-opt-gate air-baseline air4-checker pieparser clean
 
 # `make` builds the whole toolchain, not just the front end: the five tools a
 # release archive carries. `make pfrontc` is still there for the compiler alone
@@ -159,7 +159,7 @@ c3c:
 	@$(C3C) --version >/dev/null && echo "c3c available: $(C3C)"
 
 # ── Tests ───────────────────────────────────────────────────────────────
-test: test-vision test-version test-codes test-docs test-syntax-doc test-exec-table test-stdlib test-run test-exec test-pfront test-roundtrip test-conform test-fmt test-harness test-experiments test-subtype test-type-store test-bounty test-grown test-tokei test-runtime test-abi-gate test-opt-gate test-pfront-air4-coverage
+test: test-vision test-version test-codes test-docs test-syntax-doc test-exec-table test-stdlib test-run test-exec test-pfront test-roundtrip test-conform test-fmt test-harness test-experiments test-subtype test-subtype-tt test-type-store test-bounty test-grown test-tokei test-runtime test-abi-gate test-opt-gate test-pfront-air4-coverage
 
 # The version is written down in C3 by hand and stamped into the AIR tools from
 # VERSION at build time, so the copies are compared here: a bump that misses one
@@ -298,6 +298,11 @@ test-pfront-air4: pieparser air4-checker aireval-tool
 # the corpus now meets it (506/506 Pfront+conformance valid at last count),
 # so it runs as part of `make test` and blocks CI like every other gate.
 .PHONY: test-pfront-air4-coverage
+# Stage-1 differential: theory_subtype_tt agrees with the engine on every bridge query.
+test-subtype-tt: $(BINARY)
+	@echo "==> subtype: TypeTable procedure vs engine (differential)"
+	bash tests/subtype_tt/run.sh
+
 test-pfront-air4-coverage: pieparser air4-checker
 	PIEPARSER=./pieparser PFRONTC=./$(BINARY) AIR4=$${AIR4:-./AIR/build/air4} python3 tests/pfront/air4/coverage.py
 

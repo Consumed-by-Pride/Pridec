@@ -72,6 +72,7 @@ import pfront_core;
 import pfront_types;
 import theory_setops;
 import theory_subtype_engine;
+import theory_subtype_tt;
 
 const int TSB_NOT_TRANSLATABLE = -1;
 const int TSB_ERROR            = -2;
@@ -97,6 +98,9 @@ struct BridgeStats
     usz engine_unknown;
     usz untranslatable_var;
     usz untranslatable_kind;
+    usz tt_agree;
+    usz tt_mismatch;
+    usz tt_unknown;
 }
 
 struct SubtypeBridge
@@ -447,6 +451,26 @@ fn BridgeResult SubtypeBridge.ask(SubtypeBridge* b, int a, int bb)
     }
 
     int verdict = b.eng.decide_le(ta, tb, 0);
+
+    // Stage 1 differential (theory_subtype_tt): the same question decided on the
+    // TypeTable nodes directly. Both translations succeeded, so the atoms are the
+    // same. The new answer is counted and never used; a mismatch is a bug.
+    int tt_verdict = theory_subtype_tt::tt_subtype(b.tt, a, bb);
+    if (tt_verdict == theory_subtype_engine::TRI_UNKNOWN || verdict == theory_subtype_engine::TRI_UNKNOWN)
+    {
+        b.stats.tt_unknown = b.stats.tt_unknown + 1;
+        if (pfront_core::g_subtype_tt_diff) { printf("SUBTYPE-TT CMP unknown engine=%d tt=%d\n", verdict, tt_verdict); }
+    }
+    else if (tt_verdict == verdict)
+    {
+        b.stats.tt_agree = b.stats.tt_agree + 1;
+        if (pfront_core::g_subtype_tt_diff) { printf("SUBTYPE-TT CMP agree engine=%d tt=%d\n", verdict, tt_verdict); }
+    }
+    else
+    {
+        b.stats.tt_mismatch = b.stats.tt_mismatch + 1;
+        printf("SUBTYPE-TT MISMATCH a=%d b=%d engine=%d tt=%d\n", a, bb, verdict, tt_verdict);
+    }
     if (verdict == theory_subtype_engine::TRI_TRUE)
     {
         b.stats.yes = b.stats.yes + 1;

@@ -106,6 +106,7 @@ declare -A EXPECT=(
   [159_row_latent_unannotated]=1  # a call through an unannotated local carries its row from the inferred type (E3290 / W3290)
   [160_row_latent_declared]=0  # the same call with the row declared by the caller: no finding
   [161_clause_body_let]=1  # a let written as a clause body is type-checked: its annotation's row is compared (E3293)
+  [162_paren_row_fmt]=1  # a paren-form declaration's row is kept by the formatter and enforced (E3290 / W3290)
   [106_nonregular_type]=1     # non-regular generic recursion never terminates under monomorphisation (E4243); List<T> stays clean
   [102_semantic_types]=2      # written-type assignments the set algebra refutes (E3111); reject by default
   [107_uninhabited_let]=2     # provably empty written intersections/negations (E3111); reject by default
@@ -231,7 +232,7 @@ done
 # exits 2 under --refuse (the loop above). Fixtures with a syntax, structure or
 # const-eval error are not listed: those stay errors by default.
 SOVEREIGN=(100_field_miss_struct 101_field_scalar 102_semantic_types 102_struct_literal_unknown
-  105_effect_row_undeclared 157_row_value_escape 159_row_latent_unannotated 161_clause_body_let 106_nonregular_type 107_uninhabited_let 108_set_intersect_reject 148_row_extra_labels_set 149_row_field_type_mismatch
+  105_effect_row_undeclared 157_row_value_escape 159_row_latent_unannotated 161_clause_body_let 162_paren_row_fmt 106_nonregular_type 107_uninhabited_let 108_set_intersect_reject 148_row_extra_labels_set 149_row_field_type_mismatch
   153_row_width_up 154_row_width_down 156_row_order_type_mismatch
   113_set_negation_reject 132_struct_lit_fields 134_struct_pattern_field 40_interval_divzero
   82_symexe_paths 87_ownership 88_handlers 94_strata 95_mu 98_ownership_gate

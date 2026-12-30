@@ -1,0 +1,13 @@
+-- A paren-form declaration with an effect row (`fn f(x) -> R ! [IO]`). The
+-- formatter used to drop the row on print, so a formatted copy compiled with
+-- the effect erased. The row is checked here: a pure caller is E3290 (W3290 by
+-- default). The formatter gate (tests/fmt) reparses this file and expects the
+-- same row after printing.
+fn io_op(_n : i64) -> () ! [IO]
+    ()
+
+fn caller : () -> () ! []
+  | () -> io_op(1i64)
+
+fn main : () -> () ! []
+  | () -> ()

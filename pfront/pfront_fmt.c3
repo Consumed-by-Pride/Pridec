@@ -2271,6 +2271,15 @@ fn void decl(pfront_fmt::Fmt* f, pfront_core::PNode* n)
                 }
                 fch(f, ')');
                 if (n.type_ann != null) { fstr(f, " -> "); wt(f, n.type_ann); }
+                // The paren form carries its effect row as a child N_TY_EFFECT_ROW
+                // (parse_fn_decl adds it after the return type). It must be printed:
+                // dropping it lets a formatted file compile with the effect erased.
+                for (usz i = 0; i < n.child_count; i++)
+                {
+                    if (n.children[i].kind != Nk.N_TY_EFFECT_ROW) { continue; }
+                    fstr(f, " ! ");
+                    wt(f, n.children[i]);
+                }
                 // The corpus paren-form body is ONE line: `fn f(n : i64)
                 // -> i64 { let x = n; { let y = 2; } return x; }`. Braced
                 // mode prints control flow the same way (`while c { ... }`).

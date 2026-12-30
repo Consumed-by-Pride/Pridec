@@ -340,6 +340,19 @@ named, tuple, function, array), cross-checked on every query the bridge already
 answers; (2) add record, option, and mu kinds to `TypeTable`; (3) move the
 remaining engine modules; (4) delete `TypeStore` and the bridge translation.
 
+*Stage 1 status (2027-01-01).* `pfront/theory_subtype_tt.c3` decides the
+core fragment over `TypeTable` nodes (`tt_subtype`: bottom, top, union,
+intersection, negation, primitives, closed rows). `SubtypeBridge.ask` runs it
+beside the engine on every query both translations accept and reports any
+disagreement; the answer used is still the engine's. The gate is
+`make test-subtype-tt` (`tests/subtype_tt/run.sh`). It compiles a stride-5
+sample of every ordered pair of set-type expressions over the primitive and
+closed-record pool with `--subtype-tt-diff`, and fails on any disagreement or
+on zero comparisons. Measured: 804 comparisons, 0 disagreements, 0 unknowns.
+The full stride-1 set (4,070 comparisons) also agrees. Mutation check: inverting `tt_subtype` makes the gate fail with 804
+disagreements. Stage 1 is not finished: it does not yet cover named, tuple,
+function, or array types. That extension is next.
+
 *Landed: `theory_subtype_engine` → `ObligationSet.solve_subtype`.*
 `pfront/pfront_subtypebridge.c3` (352 lines) translates `TypeTable` ids into
 `theory_setops::TypeStore` and asks `theory_subtype_engine::Engine.decide_le`.

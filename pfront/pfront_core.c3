@@ -906,6 +906,9 @@ fn void DiagBag.init(DiagBag* d)
 // (exit 2) for owners who want the compiler to enforce them. `--deny-leaks`
 // remains an explicit per-class opt-in and is honoured in either mode.
 bool g_theory_refuse = false;
+// --subtype-tt-diff: report every stage-1 differential comparison (theory_subtype_tt
+// vs the engine) on stdout. Off by default; mismatches print regardless.
+bool g_subtype_tt_diff = false;
 
 fn bool theory_refusal_code(int code)
 {

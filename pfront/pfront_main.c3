@@ -1409,6 +1409,7 @@ fn int main(String[] args)
         // either way, but only fails the build when the owner says so.
         else if (streq(a, "--deny-leaks"))   { deny_leaks = true; }
         else if (streq(a, "--refuse"))       { pfront_core::g_theory_refuse = true; }
+        else if (streq(a, "--subtype-tt-diff")) { pfront_core::g_subtype_tt_diff = true; }
         else if (streq(a, "--lint"))         { lint = true; }
         else if (streq(a, "--emit-ast"))     { emit_ast = true; }
         else if (streq(a, "--emit-sexp"))    { emit_ast = true; emit_sexp = true; }
