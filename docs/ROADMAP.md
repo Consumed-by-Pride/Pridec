@@ -327,6 +327,19 @@ union-find is `TypeTable`'s variable links. The remaining question is whether
 the engine should work on `TypeTable` nodes directly (a design change, not a
 fold), so this item needs a decision before code.
 
+Decision (user, 2026-12-31): the subtype engine decides directly over
+`TypeTable` nodes, and `TypeStore` is retired. Scope, measured: `TypeStore` is
+used by ten files (about 4,000 lines of engine, mu, record, and bidi code, with
+`theory_subtype.c3` and `theory_subtype_full.c3` at 1,600 and 1,000 lines).
+`TypeTable` already has the set kinds (`TY_TOP`, `TY_UNION`, `TY_INTERSECT`,
+`TY_NEGATION`). It lacks `ST_MU`, `ST_OPTION`, and a structural record kind.
+Staged plan, each stage verified against the current engine by differential
+testing before `TypeStore` is removed: (1) a decision procedure over `TypeTable`
+for the core fragment (bottom, top, union, intersection, negation, primitives,
+named, tuple, function, array), cross-checked on every query the bridge already
+answers; (2) add record, option, and mu kinds to `TypeTable`; (3) move the
+remaining engine modules; (4) delete `TypeStore` and the bridge translation.
+
 *Landed: `theory_subtype_engine` → `ObligationSet.solve_subtype`.*
 `pfront/pfront_subtypebridge.c3` (352 lines) translates `TypeTable` ids into
 `theory_setops::TypeStore` and asks `theory_subtype_engine::Engine.decide_le`.
