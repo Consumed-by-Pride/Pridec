@@ -316,8 +316,12 @@ decision, recorded by the inferencer and answered by the checker with E3705
 Item 1 progress: the effect row is part of a function type's identity in
 the `TypeTable` (slice 1), and a function value that performs effects its
 expected row omits is E3293 (slice 2; warning by default, error under
-`--refuse`). Row inference driven by the type IR (the rest of item 1) is still
-open. The open `let`-as-clause-body gap is recorded in THEORY.md §7.
+`--refuse`). Slice 3 reads a callee's inferred row (`TY_FN.eff`) in the row checker, so a call
+through an unannotated local is found (E3290 / W3290). The clause-body `let`
+gap found in slice 2 is closed: such a `let` is type-checked (fixture 161).
+Declaration typing now carries a parameter-list function's row to its type, and
+`() -> R` has zero parameters. Next: folding the subtype union-find into
+`TypeTable` (needs its definition first).
 
 *Landed: `theory_subtype_engine` → `ObligationSet.solve_subtype`.*
 `pfront/pfront_subtypebridge.c3` (352 lines) translates `TypeTable` ids into

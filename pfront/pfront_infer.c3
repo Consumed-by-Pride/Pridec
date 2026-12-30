@@ -865,6 +865,28 @@ fn void Inferencer.specialize_set_members(Inferencer* inf, int actual,
 
 // ── Declaration types ───────────────────────────────────────────────────────
 // The type of a declaration, computed once and cached in `type_slot`.
+// The row a declaration writes, interned, or 0 when it writes none. Two places
+// can hold it: the declaration itself (parameter-list form, `fn f(x) -> R ! [..]`)
+// or the function-type annotation (`fn f : T -> R ! [..]`). Aux 2 is the box
+// environment row, which is not the function's effect row.
+fn int Inferencer.decl_written_row(Inferencer* inf, Node* d)
+{
+    for (usz i = 0; i < d.child_count; i++)
+    {
+        Node* c = d.children[i];
+        if (c != null && c.kind == Nk.N_TY_EFFECT_ROW && c.p.aux != 2) { return inf.tt.row_of_node(c); }
+    }
+    if (d.type_ann != null)
+    {
+        for (usz i = 0; i < d.type_ann.child_count; i++)
+        {
+            Node* c = d.type_ann.children[i];
+            if (c != null && c.kind == Nk.N_TY_EFFECT_ROW && c.p.aux != 2) { return inf.tt.row_of_node(c); }
+        }
+    }
+    return 0;
+}
+
 fn int Inferencer.type_of_decl(Inferencer* inf, Node* d)
 {
     if (d == null) { return inf.tt.t_error; }
@@ -912,13 +934,15 @@ fn int Inferencer.type_of_decl(Inferencer* inf, Node* d)
                                                 : inf.tt.fresh_var(false);
                     np = np + 1;
                 }
-                if (np > 0 || d.type_ann == null)
-                {
-                    int ret = d.type_ann != null ? inf.map_type(d.type_ann)
-                                                 : inf.tt.fresh_var(false);
-                    result = inf.tt.mk_fn(&ps[0], np, ret);
-                }
-                else { result = inf.map_type(d.type_ann); }
+                // Always a function type, including `fn f() -> R`. The guard used
+                // to be `np > 0 || d.type_ann == null`, so a zero-parameter
+                // function with a written result typed as that result: calls
+                // gave a false W3100 and its row was unreachable. The written
+                // row belongs to the function's type, not only to its
+                // declaration, so it is passed through.
+                int ret = d.type_ann != null ? inf.map_type(d.type_ann)
+                                             : inf.tt.fresh_var(false);
+                result = inf.tt.mk_fn_eff(&ps[0], np, ret, inf.decl_written_row(d));
             }
         }
         case N_DECL_STRUCT:
@@ -1070,6 +1094,19 @@ fn int Inferencer.infer_inner(Inferencer* inf, Node* e)
         case N_STMT_DEFER:
         case N_STMT_ASSIGN:
         case N_STMT_COMPOUND_ASSIGN:
+            return inf.infer_stmt(e);
+
+        /*
+         A `let` written directly as a clause body (`| f -> let h : T = f`, with
+         no block) reaches here as the bare declaration. It fell to the default
+         arm, which never looked at its annotation, so `h : T` was unchecked:
+         an effect row in T was not compared with the value (E3293 missed), and
+         a wrong annotation was accepted. The block form already goes through
+         infer_stmt, so route the declaration kinds the same way.
+        */
+        case N_DECL_LET:
+        case N_DECL_CONST:
+        case N_DECL_STATIC:
             return inf.infer_stmt(e);
 
         /*

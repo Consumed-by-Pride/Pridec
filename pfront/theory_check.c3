@@ -79,6 +79,7 @@ import theory_quals;
 import theory_session;
 import theory_sct;
 import theory_defun;
+import pfront_types;
 
 alias Tk    = pfront_lex::TokenType;
 alias Node  = pfront_core::PNode;
@@ -540,6 +541,8 @@ struct TheoryPipeline
     theory_stage::PartialEvaluator* peval;
     theory_stage::ComptimeRunner* comptime;
     theory_rowinfer::RowInferencer* rowinfer;
+    // The inferencer's type table, handed to the row checker (TY_FN.eff).
+    pfront_types::TypeTable*        tt;
     theory_bidi::BidiChecker*     bidi;
     theory_irdlverify::IrdlVerifier* irdlv;
     theory_pglcert::PglCertifier* pglcert;
@@ -672,6 +675,7 @@ fn bool TheoryPipeline.init(TheoryPipeline* tp, Arena* a, pfront_core::DiagBag* 
     tp.peval.init(a, d, it, file);
     tp.comptime.init(tp.peval, d, file);
     tp.rowinfer.init(a, tp.handlers, d, it, file);
+    tp.rowinfer.tt = tp.tt;
     tp.bidi.init(a, tp.subtypes, d, it, file);
     tp.irdlv.init(d, it, file);
     tp.pglcert.init(d, it, file);

@@ -433,6 +433,43 @@ fn bool TypeTable.row_escapes(TypeTable* t, int actual, int expected)
     return false;
 }
 
+// The effect row a written N_TY_EFFECT_ROW node names, interned. This is the
+// one place a row's labels are read from the AST: the function-type mapper and
+// the declaration typing both call it, so a row cannot mean one thing in a
+// type and another on its declaration. Labels are name ids; `..r` is the open
+// tail. Returns 0 when the row cannot be represented (see intern_row).
+// Domain children of an N_TY_FN: its siblings other than the return constraint
+// and the effect row.
+fn usz fn_domain_count(Node* ty)
+{
+    usz n = 0;
+    for (usz i = 0; i < ty.child_count; i++)
+    {
+        Node* c = ty.children[i];
+        if (c == null || c.kind == Nk.N_TY_CONSTRAINT || c.kind == Nk.N_TY_EFFECT_ROW) { continue; }
+        n = n + 1;
+    }
+    return n;
+}
+
+fn int TypeTable.row_of_node(TypeTable* t, Node* row)
+{
+    uint[MAX_EFF_LABELS] labs;
+    usz nl = 0;
+    bool tail = false;
+    bool over = false;
+    for (usz k = 0; k < row.child_count; k++)
+    {
+        Node* el = row.children[k];
+        if (el == null || el.kind != Nk.N_TY_EFFECT_ELEM) { continue; }
+        if (el.p.aux == 1) { tail = true; continue; }
+        if (nl >= MAX_EFF_LABELS) { over = true; break; }
+        labs[nl] = el.name_id;
+        nl = nl + 1;
+    }
+    return t.intern_row(&labs[0], over ? MAX_EFF_LABELS + 1 : nl, tail);
+}
+
 fn int TypeTable.mk_named(TypeTable* t, Node* decl, uint name_id)
 {
     return t.intern(TyKind.TY_NAMED, 0, false, false, 0, decl, name_id, null, 0);
@@ -1661,6 +1698,12 @@ fn int TypeMapper.map(TypeMapper* m, Node* ty, int depth)
                     Node* c = ty.children[i];
                     // The return constraint and the effect row are siblings too.
                     if (c == null || c.kind == Nk.N_TY_CONSTRAINT || c.kind == Nk.N_TY_EFFECT_ROW) { continue; }
+                    // `() -> R` and `fn() -> R` write the empty domain as a unit
+                    // child (see the parser's B02 note). That is zero parameters,
+                    // the same arity `fn f() -> R` declares; counting it as one
+                    // unit parameter made a zero-argument function value
+                    // unassignable to a `() -> R` parameter (false W3102).
+                    if (c.kind == Nk.N_TY_UNIT && fn_domain_count(ty) == 1) { continue; }
                     params[np] = m.map(c, depth + 1);
                     np = np + 1;
                 }
@@ -1680,20 +1723,7 @@ fn int TypeMapper.map(TypeMapper* m, Node* ty, int depth)
             {
                 Node* row = ty.children[i];
                 if (row == null || row.kind != Nk.N_TY_EFFECT_ROW) { continue; }
-                uint[MAX_EFF_LABELS] labs;
-                usz nl = 0;
-                bool tail = false;
-                bool over = false;
-                for (usz k = 0; k < row.child_count; k++)
-                {
-                    Node* el = row.children[k];
-                    if (el == null || el.kind != Nk.N_TY_EFFECT_ELEM) { continue; }
-                    if (el.p.aux == 1) { tail = true; continue; }
-                    if (nl >= MAX_EFF_LABELS) { over = true; break; }
-                    labs[nl] = el.name_id;
-                    nl = nl + 1;
-                }
-                eff = m.tt.intern_row(&labs[0], over ? MAX_EFF_LABELS + 1 : nl, tail);
+                eff = m.tt.row_of_node(row);
                 break;
             }
             return m.tt.mk_fn_eff(&params[0], np, ret, eff);

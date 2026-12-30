@@ -41,6 +41,7 @@ import pfront_lex;
 import pfront_core;
 import theory_term;
 import theory_effects;
+import pfront_types;
 
 alias Tk    = pfront_lex::TokenType;
 alias Node  = pfront_core::PNode;
@@ -468,6 +469,11 @@ struct RowInferencer
     SchemeTable schemes;
     RowEnv      env;
 
+    // The inferencer's type table, when available (null otherwise). Set by the
+    // pipeline after init. Read only for TY_FN.eff: the row a function value's
+    // inferred type carries (see callee_type_row).
+    pfront_types::TypeTable*      tt;
+
     theory_effects::HandlerCheck* handlers;
     pfront_core::DiagBag*         diags;
     pfront_core::Interner*        interner;
@@ -611,6 +617,11 @@ fn int RowInferencer.infer(RowInferencer* ri, Node* e, int depth)
                     int latent = ri.latent_row(callee.resolved);
                     row = ri.store.union_rows(row, latent);
                 }
+                // The callee's inferred function type names its row even when
+                // no declaration does: `let f = g` or `ident(g)` calls f, and f
+                // has no written row of its own. Without this its effects were
+                // invisible to E3290 (see callee_type_row).
+                row = ri.store.union_rows(row, ri.callee_type_row(callee));
             }
             for (usz i = 1; i < e.child_count; i++)
             {
@@ -649,6 +660,29 @@ fn int RowInferencer.infer(RowInferencer* ri, Node* e, int depth)
             return row;
         }
     }
+}
+
+// The row a callee's inferred type carries, as a row of this store. Reads the
+// cached TypeId the inferencer left on the node (the same storage its
+// cached_type reads), follows the union-find to its root, and takes the labels
+// of a TY_FN whose row is written. An open tail is not followed (its labels are
+// the known part); an unwritten row contributes nothing, as latent_row does.
+fn int RowInferencer.callee_type_row(RowInferencer* ri, Node* callee)
+{
+    int row = ri.store.empty_row();
+    if (ri.tt == null || callee == null) { return row; }
+    if ((callee.flags & pfront_core::NF_TYPED) == 0) { return row; }
+    int ty = callee.type_slot != null ? (int)callee.type_slot.p.ival : callee.type_id;
+    int root = ri.tt.find(ty);
+    if (root <= 0) { return row; }
+    pfront_types::TyNode* tn = &ri.tt.nodes[root];
+    if (tn.kind != pfront_types::TyKind.TY_FN || tn.eff <= 0) { return row; }
+    pfront_types::EffRow* er = &ri.tt.eff_rows[tn.eff - 1];
+    for (usz i = 0; i < er.count; i++)
+    {
+        ri.store.add_label(row, er.labels[i]);
+    }
+    return row;
 }
 
 // The declared (latent) row of a function, or an open row when unwritten.

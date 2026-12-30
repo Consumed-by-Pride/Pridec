@@ -508,6 +508,9 @@ tests/pfront/155_row_nested_named.pie	0	0	0	0	0	0	0	0
 tests/pfront/156_row_order_type_mismatch.pie	0	0	0	0	0	0	0	0
 tests/pfront/157_row_value_escape.pie	1	0	0	0	0	0	0	0
 tests/pfront/158_row_value_ok.pie	3	0	0	0	0	0	0	0
+tests/pfront/159_row_latent_unannotated.pie	8	7	1	0	0	0	0	0
+tests/pfront/160_row_latent_declared.pie	8	7	1	0	0	0	0	0
+tests/pfront/161_clause_body_let.pie	0	0	0	0	0	0	0	0
 tests/pfront/16_cast_trunc.pie	0	0	0	0	0	0	0	0
 tests/pfront/17_recursion.pie	11	11	0	0	0	0	0	0
 tests/pfront/18_flow.pie	6	6	4	2	6	4	0	0

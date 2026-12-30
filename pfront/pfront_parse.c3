@@ -1459,6 +1459,16 @@ fn Node* Parser.parse_type_atom(Parser* p)
                 p.add(rw, ret);
                 p.add(fnty, rw);
             }
+            // The keyword form takes an effect row exactly as the arrow form
+            // does. Without this, `fn(i64) -> () ! [IO]` in a let annotation
+            // lost its row, and the `!` was read as a unary NOT: `let h : T =
+            // g` became `(! [IO]) = g`, an assignment. The formatter exposed
+            // it (it prints the row after the result type).
+            if (p.check(Tk.TOKEN_BANG))
+            {
+                Node* row = p.parse_effect_row();
+                if (row != null) { p.add(fnty, row); }
+            }
             return fnty;
         }
         case TOKEN_KW_TYPEOF:

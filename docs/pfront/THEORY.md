@@ -829,10 +829,35 @@ accepted shapes and expects nothing. The check needed the row to survive
 instantiation: `subst_tparams` rebuilt every callee signature with no row, so
 call-site parameters lost theirs.
 
-A limit found while testing this: a `let` written directly as a clause body
-(`| n -> let h : T = n`, with no block) is not type-checked at all, so its
-annotation is not checked. The same `let` inside a block is checked. This is
-pre-existing and is recorded as an open item, not fixed here.
+A `let` written directly as a clause body (`| n -> let h : T = n`, with no
+block) used to skip checking altogether: its annotation was never compared with
+the value, so a row in the annotation could not catch an escape, and a wrong
+annotation was accepted. The inferencer now routes the declaration kinds to the
+statement checker, as the block form already was. Fixture 161 is the escape
+through such a clause body.
+
+**Rows from inferred types (slice 3).** A call through a local with no written
+row (`let f = g`, or `ident(g)` returning a function) carries its row in the
+inferred type. `RowInferencer` read only declarations, so a pure function that
+called such a value was not flagged (E3290 missed). The row checker now also
+reads the callee's `TY_FN.eff` through the inferencer's `TypeTable`, which the
+pipeline passes in. Fixture 159 is the flagged call (W3290 by default, E3290 under
+`--refuse`); fixture 160 is the same call with the row declared, and is clean.
+
+Two declaration-typing faults surfaced on the way and are fixed. A
+parameter-list function's written row (`fn f(x) -> R ! [..]`) did not reach
+its function type, so passing it as a value was not checked. And `fn f() -> R`
+(no parameters) was typed as its result, not as a function, so calls gave a
+false W3100. `() -> R` in type syntax also read as one unit parameter, where
+`fn f() -> R` has none, so a zero-argument function value failed to match
+`() -> R` (false W3102). The domain now counts as zero parameters, the same
+arity the declaration has.
+
+The keyword function type (`fn(i64) -> () ! [IO]`) did not take its effect row
+in the parser. The row's `!` was read as a unary NOT, so `let h : T = g` became
+an assignment to `! [IO]`. The arrow form already read the row; the keyword
+form now does too. The formatter gate exposed it, because the printed row is
+the form it must re-parse.
 
 Three fixtures were corrected because their declared rows left out a callee's
 effect: `conformance/cases/248_union_field_write.pie` and

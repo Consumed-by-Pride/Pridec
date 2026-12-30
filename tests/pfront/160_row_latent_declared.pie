@@ -1,0 +1,12 @@
+-- The same flow with the row written where it belongs: `h` declares IO, so
+-- the inferred row of `f` is contained in what `h` promises. No finding.
+fn g(_n : i64) -> () ! [IO]
+    ()
+
+fn h : () -> () ! [IO]
+  | () ->
+    let f = g
+    f(1i64)
+
+fn main : () -> () ! [IO]
+  | () -> ()

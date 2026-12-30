@@ -826,6 +826,7 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
         bool theory_ok = false;
         if (tp != null && run_theory)
         {
+            tp.tt = tt;
             theory_ok = tp.init(arena, diags, it, path);
             if (theory_ok)
             {
