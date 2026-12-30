@@ -500,6 +500,12 @@ tests/pfront/148_row_extra_labels_set.pie	0	0	0	0	0	0	0	0
 tests/pfront/149_row_field_type_mismatch.pie	0	0	0	0	0	0	0	0
 tests/pfront/14_arity.pie	1	1	1	0	0	0	0	0
 tests/pfront/150_row_alias_shape.pie	0	0	0	0	0	0	0	0
+tests/pfront/151_row_label_order.pie	0	0	0	0	0	0	0	0
+tests/pfront/152_row_empty_source_wider.pie	0	0	0	0	0	0	0	0
+tests/pfront/153_row_width_up.pie	0	0	0	0	0	0	0	0
+tests/pfront/154_row_width_down.pie	0	0	0	0	0	0	0	0
+tests/pfront/155_row_nested_named.pie	0	0	0	0	0	0	0	0
+tests/pfront/156_row_order_type_mismatch.pie	0	0	0	0	0	0	0	0
 tests/pfront/16_cast_trunc.pie	0	0	0	0	0	0	0	0
 tests/pfront/17_recursion.pie	11	11	0	0	0	0	0	0
 tests/pfront/18_flow.pie	6	6	4	2	6	4	0	0

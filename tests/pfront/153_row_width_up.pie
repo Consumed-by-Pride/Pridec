@@ -1,0 +1,14 @@
+-- REJECTED under --strict-types, warning by default: a closed row is exact.
+-- `{ x : i64 }` is not a subtype of `{ x : i64, y : u8 }`, though every value
+-- of the first could be padded to the second. Closed rows are exact by design
+-- (THEORY.md §11): an extra or missing label is a different shape, so the set
+-- algebra refuses it. This is the widening direction; fixture 154 is the other.
+
+type Narrow = { x : i64 }
+type Wide = { x : i64, y : u8 }
+
+fn conv : Narrow -> Wide
+  | a -> a
+
+fn main : () -> () ! []
+  | () -> ()

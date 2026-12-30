@@ -1,0 +1,14 @@
+-- REJECTED under --strict-types, warning by default: the order-insensitivity of
+-- fixture 151 must not hide a real mismatch. `{ x : i64, y : u8 }` and
+-- `{ y : bool, x : i64 }` have different label types (`y` is a u8 in one and a
+-- bool in the other), so they share no value. Reordering the labels changes
+-- nothing; the field types still decide.
+
+type A = { x : i64, y : u8 }
+type B = { y : bool, x : i64 }
+
+fn conv : A -> B
+  | a -> a
+
+fn main : () -> () ! []
+  | () -> ()

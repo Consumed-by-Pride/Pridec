@@ -1,0 +1,13 @@
+-- ACCEPTED: a closed row whose field is uninhabited has no values, so it is a
+-- subtype of any row, even one with different labels. This extends fixture 146,
+-- where the labels agreed. `{ x : i64 ∩ u64, y : u8 }` is empty because its `x`
+-- is, so no value of it can reach the body. The conversion is vacuous.
+
+type Empty = { x : i64 ∩ u64, y : u8 }
+type Other = { x : u8 }
+
+fn conv : Empty -> Other
+  | e -> e
+
+fn main : () -> () ! []
+  | () -> ()

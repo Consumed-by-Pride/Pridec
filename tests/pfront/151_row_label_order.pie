@@ -1,0 +1,15 @@
+-- ACCEPTED: a closed row is a set of labelled fields, so the order the labels
+-- are written in is not part of its identity. `{ x, y }` and `{ y, x }` are
+-- one shape. Before this fixture the flat relation refused the pair (its row
+-- signature followed the written order), while the same pair was accepted
+-- whenever the query also had a set operator: the verdict depended on an
+-- unrelated `∩`. Both now share one canonical declaration.
+
+type Xy = { x : i64, y : u8 }
+type Yx = { y : u8, x : i64 }
+
+fn conv : Xy -> Yx
+  | a -> a
+
+fn main : () -> () ! []
+  | () -> ()

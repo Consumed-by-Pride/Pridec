@@ -1,0 +1,16 @@
+-- ACCEPTED: a field that is itself a row is compared as a row. `Inner` and
+-- `InnerN` are named closed rows whose `x` fields are the same values (a set
+-- operator adds nothing to an i64 that is not a bool). The outer rows are
+-- therefore equal in shape and in value. Nested inline `{ p : { ... } }` is
+-- not in the grammar yet (E3003), so the nesting is through names.
+
+type Inner = { x : i64 }
+type InnerN = { x : i64 ∩ ¬bool }
+type Outer = { p : Inner }
+type OuterN = { p : InnerN }
+
+fn conv : Outer -> OuterN
+  | a -> a
+
+fn main : () -> () ! []
+  | () -> ()

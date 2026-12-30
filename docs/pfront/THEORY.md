@@ -1122,5 +1122,31 @@ full-suite run before commit:
    carries every primitive name, reads an alias through its target, and a row
    whose signature reaches the buffer cap gets its own declaration. The buffer
    is 4096 bytes. Nominal structs were never affected.
-3. Decide closed-row subtyping with the engine and fixture the verdicts,
-   including the change a closed row with extra labels makes.
+3. Done. Closed-row subtyping verdicts, each fixed (146 to 156):
+   - **Labels are a set.** The order a row is written in is not part of its
+     identity: `{ x : i64, y : u8 }` and `{ y : u8, x : i64 }` are one shape.
+     The resolver takes the fields in name-id order for both the signature and
+     the declaration, so `structural_named` gives the same arguments for both.
+     The engine's records were already sorted (`mk_record`), so this closes a
+     disagreement, not a gap in the engine. Before the change the flat relation
+     refused the reordered pair, while the engine accepted it whenever the query
+     had a set operator, so the verdict depended on an unrelated `∩`. Fixture 151.
+     Layout is per declaration (`air4_emit`: offsets follow declaration order,
+     access is by name), so a shared declaration is one layout. A row whose
+     fields exceed 256 keeps its written order and is never shared.
+   - **Closed rows are exact.** A label that is added or dropped is a different
+     shape, not a width subtype: `{ x } <: { x, y }` and `{ x, y } <: { x }` are
+     both refused under `--strict-types` and warned by default (fixtures 153,
+     154). This is a design choice, not a consequence of the engine. Width
+     subtyping would be a language decision with its own fixtures; it is not
+     implemented. Open rows (`..`) are the place for an unspecified tail.
+   - **An empty row is a subtype of any row.** When a field is uninhabited the
+     whole row is empty, so the conversion is vacuous, even if the labels differ
+     (fixture 152; fixture 146 is the same rule with equal labels).
+   - **A set-equal field is accepted** (fixture 147), and **a field that names a
+     row is compared as a row**, through a name (fixture 155). Inline nested
+     rows are not in the grammar yet (E3003).
+   - **Reordering does not hide a type mismatch** (fixture 156).
+   The numeric gate (`numeric_ok`) is unchanged: a query with no set operator
+   still goes through the flat relation alone, so a numeric-only query with a
+   mismatch is refused by the flat relation, not the engine.

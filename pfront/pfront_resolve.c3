@@ -1337,9 +1337,32 @@ fn void Resolver.resolve_type(Resolver* r, Node* t)
             // `{ x : i64 }` are different parameters and never share a decl.
             char[4096] kb; usz kn = 0;
             if ((t.flags & pfront_core::NF_OPENROW) != 0 && kn + 1 < 4000) { kb[kn] = '.'; kn++; kb[kn] = '.'; kn++; }
-            for (usz i = 0; i < t.child_count && kn < 4000; i++)
+            // Field order is not part of a row's identity: `{ x, y }` and
+            // `{ y, x }` are one shape (the engine's records are sorted by name
+            // too). Signature and declaration both take the fields in name-id
+            // order, so their arguments line up. Past 256 fields the order is
+            // left as written and the row is never shared.
+            usz[256] ord;
+            usz nord = 0;
+            bool ordered = true;
+            for (usz i = 0; i < t.child_count; i++)
             {
-                Node* f = t.children[i];
+                if (t.children[i] == null) { continue; }
+                if (nord >= 256) { ordered = false; break; }
+                usz j = nord;
+                while (j > 0 && t.children[ord[j - 1]].name_id > t.children[i].name_id)
+                {
+                    ord[j] = ord[j - 1];
+                    j--;
+                }
+                ord[j] = i;
+                nord++;
+            }
+            usz total = ordered ? nord : t.child_count;
+            for (usz q = 0; q < total && kn < 4000; q++)
+            {
+                usz ix = ordered ? ord[q] : q;
+                Node* f = t.children[ix];
                 if (f == null) { continue; }
                 char* fnm = r.interner.text(f.name_id);
                 for (usz j = 0; fnm != null && fnm[j] != 0 && kn < 4000; j++) { kb[kn] = fnm[j]; kn++; }
@@ -1351,7 +1374,7 @@ fn void Resolver.resolve_type(Resolver* r, Node* t)
             // A signature that reached the buffer cap is incomplete, so two
             // different rows could agree on its prefix. Such a row gets its own
             // declaration and is never shared.
-            bool shareable = kn < 3990;
+            bool shareable = kn < 3990 && ordered;
             // already synthesized for this shape?
             PNode* decl = null;
             for (usz i = 0; shareable && i < pfront_core::g_anon_n; i++)
@@ -1366,9 +1389,10 @@ fn void Resolver.resolve_type(Resolver* r, Node* t)
                 decl.name_id = r.interner.intern(&kb[0], kn);
                 decl.flags = decl.flags | pfront_core::NF_STRUCTURAL;
                 decl.flags = decl.flags | (t.flags & pfront_core::NF_OPENROW);
-                for (usz i = 0; i < t.child_count; i++)
+                for (usz q = 0; q < total; q++)
                 {
-                    Node* f = t.children[i];
+                    usz ix = ordered ? ord[q] : q;
+                    Node* f = t.children[ix];
                     if (f == null || f.kind != Nk.N_DECL_FIELD) { continue; }
                     Node* fc = r.arena.node(Nk.N_DECL_FIELD, f.line, f.col);
                     if (fc == null) { continue; }

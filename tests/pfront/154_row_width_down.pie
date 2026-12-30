@@ -1,0 +1,13 @@
+-- REJECTED under --strict-types, warning by default: the other direction of
+-- fixture 153. A closed row with an extra label `{ x : i64, y : u8 }` is not a
+-- subtype of `{ x : i64 }`. Closed rows are exact (THEORY.md §11), so dropping
+-- a label is a shape change, not a narrowing.
+
+type Wide = { x : i64, y : u8 }
+type Narrow = { x : i64 }
+
+fn conv : Wide -> Narrow
+  | a -> a
+
+fn main : () -> () ! []
+  | () -> ()
