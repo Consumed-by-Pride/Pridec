@@ -2957,6 +2957,110 @@ int main() {
                                              std::to_string(n) + "\n" + write(named_optimized));
             ++cases;
         }
+        // AIR strength reduction: a literal power of two multiplies as a shift.
+        // The oracle sweeps the operands at their width, so the wrap is checked.
+        {
+            struct Case {
+                const char* source;
+                const char* width;
+                size_t shifts;
+            };
+            const std::vector<Case> cases_ = {
+                {"air 4.0;module @m{def @f(%x:i64,%y:i64)->i64 as ^r{"
+                 "let %a = mul(%x, 8:i64); let %b = mul(16:i64, %y); "
+                 "let %c = add(%a, %b); <%c | ^r>}}",
+                 "i64", 2},
+                // i8: 128 is 2^7, the top bit; the product wraps.
+                {"air 4.0;module @m{def @f(%x:i8,%y:i8)->i8 as ^r{"
+                 "let %a = mul(%x, 128:i8); let %b = mul(%y, 2:i8); "
+                 "let %c = add(%a, %b); <%c | ^r>}}",
+                 "i8", 2},
+            };
+            for (const auto& c : cases_) {
+                auto before = read(c.source);
+                verify(before);
+                auto after = before;
+                auto report = optimize_air(after, OptimizeBudget{.shift_powers = true});
+                verify(after);
+                if (report.strength != c.shifts || count_op(after, "@f", "mul") != 0 ||
+                    count_op(after, "@f", "shl") != c.shifts)
+                    throw std::runtime_error("strength: expected " + std::to_string(c.shifts) +
+                                             " shl\n" + write(after));
+                const bool narrow = std::string(c.width) == "i8";
+                const uint64_t top = narrow ? 255 : 1000;
+                for (uint64_t x = 0; x <= top; x += narrow ? 1 : 37)
+                    for (uint64_t y = 0; y <= top; y += narrow ? 3 : 41) {
+                        if (result(before, {x, y}) != result(after, {x, y}))
+                            throw std::runtime_error("strength: observation changed\n" + write(after));
+                        ++checks;
+                    }
+                // Default options keep the multiply (the shift is an opt-in trade).
+                auto off = before;
+                auto off_report = optimize_air(off);
+                if (off_report.strength || count_op(off, "@f", "shl") != 0)
+                    throw std::runtime_error("strength: rewritten without shift_powers");
+                // A literal of 3 is not a power of two: the multiply stays.
+                auto kept = read("air 4.0;module @m{def @f(%x:i64)->i64 as ^r{"
+                                 "let %a = mul(%x, 3:i64); <%a | ^r>}}");
+                auto kept_after = kept;
+                auto kept_report = optimize_air(kept_after, OptimizeBudget{.shift_powers = true});
+                if (kept_report.strength || count_op(kept_after, "@f", "mul") != 1)
+                    throw std::runtime_error("strength: a non-power-of-two was rewritten");
+                ++cases;
+            }
+        }
+        // AIR if-conversion, opt-in with convert_select: both arms cut to the
+        // exit with pure bindings, so the branch becomes one select.
+        {
+            const std::string diamond =
+                "air 4.0;module @m{def @f(%x:i64)->i64 as ^r{"
+                "let %c = slt(%x, 0:i64); if %c {let %a = sub(0:i64, %x); <%a | ^r>} "
+                "else {let %b = mul(%x, 3:i64); let %d = add(%b, 1:i64); <%d | ^r>}}}";
+            auto original = read(diamond);
+            verify(original);
+            auto converted = original;
+            auto report = optimize_air(converted, OptimizeBudget{.convert_select = true});
+            verify(converted);
+            if (report.ifselects != 1 || count_op(converted, "@f", "select") != 1 ||
+                count_blocks(converted, "@f") != 1)
+                throw std::runtime_error("if-select: the diamond was not converted\n" + write(converted));
+            const std::vector<uint64_t> probes = {0, 1, 2, 77, 1ull << 62, ~0ull, ~0ull - 5,
+                                                  0x8000000000000000ull, 0x7fffffffffffffffull};
+            for (uint64_t x : probes) {
+                if (result(original, {x}) != result(converted, {x}))
+                    throw std::runtime_error("if-select: observation changed at " + std::to_string(x) +
+                                             "\n" + write(converted));
+                ++checks;
+            }
+            // Default options: the same program is left as a branch.
+            auto plain = original;
+            auto plain_report = optimize_air(plain);
+            if (plain_report.ifselects || count_op(plain, "@f", "select") != 0 || count_blocks(plain, "@f") < 3)
+                throw std::runtime_error("if-select: converted without convert_select");
+            // An arm that cuts to a join is not a leaf of the exit: kept.
+            auto join_arm = read(
+                "air 4.0;module @m{def @f(%x:i64)->i64 as ^r{"
+                "join ^k(%v:i64) {<%v | ^r>} in {"
+                "let %c = slt(%x, 0:i64); if %c {let %a = sub(0:i64, %x); <%a | ^k>} "
+                "else {<%x | ^k>}}}}");
+            verify(join_arm);
+            auto join_after = join_arm;
+            auto join_report = optimize_air(join_after, OptimizeBudget{.convert_select = true});
+            if (join_report.ifselects || count_op(join_after, "@f", "select") != 0)
+                throw std::runtime_error("if-select: converted an arm that cuts to a join");
+            // Too many speculated bindings: the arms run only on their own branch.
+            auto heavy = read(
+                "air 4.0;module @m{def @f(%x:i64)->i64 as ^r{"
+                "let %c = slt(%x, 0:i64); if %c {let %a = sub(0:i64, %x); let %b = mul(%a, 3:i64); "
+                "let %e = add(%b, 5:i64); let %g = mul(%e, %e); <%g | ^r>} "
+                "else {let %h = mul(%x, 7:i64); let %i = add(%h, 9:i64); <%i | ^r>}}}");
+            verify(heavy);
+            auto heavy_after = heavy;
+            auto heavy_report = optimize_air(heavy_after, OptimizeBudget{.convert_select = true});
+            if (heavy_report.ifselects || count_op(heavy_after, "@f", "select") != 0)
+                throw std::runtime_error("if-select: speculated more than the limit");
+            ++cases;
+        }
         // The reference examples survive the pass.
         for (std::string name : {"tick", "guard", "sum"}) {
             std::ifstream in("../LAIR/examples/" + name + ".lair");

@@ -28,6 +28,10 @@ struct OptimizeBudget {
     bool no_egraph = false; // skip the per-block e-graph stage (LAIR)
     bool no_hoist = false;  // skip loop-invariant motion (LAIR)
     bool no_scale = false;  // skip scaled-address folding (LAIR, C4)
+    // Multiply by a literal power of two as a shift (AIR, opt-in): it is a
+    // size trade, since the LAIR address-scaling and multiply reassociation
+    // rules match `mul` and do not match `shl` (corpus gate: 52 files rose).
+    bool shift_powers = false;
     // C13's conversion is the one pass here that TRADES size for control flow:
     // each converted branch adds a `select` binding, and the corpus gate
     // (tests/opt) forbids an optimized file that outgrows either its own
@@ -36,7 +40,7 @@ struct OptimizeBudget {
     // it stays opt-in until the owner decides that trade in the gate (or a
     // branch-count floor lands). Off by default, so the default pipeline is
     // unchanged; `AIR/tests/optimize.cpp` turns it on and proves it.
-    bool convert_select = false; // branch-to-select conversion (LAIR, opt-in)
+    bool convert_select = false; // branch-to-select conversion (LAIR and AIR, opt-in)
     bool no_inline = false;      // skip inlining of one-binding callees (LAIR, C14)
     bool no_factor = false;      // skip distributive factoring (LAIR, C15)
     // C17's split is the one pass here that spends SIZE on purpose: an
@@ -83,6 +87,8 @@ struct OptimizeReport {
     size_t selected = 0;    // branches replaced by a select on their join (C13)
     size_t inlined = 0;     // calls replaced by their callee's body (C14)
     size_t distributed = 0; // mul(a,k)+mul(b,k) turned into mul(a+b,k) (C15)
+    size_t strength = 0;    // AIR: mul by a literal power of two rewritten as shl
+    size_t ifselects = 0;   // AIR: ifs whose pure arms were hoisted into a select
     size_t split = 0;       // reduction loops split over two accumulators (C17)
 };
 // Optimizes a verified or unverified LAIR module. On success the input is

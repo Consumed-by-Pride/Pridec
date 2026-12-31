@@ -1,5 +1,6 @@
 #include "optimize.hpp"
 #include <algorithm>
+#include <bit>
 #include <charconv>
 #include <map>
 #include <optional>
@@ -380,6 +381,120 @@ void collect_conv_operands(const Function& f, size_t block_index,
     }
 }
 
+// Multiplication by a literal power of two is a left shift: x * 2^k and
+// x << k have the same bit pattern modulo 2^width. The shift is written in
+// place, before the generic simplification, so later passes see the shift.
+// A literal of 1 is left to simplify (it is the identity), and 2^width masks
+// to zero, which simplify folds.
+bool compact(Function& function, Meter& meter);
+
+bool strength_reduce(Binding& binding, Meter& meter) {
+    if (binding.op != "mul" || binding.args.size() != 2 || binding.width < 2 ||
+        binding.width > 64 || is_float_width(binding.width))
+        return false;
+    for (size_t side = 0; side < 2; ++side) {
+        const Value factor = binding.args[side];
+        const Value base = binding.args[1 - side];
+        if (!literal(factor) || literal(base))
+            continue;
+        uint64_t number = bits(factor) & mask(binding.width);
+        if (number == 0 || (number & (number - 1)) != 0)
+            continue;
+        const unsigned shift = static_cast<unsigned>(std::countr_zero(number));
+        if (shift == 0 || shift >= binding.width)
+            continue;
+        if (!meter.charge())
+            return false;
+        binding.args = {base, constant(binding, shift)};
+        binding.op = "shl";
+        return true;
+    }
+    return false;
+}
+
+// Speculating a binding is sound only when it cannot trap, read memory or
+// depend on control: integer arithmetic, comparisons and bit operations.
+bool speculable(const Binding& binding) {
+    static const std::set<string> ops{"add", "sub", "mul", "eq", "ult", "slt",
+                                      "and", "or",  "xor", "shl", "sar", "shr"};
+    return ops.count(binding.op) != 0 && binding.args.size() == 2 &&
+           binding.extras.empty() && binding.width >= 1 && binding.width <= 64;
+}
+
+// If-conversion in AIR (a size trade, so it is gated by convert_select like the
+// LAIR conversion): `if c { <pure>; ⟨a | ^exit⟩ } else { <pure>; ⟨b | ^exit⟩ }`
+// becomes the two arms' pure bindings hoisted above the branch and one cut,
+// `⟨select(c, a, b) | ^exit⟩`. Both alternatives are computed either way, so
+// only a few speculable bindings are hoisted, and only when both arms are
+// leaves that cut to this function's own exit with the function's result.
+bool if_select(Function& function, OptimizeReport& report, Meter& meter) {
+    constexpr size_t kMaxSpeculated = 4;
+    std::map<string, size_t> defs;
+    for (const auto& p : function.params)
+        ++defs[p.name];
+    for (const auto& b : function.blocks) {
+        for (const auto& p : b.params)
+            ++defs[p.name];
+        for (const auto& inst : b.bindings) {
+            ++defs[inst.name];
+            for (const auto& extra : inst.extras)
+                ++defs[extra];
+        }
+    }
+    size_t serial = 0;
+    for (size_t i = 0; i < function.blocks.size(); ++i) {
+        if (function.blocks[i].end.kind != Kind::If)
+            continue;
+        if (!meter.charge())
+            return false;
+        const size_t yes = function.blocks[i].end.first;
+        const size_t no = function.blocks[i].end.second;
+        if (yes == no || yes >= function.blocks.size() || no >= function.blocks.size() ||
+            yes == i || no == i)
+            continue;
+        auto arm_ok = [&](const Block& arm) {
+            if (!arm.params.empty() || arm.end.kind != Kind::Cut || arm.end.dest != function.exit)
+                return false;
+            for (const auto& inst : arm.bindings)
+                if (!speculable(inst) || defs[inst.name] != 1)
+                    return false;
+            return true;
+        };
+        const Block& arm_yes = function.blocks[yes];
+        const Block& arm_no = function.blocks[no];
+        if (!arm_ok(arm_yes) || !arm_ok(arm_no))
+            continue;
+        if (arm_yes.bindings.size() + arm_no.bindings.size() > kMaxSpeculated)
+            continue;
+        if (!meter.charge(2))
+            return false;
+        string name;
+        do {
+            name = "%air4_sel_" + std::to_string(serial++);
+        } while (defs.count(name) != 0);
+        defs[name] = 1;
+        Block& block = function.blocks[i];
+        Binding choice;
+        choice.at = block.end.at;
+        choice.name = name;
+        choice.op = "select";
+        choice.args = {block.end.value, arm_yes.end.value, arm_no.end.value};
+        choice.width = function.result;
+        block.bindings.insert(block.bindings.end(), arm_yes.bindings.begin(), arm_yes.bindings.end());
+        block.bindings.insert(block.bindings.end(), arm_no.bindings.begin(), arm_no.bindings.end());
+        block.bindings.push_back(std::move(choice));
+        block.end.kind = Kind::Cut;
+        block.end.value = Value{block.end.at, name, function.result};
+        block.end.dest = function.exit;
+        block.end.first = 0;
+        block.end.second = 0;
+        block.end.edges.clear();
+        block.end.params.clear();
+        ++report.ifselects;
+    }
+    return compact(function, meter);
+}
+
 bool transform(Function& function, size_t block_index, Scope scope, Meter& meter,
                OptimizeReport& report) {
     if (!meter.charge())
@@ -406,6 +521,10 @@ bool transform(Function& function, size_t block_index, Scope scope, Meter& meter
         }
         if (reassociate(kept, binding, meter))
             ++report.reassociated;
+        if (meter.report.exhausted)
+            return false;
+        if (meter.limit.shift_powers && strength_reduce(binding, meter))
+            ++report.strength;
         if (meter.report.exhausted)
             return false;
         bool erase_ok = conv_complete && !conv_operands.count(binding.name);
@@ -1739,7 +1858,8 @@ OptimizeReport optimize_air(Module& air, OptimizeBudget allowance) {
         if (function.blocks.empty())
             throw std::logic_error("verified AIR function has no body");
         std::set<string> escaped;
-        if (!transform(function, 0, {}, meter, report) ||
+        if ((allowance.convert_select && !if_select(function, report, meter)) ||
+            !transform(function, 0, {}, meter, report) ||
             (!allowance.no_cut && !cut_elim(function, report, meter)) ||
             (!allowance.no_trap && !reduce_constant_ifs(function, report, meter)) ||
             !devirt(report, signatures, function, 0, {}, escaped, meter) ||
@@ -1760,7 +1880,7 @@ OptimizeReport optimize_air(Module& air, OptimizeBudget allowance) {
                      report.reassociated || report.forwarded || report.beta ||
                      report.joinparams || report.deadjoins || report.scheduled ||
                      report.branches || report.traps || report.merged ||
-                     report.factored;
+                     report.factored || report.strength || report.ifselects;
     if (report.changed)
         air = std::move(candidate);
     return report;
