@@ -109,7 +109,9 @@ declare -A EXPECT=(
   [162_paren_row_fmt]=1  # a paren-form declaration's row is kept by the formatter and enforced (E3290 / W3290)
   [106_nonregular_type]=1     # non-regular generic recursion never terminates under monomorphisation (E4243); List<T> stays clean
   [102_semantic_types]=2      # written-type assignments the set algebra refutes (E3111); reject by default
-  [107_uninhabited_let]=2     # provably empty written intersections/negations (E3111); reject by default
+  [107_uninhabited_let]=3     # provably empty written intersections/negations (E3111); reject by default.
+                               # The third is ¬(*i32 ∪ i32) ∩ i32: the engine could not translate the
+                               # pointer complement and skipped it; the TypeTable procedure refutes it directly.
   [146_row_empty_field]=0     # closed row with an uninhabited field <: any row with the same labels (engine, via ST_RECORD)
   [147_row_nonempty_field]=0  # {x : i32} and {x : i32 ∩ ¬bool} are the same values: accepted (engine)
   [150_row_alias_shape]=0     # an alias inside a row is its target: { x : Al } is { x : i64 }
