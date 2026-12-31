@@ -110,6 +110,7 @@ declare -A EXPECT=(
   [163_row_open_tail]=0     # an open tail (`..`, named and anonymous) in a written row covers
   [164_diag_labels]=1       # field miss (E3104) refuses by default; the label and the fix are
                             # rendered with it (see diag_rich below)
+                            # rendered with it (see diag_rich below)
                             # any superset: the signature check reads the interned EffRow,
                             # whose open flag is part of its identity
   [106_nonregular_type]=1     # non-regular generic recursion never terminates under monomorphisation (E4243); List<T> stays clean
@@ -245,7 +246,7 @@ done
 # exits 2 under --refuse (the loop above). Fixtures with a syntax, structure or
 # const-eval error are not listed: those stay errors by default.
 SOVEREIGN=(100_field_miss_struct 101_field_scalar 102_semantic_types 102_struct_literal_unknown
-  105_effect_row_undeclared 157_row_value_escape 159_row_latent_unannotated 161_clause_body_let 162_paren_row_fmt 163_row_open_tail 106_nonregular_type 164_diag_labels 107_uninhabited_let 108_set_intersect_reject 148_row_extra_labels_set 149_row_field_type_mismatch
+  105_effect_row_undeclared 157_row_value_escape 159_row_latent_unannotated 161_clause_body_let 162_paren_row_fmt 163_row_open_tail 106_nonregular_type 164_diag_labels 165_attr_check 107_uninhabited_let 108_set_intersect_reject 148_row_extra_labels_set 149_row_field_type_mismatch
   153_row_width_up 154_row_width_down 156_row_order_type_mismatch
   113_set_negation_reject 132_struct_lit_fields 134_struct_pattern_field 40_interval_divzero
   82_symexe_paths 87_ownership 88_handlers 94_strata 95_mu 98_ownership_gate
@@ -2268,6 +2269,25 @@ if [ $fix_ok = 1 ]; then
   pass=$((pass+1)); printf '  PASS  %-26s (2 edits land; fixed file recompiles clean)\n' "fix_apply"
 else
   fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "fix_apply" "$fix_why"
+fi
+
+# Phase 3c: attributes are validated against the known set. Unknown names are
+# lint advice (W4280); a known name that cannot be honoured is a default
+# warning -- wrong declaration kind (W4281), wrong argument shape (W4282),
+# duplicate on one declaration (W4283). The valid forms (#extern("sym"), #cc(c)
+# on functions, #align(64) on a struct) are silent -- stdlib's own uses must
+# stay clean, which the stdlib gate's unchanged floor pins.
+attr165=$("$BIN" tests/pfront/165_attr_check.pie -I stdlib -I . --lint 2>&1)
+attr_ok=1; attr_why=""
+echo "$attr165" | grep -q 'unknown attribute `#frobnicate`' || { attr_ok=0; attr_why="$attr_why unknown not advised"; }
+echo "$attr165" | grep -q 'W4281.*#packed.*does not apply' || { attr_ok=0; attr_why="$attr_why kind check missing"; }
+echo "$attr165" | grep -q 'W4282.*#packed.*takes no argument' || { attr_ok=0; attr_why="$attr_why shape check missing"; }
+echo "$attr165" | grep -q 'W4283.*duplicate attribute `#inline`' || { attr_ok=0; attr_why="$attr_why duplicate check missing"; }
+echo "$attr165" | grep -Eq 'attributes +: 5 attached, 1 unknown \(lint\), 2 misuse, 1 duplicates' || { attr_ok=0; attr_why="$attr_why report wrong"; }
+if [ $attr_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (unknown advised; kind/shape/dup warned; valid forms silent)\n' "attr_check"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "attr_check" "$attr_why"
 fi
 
 # Set-algebra types are first-class in inference, not merely analyzed by the

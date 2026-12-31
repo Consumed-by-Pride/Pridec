@@ -1,0 +1,20 @@
+-- Attributes are validated against the known set (spec §9). An unknown name
+-- is lint advice (W4280, --lint only); a KNOWN name that cannot be honoured
+-- is a default warning: wrong kind of declaration (W4281), wrong argument
+-- shape (W4282), duplicate on one declaration (W4283). The valid forms --
+-- #extern("sym") and #cc(c) on functions, #align(64) on a struct -- are
+-- silent here, exactly as they are in stdlib and the emit-api tests.
+#inline
+fn f : () -> ()   #inline
+  | () -> ()
+
+#packed(3)
+fn g : () -> ()
+  | () -> ()
+
+#align(64)
+struct CacheLine { data : i64 }
+
+#frobnicate(1)
+fn h : () -> ()
+  | () -> ()

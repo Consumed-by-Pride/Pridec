@@ -45,6 +45,7 @@ import theory_egraph;
 import theory_rwsite;
 import theory_stage;
 import theory_rowinfer;
+import pfront_attr;
 import theory_bidi;
 import theory_irdlverify;
 import theory_pglcert;
@@ -559,6 +560,7 @@ struct TheoryPipeline
     theory_stage::PartialEvaluator* peval;
     theory_stage::ComptimeRunner* comptime;
     theory_rowinfer::RowInferencer* rowinfer;
+    pfront_attr::AttrChecker* attrck;
     // The inferencer's type table, handed to the row checker (TY_FN.eff).
     pfront_types::TypeTable*        tt;
     theory_bidi::BidiChecker*     bidi;
@@ -647,6 +649,7 @@ fn bool TheoryPipeline.init(TheoryPipeline* tp, Arena* a, pfront_core::DiagBag* 
     tp.peval = (theory_stage::PartialEvaluator*)malloc(theory_stage::PartialEvaluator::size);
     tp.comptime = (theory_stage::ComptimeRunner*)malloc(theory_stage::ComptimeRunner::size);
     tp.rowinfer = (theory_rowinfer::RowInferencer*)malloc(theory_rowinfer::RowInferencer::size);
+    tp.attrck = (pfront_attr::AttrChecker*)malloc(pfront_attr::AttrChecker::size);
     tp.bidi = (theory_bidi::BidiChecker*)malloc(theory_bidi::BidiChecker::size);
     tp.irdlv = (theory_irdlverify::IrdlVerifier*)malloc(theory_irdlverify::IrdlVerifier::size);
     tp.pglcert = (theory_pglcert::PglCertifier*)malloc(theory_pglcert::PglCertifier::size);
@@ -690,6 +693,7 @@ fn bool TheoryPipeline.init(TheoryPipeline* tp, Arena* a, pfront_core::DiagBag* 
     tp.peval.init(a, d, it, file);
     tp.comptime.init(tp.peval, d, file);
     tp.rowinfer.init(a, tp.handlers, d, it, file);
+    tp.attrck.init(d, file);
     tp.rowinfer.tt = tp.tt;
     tp.bidi.init(a, tp.subtypes, d, it, file);
     tp.irdlv.init(d, it, file);
@@ -789,6 +793,7 @@ fn void TheoryPipeline.destroy(TheoryPipeline* tp)
     if (tp.peval != null) { free((void*)tp.peval); }
     if (tp.comptime != null) { free((void*)tp.comptime); }
     if (tp.rowinfer != null) { free((void*)tp.rowinfer); }
+    if (tp.attrck != null) { free((void*)tp.attrck); }
     if (tp.bidi != null) { free((void*)tp.bidi); }
     if (tp.irdlv != null) { tp.irdlv.destroy(); free((void*)tp.irdlv); }
     if (tp.pglcert != null) { free((void*)tp.pglcert); }
@@ -965,6 +970,12 @@ fn Node* TheoryPipeline.run(TheoryPipeline* tp, Node* root)
     tp.rowinfer.strict = tp.strict_sorts;
     tp.rowinfer.run(root);
     t0 = tp.tick("rowinfer", t0);
+    tp.passes_run = tp.passes_run + 1;
+
+    // 2f-attr. The attribute system's known-set check: unknown names are lint
+    // advice, known names that cannot be honoured are default warnings.
+    tp.attrck.run(root);
+    t0 = tp.tick("attrck", t0);
     tp.passes_run = tp.passes_run + 1;
 
     // Snapshot before any transformation, so the diff can localise a bug to
@@ -1201,6 +1212,7 @@ fn void TheoryPipeline.report(TheoryPipeline* tp)
     tp.gradual.summary();
     tp.bidi.report();
     tp.rowinfer.report();
+    tp.attrck.report();
     tp.peval.report();
     tp.comptime.report();
     tp.saturator.report();

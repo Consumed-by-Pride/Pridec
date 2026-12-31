@@ -856,6 +856,24 @@ printer's output; use `-o`.**
 carry them to AIR. The `#extern`/`#cc`/`#packed` cases already work ad hoc —
 make the mechanism real.
 
+*Landed (2026-12-31): the known set and the validation.* `pfront_attr.c3`
+holds the spec-§9 table — `extern` (string arg; fns, globals), `cc`
+(identifier arg; fns), `align` (integer; structs/unions), `packed`, `inline`,
+`noinline`, `test`, `cold` (no arg; fns) — and the walk that checks every
+attached attribute against it. Sovereignty, per the plan's own line: an
+UNKNOWN name is lint advice (W4280, --lint only — the attribute is ignored
+either way, so it cannot change a program's meaning), while a KNOWN attribute
+that cannot be honoured is a default warning: wrong declaration kind (W4281),
+wrong argument shape (W4282), duplicate on one declaration (W4283). The
+checker runs in the theory pipeline (`attributes : N attached, M unknown, K
+misuse, D duplicates` in the report) and fixture `165` + the `attr_check`
+gate pin all four verdicts; stdlib's own `#extern`/`#cc` uses stay silent and
+the warning floor is unchanged. Carried to AIR: `#extern("sym")` already
+names the emitted symbol (ext registry or attribute table, both read by the
+emitter); `cc`/`align`/`packed`/`inline` are validated and recorded — their
+lowerings (calling convention in the extern declaration, layout in the
+global) are the remaining slices of this item.
+
 **3d. Parser error recovery (~4–5k).** Today a syntax error aborts the file.
 Real recovery produces a tree anyway, so one bad line does not hide the next
 twenty — which matters enormously for a compiler whose users are expected to
