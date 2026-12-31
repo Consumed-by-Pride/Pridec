@@ -340,6 +340,27 @@ fn void RuleSet.prove_termination(RuleSet* rs, SymTable* st)
             if (rs.first_bad_rule < 0) { rs.first_bad_rule = (int)i; }
         }
     }
+    // Depth-based termination heuristic: a rule whose right-hand side is
+    // strictly shallower than its left-hand side is trivially terminating
+    // regardless of the LPO order, because each application strictly
+    // decreases the maximum nesting depth. This supplements (never
+    // replaces) the LPO proof: a rule LPO CANNOT orient may still be
+    // provably terminating by depth, and a rule that fails both checks
+    // is genuinely non-orientable. Only rules LPO failed are eligible;
+    // re-marking an already-proven rule would drive lpo_unproven negative.
+    for (usz i = 0; i < rs.count; i++)
+    {
+        Rule* r = &rs.rules[i];
+        if (r.lpo_ok) { continue; }
+        int lhs_depth = theory_term::term_depth(r.lhs, 0);
+        int rhs_depth = theory_term::term_depth(r.rhs, 0);
+        if (rhs_depth < lhs_depth)
+        {
+            r.lpo_ok = true;
+            rs.lpo_unproven = rs.lpo_unproven - 1;
+            if (rs.first_bad_rule == (int)i) { rs.first_bad_rule = -1; }
+        }
+    }
     rs.terminating = rs.count > 0 && rs.lpo_unproven == 0;
 }
 

@@ -274,6 +274,9 @@ fn int SubtypeBridge.translate(SubtypeBridge* b, int id, int depth)
 
     switch (n.kind)
     {
+        // A code type is not a set: the engine has no model of □τ, so it is
+        // untranslatable here (the flat relation decides it).
+        case pfront_types::TyKind.TY_CODE:
         case pfront_types::TyKind.TY_ERROR:
             // Recovery type: reflects "already reported". Not a set.
             b.stats.untranslatable_kind = b.stats.untranslatable_kind + 1;

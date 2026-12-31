@@ -122,7 +122,8 @@ struct UbAnalysis
     usz n_div;
     usz n_shift;
     usz n_deref;
-    usz n_branch;
+    usz n_branch;    usz n_modal_ops;      // quotations / reify / runtime (code-value producers)
+    usz n_modal_elims;    // eval / unbox / splice / comptime (modal eliminations)
 }
 
 fn void UbAnalysis.init(UbAnalysis* u, Arena* a)
@@ -136,7 +137,8 @@ fn void UbAnalysis.init(UbAnalysis* u, Arena* a)
     u.diags_emitted = 0;
     u.n_fns = 0; u.n_poison_sources = 0; u.n_poison_shifts = 0; u.n_poison_bindings = 0;
     u.n_ub_uses = 0; u.n_dead_after_ub = 0;
-    u.n_div = 0; u.n_shift = 0; u.n_deref = 0; u.n_branch = 0;
+    u.n_div = 0; u.n_shift = 0;
+    u.n_modal_ops = 0; u.n_modal_elims = 0; u.n_deref = 0; u.n_branch = 0;
 }
 
 fn void UbAnalysis.attach(UbAnalysis* u, pfront_core::DiagBag* d, pfront_core::Interner* it, char* file) { u.diags = d; u.interner = it; u.file = file; }
@@ -418,8 +420,23 @@ fn UbTag UbAnalysis.eval(UbAnalysis* u, Node* n, int depth)
 
         case N_EXPR_LAMBDA:
         case N_EXPR_QUOTE:
+        case N_EXPR_REIFY:
+        case N_EXPR_RUNTIME:
         case N_DECL_FN:
+            // A quotation (and its reify/runtime duals) produces a code value:
+            // it is a defined value, like a lambda. The quoted fragment is
+            // data, not executed code, so it does not contribute undefinedness.
+            u.n_modal_ops = u.n_modal_ops + 1;
             return tag_def();     // separate bodies; a lambda value itself is defined
+        case N_EXPR_EVAL:
+        case N_EXPR_UNBOX:
+        case N_EXPR_SPLICE:
+        case N_EXPR_COMPTIME:
+            // A modal elimination evaluates a code value. The result's
+            // undefinedness is the operand's: if the quoted code is
+            // undefined, evaluating it is undefined.
+            u.n_modal_elims = u.n_modal_elims + 1;
+            return u.eval_children(n, depth);
 
         default:
             return u.eval_children(n, depth);
@@ -594,6 +611,8 @@ fn void UbAnalysis.report(UbAnalysis* u)
     printf("  ub-lattice       : %d fns; %d poison sources, %d poison shifts, %d poison bindings, %d UB uses, %d dead after ub!\n",
            (int)u.n_fns, (int)u.n_poison_sources, (int)u.n_poison_shifts, (int)u.n_poison_bindings,
            (int)u.n_ub_uses, (int)u.n_dead_after_ub);
+    printf("  ub-modal        : %d code-value producers, %d modal eliminations\n",
+           (int)u.n_modal_ops, (int)u.n_modal_elims);
     printf("  ub-ops           : %d div, %d shift, %d deref, %d branches\n",
            (int)u.n_div, (int)u.n_shift, (int)u.n_deref, (int)u.n_branch);
 }

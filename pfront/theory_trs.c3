@@ -387,6 +387,7 @@ struct Rewriter
     usz   fuel_exhausted;
     usz   depth_exceeded;
     usz   guard_blocked;
+    usz   quote_barriers;    // quotes the rewriter refused to rewrite into
     usz   sites;             // `|>` applications performed
     usz   created;           // nodes materialised by firings (this site)
     usz   node_budget;       // cap on `created`; exceeding it is a fuel stall
@@ -418,6 +419,7 @@ fn void Rewriter.init(Rewriter* rw, Arena* a, RuleSet* rs,
     rw.depth_exceeded = 0;
     rw.guard_blocked = 0;
     rw.sites = 0;
+    rw.quote_barriers = 0;
     rw.created = 0;
     rw.node_budget = NODE_BUDGET_PROVED;
     rw.use_memo = true;
@@ -490,6 +492,37 @@ fn Node* Rewriter.pass_once(Rewriter* rw, Node* n, int depth)
     if (n == null) { return null; }
     if (depth > TRS_MAX_DEPTH) { rw.depth_exceeded = rw.depth_exceeded + 1; return n; }
     if (n.kind == Nk.N_DECL_FN && (n.flags & pfront_core::NF_SYNTHETIC) != 0) { return n; }
+    /*
+     QUOTE BARRIER.
+
+     A quotation captures code AS DATA. The rewriter may not fire a rule
+     inside a quoted fragment: doing so would rewrite the code the quote
+     carries, changing what it evaluates to when the box is later eliminated.
+     `quote (x + y)` must stay exactly `x + y` as data, even if a rule
+     matches `x + y`.
+
+     The quote's environment row (the box[Γ] scope annotation, an
+     N_TY_EFFECT_ROW child with aux == 2) is still walked -- it carries the
+     captured variable list, not quoted code -- but the quoted BODY is left
+     untouched. The barrier is symmetric: the rewriter does not fire at the
+     quote node itself either.
+    */
+    if (n.kind == Nk.N_EXPR_QUOTE)
+    {
+        rw.quote_barriers = rw.quote_barriers + 1;
+        // Walk only the environment row (if present), never the body.
+        usz environ = 0;
+        if (n.child_count > 0 && n.children[0] != null
+            && n.children[0].kind == Nk.N_TY_EFFECT_ROW
+            && n.children[0].p.aux == 2)
+        {
+            environ = 1;
+            Node* before = n.children[0];
+            Node* after = rw.pass_once(before, depth + 1);
+            if (after != null && after != before) { n.set_child(0, after); }
+        }
+        return n;
+    }
     for (usz i = 0; i < n.child_count; i++)
     {
         Node* before = n.children[i];
@@ -642,6 +675,55 @@ fn bool is_pow2(long v) { return v > 0 && (v & (v - 1)) == 0; }
 fn long ilog2(long v) { long r = 0; while (v > 1) { v = v >> 1; r = r + 1; } return r; }
 fn long popcount64(long v) { ulong u = (ulong)v; long c = 0; while (u != 0) { c = c + (long)(u & 1); u = u >> 1; } return c; }
 
+// Greatest common divisor (Euclid). Used by the `gcd` builtin predicate.
+fn long gcd64(long a, long b)
+{
+    if (a < 0) { a = -a; }
+    if (b < 0) { b = -b; }
+    while (b != 0) { long t = b; b = a % b; a = t; }
+    return a;
+}
+
+// Least common multiple, defined as |a*b| / gcd(a,b). Returns 0 when either
+// operand is 0 (the LCM of 0 and anything is 0 by convention here).
+fn long lcm64(long a, long b)
+{
+    if (a == 0 || b == 0) { return 0; }
+    long g = gcd64(a, b);
+    return (a / g) * b;
+}
+
+// Number of leading zero bits in a 64-bit value (0 for 0).
+fn long clz64(long v)
+{
+    ulong u = (ulong)v;
+    if (u == 0) { return 64; }
+    long r = 0;
+    while ((u & 0x8000000000000000UL) == 0) { u = u << 1; r = r + 1; }
+    return r;
+}
+
+// Number of trailing zero bits (0 for 0).
+fn long ctz64(long v)
+{
+    ulong u = (ulong)v;
+    if (u == 0) { return 64; }
+    long r = 0;
+    while ((u & 1) == 0) { u = u >> 1; r = r + 1; }
+    return r;
+}
+
+// Clamp a value into [lo, hi].
+fn long clamp64(long v, long lo, long hi)
+{
+    if (v < lo) { return lo; }
+    if (v > hi) { return hi; }
+    return v;
+}
+
+// Sign function: -1, 0, or +1.
+fn long sign64(long v) { return v < 0 ? -1 : (v > 0 ? 1 : 0); }
+
 fn GVal guard_eval(Node* g, Subst* s, int depth)
 {
     if (g == null || depth > 64) { return gv_undef(); }
@@ -744,6 +826,19 @@ fn GVal guard_eval(Node* g, Subst* s, int depth)
                 if (name_is(callee, "popcount")) { return gv_int(popcount64(a.i)); }
                 if (name_is(callee, "abs"))      { return gv_int(a.i < 0 ? -a.i : a.i); }
                 if (name_is(callee, "not"))      { return gv_bool(a.i == 0); }
+                // Bit-scan and sign builtins.
+                if (name_is(callee, "clz"))      { return gv_int(clz64(a.i)); }
+                if (name_is(callee, "ctz"))      { return gv_int(ctz64(a.i)); }
+                if (name_is(callee, "sign"))     { return gv_int(sign64(a.i)); }
+                // Term-shape predicates over the MATCHED TERM.
+                Node* tt = (arg != null && arg.kind == Nk.N_EXPR_IDENT) ? s.lookup(arg.name_id) : arg;
+                if (name_is(callee, "is_int"))    { return gv_bool(tt != null && tt.kind == Nk.N_EXPR_INT); }
+                if (name_is(callee, "is_bool"))   { return gv_bool(tt != null && tt.kind == Nk.N_EXPR_BOOL); }
+                if (name_is(callee, "is_str"))    { return gv_bool(tt != null && tt.kind == Nk.N_EXPR_STRING); }
+                if (name_is(callee, "is_unary"))  { return gv_bool(tt != null && tt.kind == Nk.N_EXPR_UNARY); }
+                if (name_is(callee, "is_binary")) { return gv_bool(tt != null && tt.kind == Nk.N_EXPR_BINARY); }
+                if (name_is(callee, "is_lambda")) { return gv_bool(tt != null && tt.kind == Nk.N_EXPR_LAMBDA); }
+                if (name_is(callee, "is_index"))  { return gv_bool(tt != null && tt.kind == Nk.N_EXPR_INDEX); }
                 return gv_undef();
             }
             if (argc == 2)
@@ -763,6 +858,8 @@ fn GVal guard_eval(Node* g, Subst* s, int depth)
                 if (a.kind == GV_UNDEF || b.kind == GV_UNDEF) { return gv_undef(); }
                 if (name_is(callee, "min")) { return gv_int(a.i < b.i ? a.i : b.i); }
                 if (name_is(callee, "max")) { return gv_int(a.i > b.i ? a.i : b.i); }
+                if (name_is(callee, "gcd")) { return gv_int(gcd64(a.i, b.i)); }
+                if (name_is(callee, "lcm")) { return gv_int(lcm64(a.i, b.i)); }
                 if (name_is(callee, "pow"))
                 {
                     if (b.i < 0 || b.i > 62) { return gv_undef(); }
@@ -770,6 +867,16 @@ fn GVal guard_eval(Node* g, Subst* s, int depth)
                     for (long k = 0; k < b.i; k++) { r = r * a.i; }
                     return gv_int(r);
                 }
+                return gv_undef();
+            }
+            // Three-argument builtins.
+            if (argc == 3)
+            {
+                GVal a = guard_eval(g.children[1], s, depth + 1);
+                GVal b = guard_eval(g.children[2], s, depth + 1);
+                GVal c = guard_eval(g.children[3], s, depth + 1);
+                if (a.kind == GV_UNDEF || b.kind == GV_UNDEF || c.kind == GV_UNDEF) { return gv_undef(); }
+                if (name_is(callee, "clamp")) { return gv_int(clamp64(a.i, b.i, c.i)); }
                 return gv_undef();
             }
             return gv_undef();
@@ -797,7 +904,13 @@ fn Node* fold_builtins(Arena* a, Node* n, int depth)
     bool known = name_is(callee, "log2") || name_is(callee, "popcount")
               || name_is(callee, "abs") || name_is(callee, "min")
               || name_is(callee, "max") || name_is(callee, "pow")
-              || name_is(callee, "is_power_of_2") || name_is(callee, "is_pow2");
+              || name_is(callee, "gcd") || name_is(callee, "lcm")
+              || name_is(callee, "clz") || name_is(callee, "ctz")
+              || name_is(callee, "sign") || name_is(callee, "clamp")
+              || name_is(callee, "is_power_of_2") || name_is(callee, "is_pow2")
+              || name_is(callee, "is_zero") || name_is(callee, "is_one")
+              || name_is(callee, "is_even") || name_is(callee, "is_odd")
+              || name_is(callee, "is_neg");
     if (!known) { return n; }
     Subst empty;
     empty.clear();
@@ -851,6 +964,36 @@ fn Node* Rewriter.normalize(Rewriter* rw, Node* n, int depth)
     */
     if (n.kind == Nk.N_DECL_FN && (n.flags & pfront_core::NF_SYNTHETIC) != 0)
     {
+        return n;
+    }
+
+    /*
+     QUOTE BARRIER IN NORMALIZATION.
+
+     A quotation is code-as-data: its body is a literal fragment, not
+     executable program text. normalize() must not rewrite rules inside a
+     quoted body -- the same principle as pass_once's barrier, applied to
+     the normalisation walk. Without it, a rule could match a subterm of
+     a quoted fragment and splice the rewrite into the quote, silently
+     changing what the quoted code produces when it is eventually
+     evaluated.
+
+     The barrier walks only the env-row child (the CMTT box environment,
+     an N_TY_EFFECT_ROW with p.aux == 2), which is metadata, not quoted
+     program text.
+    */
+    if (n.kind == Nk.N_EXPR_QUOTE)
+    {
+        for (usz i = 0; i < n.child_count; i++)
+        {
+            Node* c = n.children[i];
+            if (c != null && c.kind == Nk.N_TY_EFFECT_ROW && c.p.aux == 2)
+            {
+                Node* after = rw.normalize(c, depth + 1);
+                if (after != null && after != c) { n.set_child(i, after); }
+            }
+        }
+        rw.quote_barriers = rw.quote_barriers + 1;
         return n;
     }
 
@@ -1085,6 +1228,8 @@ fn void Rewriter.report(Rewriter* rw)
     printf("  rewriting        : %d sites, %d firings, %d/%d match attempts failed, %d guard-blocked\n",
            (int)rw.sites, (int)rw.firings, (int)rw.match_failures, (int)rw.match_attempts,
            (int)rw.guard_blocked);
+    printf("  rewrite barrier  : %d quote(s) left unrewritten (code-as-data)\n",
+           (int)rw.quote_barriers);
     printf("  fuel             : %d per site, memo hits %d\n",
            rw.fuel_start, (int)rw.memo.hits);
     /*

@@ -487,6 +487,8 @@ struct RowInferencer
     usz discharged;
     usz escaped;          // effects performed but never handled
     usz signature_errors; // inferred row exceeds the declared one
+    usz n_modal_ops;      // code-value producers (quote/reify/runtime)
+    usz n_modal_elims;    // modal eliminations (eval/unbox/splice/comptime)
     bool strict;
 }
 
@@ -510,6 +512,8 @@ fn void RowInferencer.init(RowInferencer* ri, Arena* a,
     ri.discharged = 0;
     ri.escaped = 0;
     ri.signature_errors = 0;
+    ri.n_modal_ops = 0;
+    ri.n_modal_elims = 0;
     ri.strict = false;
 }
 
@@ -648,6 +652,52 @@ fn int RowInferencer.infer(RowInferencer* ri, Node* e, int depth)
             return row;
         }
 
+        /*
+         MODAL OPERATORS.
+
+         A quotation (and its reify/runtime duals) produces a code VALUE.
+         The quoted fragment is data, not executed code: effects inside it
+         are NOT performed at the current stage, so they must not be
+         attributed to the surrounding context. The operand is still
+         inferred (it may be a code value that itself mentions effects),
+         but its row is not unioned into the result.
+
+         A modal elimination (eval/unbox/splice/comptime) evaluates a code
+         value. The evaluated code may perform effects at the current
+         stage, so the operand's row IS attributed to the result.
+         */
+        case N_EXPR_QUOTE:
+        case N_EXPR_REIFY:
+        case N_EXPR_RUNTIME:
+        {
+            // Code-as-data: infer the operand for side effects (it may
+            // reference effect operations), but do not propagate its row.
+            for (usz i = 0; i < e.child_count; i++)
+            {
+                Node* c = e.children[i];
+                if (c == null || pfront_core::is_pattern(c.kind)) { continue; }
+                ri.infer(c, depth + 1);
+            }
+            ri.n_modal_ops = ri.n_modal_ops + 1;
+            return ri.store.empty_row();
+        }
+        case N_EXPR_EVAL:
+        case N_EXPR_UNBOX:
+        case N_EXPR_SPLICE:
+        case N_EXPR_COMPTIME:
+        {
+            // Modal elimination: the evaluated code's effects are performed
+            // here, so the operand's row is the result's row.
+            int row = ri.store.empty_row();
+            for (usz i = 0; i < e.child_count; i++)
+            {
+                Node* c = e.children[i];
+                if (c == null || pfront_core::is_pattern(c.kind)) { continue; }
+                row = ri.store.union_rows(row, ri.infer(c, depth + 1));
+            }
+            ri.n_modal_elims = ri.n_modal_elims + 1;
+            return row;
+        }
         default:
         {
             int row = ri.store.empty_row();
@@ -854,6 +904,8 @@ fn void RowInferencer.report(RowInferencer* ri)
 {
     printf("  row inference    : %d fns, %d exprs, %d performs, %d handles\n",
            (int)ri.fns_inferred, (int)ri.exprs, (int)ri.performs, (int)ri.handles);
+    printf("  row-modal        : %d code-value producers, %d modal eliminations\n",
+           (int)ri.n_modal_ops, (int)ri.n_modal_elims);
     printf("  effect discharge : %d discharged, %d escape to entry\n",
            (int)ri.discharged, (int)ri.escaped);
     printf("  row solving      : %d unifications, %d tails solved, %d occurs blocked\n",

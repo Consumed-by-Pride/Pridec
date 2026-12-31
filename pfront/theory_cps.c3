@@ -252,7 +252,7 @@ struct CpsXform
     usz n_hnd_sites, n_hnd_inert, n_hnd_lex, n_hnd_cross, n_hnd_unstamped;   // handle-site census (NF_HND_* flags for air_low)
     usz max_frames_all;
     uint max_frames_fn;
-    usz n_terms;
+    usz n_terms;    usz n_modal_ops;      // modal operators translated as opaque primitives
 }
 
 // ── Setup ───────────────────────────────────────────────────────────────
@@ -268,7 +268,8 @@ fn void CpsXform.init(CpsXform* cx, Arena* a)
     cx.cur_fn = null; cx.cur_ret_k = 0; cx.cur_fvar = 0; cx.n_loops = 0; cx.prompt_depth = 0; cx.depth = 0;
     cx.n_apps = 0; cx.n_tail = 0; cx.n_nontail = 0; cx.n_self_tail = 0; cx.n_self_nontail = 0;
     cx.n_joins = 0; cx.n_joins_avoided = 0; cx.n_loops_total = 0; cx.n_letf = 0; cx.n_contified = 0;
-    cx.n_effect_pts = 0; cx.n_eta = 0; cx.n_beta = 0; cx.n_dead_k = 0; cx.n_marked_tail = 0;
+    cx.n_effect_pts = 0;
+    cx.n_modal_ops = 0;; cx.n_eta = 0; cx.n_beta = 0; cx.n_dead_k = 0; cx.n_marked_tail = 0;
     cx.n_w4200 = 0; cx.n_n4201 = 0; cx.n_n4203 = 0; cx.n_loop_fns = 0; cx.n_rec_fns = 0;
     cx.n_hnd_sites = 0; cx.n_hnd_inert = 0; cx.n_hnd_lex = 0; cx.n_hnd_cross = 0; cx.n_hnd_unstamped = 0;
     cx.max_frames_all = 0; cx.max_frames_fn = 0; cx.n_terms = 0;
@@ -597,6 +598,34 @@ fn Atom CpsXform.val_inner(CpsXform* cx, Node* n, CTerm*** hole)
         {
             cx.stmt(n, hole);
             return atom_unit();
+        }
+        /*
+         MODAL OPERATORS.
+
+         A quotation (and its reify/runtime duals) produces a code value; a
+         modal elimination (eval/unbox/splice/comptime) consumes one and
+         yields a value. Neither is a control operator: they do not need a
+         continuation join. Their operands are ordinary sub-expressions
+         translated in the current continuation, and the operator itself
+         is bound as an opaque primitive (P_OPAQUE keyed on the node
+         kind), exactly like a cast or field access. This is the CPS
+         semantics of code-as-data: the quoted fragment is a value, and
+         the elimination is a primitive that runs it.
+         */
+        case Nk.N_EXPR_QUOTE:
+        case Nk.N_EXPR_REIFY:
+        case Nk.N_EXPR_RUNTIME:
+        case Nk.N_EXPR_EVAL:
+        case Nk.N_EXPR_UNBOX:
+        case Nk.N_EXPR_SPLICE:
+        case Nk.N_EXPR_COMPTIME:
+        {
+            Atom* a = cx.atoms(1);
+            Atom o = cx.val(n.child_count > 0 ? n.children[0] : null, hole);
+            if (a != null) { a[0] = o; }
+            int x = cx.emit_letv(hole, Prim.P_OPAQUE, (int)n.kind, a, 1, n, 0);
+            cx.n_modal_ops = cx.n_modal_ops + 1;
+            return atom_var(x);
         }
         default:
             break;
@@ -2046,6 +2075,8 @@ fn void CpsXform.report(CpsXform* cx)
            (int)cx.n_fns, (int)cx.n_terms, (int)cx.n_apps, (int)cx.n_tail, (int)cx.n_nontail, (int)cx.n_effect_pts);
     printf("  cps-control      : %d joins created, %d avoided (branch in tail position), %d loops as continuations, %d local fns\n",
            (int)cx.n_joins, (int)cx.n_joins_avoided, (int)cx.n_loops_total, (int)cx.n_letf);
+    printf("  cps-modal        : %d modal operators translated as opaque primitives\n",
+           (int)cx.n_modal_ops);
     printf("  cps-contract     : %d η, %d β (join inlined), %d dead joins, %d contified\n",
            (int)cx.n_eta, (int)cx.n_beta, (int)cx.n_dead_k, (int)cx.n_contified);
     printf("  cps-frames       : largest continuation %d live values (%s), %d fns loop by self tail call, %d truly recursive, %d calls marked tail\n",

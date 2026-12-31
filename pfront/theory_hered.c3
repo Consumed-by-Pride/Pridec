@@ -215,6 +215,8 @@ struct HeredState
     usz       n_quotes;
     usz       n_open_quotes;  // quotes that mention a stage-0 binder through a splice
     usz       n_splices;
+    usz       n_modal_elims;  // eval/unbox/runtime/comptime eliminations
+    usz       n_reify;        // reify operators
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -242,6 +244,7 @@ fn void HeredState.init(HeredState* h, Arena* a)
     h.n_equiv = 0; h.n_eta_wrap = 0; h.n_n4272 = 0; h.n_n4273 = 0;
     h.metas = (MetaVar*)calloc(HT_MAX_METAS, MetaVar::size);
     h.n_metas = 0; h.n_quotes = 0; h.n_open_quotes = 0; h.n_splices = 0;
+    h.n_modal_elims = 0; h.n_reify = 0;
 }
 
 fn void HeredState.attach(HeredState* h, pfront_core::DiagBag* d, pfront_core::Interner* it, char* file)
@@ -990,6 +993,40 @@ fn int HeredState.tr(HeredState* h, Node* n, int depth)
             if (e != null && e.kind == Nk.N_EXPR_QUOTE) { h.note_staging(n, "`splice (quote e)` is `e`"); }
             return h.splice(h.tr(e, depth + 1));
         }
+        case Nk.N_EXPR_EVAL:
+        case Nk.N_EXPR_UNBOX:
+        case Nk.N_EXPR_RUNTIME:
+        case Nk.N_EXPR_COMPTIME:
+        {
+            /*
+             MODAL ELIMINATION IN THE HEREDITY TERM.
+
+             `eval q`, `unbox q`, `runtime q` and `comptime q` each consume
+             a code value (a `box τ`) and produce the value the code evaluates
+             to. In the heredity representation a modal elimination is a
+             primitive that takes one argument: the translated operand. The
+             operand is a code value, so it is translated at the CURRENT level
+             (no level shift -- the elimination happens here, not inside a
+             quote). The result is a primitive keyed on the operator so that
+             `eval q` and `unbox q` are distinct terms.
+            */
+            if (n.child_count < 1) return h.opaque(n);
+            h.n_modal_elims = h.n_modal_elims + 1;
+            int op_key = (int)n.kind;   // distinct key per operator
+            return h.mk(HtKind.HT_PRIM, h.tr(n.children[0], depth + 1), -1, -1, 0, (ulong)op_key, null);
+        }
+        case Nk.N_EXPR_REIFY:
+        {
+            /*
+             `reify e` turns a value into its code representation. It is the
+             dual of a modal elimination: it produces a code value from a
+             value. In the heredity term it is a primitive that takes one
+             argument, translated at the current level.
+            */
+            if (n.child_count < 1) return h.opaque(n);
+            h.n_reify = h.n_reify + 1;
+            return h.mk(HtKind.HT_PRIM, h.tr(n.children[0], depth + 1), -1, -1, 0, 0x5e4e4552UL, null);
+        }
         case Nk.N_EXPR_ASSERT: case Nk.N_EXPR_ASSUME:
             // a check with no value: its argument is a term, the check an effect
             if (n.child_count < 1) return h.opaque(n);
@@ -1404,4 +1441,6 @@ fn void HeredState.report(HeredState* h)
            (int)h.n_equiv, (int)h.n_eta_wrap, (int)h.n_n4272, (int)h.n_n4273);
     printf("  hered-meta       : %d quotes (%d open), %d splices, %d meta-variables (%d over a stage-0 binder, |Ψ| ≤ %d)\n",
            (int)h.n_quotes, (int)h.n_open_quotes, (int)h.n_splices, (int)h.n_metas, (int)h.meta_open_count(), (int)h.meta_max_psi());
+    printf("  hered-modal      : %d modal eliminations, %d reify\n",
+           (int)h.n_modal_elims, (int)h.n_reify);
 }

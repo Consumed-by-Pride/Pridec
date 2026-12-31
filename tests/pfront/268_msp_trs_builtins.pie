@@ -1,0 +1,25 @@
+-- Term-rewriting builtin predicates and numeric operations. The rewriter's
+-- guard evaluator (guard_eval) folds calls to these builtins when their
+-- arguments are literal, and fold_builtins replaces literal builtin calls
+-- in a right-hand side by their value. This fixture pins the new builtins
+-- (gcd, is_even/is_odd/is_zero/is_one in guards, gcd in an rhs) so a
+-- regression in guard_eval — where a guard would no longer fold to true
+-- and the rule would be guard-blocked, or an rhs would not fold — is caught.
+--
+-- The builtins are TRS operators, not language functions: they appear inside
+-- rewrite rules as guards and right-hand-side terms, never as calls in a
+-- function body.
+fn demo : (i64, i64) -> i64
+  | (n, m) ->
+      let arith : Rewrite = rewrite
+        | x * y, is_even(4) ↦ x * y + 1
+        | x * y, is_odd(7) ↦ x * y + 2
+        | x * y, is_zero(0) ↦ x * y + 3
+        | x * y, is_one(1) ↦ x * y + 4
+        | x * y ↦ gcd(8, 12) + x * y
+      let a = (n * 1) |> arith
+      let b = (m * 1) |> arith
+      a + b
+
+fn main : () -> i64
+  | () -> demo(10, 20)

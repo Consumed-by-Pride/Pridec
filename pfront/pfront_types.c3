@@ -90,7 +90,15 @@ enum TyKind : int
     TY_NEGATION,
     TY_OPTION,       // nullable: t? = t ∪ {none} (Stage 2 decision A); one child
     TY_MU,           // recursive μx.body; one child (the body), binds BOUND index 0
-    TY_BOUND         // a variable bound by the nearest enclosing TY_MU; index in `bits`
+    TY_BOUND,        // a variable bound by the nearest enclosing TY_MU; index in `bits`
+    /*
+     CMTT modal necessity: `□ τ` / `code τ` (stage in `length`).
+     `args[0]` is the payload τ — the type produced when the code value is evaluated
+     or run. `TY_CODE` is a first-class type node so `infer` can synthesise it for
+     `<e>` / `quote e` and `subtype` can relate code types covariantly in their payload.
+     (Ported from the Father-of-Pride branch, c657e3d, for the MSP/CMTT work.)
+    */
+    TY_CODE
 }
 
 // A type node. `args` indexes back into the table, so the whole universe is a
@@ -599,6 +607,15 @@ fn int TypeTable.mk_mu(TypeTable* t, int body)
     return t.intern(TyKind.TY_MU, 0, false, false, 0, null, 0, &a[0], 1);
 }
 
+// Modal code type `□^stage τ`. `stage` lives in `length` because `bits` is reserved
+// for integer/float widths in the hash-consing key.
+fn int TypeTable.mk_code(TypeTable* t, int payload, int stage)
+{
+    int[1] a;
+    a[0] = payload;
+    return t.intern(TyKind.TY_CODE, 0, false, false, (ulong)stage, null, 0, &a[0], 1);
+}
+
 fn int TypeTable.mk_bound(TypeTable* t, int idx)
 {
     return t.intern(TyKind.TY_BOUND, idx, false, false, 0, null, 0, null, 0);
@@ -1101,6 +1118,10 @@ fn bool TypeTable.disjoint(TypeTable* t, int a, int b, int depth)
             }
             return false;
         }
+        case TyKind.TY_CODE:
+            return na.length != nb.length
+                || (na.arg_count == 1 && nb.arg_count == 1
+                    && t.disjoint(na.args[0], nb.args[0], depth + 1));
         case TyKind.TY_ARRAY:
         {
             if (na.length != nb.length) { return true; }
@@ -1297,6 +1318,11 @@ fn bool TypeTable.subtype(TypeTable* t, int a, int b, int depth)
         case TyKind.TY_SLICE:
             return na.arg_count == 1 && nb.arg_count == 1
                 && t.subtype(na.args[0], nb.args[0], depth + 1);
+        case TyKind.TY_CODE:
+            // Covariant in the payload, and the stages must agree exactly: code at
+            // different stages is a different shape.
+            return na.length == nb.length && na.arg_count == 1 && nb.arg_count == 1
+                && t.subtype(na.args[0], nb.args[0], depth + 1);
         case TyKind.TY_ARRAY:
             return na.length == nb.length && na.arg_count == 1 && nb.arg_count == 1
                 && t.subtype(na.args[0], nb.args[0], depth + 1)
@@ -1376,6 +1402,10 @@ fn bool TypeTable.is_empty(TypeTable* t, int id, int depth)
         return false;
     }
     if (n.kind == TyKind.TY_ARRAY && n.length > 0 && n.arg_count == 1)
+    {
+        return t.is_empty(n.args[0], depth + 1);
+    }
+    if (n.kind == TyKind.TY_CODE && n.arg_count == 1)
     {
         return t.is_empty(n.args[0], depth + 1);
     }
@@ -1489,6 +1519,12 @@ fn void TypeTable.write(TypeTable* t, int id, char* buf, usz cap, usz* pos, int 
             append(buf, cap, pos, "[");
             if (n.arg_count > 0) { t.write(n.args[0], buf, cap, pos, depth + 1); }
             append(buf, cap, pos, "]");
+        }
+        case TY_CODE:
+        {
+            append(buf, cap, pos, "□");
+            if (n.length > 0) { append_int(buf, cap, pos, (int)n.length); }
+            if (n.arg_count == 1) { t.write(n.args[0], buf, cap, pos, depth + 1); }
         }
         case TY_ARRAY:
         {
@@ -1804,6 +1840,13 @@ fn int TypeMapper.map(TypeMapper* m, Node* ty, int depth)
                 }
             }
             return m.tt.fresh_var(false);
+        }
+        case N_TY_CODE:
+        {
+            // `□ τ` / `code τ`: the payload is the first child; the stage is in p.aux.
+            int payload = ty.child_count > 0 ? m.map(ty.child(0), depth + 1) : m.tt.t_unit;
+            int stage = ty.p.aux > 0 ? ty.p.aux : 0;
+            return m.tt.mk_code(payload, stage);
         }
         case N_TY_PTR:
             return m.tt.mk_ptr(m.map(ty.child(0), depth + 1),

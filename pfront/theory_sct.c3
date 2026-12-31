@@ -410,6 +410,24 @@ fn bool SctState.cond_pure_on_params(SctState* s, Node* c, int depth)
                 if (!s.cond_pure_on_params(c.children[i], depth + 1)) { return false; }
             }
             return true;
+        /*
+         MODAL OPERATORS ARE NOT PURE ON PARAMS.
+
+         A quotation captures code as data -- the SCT analysis cannot
+         reason through it to see whether the captured fragment mentions
+         a parameter at runtime. A modal elimination evaluates code that
+         may read or write anything. Either way the condition is not a
+         simple arithmetic/comparison expression over parameters and
+         literals, so the analysis conservatively declines.
+         */
+        case N_EXPR_QUOTE:
+        case N_EXPR_REIFY:
+        case N_EXPR_RUNTIME:
+        case N_EXPR_EVAL:
+        case N_EXPR_UNBOX:
+        case N_EXPR_SPLICE:
+        case N_EXPR_COMPTIME:
+            return false;
         default:
             return false;
     }

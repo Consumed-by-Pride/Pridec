@@ -157,7 +157,7 @@ struct QualAnalysis
     usz n_w4220, n_w4221, n_n4222, n_n4223;
     usz n_calls_total, n_calls_unknown, n_calls_pure;
     usz n_edges;
-    usz n_flag_pure, n_flag_param;
+    usz n_flag_pure, n_flag_param;    usz n_modal_ops;      // modal operators treated as effect-neutral
 }
 
 // ── Setup ───────────────────────────────────────────────────────────────
@@ -172,7 +172,8 @@ fn void QualAnalysis.init(QualAnalysis* q, Arena* a)
     q.n_pure = 0; q.n_readonly = 0; q.n_alloc = 0; q.n_impure = 0; q.n_unknown = 0; q.n_diverge = 0;
     q.n_params_total = 0; q.n_params_readonly = 0; q.n_params_written = 0; q.n_params_escape = 0;
     q.n_w4220 = 0; q.n_w4221 = 0; q.n_n4222 = 0; q.n_n4223 = 0;
-    q.n_calls_total = 0; q.n_calls_unknown = 0; q.n_calls_pure = 0; q.n_edges = 0;
+    q.n_calls_total = 0; q.n_calls_unknown = 0;
+    q.n_modal_ops = 0; q.n_calls_pure = 0; q.n_edges = 0;
     q.n_flag_pure = 0; q.n_flag_param = 0;
 }
 
@@ -802,6 +803,30 @@ fn void QualAnalysis.scan(QualAnalysis* q, Node* n, int depth, bool in_return)
                     case Nk.N_EXPR_IF: case Nk.N_EXPR_MATCH:
                     case Nk.N_EXPR_SIZEOF: case Nk.N_EXPR_ALIGNOF: case Nk.N_EXPR_OFFSETOF:
                         break;
+                    case Nk.N_EXPR_QUOTE:
+                    case Nk.N_EXPR_REIFY:
+                    case Nk.N_EXPR_RUNTIME:
+                    case Nk.N_EXPR_EVAL:
+                    case Nk.N_EXPR_UNBOX:
+                    case Nk.N_EXPR_SPLICE:
+                    case Nk.N_EXPR_COMPTIME:
+                        /*
+                         MODAL OPERATORS ARE EFFECT-NEUTRAL.
+
+                         A quotation (and its reify/runtime duals) produces a
+                         code value; a modal elimination (eval/unbox/splice/
+                         comptime) consumes one. Neither performs an effect:
+                         the quoted fragment is data, and the elimination
+                         evaluates code that was already quoted. Treating
+                         them as R_UNKNOWN_CALL would mark every function
+                         containing a modal operator as incomplete, which is
+                         wrong -- they are as pure as a literal. The operand
+                         is still scanned (the default tail walk below visits
+                         every child), so any effect inside the quoted
+                         fragment is still found.
+                        */
+                        q.n_modal_ops = q.n_modal_ops + 1;
+                        break;
                     default:
                         q.cur.complete = false;
                         q.cur.escapes = 0xffffffffu;
@@ -1080,6 +1105,8 @@ fn void QualAnalysis.report(QualAnalysis* q)
     printf("  quals            : %d fns in %d rounds: %d no-write, %d globals-read, %d allocating, %d impure, %d unknown (%d may diverge); %d call edges, %d unknown callees\n",
            (int)q.n_fns, q.rounds, (int)q.n_pure, (int)q.n_readonly, (int)q.n_alloc, (int)q.n_impure, (int)q.n_unknown, (int)q.n_diverge,
            (int)q.n_edges, (int)q.n_calls_unknown);
+    printf("  quals-modal      : %d modal operators treated as effect-neutral\n",
+           (int)q.n_modal_ops);
     printf("  quals-params     : %d parameters: %d read-only (flagged), %d written, %d escape; %d fns flagged pure\n",
            (int)q.n_params_total, (int)q.n_params_readonly, (int)q.n_params_written, (int)q.n_params_escape, (int)q.n_flag_pure);
     if (q.n_w4220 + q.n_w4221 > 0)

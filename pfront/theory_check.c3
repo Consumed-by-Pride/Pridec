@@ -376,6 +376,27 @@ fn Sort GradualChecker.sort_of(GradualChecker* g, Node* e, int depth)
         case N_EXPR_WHILE:
         case N_EXPR_FOR:         return Sort.SORT_UNIT;
 
+        /*
+         MODAL OPERATORS.
+
+         A quotation (and its reify/runtime duals) produces a code value:
+         an opaque data value whose sort is not statically known without
+         the type annotation. A modal elimination (eval/unbox/splice/
+         comptime) consumes a code value and yields its payload: the
+         result sort is the operand's, but since the operand is a code
+         value (not the payload), the declared type annotation is the
+         only reliable source. Without one the sort is unknown.
+         */
+        case N_EXPR_QUOTE:
+        case N_EXPR_REIFY:
+        case N_EXPR_RUNTIME:
+        case N_EXPR_EVAL:
+        case N_EXPR_UNBOX:
+        case N_EXPR_SPLICE:
+        case N_EXPR_COMPTIME:
+            if (e.type_ann != null) { return g.sort_of(e.type_ann, depth + 1); }
+            return Sort.SORT_UNKNOWN;
+
         default:
             return Sort.SORT_UNKNOWN;
     }

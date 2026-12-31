@@ -1,0 +1,28 @@
+-- CMTT box environment: `box[Γ] e` captures the listed locals into the
+-- quotation's environment, making a cross-stage reference legal. `run e`
+-- (and `unbox e`) executes the code value, yielding its result type.
+--
+-- `good_box` captures `x` and runs it: the body `x + 1` has type i64, so
+-- `run` yields i64 and the function checks clean. `bad_box` asks for the
+-- code type `□ i64` where the run yields i64, so it reports one mismatch.
+fn good_box : () -> i64
+  | () ->
+      let x : i64 = 3i64
+      let q = box[x] (x + 1i64)
+      run q
+
+fn bad_box : () -> (□ i64)
+  | () ->
+      let x : i64 = 3i64
+      let q = box[x] (x + 1i64)
+      run q
+
+-- `unbox` is the same modal elimination as `run`.
+fn good_unbox : () -> i64
+  | () ->
+      let y : i64 = 9i64
+      let b = box[y] (y * 2i64)
+      unbox b
+
+fn main : () -> i64
+  | () -> 2

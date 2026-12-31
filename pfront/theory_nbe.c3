@@ -654,8 +654,25 @@ fn NVal* NbeState.eval(NbeState* s, Node* n, NEnv* env, int depth)
             return s.eval_block_value(n, env, depth);
 
         case N_EXPR_QUOTE:
+        case N_EXPR_REIFY:
         case N_EXPR_COMPTIME:
+            // quoted/reified code is data: it is not executed during
+            // normalisation, so it stays neutral.
             return s.mk(VKind.V_NEU, n, null);     // quoted code is data
+
+        /*
+         Modal eliminations in NBE: `eval`, `run` and `unbox` consume a code
+         value and produce its payload. At normalisation time the operand is
+         typically a quoted tree (neutral data, not an executable value), so
+         these are treated as neutral: the operand is normalised and the
+         operator passes through. Executing the quoted body here would be
+         unsound — NBE normalises, it does not run staged code.
+        */
+        case N_EXPR_EVAL:
+        case N_EXPR_UNBOX:
+        case N_EXPR_SPLICE:
+        case N_EXPR_RUNTIME:
+            return s.neutral_children(n, env, depth);
 
         default:
             return s.neutral_children(n, env, depth);

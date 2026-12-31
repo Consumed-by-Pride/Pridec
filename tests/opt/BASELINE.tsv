@@ -526,6 +526,10 @@ tests/pfront/261_no_effect_assume.pie	8	6	3	1	4	2	0	0
 tests/pfront/262_helper_in_loop.pie	4	4	2	1	3	2	0	0
 tests/pfront/263_dup_load.pie	12	9	3	1	4	2	0	0
 tests/pfront/264_honesty_quiet.pie	51	48	10	7	17	14	0	0
+tests/pfront/264_msp_code_type.pie	43	35	2	0	0	0	2	0
+tests/pfront/265_msp_box_run.pie	48	39	1	0	0	0	3	0
+tests/pfront/268_msp_trs_builtins.pie	4	4	0	0	0	0	0	0
+tests/pfront/269_msp_runtime_eval.pie	11	7	0	0	0	0	1	0
 tests/pfront/26_effects_perform.pie	5	5	0	0	0	0	0	0
 tests/pfront/30_gradual_sort.pie	0	0	1	0	0	0	0	0
 tests/pfront/31_trs_rule.pie	0	0	0	0	0	0	0	0

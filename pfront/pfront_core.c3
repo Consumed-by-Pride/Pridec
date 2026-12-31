@@ -198,9 +198,13 @@ enum NodeKind : int
     N_EXPR_SPLICE,
     // MSP operators (spec §20). Stage-NEUTRAL: `reify` turns a value into
     // its representation and `eval` runs one, so neither defers to a later
-    // stage and neither may be modelled as quotation.
+    // stage and neither may be modelled as quotation. `runtime` forces a
+    // compile-time value OUT of the comptime phase: the dual of `eval`
+    // (which evaluates a code value at compile time), `runtime` defersto
+    // the running program instead of folding here.
     N_EXPR_REIFY,
     N_EXPR_EVAL,
+    N_EXPR_RUNTIME,
     N_EXPR_PERFORM,     // perform E.op(args)
     N_EXPR_HANDLE,      // handle comp | arms
     N_EXPR_RESUME,
@@ -319,6 +323,20 @@ enum NodeKind : int
     */
     N_EXPR_ELIDED_VARIANT,
 
+    /*
+     MSP / CMTT second-class constructors, appended at the END so existing
+     NodeKind numbers are stable across every pass that switches on them.
+
+       N_TY_CODE   — `□ τ` / `code τ`: the type of a code value which, when
+                     evaluated or run, yields a τ. `p.aux` is the target
+                     stage level (0 = current stage's code value).
+       N_EXPR_UNBOX — `run e` / `unbox e` / `.!e`: extract and execute the
+                      contents of a `box[Γ] e` or `□ τ` value. Distinct from
+                      N_EXPR_EVAL (`eval e`), which evaluates any code value.
+    */
+    N_EXPR_UNBOX,
+    N_TY_CODE,
+
     N_KIND_COUNT
 }
 
@@ -333,9 +351,9 @@ const NodeKind N_TY_FIRST   = NodeKind.N_TY_NAME;
 const NodeKind N_TY_LAST    = NodeKind.N_TY_REFINE;
 
 fn bool is_decl(NodeKind k)    { return (int)k >= (int)N_DECL_FIRST && (int)k <= (int)N_DECL_LAST; }
-fn bool is_expr(NodeKind k)    { return (int)k >= (int)N_EXPR_FIRST && (int)k <= (int)N_EXPR_LAST; }
+fn bool is_expr(NodeKind k)    { return ((int)k >= (int)N_EXPR_FIRST && (int)k <= (int)N_EXPR_LAST) || k == N_EXPR_UNBOX; }
 fn bool is_pattern(NodeKind k) { return (int)k >= (int)N_PAT_FIRST  && (int)k <= (int)N_PAT_LAST; }
-fn bool is_type(NodeKind k)    { return (int)k >= (int)N_TY_FIRST   && (int)k <= (int)N_TY_LAST; }
+fn bool is_type(NodeKind k)    { return ((int)k >= (int)N_TY_FIRST   && (int)k <= (int)N_TY_LAST) || k == N_TY_CODE; }
 
 // ── Payload ─────────────────────────────────────────────────────────────────
 // A single struct rather than a union: C3 unions complicate zero-init, and the
@@ -1419,6 +1437,7 @@ fn char* kind_name(NodeKind k)
         case N_EXPR_SPLICE:    return "splice";
         case N_EXPR_REIFY:     return "reify";
         case N_EXPR_EVAL:      return "eval";
+        case N_EXPR_RUNTIME:   return "runtime";
         case N_EXPR_PERFORM:   return "perform";
         case N_EXPR_HANDLE:    return "handle";
         case N_EXPR_RESUME:    return "resume";
@@ -1426,6 +1445,7 @@ fn char* kind_name(NodeKind k)
         case N_EXPR_ASSUME:    return "assume";
         case N_EXPR_UB:        return "ub";
         case N_EXPR_POISON:    return "poison";
+        case N_EXPR_UNBOX:     return "unbox";
         case N_EXPR_UNREACHABLE: return "unreachable";
         case N_EXPR_TRAP:      return "trap";
         case N_EXPR_ATOMIC:    return "atomic";
@@ -1469,6 +1489,7 @@ fn char* kind_name(NodeKind k)
         case N_TY_REFINE:      return "ty-refine";
         case N_TY_STRUCT:      return "ty-struct";
         case N_TY_ANYTYPE:     return "ty-anytype";
+        case N_TY_CODE:        return "ty-code";
         case N_KIND_COUNT:     return "?";
     }
 }

@@ -494,6 +494,109 @@ fn int BidiChecker.synth(BidiChecker* bc, Node* e, int depth)
             return inner_ty;
         }
 
+        /*
+         (BOX-E, value-level): `eval e`, `run e` and `unbox e` each open one
+         `□` layer by consuming a code value. Unlike `~e` (the splice sigil
+         above, which must sit inside a quotation), these are value-level
+         eliminations: the operand is a code value that exists as a value in
+         the current context, so it is synthesised at the CURRENT level (no
+         level shift) and the result is its box payload.
+
+         Without these arms the operators fell through to the default walker,
+         which synthesised the operand but returned a fresh meta-variable for
+         the result — so the payload type was never extracted and a `run q`
+         where `q : □ i64` was typed as an unknown, not as i64.
+        */
+        /*
+         (BOX-I, reify): `reify e` is the dual of `quote` -- it takes a
+         code value and produces a boxed code value at the current level.
+         Like quote, it introduces a box context: the fragment is lifted
+         one level so it can be re-quoted later.
+         */
+        case N_EXPR_REIFY:
+        {
+            bc.box_intros = bc.box_intros + 1;
+            Level inner = e.p.aux != 0
+                        ? theory_cmtt::level_const(e.p.aux)
+                        : theory_cmtt::level_shift(bc.current_level, 1);
+
+            int box_ctx = bc.ctxs.new_context(bc.current_ctx, inner);
+            bc.populate_box_ctx(e, box_ctx);
+
+            Level saved_l = bc.current_level;
+            int saved_c = bc.current_ctx;
+            bc.current_level = inner;
+            bc.current_ctx = box_ctx;
+
+            int body_ty = bc.store.fresh_meta();
+            Node* operand = e.child(0);
+            if (operand != null) { body_ty = bc.synth(operand, depth + 1); }
+
+            bc.current_level = saved_l;
+            bc.current_ctx = saved_c;
+            return bc.store.mk_box(body_ty, box_ctx, inner);
+        }
+
+        /*
+         (BOX-E, comptime): `comptime e` is a modal elimination like
+         `eval`, but it evaluates at compile time. The operand is a code
+         value at the current level; the result is its box payload.
+         */
+        case N_EXPR_COMPTIME:
+        {
+            bc.box_elims = bc.box_elims + 1;
+            int inner_ty = bc.store.fresh_meta();
+            Node* operand = e.child(0);
+            if (operand != null)
+            {
+                int got = bc.synth(operand, depth + 1);
+                int r = bc.store.resolve(got);
+                if (bc.store.types[r].kind == MTKind.MT_BOX)
+                {
+                    if (bc.store.types[r].arg_count > 0)
+                    {
+                        inner_ty = bc.store.types[r].args[0];
+                    }
+                }
+            }
+            return inner_ty;
+        }
+
+        case N_EXPR_EVAL:
+        case N_EXPR_UNBOX:
+        case N_EXPR_RUNTIME:
+        {
+            bc.box_elims = bc.box_elims + 1;
+            int inner_ty = bc.store.fresh_meta();
+            Node* operand = e.child(0);
+            if (operand != null)
+            {
+                int got = bc.synth(operand, depth + 1);
+                int r = bc.store.resolve(got);
+                if (bc.store.types[r].kind == MTKind.MT_BOX)
+                {
+                    // The current context must supply the box's captured Γ'.
+                    int need = bc.store.types[r].ctx;
+                    if (need >= 0 && !bc.ctxs.subsumes(bc.current_ctx, need))
+                    {
+                        if (bc.strict)
+                        {
+                            bc.diags.error_hint(pfront_core::Phase.PH_RESOLVE,
+                                                3300, e.line, e.col,
+                                                "box environment is not available here",
+                                                "the current scope lacks a variable the box captured",
+                                                bc.file);
+                        }
+                    }
+                    if (bc.store.types[r].arg_count > 0)
+                    {
+                        inner_ty = bc.store.types[r].args[0];
+                    }
+                }
+            }
+            return inner_ty;
+        }
+
         case N_EXPR_CALL:
         {
             Node* callee = e.child(0);

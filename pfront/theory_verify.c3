@@ -263,7 +263,9 @@ fn void Verifier.walk(Verifier* v, Node* n, Node* parent, int depth, int stage)
 
     // I6 — stage balance.
     int next_stage = stage;
-    if (n.kind == Nk.N_EXPR_QUOTE) { next_stage = stage + 1; }
+    // `reify` is the dual of `quote`: it produces a boxed code value and
+    // lifts one stage level, just like a quotation.
+    if (n.kind == Nk.N_EXPR_QUOTE || n.kind == Nk.N_EXPR_REIFY) { next_stage = stage + 1; }
     if (n.kind == Nk.N_EXPR_SPLICE)
     {
         next_stage = stage - 1;
@@ -272,6 +274,19 @@ fn void Verifier.walk(Verifier* v, Node* n, Node* parent, int depth, int stage)
             v.stage_imbalance = v.stage_imbalance + 1;
             v.record("stage-balance", "splice drops the stage level below zero", n);
         }
+    }
+    /*
+     `eval`, `run` and `unbox` are VALUE-level modal eliminations: they
+     consume a code value that exists as a value at the current stage. They
+     do NOT change the stage level (unlike `~e`, which sits inside a
+     quotation and drops one). No stage-balance check applies — an explicit
+     arm here documents the invariant so a future change cannot silently
+     give them a level shift.
+    */
+    if (n.kind == Nk.N_EXPR_EVAL || n.kind == Nk.N_EXPR_UNBOX
+     || n.kind == Nk.N_EXPR_RUNTIME || n.kind == Nk.N_EXPR_COMPTIME)
+    {
+        next_stage = stage;
     }
 
     if (v.path_len < VERIFY_MAX_DEPTH) { v.path[v.path_len] = n; v.path_len = v.path_len + 1; }

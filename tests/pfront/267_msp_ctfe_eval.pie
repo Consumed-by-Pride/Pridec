@@ -1,0 +1,24 @@
+-- CMTT modal elimination at compile time: `eval`/`run`/`unbox` applied to a
+-- quoted code value must EXECUTE the quoted expression at compile time, not
+-- merely wrap the operator in a box. `comptime { let q = quote (1 + 2);
+-- run q }` folds to 3; a regression to the old `v_quoted(e)` wrap would
+-- leave the operator as a residual tree and report "not computable".
+fn ctfe_eval : () -> i64
+  | () -> comptime (eval (quote (1i64 + 2i64)))
+
+fn ctfe_run : () -> i64
+  | () -> comptime { let q = quote (7i64 * 6i64); run q }
+
+fn ctfe_unbox : () -> i64
+  | () -> comptime { let q = quote (9i64 - 4i64); unbox q }
+
+-- A quoted body that is not static in the compile-time environment must
+-- residualise as a code fragment, not crash or fold wrongly. `x` is a
+-- runtime parameter, captured legally via `box[x]`, so the StageChecker
+-- accepts it; the CTFE evaluator sees a non-static body and keeps the
+-- `run` as a residual code value rather than folding it.
+fn ctfe_dynamic : i64 -> i64
+  | (x : i64) -> comptime { let q = box[x] (x + 1i64); run q }
+
+fn main : () -> i64
+  | () -> 2

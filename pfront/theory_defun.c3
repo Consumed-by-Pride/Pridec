@@ -324,6 +324,23 @@ fn Esc classify_use(Node* n, Node* owner_fn, Node** at)
         case N_EXPR_PERFORM:
         case N_EXPR_RESUME:
             *at = p; return Esc.ESC_ARG;
+        /*
+         MODAL OPERATORS.
+
+         A binder used as the operand of a quotation is captured: the
+         quoted fragment references the value, and the code value can
+         outlive the current scope. A binder used as the operand of a
+         modal elimination (eval/unbox/splice/comptime) is likewise
+         referenced by the code value being evaluated.
+         */
+        case N_EXPR_QUOTE:
+        case N_EXPR_REIFY:
+        case N_EXPR_RUNTIME:
+        case N_EXPR_EVAL:
+        case N_EXPR_UNBOX:
+        case N_EXPR_SPLICE:
+        case N_EXPR_COMPTIME:
+            *at = p; return Esc.ESC_CAPTURED;
         default:
             break;
     }

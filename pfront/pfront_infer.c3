@@ -1194,11 +1194,65 @@ fn int Inferencer.infer_inner(Inferencer* inf, Node* e)
          `fn () -> T { e }`". Type it the same way here -- the child's type is
          the result.
         */
+        /*
+         CMTT modal typing for quotations.
+
+         `quote e`, `.<e>.`, `box[Γ] e` and `stage N e` produce a CODE
+         VALUE whose type is `□^L τ`, where τ is the type of the quoted body
+         and L is the target stage (e.p.aux). The box-environment child, when
+         present, is a scope annotation (N_TY_EFFECT_ROW aux=2), not a value
+         expression, so it is skipped during inference.
+
+         The three reification sigils `~Tree`, `~Data`, `~Bytes` are NOT
+         staging quotations: they freeze an already-in-scope expression as a
+         tree/data/bytes value. They keep the legacy `() -> τ` shape that
+         `Low.lam_sig` and tests/pfront/124_quote_typed.pie expect.
+
+         Dually, `eval e`, `run`/`unbox e` and `splice e` ELIMINATE one
+         `□` layer: given `□^L τ` they produce τ. A non-code operand is
+         accepted permissively (Pride is untyped by default) and keeps its
+         own type, which is exactly the cross-stage embedding rule for
+         `splice x`.
+        */
         case N_EXPR_QUOTE:
         {
+            int sig = e.p.op;
+            bool is_sigil = sig == (int)Tk.TOKEN_SIGIL_TREE
+                         || sig == (int)Tk.TOKEN_SIGIL_DATA
+                         || sig == (int)Tk.TOKEN_SIGIL_BYTES;
+            usz start = 0;
+            if (e.child_count > 0 && e.children[0] != null
+                && e.children[0].kind == Nk.N_TY_EFFECT_ROW
+                && e.children[0].p.aux == 2) { start = 1; }
             int inner = inf.tt.t_unit;
-            if (e.child_count > 0 && e.children[0] != null) { inner = inf.infer(e.children[0]); }
-            return inf.tt.mk_fn(null, 0, inner);
+            if (e.child_count > start && e.children[start] != null)
+            {
+                inner = inf.infer(e.children[start]);
+            }
+            if (is_sigil) { return inf.tt.mk_fn(null, 0, inner); }
+            int stage = e.p.aux > 0 ? e.p.aux : 0;
+            if (e.p.stage_rel) { stage = 0; }
+            return inf.tt.mk_code(inner, stage);
+        }
+
+        case N_EXPR_EVAL:
+        case N_EXPR_UNBOX:
+        case N_EXPR_SPLICE:
+        case N_EXPR_RUNTIME:
+        {
+            int operand = e.child_count > 0 ? inf.infer(e.child(0)) : inf.tt.t_error;
+            int r = inf.tt.find(operand);
+            pfront_types::TyNode* tn = &inf.tt.nodes[r];
+            if (tn.kind == TyKind.TY_CODE && tn.arg_count == 1) { return tn.args[0]; }
+            // Legacy thunk representation `() -> τ` from a `~Tree` sigil.
+            if (tn.kind == TyKind.TY_FN && tn.arg_count >= 1) { return tn.args[tn.arg_count - 1]; }
+            return operand;
+        }
+
+        case N_EXPR_REIFY:
+        {
+            int operand = e.child_count > 0 ? inf.infer(e.child(0)) : inf.tt.t_error;
+            return inf.tt.mk_code(operand, 0);
         }
 
         case N_EXPR_INTERP:

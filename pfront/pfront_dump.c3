@@ -1525,6 +1525,8 @@ fn void sp_expr(Node* n, pfront_core::Interner* it, int min_prec, SrcOut* o)
         case N_EXPR_SPLICE: { o.tok("splice "); sp_expr(n.children[0], it, 0, o); }
         case N_EXPR_REIFY:  { o.tok("reify ");  sp_expr(n.children[0], it, 0, o); }
         case N_EXPR_EVAL:   { o.tok("eval ");   sp_expr(n.children[0], it, 0, o); }
+        case N_EXPR_RUNTIME: { o.tok("runtime "); sp_expr(n.children[0], it, 0, o); }
+        case N_EXPR_UNBOX:  { o.tok("unbox ");  sp_expr(n.children[0], it, 0, o); }
         case N_EXPR_UNSAFE: { o.tok("unsafe "); sp_expr(n.children[0], it, 0, o); }
         case N_EXPR_UNCHECKED: { o.tok("unchecked "); sp_expr(n.children[0], it, 0, o); }
         // Both are NULLARY when written bare: `ub!` only takes a child when
@@ -1814,6 +1816,9 @@ fn void sp_type(Node* n, pfront_core::Interner* it, SrcOut* o)
         case N_TY_UNIT:   o.tok("()");
         case N_TY_INFER:  o.tok("_");
         case N_TY_ANYTYPE: o.tok("anytype");
+        case N_TY_CODE:
+            o.tok("□");
+            if (n.child_count > 0) { sp_type(n.children[0], it, o); }
         case N_TY_PATH:
         {
             for (usz i = 0; i < n.child_count; i++)

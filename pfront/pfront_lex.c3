@@ -280,7 +280,8 @@ enum TokenType : int
     TOKEN_SIGMA,       // σ  SSI sigma node (used in metaprogramming, not normal source)
     TOKEN_PHI,         // φ  SSI phi node   (same as above)
     TOKEN_KW_BY,       // by  — step keyword in range literals: 0..n by 2
-    TOKEN_DOC_COMMENT  // --- doc comment line (emitted instead of discarding when --- prefix detected)
+    TOKEN_DOC_COMMENT, // --- doc comment line (emitted instead of discarding when --- prefix detected)
+    TOKEN_BOX_MODAL    // □  (U+25A1) contextual modal box type constructor
 }
 
 /*
@@ -1655,6 +1656,9 @@ fn bool unicode_operator_at(Lexer* self, TokenType* out_type, usz* out_len) @pri
         if (b1 == (char)0x88 && b2 == (char)0x83) { *out_type = TokenType.TOKEN_EXISTS; *out_len = 3; return true; }
         if (b1 == (char)0x88 && b2 == (char)0x88) { *out_type = TokenType.TOKEN_ELEMENT; *out_len = 3; return true; }
         if (b1 == (char)0x88 && b2 == (char)0x85) { *out_type = TokenType.TOKEN_EMPTYSET; *out_len = 3; return true; }
+        // E2 96 A1 -> TOKEN_BOX_MODAL (□ U+25A1), the CMTT necessity
+        // connective: `□ τ` is the type of a closed code value yielding τ.
+        if (b1 == (char)0x96 && b2 == (char)0xA1) { *out_type = TokenType.TOKEN_BOX_MODAL; *out_len = 3; return true; }
     }
 
     // σ (U+03C3) and φ (U+03C6) are 2-byte UTF-8 sequences (lead byte 0xCF),
@@ -2441,6 +2445,7 @@ fn char* token_type_name(TokenType t)
         case TOKEN_PHI:           return "φ";
         case TOKEN_KW_BY:         return "by";
         case TOKEN_DOC_COMMENT:   return "doc_comment";
+        case TOKEN_BOX_MODAL:     return "□";
         default:                  return "?";
     }
 }

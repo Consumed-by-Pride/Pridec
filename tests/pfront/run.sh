@@ -109,7 +109,9 @@ declare -A EXPECT=(
   [162_paren_row_fmt]=1  # a paren-form declaration's row is kept by the formatter and enforced (E3290 / W3290)
   [106_nonregular_type]=1     # non-regular generic recursion never terminates under monomorphisation (E4243); List<T> stays clean
   [102_semantic_types]=2      # written-type assignments the set algebra refutes (E3111); reject by default
-  [107_uninhabited_let]=2     # provably empty written intersections/negations (E3111); reject by default
+  [107_uninhabited_let]=3     # provably empty written intersections/negations (E3111); reject by default.
+                               # The third is ¬(*i32 ∪ i32) ∩ i32: the engine could not translate the
+                               # pointer complement and skipped it; the TypeTable procedure refutes it directly.
   [146_row_empty_field]=0     # closed row with an uninhabited field <: any row with the same labels (engine, via ST_RECORD)
   [147_row_nonempty_field]=0  # {x : i32} and {x : i32 ∩ ¬bool} are the same values: accepted (engine)
   [150_row_alias_shape]=0     # an alias inside a row is its target: { x : Al } is { x : i64 }
@@ -145,6 +147,12 @@ declare -A EXPECT=(
   [142_self_binding_type]=1    # one unbound `self` expression; two type mismatches are advisory
   [143_with_binding_type]=1    # one out-of-scope with-binder reference; three type mismatches are advisory
   [144_air_refusal_not_published]=1 # one proven double free; output gates must honor it
+  [264_msp_code_type]=0      # CMTT: quote types as □ τ; eval/run eliminate it
+  [265_msp_box_run]=0        # CMTT: box[Γ] capture + run/unbox yield the payload
+  [266_msp_box_closure]=2    # CMTT: uncaptured var in box[Γ] -> E3203 + E3202
+  [267_msp_ctfe_eval]=1      # CMTT: eval/run/unbox fold at CTFE; dynamic body -> E3280
+  [268_msp_trs_builtins]=0   # TRS: new builtins (gcd, is_even/is_odd/is_zero/is_one) fold in guards/rhs
+  [269_msp_runtime_eval]=0   # MSP: runtime is the dual of eval (residualises, does not fold)
 )
 
 # ---------------------------------------------------------------------------
@@ -2820,6 +2828,91 @@ if [ $br_ok = 1 ]; then
   pass=$((pass+1)); printf '  PASS  %-26s (%s queries consulted, %s deferred, no contradiction of the flat relation)\n' "subtype_bridge" "$br_cnt" "$br_def"
 else
   fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "subtype_bridge" "$br_why"
+fi
+
+# ── CMTT modal (MSP) vertical slice ──────────────────────────────────────────
+# `quote e` / `box[Γ] e` produce a code value of type `□ τ`; `eval`/`run`/
+# `unbox` eliminate the modal. These gates pin the typing and the box-closure
+# check so a regression to the legacy `fn () -> T` shape or a dropped
+# capture check is caught.
+
+mct=$("$BIN" tests/pfront/264_msp_code_type.pie -I stdlib -I . --lint 2>&1)
+mct_ok=1; mct_why=""
+echo "$mct" | grep -q 'type mismatches  : 2 ' || { mct_ok=0; mct_why="$mct_why code type not pinned"; }
+echo "$mct" | grep -q '□i64 is not i64'        || { mct_ok=0; mct_why="$mct_why □ not enforced"; }
+echo "$mct" | grep -q 'i64 is not □i64'        || { mct_ok=0; mct_why="$mct_why eval not eliminating □"; }
+echo "$mct" | grep -q 'errors    : 0'          || { mct_ok=0; mct_why="$mct_why frontend errors"; }
+if [ $mct_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (quote types as □ τ; eval/run eliminate it)\n' "msp_code_type"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "msp_code_type" "$mct_why"
+fi
+
+mbr=$("$BIN" tests/pfront/265_msp_box_run.pie -I stdlib -I . --lint 2>&1)
+mbr_ok=1; mbr_why=""
+echo "$mbr" | grep -q 'type mismatches  : 1 ' || { mbr_ok=0; mbr_why="$mbr_why box/run not typed"; }
+echo "$mbr" | grep -q 'errors    : 0'         || { mbr_ok=0; mbr_why="$mbr_why frontend errors"; }
+# The CMTT judgment pass must RECORD the run/unbox eliminations, not skip
+# them through the default walker. 265 has three modal eliminations.
+echo "$mbr" | grep -q 'modal-elim'            || { mbr_ok=0; mbr_why="$mbr_why CMTT modal-elim not recorded"; }
+echo "$mbr" | grep -q '3 modal-elim'          || { mbr_ok=0; mbr_why="$mbr_why CMTT modal-elim count wrong"; }
+if [ $mbr_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (box[Γ] capture; run/unbox yield the payload)\n' "msp_box_run"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "msp_box_run" "$mbr_why"
+fi
+
+mbc=$("$BIN" tests/pfront/266_msp_box_closure.pie -I stdlib -I . 2>&1)
+mbc_ok=1; mbc_why=""
+echo "$mbc" | grep -q 'E3203'                || { mbc_ok=0; mbc_why="$mbc_why box closure check missing"; }
+echo "$mbc" | grep -q 'errors    : 2'        || { mbc_ok=0; mbc_why="$mbc_why escape not reported"; }
+if [ $mbc_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (uncaptured var in box[Γ] -> E3203)\n' "msp_box_closure"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "msp_box_closure" "$mbc_why"
+fi
+
+mcte=$("$BIN" tests/pfront/267_msp_ctfe_eval.pie -I tests/pfront -I stdlib -I . 2>&1)
+mcte_ok=1; mcte_why=""
+# Exactly ONE error: the dynamic `run q` body (E3280). The three static
+# cases (eval/run/unbox of a closed quote) must fold cleanly -- if any of
+# them failed to fold, each would add its own E3280 and the count would rise.
+echo "$mcte" | grep -q 'errors    : 1'     || { mcte_ok=0; mcte_why="$mcte_why ctfe error count wrong"; }
+echo "$mcte" | grep -q 'E3280'            || { mcte_ok=0; mcte_why="$mcte_why dynamic body not rejected"; }
+if [ $mcte_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (eval/run/unbox fold at CTFE)\n' "msp_ctfe_eval"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "msp_ctfe_eval" "$mcte_why"
+fi
+
+# TRS builtin predicates: the new guard/rhs builtins (gcd, is_even/is_odd/
+# is_zero/is_one) must FOLD in guard_eval, so the rewrite rules fire rather
+# than being guard-blocked. A regression in guard_eval leaves the calls
+# un-folded and the firing count drops.
+mtr=$("$BIN" tests/pfront/268_msp_trs_builtins.pie -I tests/pfront -I stdlib -I . 2>&1)
+mtr_ok=1; mtr_why=""
+echo "$mtr" | grep -q '2 firings'           || { mtr_ok=0; mtr_why="$mtr_why builtins did not fold"; }
+echo "$mtr" | grep -q '0 guard-blocked'     || { mtr_ok=0; mtr_why="$mtr_why guards blocked"; }
+echo "$mtr" | grep -q 'errors    : 0'       || { mtr_ok=0; mtr_why="$mtr_why frontend errors"; }
+if [ $mtr_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (TRS builtins fold in guards/rhs)\n' "msp_trs_builtins"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "msp_trs_builtins" "$mtr_why"
+fi
+
+# `runtime` is the dual of `eval`: it forces a value out of comptime and
+# residualises the operator as a code fragment (a closure call in the AIR)
+# rather than folding to a constant. The CMTT pass must record it as a
+# modal elimination.
+mrt=$("$BIN" tests/pfront/269_msp_runtime_eval.pie -I tests/pfront -I stdlib -I . 2>&1)
+mrt_ok=1; mrt_why=""
+echo "$mrt" | grep -q 'errors    : 0'    || { mrt_ok=0; mrt_why="$mrt_why frontend errors"; }
+echo "$mrt" | grep -q 'modal-elim'       || { mrt_ok=0; mrt_why="$mrt_why CMTT modal-elim not recorded"; }
+echo "$mrt" | grep -q '3 modal-elim'     || { mrt_ok=0; mrt_why="$mrt_why CMTT modal-elim count wrong"; }
+if [ $mrt_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (runtime dual of eval; residualises, not folds)\n' "msp_runtime_eval"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "msp_runtime_eval" "$mrt_why"
 fi
 
 echo "---"

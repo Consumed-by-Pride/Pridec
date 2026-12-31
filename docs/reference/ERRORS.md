@@ -79,7 +79,7 @@ snippet and help note.
 | 3291 | resolve | note | effects reach the entry point unhandled | an intersection of disjoint sets reduces to the empty set | 2 |
 | 3292 | resolve | advisory | binding is annotated with an uninhabited type | no value can satisfy this type annotation | 1 |
 | 3293 | resolve | error | function value performs an effect its expected type does not list | the expected function type's `! [...]` row must list every effect the value performs (or be open with `..r`) | 1 |
-| 3300 | resolve | error | box environment is not available here | the current scope lacks a variable the box captured | 1 |
+| 3300 | resolve | error | box environment is not available here | the current scope lacks a variable the box captured | 2 |
 | 3301 | resolve | error | modal type mismatch | — | 1 |
 | 3302 | resolve | error | cannot run an open code fragment | the box still depends on captured variables; splice it instead | 1 |
 | 3310 | resolve | error | value is assigned more than once (SSA form required) | — | 1 |

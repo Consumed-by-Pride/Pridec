@@ -540,6 +540,26 @@ fn bool pure_expr(Node* n, int depth)
         case Nk.N_EXPR_TUPLE: case Nk.N_EXPR_CAST:
             for (usz i = 0; i < n.child_count; i++) { if (!pure_expr(n.children[i], depth + 1)) return false; }
             return true;
+        /*
+         MODAL OPERATORS.
+
+         A quotation (and its reify/runtime duals) produces a code value:
+         it is pure data construction. Its operand is quoted, not
+         executed, so its purity is that of a literal.
+
+         A modal elimination (eval/unbox/splice/comptime) evaluates code
+         that may perform effects, so it is NOT pure.
+         */
+        case Nk.N_EXPR_QUOTE:
+        case Nk.N_EXPR_REIFY:
+        case Nk.N_EXPR_RUNTIME:
+            for (usz i = 0; i < n.child_count; i++) { if (!pure_expr(n.children[i], depth + 1)) return false; }
+            return true;
+        case Nk.N_EXPR_EVAL:
+        case Nk.N_EXPR_UNBOX:
+        case Nk.N_EXPR_SPLICE:
+        case Nk.N_EXPR_COMPTIME:
+            return false;
         default: return false;
     }
 }
