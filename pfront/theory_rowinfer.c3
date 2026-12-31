@@ -482,6 +482,8 @@ struct RowInferencer
 
     usz exprs;
     usz fns_inferred;
+    usz row_reads_ir;    // row reads served from the TypeTable's EffRow
+    usz row_reads_ast;   // row reads served by the syntax walk (fallback)
     usz performs;
     usz handles;
     usz discharged;
@@ -507,6 +509,8 @@ fn void RowInferencer.init(RowInferencer* ri, Arena* a,
     ri.file = file;
     ri.exprs = 0;
     ri.fns_inferred = 0;
+    ri.row_reads_ir = 0;
+    ri.row_reads_ast = 0;
     ri.performs = 0;
     ri.handles = 0;
     ri.discharged = 0;
@@ -735,13 +739,73 @@ fn int RowInferencer.callee_type_row(RowInferencer* ri, Node* callee)
     return row;
 }
 
-// The declared (latent) row of a function, or an open row when unwritten.
+// The written row of a declaration, read from the TypeTable. The
+// inferencer's first pass gives every top-level declaration a type
+// (Inferencer.run pass 1), and a written row reaches it as the TY_FN's `eff`:
+// interned labels plus the open flag. Returns false when the declaration
+// carries no row — no cached type, or eff == 0 (nothing was written; `! []`
+// interns to a real row) — leaving *out untouched.
+fn bool RowInferencer.ir_row_of_decl(RowInferencer* ri, Node* fn_decl, int* out)
+{
+    if (ri.tt == null || fn_decl == null) { return false; }
+    if ((fn_decl.flags & pfront_core::NF_TYPED) == 0) { return false; }
+    int ty = fn_decl.type_slot != null ? (int)fn_decl.type_slot.p.ival : fn_decl.type_id;
+    int root = ri.tt.find(ty);
+    if (root <= 0 || (usz)root >= ri.tt.count) { return false; }
+    pfront_types::TyNode* tn = &ri.tt.nodes[(usz)root];
+    if (tn.kind != pfront_types::TyKind.TY_FN || tn.eff <= 0) { return false; }
+    pfront_types::EffRow* er = &ri.tt.eff_rows[tn.eff - 1];
+    int row = ri.store.empty_row();
+    for (usz i = 0; i < er.count; i++)
+    {
+        ri.store.add_label(row, er.labels[i]);
+    }
+    if (er.open && ri.store.rows[row].tail < 0)
+    {
+        ri.store.rows[row].tail = ri.store.next_var;
+        ri.store.next_var = ri.store.next_var + 1;
+    }
+    *out = row;
+    return true;
+}
+
+// The declared (latent) row of a function: what calling it costs by
+// declaration, or nothing when no row was written. The TypeTable is the
+// source — the syntax walk is the fallback for a declaration the inferencer
+// never typed (standalone callers, harnesses without a pipeline).
 fn int RowInferencer.latent_row(RowInferencer* ri, Node* fn_decl)
 {
+    int row = 0;
+    if (ri.ir_row_of_decl(fn_decl, &row))
+    {
+        ri.row_reads_ir = ri.row_reads_ir + 1;
+        return row;
+    }
     if (fn_decl == null) { return ri.store.empty_row(); }
     Node* written = find_row_node(fn_decl);
     if (written == null) { return ri.store.empty_row(); }
+    ri.row_reads_ast = ri.row_reads_ast + 1;
     return ri.row_from_node(written);
+}
+
+// Whether a row was WRITTEN on this function, and the row. This is the
+// signature-check path (Phase 2 item 1 closed): the written contract is read
+// from the interned EffRow, so the checker and the solver see the same row
+// the emitter will see. `eff > 0` distinguishes "written" — including the
+// explicit empty `! []` — from "no row written", exactly as decl_written_row
+// distinguished them when building the type.
+fn bool RowInferencer.declared_row(RowInferencer* ri, Node* fn_decl, int* out)
+{
+    if (ri.ir_row_of_decl(fn_decl, out))
+    {
+        ri.row_reads_ir = ri.row_reads_ir + 1;
+        return true;
+    }
+    Node* written = find_row_node(fn_decl);
+    if (written == null) { return false; }
+    ri.row_reads_ast = ri.row_reads_ast + 1;
+    *out = ri.row_from_node(written);
+    return true;
 }
 
 fn Node* find_row_node(Node* fn_decl)
@@ -818,11 +882,11 @@ fn void RowInferencer.infer_fn(RowInferencer* ri, Node* f, int depth)
     }
 
     // If a row was written, the inferred one must be subsumed by it: a
-    // function may perform fewer effects than declared, never more.
-    Node* written = find_row_node(f);
-    if (written != null)
+    // function may perform fewer effects than declared, never more. The
+    // written contract is read from the type IR (see declared_row).
+    int declared = 0;
+    if (ri.declared_row(f, &declared))
     {
-        int declared = ri.row_from_node(written);
         if (!ri.store.subsumes(declared, inferred))
         {
             // Rejected by default (Phase 2 policy): a written row is a contract,
@@ -911,6 +975,8 @@ fn void RowInferencer.report(RowInferencer* ri)
     printf("  row solving      : %d unifications, %d tails solved, %d occurs blocked\n",
            (int)ri.store.unifications, (int)ri.store.tails_solved,
            (int)ri.store.occurs_hits);
+    printf("  row sources      : %d reads from the type IR, %d from syntax (fallback)\n",
+           (int)ri.row_reads_ir, (int)ri.row_reads_ast);
     printf("  row polymorphism : %d generalised, %d instantiated\n",
            (int)ri.store.generalisations, (int)ri.store.instantiations);
     if (ri.signature_errors > 0)

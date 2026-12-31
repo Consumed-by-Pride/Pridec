@@ -512,6 +512,7 @@ tests/pfront/159_row_latent_unannotated.pie	8	7	1	0	0	0	0	0
 tests/pfront/160_row_latent_declared.pie	8	7	1	0	0	0	0	0
 tests/pfront/161_clause_body_let.pie	0	0	0	0	0	0	0	0
 tests/pfront/162_paren_row_fmt.pie	1	0	0	0	0	0	0	0
+tests/pfront/163_row_open_tail.pie	4	4	1	0	0	0	0	0
 tests/pfront/16_cast_trunc.pie	0	0	0	0	0	0	0	0
 tests/pfront/17_recursion.pie	11	11	0	0	0	0	0	0
 tests/pfront/18_flow.pie	6	6	4	2	6	4	0	0
@@ -526,10 +527,10 @@ tests/pfront/261_no_effect_assume.pie	8	6	3	1	4	2	0	0
 tests/pfront/262_helper_in_loop.pie	4	4	2	1	3	2	0	0
 tests/pfront/263_dup_load.pie	12	9	3	1	4	2	0	0
 tests/pfront/264_honesty_quiet.pie	51	48	10	7	17	14	0	0
-tests/pfront/264_msp_code_type.pie	43	35	2	0	0	0	2	0
+tests/pfront/264_msp_code_type.pie	21	21	1	0	0	0	0	0
 tests/pfront/265_msp_box_run.pie	48	39	1	0	0	0	3	0
 tests/pfront/268_msp_trs_builtins.pie	4	4	0	0	0	0	0	0
-tests/pfront/269_msp_runtime_eval.pie	11	7	0	0	0	0	1	0
+tests/pfront/269_msp_runtime_eval.pie	0	0	0	0	0	0	0	0
 tests/pfront/26_effects_perform.pie	5	5	0	0	0	0	0	0
 tests/pfront/30_gradual_sort.pie	0	0	1	0	0	0	0	0
 tests/pfront/31_trs_rule.pie	0	0	0	0	0	0	0	0
@@ -599,7 +600,7 @@ tests/pfront/95_mu.pie	0	0	0	0	0	0	0	0
 tests/pfront/95_schedsink.pie	5	4	0	0	0	0	0	0
 tests/pfront/96_interp.pie	181	165	10	10	22	22	0	0
 tests/pfront/96_session.pie	639	601	27	17	43	34	0	0
-tests/pfront/97_hered.pie	67	57	4	2	6	4	1	0
+tests/pfront/97_hered.pie	56	50	4	2	6	4	0	0
 tests/pfront/97_modal_fmt.pie	111	101	17	14	30	27	0	0
 tests/pfront/98_dataflow.pie	8	8	3	2	5	4	0	0
 tests/pfront/98_ownership_gate.pie	48	47	7	6	12	11	0	0

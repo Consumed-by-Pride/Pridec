@@ -486,6 +486,12 @@ fn int TypeTable.row_of_node(TypeTable* t, Node* row)
         labs[nl] = el.name_id;
         nl = nl + 1;
     }
+    // A bare `..` (an anonymous open tail) sets the flag WITHOUT adding a
+    // tail element, so the flag — not the element — is what marks the row
+    // open. Reading only the element made `! [IO, ..]` a closed row, and the
+    // signature check then rejected a body performing exactly the effects the
+    // author left open.
+    if ((row.flags & pfront_core::NF_OPEN_ROW) != 0) { tail = true; }
     return t.intern_row(&labs[0], over ? MAX_EFF_LABELS + 1 : nl, tail);
 }
 

@@ -107,6 +107,9 @@ declare -A EXPECT=(
   [160_row_latent_declared]=0  # the same call with the row declared by the caller: no finding
   [161_clause_body_let]=1  # a let written as a clause body is type-checked: its annotation's row is compared (E3293)
   [162_paren_row_fmt]=1  # a paren-form declaration's row is kept by the formatter and enforced (E3290 / W3290)
+  [163_row_open_tail]=0     # an open tail (`..`, named and anonymous) in a written row covers
+                            # any superset: the signature check reads the interned EffRow,
+                            # whose open flag is part of its identity
   [106_nonregular_type]=1     # non-regular generic recursion never terminates under monomorphisation (E4243); List<T> stays clean
   [102_semantic_types]=2      # written-type assignments the set algebra refutes (E3111); reject by default
   [107_uninhabited_let]=3     # provably empty written intersections/negations (E3111); reject by default.
@@ -240,7 +243,7 @@ done
 # exits 2 under --refuse (the loop above). Fixtures with a syntax, structure or
 # const-eval error are not listed: those stay errors by default.
 SOVEREIGN=(100_field_miss_struct 101_field_scalar 102_semantic_types 102_struct_literal_unknown
-  105_effect_row_undeclared 157_row_value_escape 159_row_latent_unannotated 161_clause_body_let 162_paren_row_fmt 106_nonregular_type 107_uninhabited_let 108_set_intersect_reject 148_row_extra_labels_set 149_row_field_type_mismatch
+  105_effect_row_undeclared 157_row_value_escape 159_row_latent_unannotated 161_clause_body_let 162_paren_row_fmt 163_row_open_tail 106_nonregular_type 107_uninhabited_let 108_set_intersect_reject 148_row_extra_labels_set 149_row_field_type_mismatch
   153_row_width_up 154_row_width_down 156_row_order_type_mismatch
   113_set_negation_reject 132_struct_lit_fields 134_struct_pattern_field 40_interval_divzero
   82_symexe_paths 87_ownership 88_handlers 94_strata 95_mu 98_ownership_gate
@@ -2198,6 +2201,28 @@ if [ "$noise" -eq 0 ]; then
   pass=$((pass+1)); printf '  PASS  %-26s (0 W4055/W4057/N4056/W4120/W4140/W4141/W4150/W416x/W418x/W419x/W4200/W422x across stdlib)\n' "flow_noise_floor"
 else
   fail=$((fail+1)); printf '  FAIL  %-26s %s flow diagnostics in stdlib\n' "flow_noise_floor" "$noise"
+fi
+
+# Phase 2 item 1: row inference is driven by the type IR. The signature check
+# and the call-site latent reads take the interned EffRow (the same storage
+# the emitter will see), not a re-walk of the syntax; the syntax walk is the
+# fallback for a declaration the inferencer never typed. 163 also pins the
+# anonymous open tail: the parser marks bare `..` with the row's flag, so
+# `row_of_node` must carry the flag or `! [Alloc, ..]` would check as closed.
+row163=$("$BIN" tests/pfront/163_row_open_tail.pie -I stdlib -I . 2>&1)
+row105=$("$BIN" tests/pfront/105_effect_row_undeclared.pie -I stdlib -I . 2>&1)
+r163_ir=$(echo "$row163" | sed -n 's/.*row sources *: \([0-9]*\) reads from the type IR.*/\1/p')
+r163_ast=$(echo "$row163" | sed -n 's/.*type IR, \([0-9]*\) from syntax.*/\1/p')
+r105_ir=$(echo "$row105" | sed -n 's/.*row sources *: \([0-9]*\) reads from the type IR.*/\1/p')
+rows_ok=1; rows_why=""
+echo "$row163" | grep -q 'errors    : 0' || { rows_ok=0; rows_why="$rows_why open tail rejected"; }
+[ -n "$r163_ir" ] && [ "$r163_ir" -ge 2 ] || { rows_ok=0; rows_why="$rows_why ir reads unreadable"; }
+[ -n "$r163_ast" ] && [ "$r163_ast" = "0" ] || { rows_ok=0; rows_why="$rows_why syntax fallback fired"; }
+[ -n "$r105_ir" ] && [ "$r105_ir" -ge 1 ] || { rows_ok=0; rows_why="$rows_why 105 not IR-driven"; }
+if [ $rows_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (163: %s IR reads, 105: %s; syntax fallback idle)\n' "row_ir_seam" "$r163_ir" "$r105_ir"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "row_ir_seam" "$rows_why"
 fi
 
 # Set-algebra types are first-class in inference, not merely analyzed by the

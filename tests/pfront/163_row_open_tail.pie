@@ -1,0 +1,24 @@
+-- An open tail in a written row (`..`) means "at least these effects". The
+-- written row reaches the type IR as an interned EffRow whose open flag is
+-- part of its identity (Phase 2 item 1: the signature check reads the row
+-- from the TypeTable, not from the syntax). A body may perform exactly the
+-- listed effects -- or any superset, absorbed by the tail -- and stays clean.
+-- The anonymous tail (`..`, no name) must survive the same round trip: the
+-- parser marks it with the row's flag, not with a tail element, so the flag
+-- is what makes the interned row open. Both functions below are checked
+-- against rows read back from the type IR (`row sources` in the theory
+-- report must show the IR, not the syntax fallback).
+extern fn sink : i64 -> () ! [IO]
+
+fn log_any : i64 -> () ! [IO, ..]
+  | n -> sink(n)
+
+fn log_anon : i64 -> () ! [Alloc, ..]
+  | n ->
+      let p : *u8 = alloc [u8; 8]
+      sink(n)
+
+fn main : () -> () ! [IO, Alloc]
+  | () ->
+      log_any(1i64)
+      log_anon(2i64)

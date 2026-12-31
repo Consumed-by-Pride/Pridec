@@ -77,28 +77,30 @@ see `docs/dev/WHERE_PRIDE_IS.md` for the measurement that makes it binding.
 
 | Metric | Value | Command |
 |---|---:|---|
-| Frontend `.c3` lines | **117,144** | `find pfront -name '*.c3' \| xargs wc -l \| tail -1` |
-| Modules | 137 | `ls pfront/*.c3 pfront/pear_ir/*.c3 \| wc -l` |
-| Theory layer | **46,178** (39%) | `find pfront -name 'theory_*.c3' \| xargs wc -l \| tail -1` |
-| AIR / pear_ir | **22,183** | `find pfront/pear_ir -name '*.c3' \| xargs wc -l \| tail -1` |
-| Stage A (lex+parse+resolve+fmt+ext) | **17,602** | `wc -l pfront/pfront_{lex,parse,resolve,fmt,ext}.c3` |
+| Frontend `.c3` lines | **117,145** | `find pfront -name '*.c3' \| xargs wc -l \| tail -1` |
+| Modules | 119 | `ls pfront/*.c3 pfront/pear_ir/*.c3 \| wc -l` |
+| Theory layer | **46,594** (39.8%) | `find pfront -name 'theory_*.c3' \| xargs wc -l \| tail -1` |
+| AIR / pear_ir | **17,238** | `find pfront/pear_ir -name '*.c3' \| xargs wc -l \| tail -1` |
+| Stage A (lex+parse+resolve+fmt+ext) | **17,340** | `wc -l pfront/pfront_{lex,parse,resolve,fmt,ext}.c3` |
 | Optimizer passes (AIR-level) | **9,063** | see §4 |
-| Type layer (`types`+`obligation`+`query`+`trail`+`diff`+`bridge`+`gate`) | **4,294** | `cat pfront/pfront_{types,obligation,typequery,typetrail,typediff,subtypebridge}.c3 pfront/theory_gate.c3 \| wc -l` |
-| Const eval (`pfront_constfold.c3`) | **983** | `wc -l pfront/pfront_constfold.c3` |
-| AST pretty-printer (`pfront_dump.c3`) | **374** | `wc -l pfront/pfront_dump.c3` |
-| Distinct diagnostic codes | **142** | `grep -rhoE "PH_[A-Z]+, *[0-9]{3,5}" pfront/*.c3 \| grep -oE "[0-9]{3,5}" \| sort -u \| wc -l` |
-| Self-compile time | **2.4 s** | timed `c3c` build of all 131 modules |
+| Type layer (`types`+`obligation`+`query`+`trail`+`diff`+`gate`) | **5,028** | `cat pfront/pfront_{types,obligation,typequery,typetrail,typediff}.c3 pfront/theory_gate.c3 \| wc -l` |
+| Const eval (`pfront_constfold.c3`) | **909** | `wc -l pfront/pfront_constfold.c3` |
+| AST pretty-printer (`pfront_dump.c3`) | **3,640** | `wc -l pfront/pfront_dump.c3` |
+| Distinct diagnostic codes | **155** | `grep -rhoE "PH_[A-Z]+, *[0-9]{3,5}" pfront/*.c3 \| grep -oE "[0-9]{3,5}" \| sort -u \| wc -l` |
+| Self-compile time | **2.3 s** | timed `c3c` build of all 119 modules |
 
 **Gates (all green at baseline):**
 
 ```
-pfront 187/0 · conformance 262/0 (29 advisory skips) · stdlib 261/261
-fmt 608/0 · exec 46/0 · air 308/0 · contracts 12/0 · grown 58/58
+pfront 346/0 · conformance 291/0 (29 advisory) · stdlib 261/261 @ 524
+fmt 713/0 · roundtrip 857+/857 (floor 857) · exec 96/0 · contracts 12/0
+grown 58/58 · abi-gate/opt-gate PASS · AIR4 839+/839 · subtype-tt-kinds 33/0
 ```
 
-Corpus sanity: **856 of 997** sources under `tests/ examples/ stdlib/` compile
-with 0 errors. The 141 that do not are almost entirely intentional negative
-fixtures. Do not "fix" them without checking `EXPECT_*` lines first.
+Corpus sanity: **857 of 998** sources under `tests/ legacy/ examples/ stdlib/`
+compile with 0 errors (the round-trip gate's valid set). The 141 that do not
+are almost entirely intentional negative fixtures and files the theory gate
+refuses on purpose. Do not "fix" them without checking `EXPECT_*` lines first.
 
 ---
 
@@ -281,8 +283,9 @@ error. Both end at exit 2, and neither bypasses the harness rule that `errors`
 equals the number of `error[` lines. Any further module may join either class;
 what must not happen is a fourth mechanism.
 
-**Status (updated 2026-12-29): IN PROGRESS. Exit criterion met; most seams
-landed; three items remain open.**
+**Status (updated 2026-12-31): COMPLETE. Exit criterion met; every seam
+landed; the three open items are closed (two of them by the TypeTable
+programme, one by this seam).**
 
 | Seam | State |
 |---|---|
@@ -290,22 +293,37 @@ landed; three items remain open.**
 | `theory_linearity` + `theory_symexe` → gate | landed (E4160/61/66, E4055/57) |
 | `theory_mu` → gate | landed (E4250) |
 | `theory_stratified` | landed (E4243 rejects non-regular recursion) |
-| `theory_rowinfer` → E3290 | landed, default build; the duplicate in `theory_effects` retired (`faf7153`) |
+| `theory_rowinfer` → E3290 | landed, default build; the duplicate in `theory_effects` retired (`faf7153`); **driven by the type IR** — the signature check and the call-site latent reads take the interned `EffRow` (fixture `163` pins the open tail, named and anonymous); the syntax walk is the fallback for a declaration the inferencer never typed |
 | `theory_records` → field and literal checks | field and literal checks landed in the inferencer (E3104, E3100), per the §7 design decision; `theory_records` still runs for record relations and formulas (E4274) |
 | `at Stage` surface | landed: `quote[Γ] e at Stage L` parses (`58e4cea`); `box` is not a form |
 
-Still open before Phase 2 is complete:
+The three items that were still open are closed:
 
-1. **Row inference is not driven by the type IR.** `theory_rowinfer` reads the
-   AST, not the `TypeTable`.
+1. **Row inference is driven by the type IR.** `theory_rowinfer` reads the
+   interned `EffRow` through the declaration's cached type: the signature
+   check (`declared_row`) and the call-site latent read (`latent_row`) take
+   the labels and the open flag the inferencer interned during its first
+   pass, and `eff > 0` distinguishes "written" (including the explicit empty
+   `! []`) from "no row written". The syntax walk survives only as the
+   fallback for a declaration the inferencer never typed, and the theory
+   report counts which source served each read (`row sources : N reads from
+   the type IR, M from syntax`) — on the row fixtures it is `M = 0`. Closing
+   this surfaced one faithfulness hole in the IR: a bare `..` tail sets the
+   row node's flag without adding a tail element, so `row_of_node` read only
+   the element and interned `! [IO, ..]` as a CLOSED row. The flag is now the
+   authority; fixture `163` pins named and anonymous tails, and
+   `row_ir_seam` pins that 105 and 163 are IR-served with the fallback idle.
 2. **`pfront_check.c3` as an obligation client: decided and closed.** Field
    misses are answered through the solver (`OB_FIELD`, `1c046d3`). The checker's
    declaration checks (duplicate names, enum payload width, duplicate
    discriminants) stay direct: they are structural rules, not type relations
    (THEORY.md §7). The field-miss fallbacks that duplicated the inferencer are
    removed, and E3353 now means only the enum payload rule.
-3. **`theory_subtype_engine`'s parallel union-find is not folded into
-   `TypeTable`.** The bridge still translates between two stores.
+3. **The two-store problem: resolved by deletion.** The staged TypeTable plan
+   (the decision below) ran its course — the procedure decides directly over
+   `TypeTable` nodes, and Stage 5 deleted `TypeStore`, the engine, the bridge,
+   and `theory_subtype_full` (3,320 lines). There is one store, one oracle,
+   and nothing left to fold.
 
 Landed since the audit: module-qualified calls (`mod::f(x)`, `Program.f(x)`)
 are argument-checked, and a C-style variadic declaration accepts any count at
@@ -731,11 +749,10 @@ THEORY.md §7), not through `theory_records`. The borrow/escape
 check once listed under `theory_linearity` is withdrawn: Pride does not enforce
 memory discipline in the compiler; the programmer defines it.
 
-*Still not done from Phase 1:* `pfront_check.c3` is still not an obligation
-client, and `theory_subtype_engine`'s own parallel union-find is not yet folded
-into `TypeTable` — until it is, the bridge translates between two stores rather
-than removing one, which is the reason the third seam above cost 352 lines
-instead of the ~1k a fresh consumer would.
+*Still not done from Phase 1:* — nothing. `pfront_check.c3` answers field
+misses through the solver (see the closed items above), and the two-store
+problem ended with Stage 5's deletion of the engine, the bridge, and
+`TypeStore`; the third seam's 352-line translation layer no longer exists.
 
 ### Phase 3 — Stage A beyond parity (~28–32k) — owner wants this
 
@@ -760,8 +777,14 @@ Four items are genuinely missing and each is independently verifiable:
 `-o FILE` writes it to a separate stream. `tests/pfront/roundtrip.sh` is the
 gate, with a recorded floor in `tests/pfront/roundtrip.floor`.
 
-**Current: 709 of 741 valid sources round-trip (96%)**, floor recorded at 709.
-The 32 remaining failures are the honest backlog; do not claim them.
+**Current: 857 of 857 valid sources round-trip (100%)**, floor recorded at
+857. The backlog is empty: the last four printer bugs — a function-typed
+parameter losing its parentheses, a row-bearing arrow spelling leaving its
+parameter group unclosed, a clause-body `let` printing as an unparseable
+placeholder, and a function-typed `let` annotation re-parsing as E1050 — were
+fixed by taking the parallel line's printer fixes (`5c55e21`), and the corpus
+has grown by 116 valid sources since the 709 mark with every one of them
+round-tripping. New printer bugs now show up as the gate's first failure.
 
 The climb from 570 to 709 was 25 printer bugs, and they were not one kind of
 mistake. Three classes are worth naming because they generalise:
