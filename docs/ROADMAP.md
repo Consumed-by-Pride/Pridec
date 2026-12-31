@@ -462,9 +462,64 @@ atoms; the engine's query counts and verdicts are untouched. Verified:
 fixture `107_uninhabited_let` byte-for-byte in its diagnostics, a probe proves
 `*i32 ∩ ¬*i32` empty through the procedure where the engine stays silent, and
 `*i32 ∩ i32` correctly remains unrefuted. Remaining `TypeStore` consumers:
-`theory_mu`, `theory_records`, `theory_bidi`, `theory_cmtt_meta` (the μ-type
-algebra, the record lattice, the bidirectional checker, CMTT meta-variables),
-plus the bridge itself, which Stage 4 deletes.
+`theory_mu`, `theory_subtype_full`, `theory_bidi`, `theory_cmtt_meta` (the
+μ-type algebra, the shared substrate, the bidirectional checker, CMTT
+meta-variables), plus the bridge itself, which Stage 5 deletes. (`theory_records`
+has moved — see below.)
+
+The second and third slices moved the machinery and then a real consumer.
+Slice 2 built the replacements `theory_records` and `theory_mu` call into —
+`tt_is_empty` and `tt_semantic_subtype` in `theory_subtype_tt.c3`, composing
+the procedure's verdict with the flat relation — and verified them against
+`theory_subtype_full`'s own relation over the harness pool (wherever the full
+relation proves, the replacement must agree; replacement-only proofs count as
+coverage gains). The differential caught four real proof losses on the way
+in, all one shape: the full relation proves a wider record a subtype of a
+narrower one (`{10: i64, 11: bool} ≤ {11: bool}`), while the procedure and
+the flat relation are pinned to the engine's exact record semantics. The fix
+carries the width semantics as an explicit overlay (`tt_record_width_le`,
+applied to a record against a record or a union member), so every proof it
+adds is one the full relation already made. Measured: full-empty 42/306
+compared (264 untranslatable skips, 9 gains, 0 losses), full-pair 8386/8513
+compared (3027 gains, 0 losses).
+
+Slice 3 ported `theory_records` — the record certificate — onto `TypeTable`
+outright. `RecordLattice` now holds a `TypeTable*`, rows materialize as
+`TY_RECORD` nodes, payloads translate through `ast_type_to_tt_type` plus a
+`mk_named` fallback for nominal fields (never fails, mirroring
+`translate_type`'s top-widening), and every oracle call goes through
+`tt_is_empty`/`tt_semantic_subtype`. Two semantic reconciliations came out of
+the port. First, the row algebra is now exact like TypeTable's record
+semantics: two rows with different field sets intersect to a canonical empty
+row (a sentinel field whose payload is ⊥), and the empty row is the bottom of
+the row algebra — the width direction survives in subtyping, where the
+overlay reproduces it. Second, the procedure's positive-positive record rule
+learned to propagate UNKNOWN from an undecided field conjunction instead of
+declaring the clause inhabited — a decisive not-empty would have masked the
+flat relation's knowledge that two distinct nominal types are disjoint.
+Third, TypeTable itself learned to store wide records: `MAX_TYPE_ARGS` grew
+32 → 160 so a `TY_RECORD` carries 80 field pairs in-node (the widest corpus
+struct has 70 fields, the widest stdlib struct 30); before that, the
+certificate's materialization silently truncated wide rows. And the algebra
+audit that used to run over `TypeStore` through `verify_semantic_laws` now
+runs in its TypeTable port (`tt_verify_semantic_laws`, ~380 checks) — same
+law content, two deliberate expectation changes: record width/depth follows
+the exact semantics (a wider and a narrower record are disjoint, not
+inhabited), and arrays follow flat's invariance (mutable in place) rather
+than the TypeStore audit's covariant idealization — slices, tuples, options
+stay covariant, arrows keep their contravariant domains. The certificate
+passes cleanly on every fixture and stdlib module: `record-semantic : 398
+Boolean checks, soundness errors=0`, 141 typed fields on the wide fixture,
+and the `record_semantics` harness case is green again after the audit port.
+
+Measured after slice 3: full `make test` green (pfront 343/343 including
+`record_semantics`, roundtrip 854/857, conformance 291/291, fmt 713/713,
+stdlib 261/261 @ warning floor 524, abi/opt gates PASS), the subtype
+self-test 47/47, MSP probe 0/0, and the differential harness unchanged
+(pass=14 fail=0, gains intact). Remaining `TypeStore` consumers:
+`theory_subtype_full` (the substrate — its audit now has a TypeTable twin),
+`theory_mu`, `theory_bidi`, `theory_cmtt_meta` (not a store consumer), the
+bridge, and the engine.
 
 *Landed: `theory_subtype_engine` → `ObligationSet.solve_subtype`.*
 `pfront/pfront_subtypebridge.c3` (352 lines) translates `TypeTable` ids into

@@ -54,7 +54,12 @@ extern fn int   printf(char* fmt, ...);
 
 const usz MAX_TYPES      = 65536;
 const usz MAX_TYPARAM_VARS = 256;
-const usz MAX_TYPE_ARGS  = 32;
+// Wide enough for a TY_RECORD to carry 80 (label, type) field pairs in-node:
+// the widest struct in the corpus has 70 fields (101_records_wide), the
+// widest stdlib struct 30 (Statx). TypeTable must be able to represent every
+// record TypeStore could, or the record certificate's materialization would
+// silently truncate. Nodes are 4x larger now; the table stays heap-allocated.
+const usz MAX_TYPE_ARGS  = 160;
 const usz TYPE_HASH_SIZE = 16384;
 const int NO_TYPE        = 0;
 // Declared as builtin TYPES by the resolver, but compile-time-only or an alias
@@ -525,13 +530,13 @@ fn int TypeTable.mk_mu(TypeTable* t, int body, ulong bind_depth)
 // labels keep the FIRST type written, mirroring the engine's
 // `TypeStore.mk_record`; two records written in different field orders
 // therefore hash-cons to one node. `count` is capped at MAX_TYPE_ARGS/2
-// (16 fields) by the args array.
+// (80 fields) by the args array.
 fn int TypeTable.mk_record(TypeTable* t, int* labels, int* types, usz count)
 {
     usz cap = MAX_TYPE_ARGS / 2;
     usz n = count < cap ? count : cap;
-    // Sort field indices by label with an insertion sort: n <= 16.
-    int[16] sorted;
+    // Sort field indices by label with an insertion sort: n <= 80.
+    int[MAX_TYPE_ARGS / 2] sorted;
     for (usz i = 0; i < n; i++) { sorted[i] = (int)i; }
     for (usz i = 1; i < n; i++)
     {

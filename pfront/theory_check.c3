@@ -753,7 +753,7 @@ fn bool TheoryPipeline.init(TheoryPipeline* tp, Arena* a, pfront_core::DiagBag* 
     tp.sess = (theory_session::SessionCheck*)malloc(theory_session::SessionCheck::size);
     tp.sct = (theory_sct::SctState*)malloc(theory_sct::SctState::size);
     tp.defun = (theory_defun::DefunState*)malloc(theory_defun::DefunState::size);
-    if (tp.reclat != null && tp.ts != null) tp.reclat.init(tp.ts, a);
+    if (tp.reclat != null && tp.tt != null) tp.reclat.init(tp.tt, a);
     if (tp.matcher != null) { tp.matcher.init(a); tp.matcher.attach(d, it, file); }
     if (tp.hered != null) { tp.hered.init(a); tp.hered.attach(d, it, file); }
     if (tp.dfb != null) tp.dfb.init(a);

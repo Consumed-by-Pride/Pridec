@@ -16,25 +16,28 @@
 //     {l1: T1, ..., ln: Tn}  ≤:  {l1: S1, ..., ln: Sn, ...?}
 //     ⇔  for each i, Ti ≤: Si   (depth subtyping, width can be relaxed)
 //
-// theory_setops.c3 already has ST_RECORD nodes with fe_idx (a field-entry
-// index) and a tail child. TypeStore owns a canonical, sorted field payload
-// for every materialized row; RecordLattice separately interns working rows
-// and keeps its AST provenance/certificates. This module provides:
+// pfront_types.c3 owns TypeTable, whose TY_RECORD nodes carry a canonical,
+// sorted (label, type) payload for every materialized row; RecordLattice
+// separately interns working rows and keeps its AST provenance/certificates.
+// This module provides:
 //
 //   1. A dedicated RecordLattice with sorted (label, type_idx) rows, typed
 //      AST translation, row projection, width/depth checks, and intersections.
 //   2. Width/depth subtyping over required labels, with semantic payload
-//      checks delegated to theory_subtype_full.
+//      checks delegated to theory_subtype_tt (the TypeTable-backed
+//      relation: procedure verdict, flat fallback, width overlay).
 //   3. Row intersection with duplicate-label payload intersection and a
 //      dynamically sized field buffer (bounded by REC_MAX_FIELDS).
 //   4. Bounded DNF formulas over positive/negative row atoms, including
 //      Boolean union/intersection/negation and conservative emptiness proofs.
-//   5. AST struct translation to TypeStore records plus certificate checks
+//   5. AST struct translation to TypeTable records plus certificate checks
 //      for row invariants, subtype pairs, intersection emptiness, and laws.
 //
-// The TypeStore owns its own copied field entries; the lattice retains a
-// separate interned row table so temporary intersections are independently
-// managed and can carry source provenance without changing type-node layout.
+// Rows materialize as TY_RECORD nodes in the shared TypeTable; the lattice
+// retains a separate interned row table so temporary intersections are
+// independently managed and can carry source provenance. All rows built from
+// the AST are closed (tail = ⊥ = tt.t_never); the tail algebra remains for
+// generality but the open-record builder is gone.
 //
 // Reference:
 //   Frisch/Castagna/Benzaken 2008 §4.4 (Records)
@@ -45,18 +48,18 @@ module theory_records;
 
 import pfront_lex;
 import pfront_core;
+import pfront_types;
 import theory_term;
-import theory_setops;
-import theory_subtype_full;
+import theory_subtype;
+import theory_subtype_tt;
 
 alias Tk    = pfront_lex::TokenType;
 alias Node  = pfront_core::PNode;
 alias Nk    = pfront_core::NodeKind;
 alias Arena = pfront_core::Arena;
-alias TypeStore = theory_setops::TypeStore;
-alias St = theory_setops::StKind;
-alias StNode = theory_setops::StNode;
-alias StFieldEntry = theory_setops::StFieldEntry;
+alias TypeTable = pfront_types::TypeTable;
+alias TyKind = pfront_types::TyKind;
+alias TyNode = pfront_types::TyNode;
 
 extern fn void* malloc(usz size);
 extern fn void* calloc(usz nmemb, usz size);
@@ -71,15 +74,24 @@ const usz REC_MAX_FORMULA_LITERALS = 4096;
 const usz REC_MAX_PAIR_QUERIES = 2048;
 const usz REC_MAX_FORMULA_PROBES = 512;
 const int REC_MAX_DEPTH    = 80;
+// TY_RECORD stores at most MAX_TYPE_ARGS/2 (80) fields; rows must respect the
+// same cap or materialization would silently truncate them.
+const usz REC_TT_FIELD_CAP = pfront_types::MAX_TYPE_ARGS / 2;
+// Label of the canonical empty row's sentinel field. TypeTable's record
+// semantics is EXACT: a record denotes the values whose field set is exactly
+// its label set, so two rows with different label sets are disjoint, and
+// their intersection is the empty type -- represented by a row whose single
+// sentinel payload is ⊥. The label cannot collide with a real name_id.
+const uint REC_EMPTY_ROW_LABEL = 0x7FFFFFFFu;
 
 // ── A single label:type pair ───────────────────────────────────────────
 struct RecField
 {
     uint label;      // interned label id
-    int  ty;         // index into TypeStore
+    int  ty;         // TypeTable id of the field's payload
 }
 
-// ── Record entry (referenced from StNode.fe_idx) ───────────────────────
+// ── Record entry (materialized as a TY_RECORD node in TypeTable) ──────
 // We store a variable-length array of RecField immediately following the
 // RecEntry in memory for simplicity. To keep C3 happy we use a separately
 // allocated RecField array.
@@ -116,7 +128,12 @@ struct RecFormula
 
 struct RecordLattice
 {
-    TypeStore* ts;
+    TypeTable* tt;
+    int        empty_row;
+    // The first two distinct struct declarations seen: the nominal laws of
+    // the algebra audit need two real declarations to name TY_NAMED atoms.
+    Node*      nom_a;
+    Node*      nom_b;
     Arena* arena;
     RecEntry*  entries;
     usz        entry_count;
@@ -146,52 +163,92 @@ struct RecordLattice
     usz        n_invalid_rows;
 }
 
-fn ulong rec_hash_fields(TypeStore* ts, RecField* fs, usz n, int tail)
+fn ulong rec_hash_fields(TypeTable* tt, RecField* fs, usz n, int tail)
 {
+    // TypeTable is hash-consed: equal ids are equal types, so hashing the
+    // canonical root ids is a structural hash.
     ulong h = 0xcbf29ce484222325UL;
     for (usz i = 0; i < n; i++)
     {
         h = (h ^ (ulong)fs[i].label) * 0x100000001b3UL;
-        h = (h ^ theory_setops::st_hash(ts, fs[i].ty, 0)) * 0x100000001b3UL;
+        h = (h ^ (ulong)tt.find(fs[i].ty)) * 0x100000001b3UL;
     }
-    h = (h ^ theory_setops::st_hash(ts, tail, 0)) * 0x100000001b3UL;
+    h = (h ^ (ulong)tt.find(tail)) * 0x100000001b3UL;
     return h;
 }
 
-fn int rec_type_intersection(TypeStore* ts, int left, int right)
+fn int rec_type_intersection(TypeTable* tt, int left, int right)
 {
-    // The Boolean smart constructor is not guaranteed to canonicalize operand
-    // order, so use a stable order before interning row payload constraints.
+    // Stable operand order before interning row payload constraints.
     if (left > right)
     {
         int swap = left;
         left = right;
         right = swap;
     }
-    return ts.my_inter(left, right);
+    int[2] kids;
+    kids[0] = left;
+    kids[1] = right;
+    return tt.mk_intersect(&kids[0], 2);
 }
 
-fn bool rec_fields_equal(TypeStore* ts, RecField* a, usz an, RecField* b, usz bn, int ta, int tb)
+fn int rec_tt_union(TypeTable* tt, int a, int b)
 {
-    if (an != bn || !theory_setops::st_eq(ts, ta, tb, 0)) return false;
-    // Both must be sorted by label; payloads compare structurally because
-    // TypeStore smart constructors can allocate equivalent Boolean nodes.
+    int[2] kids;
+    kids[0] = a < b ? a : b;
+    kids[1] = a < b ? b : a;
+    return tt.mk_union(&kids[0], 2);
+}
+
+fn bool rec_fields_equal(TypeTable* tt, RecField* a, usz an, RecField* b, usz bn, int ta, int tb)
+{
+    if (an != bn || tt.find(ta) != tt.find(tb)) return false;
+    // Both must be sorted by label; payloads compare by canonical id because
+    // TypeTable hash-conses equivalent Boolean nodes to one id.
     for (usz i = 0; i < an; i++)
     {
-        if (a[i].label != b[i].label || !theory_setops::st_eq(ts, a[i].ty, b[i].ty, 0)) return false;
+        if (a[i].label != b[i].label || tt.find(a[i].ty) != tt.find(b[i].ty)) return false;
     }
     return true;
 }
 
-fn void RecordLattice.init(RecordLattice* rl, TypeStore* ts, Arena* a)
+// ── AST type annotation → TypeTable id ─────────────────────────────────
+// The set-type translation handles the Boolean fragment (primitives, pointers,
+// unions, intersections, negations) but stops at nominal declarations. Rows
+// must still form for structs whose fields reference other structs, so a
+// nominal name becomes a TY_NAMED atom -- the same treatment translate_type's
+// ts.mk_nominal gave it. Never fails: unknown shapes widen to ⊤.
+fn int rec_translate_type(TypeTable* tt, Node* t, int depth)
 {
-    rl.ts = ts; rl.arena = a;
+    if (t == null || depth > 64) { return tt.t_top; }
+    int set_ty = theory_subtype::ast_type_to_tt_type(tt, t, depth);
+    if (set_ty >= 0) { return set_ty; }
+    if ((t.kind == Nk.N_TY_NAME || t.kind == Nk.N_TY_PATH) && t.resolved != null)
+    {
+        return tt.mk_named(t.resolved, t.name_id);
+    }
+    return tt.t_top;
+}
+
+fn void RecordLattice.init(RecordLattice* rl, TypeTable* tt, Arena* a)
+{
+    rl.tt = tt; rl.arena = a;
     rl.entry_cap = REC_MAX_ENTRIES;
     rl.entries = (RecEntry*)calloc(REC_MAX_ENTRIES, RecEntry::size);
     rl.bucket_count = 2048;
     rl.buckets = (int*)malloc((long)(rl.bucket_count * int::size));
     if (rl.buckets != null) for (usz i = 0; i < rl.bucket_count; i++) rl.buckets[i] = -1;
     rl.entry_count = 0;
+    rl.empty_row = -1;
+    rl.nom_a = null;
+    rl.nom_b = null;
+    if (tt != null)
+    {
+        RecField sentinel;
+        sentinel.label = REC_EMPTY_ROW_LABEL;
+        sentinel.ty = tt.t_never;
+        rl.empty_row = rl.mk_record(&sentinel, 1, tt.t_never);
+    }
     rl.n_emptiness = 0; rl.n_empty_true = 0; rl.n_subtype = 0;
     rl.n_width = 0; rl.n_depth = 0; rl.n_inter = 0;
     rl.n_structs = 0; rl.n_field_types = 0; rl.n_pair_queries = 0;
@@ -222,8 +279,8 @@ fn void sort_fields(RecField* fs, usz n)
 
 fn int RecordLattice.mk_record(RecordLattice* rl, RecField* fields, usz n, int tail)
 {
-    if (rl.ts == null || rl.entries == null || rl.buckets == null || rl.bucket_count == 0) return -1;
-    if (tail < 0 || (usz)tail >= rl.ts.node_count || n > REC_MAX_FIELDS || (n > 0 && fields == null)) return -1;
+    if (rl.tt == null || rl.entries == null || rl.buckets == null || rl.bucket_count == 0) return -1;
+    if (tail < 0 || (usz)tail >= rl.tt.count || n > REC_MAX_FIELDS || (n > 0 && fields == null)) return -1;
     RecField* copy = null;
     if (n > 0)
     {
@@ -231,7 +288,7 @@ fn int RecordLattice.mk_record(RecordLattice* rl, RecField* fields, usz n, int t
         if (copy == null) { rl.n_invalid_rows++; return -1; }
         for (usz i = 0; i < n; i++)
         {
-            if (fields[i].ty < 0 || (usz)fields[i].ty >= rl.ts.node_count)
+            if (fields[i].ty < 0 || (usz)fields[i].ty >= rl.tt.count)
             {
                 free((void*)copy);
                 return -1;
@@ -244,7 +301,7 @@ fn int RecordLattice.mk_record(RecordLattice* rl, RecField* fields, usz n, int t
         {
             if (unique > 0 && copy[unique - 1].label == copy[i].label)
             {
-                copy[unique - 1].ty = rec_type_intersection(rl.ts, copy[unique - 1].ty, copy[i].ty);
+                copy[unique - 1].ty = rec_type_intersection(rl.tt, copy[unique - 1].ty, copy[i].ty);
             }
             else
             {
@@ -253,12 +310,12 @@ fn int RecordLattice.mk_record(RecordLattice* rl, RecField* fields, usz n, int t
         }
         n = unique;
     }
-    ulong h = rec_hash_fields(rl.ts, copy, n, tail);
+    ulong h = rec_hash_fields(rl.tt, copy, n, tail);
     usz b = (usz)(h % rl.bucket_count);
     for (int c = rl.buckets[b]; c >= 0; c = rl.entries[c].next)
     {
         RecEntry* e = &rl.entries[c];
-        if (e.hash == h && rec_fields_equal(rl.ts, e.fields, e.count, copy, n, e.tail, tail))
+        if (e.hash == h && rec_fields_equal(rl.tt, e.fields, e.count, copy, n, e.tail, tail))
         {
             if (copy != null) free((void*)copy);
             return c;
@@ -277,21 +334,10 @@ fn int RecordLattice.mk_record(RecordLattice* rl, RecField* fields, usz n, int t
     return id;
 }
 
-// Build a closed record (tail=⊥) from an array of fields.
+// Build a closed record (tail=⊥ = tt.t_never) from an array of fields.
 fn int RecordLattice.mk_closed(RecordLattice* rl, RecField* fs, usz n)
 {
-    return rl.mk_record(fs, n, rl.ts.bot_idx);
-}
-
-// Build an open record (tail=⊤) from fields.
-fn int RecordLattice.mk_open(RecordLattice* rl, RecField* fs, usz n)
-{
-    return rl.mk_record(fs, n, rl.ts.top_idx);
-}
-
-fn int RecordLattice.mk_empty_closed(RecordLattice* rl)
-{
-    return rl.mk_closed(null, 0);
+    return rl.mk_record(fs, n, rl.tt.t_never);
 }
 
 // ── Field lookup in a record ───────────────────────────────────────────
@@ -332,10 +378,16 @@ fn bool RecordLattice.has_field(RecordLattice* rl, int row_id, uint label)
     return rec_find_field(&rl.entries[row_id], label) >= 0;
 }
 
-// ── Record intersection (per-field inter + inter tails) ────────────────
+// ── Record intersection (exact: equal label sets only) ─────────────────
+// TypeTable's record semantics is exact -- {a: X} and {b: Y} denote values
+// with exactly one field each, so no value has both shapes and their
+// intersection is the empty type. The row algebra mirrors that: equal label
+// sets intersect per field; different label sets yield the canonical empty
+// row. (The subtype direction stays width: more fields on the source is a
+// subtype, which tt_semantic_subtype's width overlay reproduces.)
 fn int RecordLattice.inter(RecordLattice* rl, int a, int b)
 {
-    if (rl.ts == null || a < 0 || b < 0 || (usz)a >= rl.entry_count || (usz)b >= rl.entry_count) return -1;
+    if (rl.tt == null || a < 0 || b < 0 || (usz)a >= rl.entry_count || (usz)b >= rl.entry_count) return -1;
     RecEntry* ea = &rl.entries[a];
     RecEntry* eb = &rl.entries[b];
     if (ea.count > REC_MAX_FIELDS || eb.count > REC_MAX_FIELDS || ea.count > REC_MAX_FIELDS - eb.count)
@@ -356,21 +408,27 @@ fn int RecordLattice.inter(RecordLattice* rl, int a, int b)
         if (ea.fields[i].label == eb.fields[j].label)
         {
             merged[mc].label = ea.fields[i].label;
-            merged[mc].ty = rec_type_intersection(rl.ts, ea.fields[i].ty, eb.fields[j].ty);
+            merged[mc].ty = rec_type_intersection(rl.tt, ea.fields[i].ty, eb.fields[j].ty);
             mc++; i++; j++;
-        }
-        else if (ea.fields[i].label < eb.fields[j].label)
-        {
-            merged[mc++] = ea.fields[i++];
         }
         else
         {
-            merged[mc++] = eb.fields[j++];
+            // A label present in only one row: no value has exactly both
+            // field sets, so the intersection is uninhabited.
+            if (merged != null) free((void*)merged);
+            rl.n_inter++;
+            return rl.empty_row;
         }
     }
-    while (i < ea.count) merged[mc++] = ea.fields[i++];
-    while (j < eb.count) merged[mc++] = eb.fields[j++];
-    int tail = rec_type_intersection(rl.ts, ea.tail, eb.tail);
+    if (i < ea.count || j < eb.count)
+    {
+        // Trailing labels on either side: the field sets differ, so the
+        // shapes are disjoint and the intersection is uninhabited.
+        if (merged != null) free((void*)merged);
+        rl.n_inter++;
+        return rl.empty_row;
+    }
+    int tail = rec_type_intersection(rl.tt, ea.tail, eb.tail);
     int result = rl.mk_record(merged, mc, tail);
     if (merged != null) free((void*)merged);
     rl.n_inter++;
@@ -380,18 +438,19 @@ fn int RecordLattice.inter(RecordLattice* rl, int a, int b)
 
 // ── Record emptiness ───────────────────────────────────────────────────
 // A row is uninhabited when one of its required field payloads is empty.
-// Delegate payload emptiness to the full semantic subtype layer so nested
-// unions, intersections, and complements are handled rather than only ⊥.
+// Delegate payload emptiness to the TypeTable-backed relation (procedure
+// verdict, flat fallback) so nested unions, intersections, and complements
+// are handled rather than only ⊥.
 fn bool RecordLattice.is_empty(RecordLattice* rl, int row_id, int depth)
 {
-    if (rl.ts == null || row_id < 0 || (usz)row_id >= rl.entry_count || depth > REC_MAX_DEPTH) return false;
+    if (rl.tt == null || row_id < 0 || (usz)row_id >= rl.entry_count || depth > REC_MAX_DEPTH) return false;
     RecEntry* row = &rl.entries[row_id];
     rl.n_emptiness++;
     for (usz i = 0; i < row.count; i++)
     {
         int payload = row.fields[i].ty;
-        if (payload < 0 || (usz)payload >= rl.ts.node_count) { rl.n_invalid_rows++; continue; }
-        if (theory_subtype_full::is_empty(rl.ts, payload, depth + 1))
+        if (payload < 0 || (usz)payload >= rl.tt.count) { rl.n_invalid_rows++; continue; }
+        if (theory_subtype_tt::tt_is_empty(rl.tt, payload))
         {
             rl.n_empty_true++;
             return true;
@@ -412,7 +471,9 @@ fn bool RecordLattice.is_empty(RecordLattice* rl, int row_id, int depth)
 fn bool RecordLattice.subtype(RecordLattice* rl, int a, int b, int depth)
 {
     if (a == b && a >= 0 && (usz)a < rl.entry_count) return true;
-    if (rl.ts == null || a < 0 || b < 0 || (usz)a >= rl.entry_count || (usz)b >= rl.entry_count) return false;
+    // The empty row is the bottom of the row algebra: ⊥ ≤ everything.
+    if (a == rl.empty_row && a >= 0) return true;
+    if (rl.tt == null || a < 0 || b < 0 || (usz)a >= rl.entry_count || (usz)b >= rl.entry_count) return false;
     if (depth > REC_MAX_DEPTH) return false;
     RecEntry* source = &rl.entries[a];
     RecEntry* target = &rl.entries[b];
@@ -424,15 +485,15 @@ fn bool RecordLattice.subtype(RecordLattice* rl, int a, int b, int depth)
         uint label = target.fields[j].label;
         if (!rl.has_field(a, label)) { rl.n_width++; return false; }
         int source_type = rl.project(a, label);
-        if (!theory_subtype_full::semantic_subtype(rl.ts, source_type, target.fields[j].ty))
+        if (!theory_subtype_tt::tt_semantic_subtype(rl.tt, source_type, target.fields[j].ty))
         {
             rl.n_depth++;
             return false;
         }
         rl.n_depth++;
     }
-    if (target.tail != rl.ts.bot_idx && target.tail != rl.ts.top_idx
-        && !theory_subtype_full::semantic_subtype(rl.ts, source.tail, target.tail)) return false;
+    if (target.tail != rl.tt.t_never && target.tail != rl.tt.t_top
+        && !theory_subtype_tt::tt_semantic_subtype(rl.tt, source.tail, target.tail)) return false;
     rl.n_width++;
     return true;
 }
@@ -441,7 +502,7 @@ fn bool RecordLattice.subtype(RecordLattice* rl, int a, int b, int depth)
 // struct nodes have named fields; we walk them and build a closed record.
 fn int RecordLattice.from_struct_node(RecordLattice* rl, Node* s)
 {
-    if (s == null || rl.ts == null || s.child_count > REC_MAX_FIELDS) return -1;
+    if (s == null || rl.tt == null || s.child_count > REC_MAX_FIELDS) return -1;
     RecField* fields = null;
     if (s.child_count > 0)
     {
@@ -453,13 +514,16 @@ fn int RecordLattice.from_struct_node(RecordLattice* rl, Node* s)
     {
         Node* field = s.children[i];
         if (field == null || field.kind != Nk.N_DECL_FIELD) continue;
+        if (count >= REC_TT_FIELD_CAP) break;
         fields[count].label = field.name_id;
         fields[count].ty = field.type_ann != null
-            ? theory_subtype_full::translate_type(rl.ts, field.type_ann, 0)
-            : rl.ts.top_idx;
+            ? rec_translate_type(rl.tt, field.type_ann, 0)
+            : rl.tt.t_top;
         if (field.type_ann != null) rl.n_field_types++;
         count++;
     }
+    if (rl.nom_a == null) { rl.nom_a = s; }
+    else if (rl.nom_b == null && s != rl.nom_a) { rl.nom_b = s; }
     int row = rl.mk_closed(fields, count);
     if (fields != null) free((void*)fields);
     if (row >= 0) rl.entries[row].source = s;
@@ -471,7 +535,7 @@ fn int RecordLattice.from_struct_node(RecordLattice* rl, Node* s)
 // build a record with synthetic positional labels (1..n).
 fn int RecordLattice.from_type_node(RecordLattice* rl, Node* t)
 {
-    if (t == null || rl.ts == null || t.child_count > REC_MAX_FIELDS) return -1;
+    if (t == null || rl.tt == null || t.child_count > REC_MAX_FIELDS) return -1;
     RecField* fields = null;
     if (t.child_count > 0)
     {
@@ -483,6 +547,7 @@ fn int RecordLattice.from_type_node(RecordLattice* rl, Node* t)
     {
         Node* child = t.children[i];
         if (child == null) continue;
+        if (count >= REC_TT_FIELD_CAP) break;
         uint label = 0x80000000u + (uint)i;
         Node* field_type = child;
         if (child.kind == Nk.N_CLAUSE)
@@ -497,8 +562,8 @@ fn int RecordLattice.from_type_node(RecordLattice* rl, Node* t)
         }
         fields[count].label = label;
         fields[count].ty = field_type != null
-            ? theory_subtype_full::translate_type(rl.ts, field_type, 0)
-            : rl.ts.top_idx;
+            ? rec_translate_type(rl.tt, field_type, 0)
+            : rl.tt.t_top;
         count++;
     }
     int row = rl.mk_closed(fields, count);
@@ -840,71 +905,100 @@ fn bool RecordLattice.verify_formula_laws(RecordLattice* rl)
 
 fn bool RecordLattice.verify_type_algebra(RecordLattice* rl)
 {
-    if (rl.ts == null) return false;
-    int int_ty = rl.ts.mk_prim(theory_setops::PrimTag.PRIM_INT);
-    int bool_ty = rl.ts.mk_prim(theory_setops::PrimTag.PRIM_BOOL);
-    int disjoint = rl.ts.my_inter(int_ty, bool_ty);
-    int outside_bool = rl.ts.my_inter(int_ty, rl.ts.neg(bool_ty));
-    int choice = rl.ts.my_union(int_ty, bool_ty);
-    bool same = theory_subtype_full::semantic_subtype(rl.ts, int_ty, int_ty);
-    bool int_to_bool = theory_subtype_full::semantic_subtype(rl.ts, int_ty, bool_ty);
-    bool bool_to_int = theory_subtype_full::semantic_subtype(rl.ts, bool_ty, int_ty);
-    bool bool_in_choice = theory_subtype_full::semantic_subtype(rl.ts, bool_ty, choice);
-    bool disjoint_empty = theory_subtype_full::is_empty(rl.ts, disjoint, 0);
-    bool int_outside_bool_empty = theory_subtype_full::is_empty(rl.ts, outside_bool, 0);
-    rl.n_type_checks += 6;
-    bool primitive_laws = same && !int_to_bool && !bool_to_int && bool_in_choice
-        && disjoint_empty && !int_outside_bool_empty;
-    if (!primitive_laws) rl.n_type_law_errors++;
-    theory_subtype_full::SubtypeAudit audit;
+    if (rl.tt == null) return false;
+    TypeTable* tt = rl.tt;
+    int int_ty = tt.t_i32;
+    int bool_ty = tt.t_bool;
+    int choice = rec_tt_union(tt, int_ty, bool_ty);
+    int disjoint = rec_type_intersection(tt, int_ty, bool_ty);
+    int outside_bool = rec_type_intersection(tt, int_ty, tt.mk_negation(bool_ty));
+    int double_neg = tt.mk_negation(tt.mk_negation(int_ty));
+    int top_inter = rec_type_intersection(tt, int_ty, tt.t_top);
+    int not_choice = tt.mk_negation(choice);
+    int not_i = tt.mk_negation(int_ty);
+    int not_b = tt.mk_negation(bool_ty);
+    int demorgan = rec_type_intersection(tt, not_i, not_b);
+    int absorbed = rec_type_intersection(tt, int_ty, choice);
+    // The primitive laws every compile asserted before the migration...
+    bool same = theory_subtype_tt::tt_semantic_subtype(tt, int_ty, int_ty);
+    bool int_to_bool = theory_subtype_tt::tt_semantic_subtype(tt, int_ty, bool_ty);
+    bool bool_to_int = theory_subtype_tt::tt_semantic_subtype(tt, bool_ty, int_ty);
+    bool bool_in_choice = theory_subtype_tt::tt_semantic_subtype(tt, bool_ty, choice);
+    bool disjoint_empty = theory_subtype_tt::tt_is_empty(tt, disjoint);
+    bool int_outside_bool_empty = theory_subtype_tt::tt_is_empty(tt, outside_bool);
+    // ...plus the bounds, involution, de Morgan, complement, and absorption
+    // identities the certificate now checks by hand against the same
+    // TypeTable-backed relation.
+    bool never_le_int = theory_subtype_tt::tt_semantic_subtype(tt, tt.t_never, int_ty);
+    bool int_le_top = theory_subtype_tt::tt_semantic_subtype(tt, int_ty, tt.t_top);
+    bool never_empty = theory_subtype_tt::tt_is_empty(tt, tt.t_never);
+    bool int_nonempty = !theory_subtype_tt::tt_is_empty(tt, int_ty);
+    bool double_neg_law = theory_subtype_tt::tt_semantic_subtype(tt, int_ty, double_neg)
+        && theory_subtype_tt::tt_semantic_subtype(tt, double_neg, int_ty);
+    bool top_inter_law = theory_subtype_tt::tt_semantic_subtype(tt, top_inter, int_ty)
+        && theory_subtype_tt::tt_semantic_subtype(tt, int_ty, top_inter);
+    bool de_morgan_law = theory_subtype_tt::tt_semantic_subtype(tt, not_choice, demorgan)
+        && theory_subtype_tt::tt_semantic_subtype(tt, demorgan, not_choice);
+    bool excluded_middle = theory_subtype_tt::tt_is_empty(tt, rec_type_intersection(tt, choice, not_choice));
+    bool absorption = theory_subtype_tt::tt_semantic_subtype(tt, absorbed, int_ty)
+        && theory_subtype_tt::tt_semantic_subtype(tt, int_ty, absorbed);
+    rl.n_type_checks += 19;
+    bool laws = same && !int_to_bool && !bool_to_int && bool_in_choice
+        && disjoint_empty && !int_outside_bool_empty
+        && never_le_int && int_le_top && never_empty && int_nonempty
+        && double_neg_law && top_inter_law && de_morgan_law
+        && excluded_middle && absorption;
+    if (!laws) rl.n_type_law_errors++;
+    // The TypeStore audit suite ran here through theory_subtype_full; it now
+    // runs in its TypeTable port (theory_subtype_tt), asserting the same law
+    // content against the relation the certificate actually certifies.
+    theory_subtype_tt::TtAudit audit;
     audit.init();
-    bool audit_ok = theory_subtype_full::verify_semantic_laws(rl.ts, &audit);
+    bool audit_ok = theory_subtype_tt::tt_verify_semantic_laws(rl.tt, &audit, rl.nom_a, rl.nom_b);
     rl.n_type_checks += audit.checks;
     rl.n_type_law_errors += audit.failures;
-    return primitive_laws && audit_ok;
+    return laws && audit_ok;
 }
 
 fn void RecordLattice.materialize_type(RecordLattice* rl, int row_id)
 {
-    if (row_id < 0 || (usz)row_id >= rl.entry_count || rl.ts == null) return;
+    if (row_id < 0 || (usz)row_id >= rl.entry_count || rl.tt == null) return;
     RecEntry* row = &rl.entries[row_id];
-    Field* fields = null;
-    if (row.count > 0)
+    int[REC_TT_FIELD_CAP] labels;
+    int[REC_TT_FIELD_CAP] types;
+    for (usz i = 0; i < row.count; i++)
     {
-        fields = (Field*)malloc((long)(row.count * Field::size));
-        if (fields == null) { rl.n_invalid_rows++; return; }
-        for (usz i = 0; i < row.count; i++)
-        {
-            fields[i].name_id = row.fields[i].label;
-            fields[i].child = row.fields[i].ty;
-        }
+        labels[i] = (int)row.fields[i].label;
+        types[i] = row.fields[i].ty;
     }
-    row.type_idx = rl.ts.mk_record(fields, row.count, row.tail);
-    if (fields != null) free((void*)fields);
+    // TY_RECORD has no tail child: rows are closed shapes. The lattice's own
+    // tail stays ⊥ (= tt.t_never) for its projection algebra.
+    row.type_idx = rl.tt.mk_record(&labels[0], &types[0], row.count);
     if (row.type_idx < 0) rl.n_invalid_rows++;
 }
 
 fn bool RecordLattice.validate_row(RecordLattice* rl, int row_id)
 {
-    if (rl.ts == null || row_id < 0 || (usz)row_id >= rl.entry_count) return false;
+    if (rl.tt == null || row_id < 0 || (usz)row_id >= rl.entry_count) return false;
     RecEntry* row = &rl.entries[row_id];
-    if (row.count > REC_MAX_FIELDS || row.tail < 0 || (usz)row.tail >= rl.ts.node_count) return false;
+    if (row.count > REC_TT_FIELD_CAP || row.tail < 0 || (usz)row.tail >= rl.tt.count) return false;
     if (row.count > 0 && row.fields == null) return false;
     for (usz i = 0; i < row.count; i++)
     {
-        if (row.fields[i].ty < 0 || (usz)row.fields[i].ty >= rl.ts.node_count) return false;
+        if (row.fields[i].ty < 0 || (usz)row.fields[i].ty >= rl.tt.count) return false;
         if (i > 0 && row.fields[i - 1].label >= row.fields[i].label) return false;
     }
-    if (rec_hash_fields(rl.ts, row.fields, row.count, row.tail) != row.hash) return false;
-    if (row.type_idx < 0 || (usz)row.type_idx >= rl.ts.node_count) return false;
-    StNode* node = &rl.ts.nodes[row.type_idx];
-    if (node.kind != St.ST_RECORD || node.child_count != 1 || node.children[0] != row.tail) return false;
-    if (node.fe_idx < 0 || (usz)node.fe_idx >= rl.ts.fentry_count) return false;
-    StFieldEntry* stored = &rl.ts.field_entries[node.fe_idx];
-    if (stored.field_count != row.count || (row.count > 0 && stored.fields == null)) return false;
+    if (rec_hash_fields(rl.tt, row.fields, row.count, row.tail) != row.hash) return false;
+    if (row.type_idx < 0 || (usz)row.type_idx >= rl.tt.count) return false;
+    // The materialized node must be the canonical TY_RECORD for this row:
+    // sorted (label, type) pairs with exactly the row's fields, no tail child.
+    TyNode* node = &rl.tt.nodes[rl.tt.find(row.type_idx)];
+    if (node.kind != TyKind.TY_RECORD) return false;
+    if (node.arg_count != row.count * 2) return false;
     for (usz i = 0; i < row.count; i++)
     {
-        if (stored.fields[i].name_id != row.fields[i].label || stored.fields[i].child != row.fields[i].ty) return false;
+        if ((uint)node.args[i * 2] != row.fields[i].label) return false;
+        if (rl.tt.find(node.args[i * 2 + 1]) != rl.tt.find(row.fields[i].ty)) return false;
     }
     return true;
 }
@@ -914,7 +1008,7 @@ fn void RecordLattice.record_self_check(RecordLattice* rl, int row_id)
     if (row_id < 0 || (usz)row_id >= rl.entry_count || rl.entries[row_id].type_idx < 0) return;
     if (rl.n_pair_queries >= REC_MAX_PAIR_QUERIES) { rl.n_pair_overflow++; return; }
     rl.n_pair_queries++;
-    if (theory_subtype_full::semantic_subtype(rl.ts, rl.entries[row_id].type_idx, rl.entries[row_id].type_idx))
+    if (theory_subtype_tt::tt_semantic_subtype(rl.tt, rl.entries[row_id].type_idx, rl.entries[row_id].type_idx))
     {
         rl.n_pair_subtypes++;
     }
@@ -935,7 +1029,7 @@ fn void RecordLattice.compare_seen(RecordLattice* rl, int row_id)
         if (previous < 0) continue;
         if (rl.n_pair_queries + 2 > REC_MAX_PAIR_QUERIES) { rl.n_pair_overflow++; break; }
         rl.n_pair_queries++;
-        bool current_le_previous = theory_subtype_full::semantic_subtype(rl.ts, current, previous);
+        bool current_le_previous = theory_subtype_tt::tt_semantic_subtype(rl.tt, current, previous);
         bool local_current_le_previous = rl.subtype(row_id, (int)i, 0);
         if (current_le_previous) rl.n_pair_subtypes++;
         if (current_le_previous != local_current_le_previous)
@@ -943,7 +1037,7 @@ fn void RecordLattice.compare_seen(RecordLattice* rl, int row_id)
             rl.n_cert_errors++;
         }
         rl.n_pair_queries++;
-        bool previous_le_current = theory_subtype_full::semantic_subtype(rl.ts, previous, current);
+        bool previous_le_current = theory_subtype_tt::tt_semantic_subtype(rl.tt, previous, current);
         bool local_previous_le_current = rl.subtype((int)i, row_id, 0);
         if (previous_le_current) rl.n_pair_subtypes++;
         if (previous_le_current != local_previous_le_current)
@@ -954,7 +1048,7 @@ fn void RecordLattice.compare_seen(RecordLattice* rl, int row_id)
         if (intersection >= 0)
         {
             bool local_empty = rl.is_empty(intersection, 0);
-            bool semantic_empty = theory_subtype_full::is_empty(rl.ts, rl.ts.my_inter(current, previous), 0);
+            bool semantic_empty = theory_subtype_tt::tt_is_empty(rl.tt, rec_type_intersection(rl.tt, current, previous));
             rl.n_inter_checks++;
             if (local_empty != semantic_empty)
             {
@@ -1002,8 +1096,8 @@ fn bool RecordLattice.verify_row_algebra(RecordLattice* rl)
                 all_ok = false;
             }
             bool local_empty = rl.is_empty(ab, 0);
-            bool semantic_empty = theory_subtype_full::is_empty(rl.ts,
-                rl.ts.my_inter(rl.entries[i].type_idx, rl.entries[j].type_idx), 0);
+            bool semantic_empty = theory_subtype_tt::tt_is_empty(rl.tt,
+                rec_type_intersection(rl.tt, rl.entries[i].type_idx, rl.entries[j].type_idx));
             rl.n_inter_checks++;
             if (local_empty != semantic_empty)
             {
@@ -1018,7 +1112,7 @@ fn bool RecordLattice.verify_row_algebra(RecordLattice* rl)
 
 fn void RecordLattice.scan(RecordLattice* rl, Node* n, int depth)
 {
-    if (n == null || depth > 200 || rl.ts == null) return;
+    if (n == null || depth > 200 || rl.tt == null) return;
     if (n.kind == Nk.N_DECL_STRUCT)
     {
         int row = rl.from_struct_node(n);

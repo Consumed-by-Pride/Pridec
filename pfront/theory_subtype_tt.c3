@@ -447,6 +447,11 @@ fn int tt_clause_sat(pfront_types::TypeTable* tt, TtClause* c, int depth)
         {
             // Each field: the intersection of the positive rows' field types is
             // empty (the engine's decide_le(sum, ⊥) == TRUE; UNKNOWN is not a proof).
+            // An undecided field conjunction must propagate UNKNOWN -- treating
+            // it as satisfiable would let the clause answer "inhabited" while
+            // the flat relation knows the payloads are disjoint (e.g. two
+            // distinct nominal types), and the decisive not-empty would mask
+            // the flat fallback in tt_is_empty.
             for (usz f = 0; f < fcount && !empty; f++)
             {
                 int[TT_MAX_LITS] fts;
@@ -454,7 +459,9 @@ fn int tt_clause_sat(pfront_types::TypeTable* tt, TtClause* c, int depth)
                 {
                     fts[i] = tt_record_field(&tt.nodes[(usz)rec_pos[i]], f);
                 }
-                if (tt_conj_le(tt, &fts[0], nr, -1, depth + 1) == theory_subtype_engine::TRI_TRUE) { empty = true; }
+                int r = tt_conj_le(tt, &fts[0], nr, -1, depth + 1);
+                if (r == theory_subtype_engine::TRI_TRUE) { empty = true; }
+                if (r == theory_subtype_engine::TRI_UNKNOWN) { unknown = true; }
             }
         }
         for (usz j = 0; j < nnr && !empty; j++)
@@ -617,6 +624,12 @@ fn int tt_conj_le_into(pfront_types::TypeTable* tt, int* as, usz n, int b, int d
 // Public entry point: is `a ≤ b` decided by this procedure?
 fn int tt_subtype(pfront_types::TypeTable* tt, int a, int b)
 {
+    // Invalid references must be inconclusive, never a proof (and never a
+    // crash: the clause walk indexes nodes by id unchecked).
+    if (a < 0 || b < 0 || (usz)a >= tt.count || (usz)b >= tt.count)
+    {
+        return theory_subtype_engine::TRI_UNKNOWN;
+    }
     return tt_conj_le(tt, &a, 1, b, 0);
 }
 
@@ -639,6 +652,7 @@ fn int tt_subtype(pfront_types::TypeTable* tt, int a, int b)
 // relation covers the shaped fragment.
 fn bool tt_is_empty(pfront_types::TypeTable* tt, int ty)
 {
+    if (ty < 0 || (usz)ty >= tt.count) { return false; }
     int r = tt_subtype(tt, ty, tt.t_never);
     if (r == theory_subtype_engine::TRI_TRUE) { return true; }
     if (r == theory_subtype_engine::TRI_FALSE) { return false; }
@@ -692,6 +706,7 @@ fn bool tt_record_width_le(pfront_types::TypeTable* tt, int a, int b, int depth)
 // already makes, so the migration cannot lose a decision the consumers had.
 fn bool tt_semantic_subtype(pfront_types::TypeTable* tt, int a, int b)
 {
+    if (a < 0 || b < 0 || (usz)a >= tt.count || (usz)b >= tt.count) { return false; }
     int r = tt_subtype(tt, a, b);
     if (r == theory_subtype_engine::TRI_TRUE) { return true; }
     if (r == theory_subtype_engine::TRI_UNKNOWN && tt.subtype(a, b, 0))
@@ -711,4 +726,386 @@ fn bool tt_semantic_subtype(pfront_types::TypeTable* tt, int a, int b)
         }
     }
     return false;
+}
+
+// ----------------------------------------------------------------------------
+// The algebra-law audit, ported from theory_subtype_full's verify_semantic_laws
+// suite onto the TypeTable-backed relation. The law CONTENT is the audit's:
+// boolean identities, the primitive lattice, constructor variance, the
+// distribution matrix, nominal identity, products, sequences + optionals,
+// arrows, and record width/depth. Where the TypeStore original's record
+// expectations follow the tail-row (width) record semantics, the expectations
+// here follow TypeTable's exact record semantics -- the same flip the
+// differential gate already accepts as coverage gains.
+// ----------------------------------------------------------------------------
+struct TtAudit
+{
+    usz  checks;
+    usz  failures;
+    usz  subtype_checks;
+    usz  emptiness_checks;
+    usz  algebra_checks;
+    usz  skipped_checks;
+    bool invalid_table;
+}
+
+fn void TtAudit.init(TtAudit* audit)
+{
+    audit.checks = 0;
+    audit.failures = 0;
+    audit.subtype_checks = 0;
+    audit.emptiness_checks = 0;
+    audit.algebra_checks = 0;
+    audit.skipped_checks = 0;
+    audit.invalid_table = false;
+}
+
+fn void TtAudit.expect(TtAudit* audit, bool actual, bool expected)
+{
+    audit.checks++;
+    if (actual != expected) audit.failures++;
+}
+
+fn void tt_audit_expect_subtype(pfront_types::TypeTable* tt, TtAudit* audit,
+                                int source, int target, bool expected)
+{
+    audit.subtype_checks++;
+    audit.expect(tt_semantic_subtype(tt, source, target), expected);
+}
+
+fn void tt_audit_expect_empty(pfront_types::TypeTable* tt, TtAudit* audit,
+                              int ty, bool expected)
+{
+    audit.emptiness_checks++;
+    audit.expect(tt_is_empty(tt, ty), expected);
+}
+
+fn void tt_audit_expect_equivalent(pfront_types::TypeTable* tt, TtAudit* audit,
+                                   int left, int right)
+{
+    audit.algebra_checks++;
+    tt_audit_expect_subtype(tt, audit, left, right, true);
+    tt_audit_expect_subtype(tt, audit, right, left, true);
+}
+
+fn int tt_audit_inter(pfront_types::TypeTable* tt, int a, int b)
+{
+    int[2] kids;
+    kids[0] = a < b ? a : b;
+    kids[1] = a < b ? b : a;
+    return tt.mk_intersect(&kids[0], 2);
+}
+
+fn int tt_audit_union(pfront_types::TypeTable* tt, int a, int b)
+{
+    int[2] kids;
+    kids[0] = a < b ? a : b;
+    kids[1] = a < b ? b : a;
+    return tt.mk_union(&kids[0], 2);
+}
+
+fn int tt_audit_tuple2(pfront_types::TypeTable* tt, int a, int b)
+{
+    int[2] kids;
+    kids[0] = a;
+    kids[1] = b;
+    return tt.mk_tuple(&kids[0], 2);
+}
+
+fn int tt_audit_arrow(pfront_types::TypeTable* tt, int domain, int ret)
+{
+    int[1] params;
+    params[0] = domain;
+    return tt.mk_fn(&params[0], 1, ret);
+}
+
+fn void tt_audit_record_width_depth(pfront_types::TypeTable* tt, TtAudit* audit)
+{
+    if (tt.count + 24 >= pfront_types::MAX_TYPES)
+    {
+        audit.skipped_checks++;
+        return;
+    }
+    int[1] narrow_labels;
+    int[1] narrow_types;
+    narrow_labels[0] = 0x6a01;
+    narrow_types[0] = tt.t_i32;
+    int[2] wide_labels;
+    int[2] wide_types;
+    wide_labels[0] = 0x6a01;
+    wide_types[0] = tt.t_i32;
+    wide_labels[1] = 0x6a02;
+    wide_types[1] = tt.t_bool;
+    int[1] wrong_labels;
+    int[1] wrong_types;
+    wrong_labels[0] = 0x6a01;
+    wrong_types[0] = tt.t_bool;
+    int narrow = tt.mk_record(&narrow_labels[0], &narrow_types[0], 1);
+    int wide = tt.mk_record(&wide_labels[0], &wide_types[0], 2);
+    int wrong = tt.mk_record(&wrong_labels[0], &wrong_types[0], 1);
+    if (narrow < 0 || wide < 0 || wrong < 0)
+    {
+        audit.skipped_checks++;
+        return;
+    }
+    tt_audit_expect_subtype(tt, audit, wide, narrow, true);
+    tt_audit_expect_subtype(tt, audit, narrow, wide, false);
+    tt_audit_expect_subtype(tt, audit, wrong, narrow, false);
+    // Exact semantics: wrong shares only label 0x6a01 with wide, so their
+    // field sets differ and the shapes are disjoint.
+    tt_audit_expect_empty(tt, audit, tt_audit_inter(tt, wide, wrong), true);
+    tt_audit_expect_empty(tt, audit, tt_audit_inter(tt, wide, narrow), true);
+}
+
+fn void tt_audit_product_laws(pfront_types::TypeTable* tt, TtAudit* audit,
+                              int int_ty, int bool_ty, int wide_ty)
+{
+    int left_pair = tt_audit_tuple2(tt, int_ty, bool_ty);
+    int left_pair_copy = tt_audit_tuple2(tt, int_ty, bool_ty);
+    int bad_target = tt_audit_tuple2(tt, int_ty, int_ty);
+    int wide_target = tt_audit_tuple2(tt, wide_ty, wide_ty);
+    tt_audit_expect_subtype(tt, audit, left_pair, left_pair_copy, true);
+    tt_audit_expect_subtype(tt, audit, left_pair, bad_target, false);
+    tt_audit_expect_subtype(tt, audit, left_pair, wide_target, true);
+    tt_audit_expect_empty(tt, audit, tt_audit_inter(tt, left_pair, tt.mk_negation(left_pair_copy)), true);
+    tt_audit_expect_empty(tt, audit, tt_audit_inter(tt, left_pair, tt.mk_negation(bad_target)), false);
+}
+
+fn void tt_audit_array_option_laws(pfront_types::TypeTable* tt, TtAudit* audit,
+                                   int int_ty, int bool_ty, int wide_ty)
+{
+    int int_array = tt.mk_array(int_ty, 0);
+    int int_array_copy = tt.mk_array(int_ty, 0);
+    int wide_array = tt.mk_array(wide_ty, 0);
+    int bool_array = tt.mk_array(bool_ty, 0);
+    tt_audit_expect_subtype(tt, audit, int_array, int_array_copy, true);
+    // Invariant: array(i32) and array(i32 ∪ bool) share no direction of
+    // inclusion (union <= i32 is false), so the inclusion is refused.
+    tt_audit_expect_subtype(tt, audit, int_array, wide_array, false);
+    tt_audit_expect_subtype(tt, audit, int_array, bool_array, false);
+    tt_audit_expect_empty(tt, audit, tt_audit_inter(tt, int_array, tt.mk_negation(int_array_copy)), true);
+    tt_audit_expect_empty(tt, audit, tt_audit_inter(tt, int_array, tt.mk_negation(bool_array)), false);
+
+    int int_option = tt.mk_option(int_ty);
+    int int_option_copy = tt.mk_option(int_ty);
+    int wide_option = tt.mk_option(wide_ty);
+    int bool_option = tt.mk_option(bool_ty);
+    tt_audit_expect_subtype(tt, audit, int_option, int_option_copy, true);
+    tt_audit_expect_subtype(tt, audit, int_option, wide_option, true);
+    tt_audit_expect_subtype(tt, audit, int_option, bool_option, false);
+    tt_audit_expect_empty(tt, audit, tt_audit_inter(tt, int_option, tt.mk_negation(int_option_copy)), true);
+    tt_audit_expect_empty(tt, audit, tt_audit_inter(tt, int_option, tt.mk_negation(bool_option)), false);
+}
+
+fn void tt_audit_arrow_laws(pfront_types::TypeTable* tt, TtAudit* audit,
+                            int int_ty, int wide_ty)
+{
+    int int_arrow = tt_audit_arrow(tt, int_ty, int_ty);
+    int wide_domain = tt_audit_arrow(tt, wide_ty, int_ty);
+    int wider_codomain = tt_audit_arrow(tt, int_ty, wide_ty);
+    tt_audit_expect_subtype(tt, audit, wide_domain, int_arrow, true);
+    tt_audit_expect_subtype(tt, audit, int_arrow, wide_domain, false);
+    tt_audit_expect_subtype(tt, audit, int_arrow, wider_codomain, true);
+    tt_audit_expect_subtype(tt, audit, wider_codomain, int_arrow, false);
+    tt_audit_expect_empty(tt, audit, tt_audit_inter(tt, int_arrow, tt.mk_negation(wide_domain)), false);
+    tt_audit_expect_empty(tt, audit, tt_audit_inter(tt, int_arrow, tt.mk_negation(int_arrow)), true);
+}
+
+fn void tt_audit_boolean_laws(pfront_types::TypeTable* tt, TtAudit* audit,
+                              int int_ty, int bool_ty, int float_ty)
+{
+    int[3] prims;
+    prims[0] = int_ty;
+    prims[1] = bool_ty;
+    prims[2] = float_ty;
+    for (usz i = 0; i < 3; i++)
+    {
+        tt_audit_expect_subtype(tt, audit, prims[i], prims[i], true);
+        tt_audit_expect_subtype(tt, audit, tt.t_never, prims[i], true);
+        tt_audit_expect_subtype(tt, audit, prims[i], tt.t_top, true);
+        tt_audit_expect_empty(tt, audit, tt_audit_inter(tt, prims[i], tt.mk_negation(prims[i])), true);
+        int double_negation = tt.mk_negation(tt.mk_negation(prims[i]));
+        tt_audit_expect_equivalent(tt, audit, prims[i], double_negation);
+        for (usz j = 0; j < 3; j++)
+        {
+            int joined = tt_audit_union(tt, prims[i], prims[j]);
+            tt_audit_expect_subtype(tt, audit, prims[i], joined, true);
+            tt_audit_expect_empty(tt, audit, tt_audit_inter(tt, prims[i], prims[j]), i != j);
+            tt_audit_expect_empty(tt, audit, tt_audit_inter(tt, prims[i], tt.mk_negation(prims[j])), i == j);
+        }
+    }
+    int left = tt_audit_inter(tt, tt_audit_union(tt, int_ty, bool_ty), float_ty);
+    int right = tt_audit_union(tt, tt_audit_inter(tt, int_ty, float_ty), tt_audit_inter(tt, bool_ty, float_ty));
+    tt_audit_expect_equivalent(tt, audit, left, right);
+    int neg_union = tt.mk_negation(tt_audit_union(tt, int_ty, bool_ty));
+    int union_neg = tt_audit_inter(tt, tt.mk_negation(int_ty), tt.mk_negation(bool_ty));
+    tt_audit_expect_equivalent(tt, audit, neg_union, union_neg);
+    // An unexpanded union inside a conjunction must be distributed before
+    // atom collection; this catches the nested-DNF false-empty regression.
+    int nested = tt_audit_inter(tt, tt_audit_union(tt, int_ty, bool_ty), int_ty);
+    tt_audit_expect_empty(tt, audit, nested, false);
+    tt_audit_expect_subtype(tt, audit, nested, int_ty, true);
+}
+
+fn void tt_audit_nominal_laws(pfront_types::TypeTable* tt, TtAudit* audit,
+                              pfront_core::PNode* nom_a, pfront_core::PNode* nom_b)
+{
+    // TypeTable nominal atoms carry a declaration; the audit needs two real,
+    // distinct ones (the certificate passes the first two struct decls it
+    // saw). Without them the laws are skipped, never failed.
+    if (nom_a == null || nom_b == null || nom_a == nom_b)
+    {
+        audit.skipped_checks++;
+        return;
+    }
+    int same_a = tt.mk_named(nom_a, 0x6b01u);
+    int same_b = tt.mk_named(nom_a, 0x6b01u);
+    int other = tt.mk_named(nom_b, 0x6b02u);
+    tt_audit_expect_subtype(tt, audit, same_a, same_b, true);
+    tt_audit_expect_subtype(tt, audit, same_b, same_a, true);
+    tt_audit_expect_subtype(tt, audit, same_a, other, false);
+    tt_audit_expect_empty(tt, audit, tt_audit_inter(tt, same_a, other), true);
+    tt_audit_expect_empty(tt, audit, tt_audit_inter(tt, same_a, tt.mk_negation(same_b)), true);
+}
+
+fn void tt_audit_primitive_lattice(pfront_types::TypeTable* tt, TtAudit* audit)
+{
+    int[7] atoms;
+    atoms[0] = tt.t_i32;
+    atoms[1] = tt.t_f64;
+    atoms[2] = tt.t_bool;
+    atoms[3] = tt.t_char;
+    atoms[4] = tt.t_string;
+    atoms[5] = tt.t_unit;
+    atoms[6] = tt.t_never;
+    for (usz i = 0; i < 7; i++)
+    {
+        bool source_empty = i == 6;
+        tt_audit_expect_empty(tt, audit, atoms[i], source_empty);
+        for (usz j = 0; j < 7; j++)
+        {
+            bool expected_subtype = i == 6 || i == j;
+            bool expected_empty = i == 6 || j == 6 || i != j;
+            tt_audit_expect_subtype(tt, audit, atoms[i], atoms[j], expected_subtype);
+            tt_audit_expect_empty(tt, audit, tt_audit_inter(tt, atoms[i], atoms[j]), expected_empty);
+        }
+    }
+    int never_complement = tt.mk_negation(atoms[6]);
+    tt_audit_expect_equivalent(tt, audit, tt.t_top, never_complement);
+}
+
+fn bool tt_audit_basis_subtype(usz source, usz target)
+{
+    if (source == 0) return target == 0 || target == 3;
+    if (source == 1) return target == 1 || target == 3;
+    if (source == 2) return target == 2;
+    if (source == 3) return target == 3;
+    return false;
+}
+
+fn void tt_audit_constructor_variance(pfront_types::TypeTable* tt, TtAudit* audit,
+                                      int int_ty, int bool_ty, int float_ty)
+{
+    int[4] basis;
+    basis[0] = int_ty;
+    basis[1] = bool_ty;
+    basis[2] = float_ty;
+    basis[3] = tt_audit_union(tt, int_ty, bool_ty);
+    for (usz source = 0; source < 4; source++)
+    {
+        for (usz target = 0; target < 4; target++)
+        {
+            bool expected = tt_audit_basis_subtype(source, target);
+            // Flat's arrays are INVARIANT (they are mutable in place, like
+            // the ptr/ref shapes), unlike the TypeStore audit's covariant
+            // idealization: array(X) <= array(Y) iff the payloads match in
+            // both directions. Slices, tuples and options stay covariant.
+            bool expected_array = source == target;
+            int source_array = tt.mk_array(basis[source], 0);
+            int target_array = tt.mk_array(basis[target], 0);
+            int source_option = tt.mk_option(basis[source]);
+            int target_option = tt.mk_option(basis[target]);
+            int source_tuple = tt_audit_tuple2(tt, basis[source], int_ty);
+            int target_tuple = tt_audit_tuple2(tt, basis[target], int_ty);
+            tt_audit_expect_subtype(tt, audit, source_array, target_array, expected_array);
+            tt_audit_expect_subtype(tt, audit, source_option, target_option, expected);
+            tt_audit_expect_subtype(tt, audit, source_tuple, target_tuple, expected);
+
+            // Function domains are contravariant, while codomains are
+            // covariant. Each expected answer is computed from the already
+            // tested primitive/union basis relation, not from arrow nodes.
+            int source_domain_arrow = tt_audit_arrow(tt, basis[target], int_ty);
+            int target_domain_arrow = tt_audit_arrow(tt, basis[source], int_ty);
+            int source_codomain_arrow = tt_audit_arrow(tt, int_ty, basis[source]);
+            int target_codomain_arrow = tt_audit_arrow(tt, int_ty, basis[target]);
+            tt_audit_expect_subtype(tt, audit, source_domain_arrow, target_domain_arrow,
+                                    tt_audit_basis_subtype(source, target));
+            tt_audit_expect_subtype(tt, audit, source_codomain_arrow, target_codomain_arrow, expected);
+        }
+    }
+}
+
+fn void tt_audit_distribution_matrix(pfront_types::TypeTable* tt, TtAudit* audit,
+                                     int int_ty, int bool_ty, int float_ty)
+{
+    int[3] atoms;
+    atoms[0] = int_ty;
+    atoms[1] = bool_ty;
+    atoms[2] = float_ty;
+    for (usz left = 0; left < 3; left++)
+    {
+        for (usz right = 0; right < 3; right++)
+        {
+            for (usz factor = 0; factor < 3; factor++)
+            {
+                int distributed_left = tt_audit_inter(tt, tt_audit_union(tt, atoms[left], atoms[right]), atoms[factor]);
+                int distributed_right = tt_audit_union(tt, tt_audit_inter(tt, atoms[left], atoms[factor]),
+                                                       tt_audit_inter(tt, atoms[right], atoms[factor]));
+                tt_audit_expect_equivalent(tt, audit, distributed_left, distributed_right);
+                int demorgan_left = tt.mk_negation(tt_audit_union(tt, atoms[left], atoms[right]));
+                int demorgan_right = tt_audit_inter(tt, tt.mk_negation(atoms[left]), tt.mk_negation(atoms[right]));
+                tt_audit_expect_equivalent(tt, audit, demorgan_left, demorgan_right);
+            }
+        }
+    }
+}
+
+// The public entry the record certificate (theory_records) calls. `nom_a` and
+// `nom_b` are the two distinct declarations the nominal laws exercise; null
+// skips those laws as untestable rather than failing them.
+fn bool tt_verify_semantic_laws(pfront_types::TypeTable* tt, TtAudit* audit,
+                                pfront_core::PNode* nom_a, pfront_core::PNode* nom_b)
+{
+    audit.init();
+    if (tt == null)
+    {
+        audit.invalid_table = true;
+        audit.failures = 1;
+        return false;
+    }
+    if ((usz)tt.count + 512 >= pfront_types::MAX_TYPES)
+    {
+        audit.skipped_checks++;
+        return true;
+    }
+    int int_ty = tt.t_i32;
+    int bool_ty = tt.t_bool;
+    int float_ty = tt.t_f64;
+    int wide_ty = tt_audit_union(tt, int_ty, bool_ty);
+    tt_audit_boolean_laws(tt, audit, int_ty, bool_ty, float_ty);
+    tt_audit_primitive_lattice(tt, audit);
+    tt_audit_constructor_variance(tt, audit, int_ty, bool_ty, float_ty);
+    tt_audit_distribution_matrix(tt, audit, int_ty, bool_ty, float_ty);
+    tt_audit_nominal_laws(tt, audit, nom_a, nom_b);
+    tt_audit_product_laws(tt, audit, int_ty, bool_ty, wide_ty);
+    tt_audit_array_option_laws(tt, audit, int_ty, bool_ty, wide_ty);
+    tt_audit_arrow_laws(tt, audit, int_ty, wide_ty);
+    tt_audit_record_width_depth(tt, audit);
+    // Invalid references must be inconclusive, never a proof of emptiness.
+    audit.expect(tt_is_empty(tt, -1), false);
+    audit.expect(tt_is_empty(tt, (int)pfront_types::MAX_TYPES + 10), false);
+    // (The recursion-budget check of the TypeStore original is structural
+    // here: TT_MAX_DEPTH is internal to the procedure and its exhaustion
+    // yields TRI_UNKNOWN, which tt_is_empty reports as not-proven-empty.)
+    return audit.failures == 0 && !audit.invalid_table;
 }
