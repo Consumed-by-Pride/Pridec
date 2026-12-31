@@ -75,6 +75,7 @@ module theory_crdt;
 import pfront_lex;
 import pfront_core;
 import theory_term;
+import theory_subtype;
 
 alias Tk    = pfront_lex::TokenType;
 alias Node  = pfront_core::PNode;
@@ -788,6 +789,32 @@ fn void CrdtAnalysis.analyse_window(CrdtAnalysis* c, Node* blk, usz start, usz l
 }
 
 // ── Loop reductions ─────────────────────────────────────────────────────
+// True when the accumulator binder's declared type is a float (f32/f64).
+// Float reassociation changes results, so such accumulators are excluded.
+fn bool acc_is_float(Node* binder)
+{
+    if (binder == null) { return false; }
+    // the declared type rides on the binder (`type_ann`) or on its let
+    if (is_float_ty_name(binder.type_ann)) { return true; }
+    Node* p = binder.parent;
+    if (p != null && p.kind == Nk.N_DECL_LET && is_float_ty_name(p.type_ann)) { return true; }
+    // fall back to the `: type` child form
+    for (usz i = 0; i < binder.child_count; i++)
+    {
+        Node* ch = binder.children[i];
+        if (ch != null && is_float_ty_name(ch)) { return true; }
+        if (ch != null && ch.kind != Nk.N_EXPR_INT) { for (usz j = 0; j < ch.child_count; j++) { if (is_float_ty_name(ch.children[j])) { return true; } } }
+    }
+    return false;
+}
+
+fn bool is_float_ty_name(Node* t)
+{
+    if (t == null || t.kind != Nk.N_TY_NAME) { return false; }
+    return theory_subtype::ast_type_name_is(t, "f64", 3) || theory_subtype::ast_type_name_is(t, "f32", 3)
+        || theory_subtype::ast_type_name_is(t, "float", 5);
+}
+
 fn Acc* CrdtAnalysis.acc_for(CrdtAnalysis* c, Node* b, bool create)
 {
     for (usz i = 0; i < c.n_accs; i++) { if (c.accs[i].binder == b) { return &c.accs[i]; } }
@@ -1097,7 +1124,10 @@ fn void CrdtAnalysis.analyse_loop(CrdtAnalysis* c, Node* loop)
             case Crdt.C_MIXED:    c.n_c_mixed = c.n_c_mixed + 1; break;
             default: break;
         }
-        bool commutes = a.cls == Crdt.C_COUNTER || a.cls == Crdt.C_PRODUCT || a.cls == Crdt.C_JOIN || a.cls == Crdt.C_MAXMIN;
+        // IEEE float + and * are not associative: a float accumulator never
+        // commutes, so its loop is never stamped NF_REDUCTION.
+        bool float_acc = acc_is_float(a.binder);
+        bool commutes = !float_acc && (a.cls == Crdt.C_COUNTER || a.cls == Crdt.C_PRODUCT || a.cls == Crdt.C_JOIN || a.cls == Crdt.C_MAXMIN);
         if (a.induction && a.n_other_reads > 0)
         {
             // induction variable: iterations read a different value each —

@@ -272,6 +272,7 @@ test-pfront: $(BINARY)
 	bash tests/emitapi/run.sh
 	@echo "==> repeated pure-call merge"
 	bash tests/opt/callcse.sh
+	bash tests/opt/fred.sh
 
 # `pieparser` is the focused source-to-AIR4 command. It delegates parsing,
 # resolution and diagnostics to Pfront; there is deliberately no second parser.
