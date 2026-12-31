@@ -199,7 +199,7 @@ fn void print_payload(Node* n, pfront_core::Interner* it)
 // ── Flags ───────────────────────────────────────────────────────────────────
 fn void print_flags(Node* n)
 {
-    uint f = n.flags;
+    ulong f = n.flags;
     if ((f & pfront_core::NF_PUB) != 0)        { printf(" pub"); }
     if ((f & pfront_core::NF_MUT) != 0)        { printf(" mut"); }
     if ((f & pfront_core::NF_SYNTHETIC) != 0)  { printf(" SYN"); }

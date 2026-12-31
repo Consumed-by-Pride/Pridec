@@ -1,0 +1,15 @@
+-- Two calls to the same pure function on the same immutable argument.
+fn sq : i64 -> i64
+  | x -> x * x
+
+fn sum_sq : i64 -> i64
+  | a ->
+      let p = sq(a)
+      let q = sq(a)
+      p + q
+
+fn other : i64 -> i64
+  | a ->
+      let p = sq(a)
+      let q = sq(a + 1)
+      p + q

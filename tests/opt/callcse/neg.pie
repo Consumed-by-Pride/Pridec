@@ -1,0 +1,24 @@
+-- Calls that must NOT be merged.
+static mut G : i64 = 5
+
+fn sq : i64 -> i64
+  | x -> x * x
+
+-- readonly: reads a static, so two calls can differ across a write
+fn rd : i64 -> i64
+  | x -> x + G
+
+fn caller_rd : i64 -> i64
+  | a ->
+      let p = rd(a)
+      let q = rd(a)
+      p + q
+
+-- the argument is a mutable local that changes between the calls
+fn mutarg : i64 -> i64
+  | a ->
+      let mut b = a
+      let p = sq(b)
+      b = b + 1
+      let q = sq(b)
+      p + q

@@ -823,6 +823,7 @@ struct Optimizer
     usz dead_stores;
     usz copies_propagated;
     usz cse_found;
+    usz calls_merged;        // repeated calls to a pure fn replaced by the first result
     usz loops_removed;
     usz licm_hoisted;        // loop-invariant lets lifted out of while bodies
     usz shifts_made;         // unsigned mul/div by 2^k rewritten as a shift
@@ -855,6 +856,7 @@ fn bool Optimizer.init(Optimizer* o, Arena* a, pfront_core::DiagBag* d,
     o.dead_stores = 0;
     o.copies_propagated = 0;
     o.cse_found = 0;
+    o.calls_merged = 0;
     o.loops_removed = 0;
     o.licm_hoisted = 0;
     o.shifts_made = 0;
@@ -1476,6 +1478,127 @@ fn bool Optimizer.apply_copies(Optimizer* o, Node* n, int depth)
     return changed;
 }
 
+// ── Pass 6a: repeated pure calls ────────────────────────────────────────────
+// `let p = f(a)` ... `let q = f(a)` in the same block: when f is proven
+// Q_PURE (NF_TRULY_PURE, theory_quals) and both calls take the same
+// IMMUTABLE operands, the second call computes the value the first already
+// holds. The second initializer becomes a reference to the first binding.
+//
+// Why this is safe:
+//   * Q_PURE means no reads of statics, no writes, no allocation, no effects:
+//     the result depends only on the arguments.
+//   * The operands are literals or immutable bindings, so their values cannot
+//     change between the two calls.
+//   * Both lets are direct statements of one block, so the first runs before
+//     the second on every path that reaches it. If the first call diverges or
+//     panics, the second is never reached.
+//
+// Readonly functions (NF_PURE_FN without NF_TRULY_PURE) read memory, so two
+// calls can differ across a write; they are deliberately excluded.
+// Is there any assignment to `decl` anywhere under `n`? The `mut` flag alone
+// is not enough: it sits on the `let`, not on the binder pattern, so the
+// check looks at the writes themselves.
+fn bool assigned_to(Node* n, Node* decl, int depth)
+{
+    if (n == null || depth > OPT_MAX_DEPTH) { return true; }   // unknown: assume written
+    if ((n.kind == Nk.N_STMT_ASSIGN || n.kind == Nk.N_EXPR_ASSIGN || n.kind == Nk.N_STMT_COMPOUND_ASSIGN)
+        && n.child_count > 0)
+    {
+        Node* lhs = n.child(0);
+        if (lhs != null && lhs.resolved == decl) { return true; }
+    }
+    for (usz i = 0; i < n.child_count; i++)
+    {
+        if (assigned_to(n.children[i], decl, depth + 1)) { return true; }
+    }
+    return false;
+}
+
+// An operand is stable when it is a binder pattern that is never written.
+fn bool stable_operand(Node* root, Node* d)
+{
+    if (d == null || d.kind != Nk.N_PAT_IDENT) { return false; }
+    if ((d.flags & pfront_core::NF_MUT) != 0) { return false; }
+    return !assigned_to(root, d, 0);
+}
+
+fn bool same_immutable_operand(Node* root, Node* a, Node* b)
+{
+    if (a == null || b == null || a.kind != b.kind || a.flags != b.flags) { return false; }
+    if (a.kind == Nk.N_EXPR_IDENT)
+    {
+        return a.resolved != null && a.resolved == b.resolved && stable_operand(root, a.resolved);
+    }
+    if (a.kind == Nk.N_EXPR_INT || a.kind == Nk.N_EXPR_BOOL) { return a.p.ival == b.p.ival; }
+    return false;
+}
+
+fn bool same_pure_call(Node* root, Node* a, Node* b)
+{
+    if (a == null || b == null || a.kind != Nk.N_EXPR_CALL || b.kind != Nk.N_EXPR_CALL) { return false; }
+    if (a.child_count < 1 || a.child_count != b.child_count) { return false; }
+    Node* fa = a.child(0);
+    Node* fb = b.child(0);
+    if (fa == null || fb == null || fa.resolved == null || fa.resolved != fb.resolved) { return false; }
+    if (fa.resolved.kind != Nk.N_DECL_FN) { return false; }
+    if ((fa.resolved.flags & pfront_core::NF_TRULY_PURE) == 0) { return false; }
+    for (usz i = 1; i < a.child_count; i++)
+    {
+        if (!same_immutable_operand(root, a.children[i], b.children[i])) { return false; }
+    }
+    return true;
+}
+
+// The initializer of a `let` is its LAST child: a type annotation, when
+// present, sits between the binder and the initializer.
+fn Node* let_init(Node* let)
+{
+    if (let == null || let.kind != Nk.N_DECL_LET || let.child_count < 2) { return null; }
+    return let.children[let.child_count - 1];
+}
+
+fn bool Optimizer.merge_pure_calls(Optimizer* o, Node* root, Node* n, int depth)
+{
+    if (n == null || depth > OPT_MAX_DEPTH) { return false; }
+    bool changed = false;
+
+    if (n.kind == Nk.N_BLOCK)
+    {
+        for (usz j = 0; j < n.child_count; j++)
+        {
+            Node* later = n.children[j];
+            Node* later_init = let_init(later);
+            if (later_init == null || later_init.kind != Nk.N_EXPR_CALL) { continue; }
+            for (usz i = 0; i < j; i++)
+            {
+                Node* earlier = n.children[i];
+                Node* earlier_init = let_init(earlier);
+                if (earlier_init == null) { continue; }
+                Node* binder = earlier.child(0);
+                if (!stable_operand(root, binder)) { continue; }
+                if (!same_pure_call(root, earlier_init, later_init)) { continue; }
+
+                // Reuse the first result: the second initializer becomes a
+                // read of the first binding.
+                Node* ref = o.arena.node(Nk.N_EXPR_IDENT, later_init.line, later_init.col);
+                ref.resolved = binder;
+                ref.name_id = binder.name_id;
+                ref.parent = later;
+                later.children[later.child_count - 1] = ref;
+                o.calls_merged = o.calls_merged + 1;
+                changed = true;
+                break;
+            }
+        }
+    }
+
+    for (usz k = 0; k < n.child_count; k++)
+    {
+        if (o.merge_pure_calls(root, n.children[k], depth + 1)) { changed = true; }
+    }
+    return changed;
+}
+
 // ── Pass 6: CSE census ──────────────────────────────────────────────────────
 fn void Optimizer.cse_scan(Optimizer* o, Node* n, int depth)
 {
@@ -1871,6 +1994,7 @@ fn Node* Optimizer.run(Optimizer* o, Node* root)
 
         if (o.level >= 3)
         {
+            if (o.merge_pure_calls(root, root, 0)) { changed = true; }
             o.copies.init();
             o.collect_copies(root, 0);
             if (o.apply_copies(root, 0)) { changed = true; }
@@ -1894,7 +2018,8 @@ fn usz Optimizer.total_changes(Optimizer* o)
     return o.folded_arith + o.folded_cmp + o.folded_cast + o.folded_logic
          + o.simplified + o.branches_folded + o.dead_unreachable
          + o.dead_useless + o.dead_stores + o.copies_propagated
-         + o.loops_removed + o.blocks_flattened + o.empty_dropped;
+         + o.loops_removed + o.blocks_flattened + o.empty_dropped
+         + o.calls_merged;
 }
 
 fn void Optimizer.report(Optimizer* o)
@@ -1924,6 +2049,7 @@ fn void Optimizer.report(Optimizer* o)
     {
         printf("  copy prop        : %d rewritten\n", (int)o.copies_propagated);
         printf("  cse              : %d redundant expressions\n", (int)o.cse_found);
+        printf("  pure calls       : %d repeated calls merged\n", (int)o.calls_merged);
     }
     long delta = (long)o.nodes_before - (long)o.nodes_after;
     int pct = o.nodes_before > 0 ? (int)((delta * 100) / (long)o.nodes_before) : 0;

@@ -651,7 +651,7 @@ fn void QualAnalysis.escape_value(QualAnalysis* q, Node* n, int depth)
 fn void QualAnalysis.clear_facts(QualAnalysis* q, Node* n, int depth)
 {
     if (n == null) { return; }
-    n.flags = n.flags & ~(pfront_core::NF_PURE_FN | pfront_core::NF_READONLY_PARAM | pfront_core::NF_QUALS_COMPLETE);
+    n.flags = n.flags & ~(pfront_core::NF_PURE_FN | pfront_core::NF_TRULY_PURE | pfront_core::NF_READONLY_PARAM | pfront_core::NF_QUALS_COMPLETE);
     if (depth > QA_MAX_DEPTH) { q.complete = false; return; }
     for (usz i = 0; i < n.child_count; i++) { q.clear_facts(n.children[i], depth + 1); }
 }
@@ -922,6 +922,9 @@ fn void QualAnalysis.verdicts(QualAnalysis* q)
         {
             f.decl.flags = f.decl.flags | pfront_core::NF_PURE_FN;
             q.n_flag_pure = q.n_flag_pure + 1;
+            // Readonly functions read memory, so only Q_PURE calls are
+            // interchangeable: the call-CSE pass keys on this flag alone.
+            if (f.cls == Qclass.Q_PURE) { f.decl.flags = f.decl.flags | pfront_core::NF_TRULY_PURE; }
         }
         for (usz p = 0; p < f.n_params && p < 32; p++)
         {

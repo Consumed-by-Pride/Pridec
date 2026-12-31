@@ -82,6 +82,7 @@ const uint NF_HND_PERFORMS = 268435456; // handle site whose body CAN perform a 
 const uint NF_MATCH_INEXHAUST = 536870912; // match already diagnosed non-exhaustive (pfront_sema): the theory certificate must not repeat it
 const uint NF_NEGATED_LITERAL = 1073741824; // integer literal that is the operand of unary minus: may reach its type's minimum magnitude
 const uint NF_STRICT_INT = 2147483648; // operand of `@int(...)`: an integer mismatch is an error even in permissive mode
+const ulong NF_TRULY_PURE = 4294967296; // Q_PURE: no reads of statics, no writes, no alloc, no effects (theory_quals). Calls to it with equal immutable arguments are interchangeable (theory_opt call CSE).
 
 // ── AST vocabulary ──────────────────────────────────────────────────────────
 // Grouped so range checks (is_decl / is_expr / is_pattern / is_type) are
@@ -367,7 +368,7 @@ struct PNode
     uint     span_end;
 
     uint     name_id;      // interned identifier (0 = anonymous)
-    uint     flags;
+    ulong    flags;
     ulong    effects;
 
     PNode*   type_ann;     // declared/annotated type
