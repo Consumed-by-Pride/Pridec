@@ -1,0 +1,15 @@
+-- A call through a local that has no written row. `f` is bound to `g`, which
+-- performs IO, and `h` promises to perform nothing. The row is carried by the
+-- inferred type of `f`, not by any declaration `f` names, so the effect is
+-- found through the function's type (slice 3 of Phase 2 item 1). It is a
+-- warning by default (W3290) and an error under --refuse (E3290, exit 2).
+fn g(_n : i64) -> () ! [IO]
+    ()
+
+fn h : () -> () ! []
+  | () ->
+    let f = g
+    f(1i64)
+
+fn main : () -> () ! []
+  | () -> ()

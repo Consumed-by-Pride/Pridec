@@ -10,8 +10,8 @@ A code whose message is composed at run time (into a buffer, by
 some other statement's string. `help` is the suggestion the call site
 attaches, which is what `--help`-style output prints under the message.
 
-**156 distinct codes**: 116 pass the message literally,
-40 compose it at run time, 37 attach a help note. A code is
+**158 distinct codes**: 118 pass the message literally,
+40 compose it at run time, 38 attach a help note. A code is
 stable; the message is not a contract. Run the compiler on a
 file (`./pfrontc FILE.pie`) to see a code with its line, column,
 snippet and help note.
@@ -78,7 +78,8 @@ snippet and help note.
 | 3290 | resolve | error | function performs effects not listed in its signature | add the missing effects, or handle them internally | 1 |
 | 3291 | resolve | note | effects reach the entry point unhandled | an intersection of disjoint sets reduces to the empty set | 2 |
 | 3292 | resolve | advisory | binding is annotated with an uninhabited type | no value can satisfy this type annotation | 1 |
-| 3300 | resolve | error | box environment is not available here | the current scope lacks a variable the box captured | 1 |
+| 3293 | resolve | error | function value performs an effect its expected type does not list | the expected function type's `! [...]` row must list every effect the value performs (or be open with `..r`) | 1 |
+| 3300 | resolve | error | box environment is not available here | the current scope lacks a variable the box captured | 2 |
 | 3301 | resolve | error | modal type mismatch | — | 1 |
 | 3302 | resolve | error | cannot run an open code fragment | the box still depends on captured variables; splice it instead | 1 |
 | 3310 | resolve | error | value is assigned more than once (SSA form required) | — | 1 |
@@ -95,7 +96,7 @@ snippet and help note.
 | 3350 | resolve | error | duplicate field name in this type | — | 1 |
 | 3351 | resolve | error | duplicate variant name in this enum | — | 1 |
 | 3352 | resolve | error | two variants share the same discriminant | — | 1 |
-| 3353 | resolve | error | enum payload field must be a single word: enum payloads are i64-valued (a scalar, a pointer, or the enum itself) -- box an array, tuple or struct behind *T | name it in the row type { x : i64, .. } at the fn signature | 3 |
+| 3353 | resolve | error | enum payload field must be a single word: enum payloads are i64-valued (a scalar, a pointer, or the enum itself) -- box an array, tuple or struct behind *T | — | 1 |
 | 3354 | resolve | error | _(built at run time: `binders > payloads ? "variant pattern has more binders than the variant has payloads (the repr holds one payload cell)" : "variant pattern has fewer binders than the variant has payloads"`)_ | — | 1 |
 | 3360 | resolve | error | effect handler arm assigns an outer local: handler frames do not persist outer state (the write is dropped between performs) -- accumulate through the resume value or the computation's dataflow | — | 2 |
 | 3412 | resolve | error | dialect opcode has no lowering rule for these operands, so it has no executable meaning | — | 1 |
@@ -112,6 +113,7 @@ snippet and help note.
 | 3424 | resolve | error | a guard needs operands to decide over: write `D.op [x, y], guard ↦ action` | — | 3 |
 | 3426 | resolve | error | a `..rest` operand must be the last operand of an irdl rule | — | 1 |
 | 3427 | resolve | error | a `..rest` operand binds only as a call argument: write `f(a, rest)`, not `rest` alone or in a nested value | — | 1 |
+| 3800 | resolve | error | type or obligation table is full: checks were dropped | split the program into smaller modules | 1 |
 | 4001 | resolve | warning | unused binding (prefix with '_' if intentional) | — | 1 |
 | 4002 | resolve | warning | unreachable code (a previous statement always diverges) | — | 1 |
 | 4011 | resolve | warning | match is non-exhaustive | — | 1 |

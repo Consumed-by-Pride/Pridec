@@ -79,6 +79,7 @@ import theory_quals;
 import theory_session;
 import theory_sct;
 import theory_defun;
+import pfront_types;
 
 alias Tk    = pfront_lex::TokenType;
 alias Node  = pfront_core::PNode;
@@ -375,6 +376,27 @@ fn Sort GradualChecker.sort_of(GradualChecker* g, Node* e, int depth)
         case N_EXPR_WHILE:
         case N_EXPR_FOR:         return Sort.SORT_UNIT;
 
+        /*
+         MODAL OPERATORS.
+
+         A quotation (and its reify/runtime duals) produces a code value:
+         an opaque data value whose sort is not statically known without
+         the type annotation. A modal elimination (eval/unbox/splice/
+         comptime) consumes a code value and yields its payload: the
+         result sort is the operand's, but since the operand is a code
+         value (not the payload), the declared type annotation is the
+         only reliable source. Without one the sort is unknown.
+         */
+        case N_EXPR_QUOTE:
+        case N_EXPR_REIFY:
+        case N_EXPR_RUNTIME:
+        case N_EXPR_EVAL:
+        case N_EXPR_UNBOX:
+        case N_EXPR_SPLICE:
+        case N_EXPR_COMPTIME:
+            if (e.type_ann != null) { return g.sort_of(e.type_ann, depth + 1); }
+            return Sort.SORT_UNKNOWN;
+
         default:
             return Sort.SORT_UNKNOWN;
     }
@@ -540,6 +562,8 @@ struct TheoryPipeline
     theory_stage::PartialEvaluator* peval;
     theory_stage::ComptimeRunner* comptime;
     theory_rowinfer::RowInferencer* rowinfer;
+    // The inferencer's type table, handed to the row checker (TY_FN.eff).
+    pfront_types::TypeTable*        tt;
     theory_bidi::BidiChecker*     bidi;
     theory_irdlverify::IrdlVerifier* irdlv;
     theory_pglcert::PglCertifier* pglcert;
@@ -672,6 +696,7 @@ fn bool TheoryPipeline.init(TheoryPipeline* tp, Arena* a, pfront_core::DiagBag* 
     tp.peval.init(a, d, it, file);
     tp.comptime.init(tp.peval, d, file);
     tp.rowinfer.init(a, tp.handlers, d, it, file);
+    tp.rowinfer.tt = tp.tt;
     tp.bidi.init(a, tp.subtypes, d, it, file);
     tp.irdlv.init(d, it, file);
     tp.pglcert.init(d, it, file);

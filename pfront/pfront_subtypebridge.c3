@@ -72,6 +72,7 @@ import pfront_core;
 import pfront_types;
 import theory_setops;
 import theory_subtype_engine;
+import theory_subtype_tt;
 
 const int TSB_NOT_TRANSLATABLE = -1;
 const int TSB_ERROR            = -2;
@@ -97,6 +98,12 @@ struct BridgeStats
     usz engine_unknown;
     usz untranslatable_var;
     usz untranslatable_kind;
+    usz tt_agree;
+    usz tt_mismatch;
+    usz tt_unknown;
+    usz flat_agree;
+    usz flat_mismatch;
+    usz flat_unknown;
 }
 
 struct SubtypeBridge
@@ -304,12 +311,70 @@ fn int SubtypeBridge.translate(SubtypeBridge* b, int id, int depth)
             break;
         }
 
+        case pfront_types::TyKind.TY_OPTION:
+        {
+            // `t?` is unary in both worlds: the engine's ST_OPTION and the
+            // TypeTable node carry the payload in args[0].
+            if (n.arg_count != 1) { result = TSB_NOT_TRANSLATABLE; break; }
+            int p = b.translate(n.args[0], depth + 1);
+            if (p < 0) { result = p; break; }
+            result = b.ts.mk_option(p);
+            break;
+        }
+
+        case pfront_types::TyKind.TY_MU:
+        {
+            // μx.t is unary in both worlds: the body sits in args[0]. The
+            // engine treats μ as an opaque atom, so the payload translation
+            // only needs to succeed structurally.
+            if (n.arg_count != 1) { result = TSB_NOT_TRANSLATABLE; break; }
+            int p = b.translate(n.args[0], depth + 1);
+            if (p < 0) { result = p; break; }
+            result = b.ts.mk_mu(p);
+            break;
+        }
+
+        case pfront_types::TyKind.TY_RECORD:
+        {
+            // Structural record atom: args holds (label, type) pairs. The
+            // engine's mk_record sorts by label and intersects duplicates,
+            // matching the TypeTable node's canonical form.
+            if (n.arg_count % 2 != 0 || n.arg_count / 2 > TSB_ROW_FIELDS)
+            {
+                b.stats.untranslatable_kind = b.stats.untranslatable_kind + 1;
+                result = TSB_NOT_TRANSLATABLE;
+                break;
+            }
+            usz nf = (usz)(n.arg_count / 2);
+            theory_setops::Field[TSB_ROW_FIELDS] fs;
+            bool bad = false;
+            for (usz i = 0; i < nf; i++)
+            {
+                int c = b.translate(n.args[i * 2 + 1], depth + 1);
+                if (c < 0) { result = c; bad = true; break; }
+                fs[i].name_id = (uint)n.args[i * 2];
+                fs[i].child = c;
+            }
+            if (!bad)
+            {
+                int rec = b.ts.mk_record(&fs[0], nf, -1);
+                if (rec == b.ts.bot_idx && nf > 0)
+                {
+                    b.stats.untranslatable_kind = b.stats.untranslatable_kind + 1;
+                    result = TSB_NOT_TRANSLATABLE;
+                }
+                else { result = rec; }
+            }
+            break;
+        }
+
         case pfront_types::TyKind.TY_PTR:
         case pfront_types::TyKind.TY_REF:
         case pfront_types::TyKind.TY_SLICE:
         case pfront_types::TyKind.TY_ARRAY:
         case pfront_types::TyKind.TY_TUPLE:
         case pfront_types::TyKind.TY_FN:
+        case pfront_types::TyKind.TY_CODE:
         {
             /*
              Representable in principle, but NOT onto a primitive: ST_PRIM has a
@@ -319,6 +384,10 @@ fn int SubtypeBridge.translate(SubtypeBridge* b, int id, int depth)
              element types and head-normal forms. Reporting them as skipped (not
              as deferred) keeps the statistics honest about WHY the bridge
              contributed nothing.
+
+             A modal code value `□ τ` is a closure pair at runtime, so it has
+             no set-theoretic denotation: the bridge leaves it to the flat
+             relation's invariance on its stage and covariance on its payload.
             */
             b.stats.untranslatable_kind = b.stats.untranslatable_kind + 1;
             result = TSB_NOT_TRANSLATABLE;
@@ -432,10 +501,37 @@ fn int SubtypeBridge.translate_row(SubtypeBridge* b, pfront_types::TyNode* n, in
 
 // ── The query ───────────────────────────────────────────────────────────────
 
+// Stage-1 differential against the flat relation (TypeTable.subtype), which the
+// solver consults for every shaped type. It runs on every query, including the
+// ones the translation skips, so it covers tuples, functions, and arrays too.
+// Counted and printed only; the answer used is still the engine's.
+fn void SubtypeBridge.flat_diff(SubtypeBridge* b, int a, int bb)
+{
+    int tt_verdict = theory_subtype_tt::tt_subtype(b.tt, a, bb);
+    if (tt_verdict == theory_subtype_engine::TRI_UNKNOWN)
+    {
+        b.stats.flat_unknown = b.stats.flat_unknown + 1;
+        if (pfront_core::g_subtype_tt_diff) { printf("SUBTYPE-FLAT CMP unknown\n"); }
+        return;
+    }
+    int flat = b.tt.subtype(a, bb, 0) ? theory_subtype_engine::TRI_TRUE : theory_subtype_engine::TRI_FALSE;
+    if (flat == tt_verdict)
+    {
+        b.stats.flat_agree = b.stats.flat_agree + 1;
+        if (pfront_core::g_subtype_tt_diff) { printf("SUBTYPE-FLAT CMP agree tt=%d\n", tt_verdict); }
+    }
+    else
+    {
+        b.stats.flat_mismatch = b.stats.flat_mismatch + 1;
+        printf("SUBTYPE-FLAT MISMATCH a=%d b=%d flat=%d tt=%d\n", a, bb, flat, tt_verdict);
+    }
+}
+
 fn BridgeResult SubtypeBridge.ask(SubtypeBridge* b, int a, int bb)
 {
     if (b.failed || b.ts == null || b.eng == null) { return BridgeResult.BR_SKIP; }
     b.stats.asked = b.stats.asked + 1;
+    b.flat_diff(a, bb);
 
     b.numeric_ok = tsb_has_set(b, a, 0) || tsb_has_set(b, bb, 0);
     int ta = b.translate(a, 0);
@@ -447,6 +543,26 @@ fn BridgeResult SubtypeBridge.ask(SubtypeBridge* b, int a, int bb)
     }
 
     int verdict = b.eng.decide_le(ta, tb, 0);
+
+    // Stage 1 differential (theory_subtype_tt): the same question decided on the
+    // TypeTable nodes directly. Both translations succeeded, so the atoms are the
+    // same. The new answer is counted and never used; a mismatch is a bug.
+    int tt_verdict = theory_subtype_tt::tt_subtype(b.tt, a, bb);
+    if (tt_verdict == theory_subtype_engine::TRI_UNKNOWN || verdict == theory_subtype_engine::TRI_UNKNOWN)
+    {
+        b.stats.tt_unknown = b.stats.tt_unknown + 1;
+        if (pfront_core::g_subtype_tt_diff) { printf("SUBTYPE-TT CMP unknown engine=%d tt=%d\n", verdict, tt_verdict); }
+    }
+    else if (tt_verdict == verdict)
+    {
+        b.stats.tt_agree = b.stats.tt_agree + 1;
+        if (pfront_core::g_subtype_tt_diff) { printf("SUBTYPE-TT CMP agree engine=%d tt=%d\n", verdict, tt_verdict); }
+    }
+    else
+    {
+        b.stats.tt_mismatch = b.stats.tt_mismatch + 1;
+        printf("SUBTYPE-TT MISMATCH a=%d b=%d engine=%d tt=%d\n", a, bb, verdict, tt_verdict);
+    }
     if (verdict == theory_subtype_engine::TRI_TRUE)
     {
         b.stats.yes = b.stats.yes + 1;

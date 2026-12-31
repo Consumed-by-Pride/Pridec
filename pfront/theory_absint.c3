@@ -911,6 +911,116 @@ fn Interval AbstractInterpreter.eval(AbstractInterpreter* ai, Node* e, int depth
             return a;
         }
 
+        case N_EXPR_FLOAT:
+            // Intervals are integer-only: a float literal is an unknown
+            // numeric value, represented as the top interval.
+            return iv_top();
+
+        case N_EXPR_STRING:
+        case N_EXPR_UNIT:
+            // Non-numeric values carry no interval information.
+            return iv_top();
+
+        case N_EXPR_IF:
+        {
+            // Branch narrowing: when the condition is a known constant, only
+            // the taken branch is evaluated and its interval returned. The
+            // other branch is not walked at all -- it cannot execute, so
+            // analyzing it would produce warnings about code that never runs.
+            Interval c = ai.eval(e.child(0), depth + 1);
+            if (!c.is_bottom && c.lo == c.hi && c.lo != 0)
+            {
+                ai.branches_decided = ai.branches_decided + 1;
+                return ai.eval(e.child(1), depth + 1);
+            }
+            if (!c.is_bottom && c.lo == c.hi && c.lo == 0)
+            {
+                ai.branches_decided = ai.branches_decided + 1;
+                if (e.child_count >= 3) { return ai.eval(e.child(2), depth + 1); }
+                return iv_top();
+            }
+            // Unknown condition: the branches are mutually exclusive, so
+            // walking both would over-approximate and flag division-by-zero
+            // in code that the other branch prevents from running. Stay
+            // conservative: the condition is evaluated (for its own side
+            // effects), the result is the top interval, and the branches are
+            // left to the statement-level transfer pass, which handles the
+            // merge correctly under path sensitivity.
+            return iv_top();
+        }
+
+        case N_EXPR_TUPLE:
+        {
+            // A tuple's interval is the join of its elements.
+            Interval r = iv_top();
+            for (usz i = 0; i < e.child_count; i++)
+            {
+                Interval el = ai.eval(e.children[i], depth + 1);
+                r = iv_join(r, el);
+            }
+            return r;
+        }
+
+        case N_EXPR_QUOTE:
+        case N_EXPR_REIFY:
+        case N_EXPR_RUNTIME:
+        {
+            // A quotation (or its reify/runtime duals) produces a CODE VALUE
+            // (box τ), not a numeric value. The abstract interpreter has no
+            // interval for a code value, so it is the top interval. The
+            // operand is still walked so any side effects in the quoted
+            // fragment are accounted for.
+            for (usz i = 0; i < e.child_count; i++)
+            {
+                ai.eval(e.children[i], depth + 1);
+            }
+            return iv_top();
+        }
+
+        case N_EXPR_EVAL:
+        case N_EXPR_UNBOX:
+        case N_EXPR_SPLICE:
+        case N_EXPR_COMPTIME:
+        {
+            // Modal elimination: eval, unbox, splice and comptime each
+            // consume a code value and produce the value the code evaluates
+            // to. The abstract interpreter cannot fold a quoted code value
+            // (that is the CTFE evaluator's job), so the result is the top
+            // interval. The operand is walked for side effects. This is
+            // sound: top is the least informative interval.
+            for (usz i = 0; i < e.child_count; i++)
+            {
+                ai.eval(e.children[i], depth + 1);
+            }
+            return iv_top();
+        }
+
+        case N_EXPR_CALL:
+        {
+            // Calls are not inlined by the abstract interpreter: the result
+            // interval is unknown. Arguments are walked so their side
+            // effects (and any division-by-zero findings) are still found.
+            for (usz i = 1; i < e.child_count; i++)
+            {
+                ai.eval(e.children[i], depth + 1);
+            }
+            return iv_top();
+        }
+
+        case N_EXPR_LAMBDA:
+        case N_EXPR_MATCH:
+        case N_BLOCK:
+        {
+            // Lambdas, match arms and blocks are walked for side effects.
+            // Their value (a function, a branch result, or a block tail) is
+            // not an interval the interpreter tracks, so the result is top.
+            for (usz i = 0; i < e.child_count; i++)
+            {
+                ai.eval(e.children[i], depth + 1);
+            }
+            return iv_top();
+        }
+
         default:
             return iv_top();
     }

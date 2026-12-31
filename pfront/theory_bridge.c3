@@ -56,6 +56,7 @@ const uint FEAT_NEGATION_TY  = 65536;
 const uint FEAT_GENERIC    = 131072;
 const uint FEAT_MATCH      = 262144;
 const uint FEAT_UNSAFE     = 524288;
+const uint FEAT_MODAL_ELIM = 1048576;   // eval / run / unbox: value-level □-elimination
 
 // ── Payload conventions ─────────────────────────────────────────────────────
 // `p.aux` is overloaded across node kinds. Every meaning is listed here so a
@@ -123,7 +124,13 @@ fn bool is_dialect_decl(Node* n)
 fn int stage_level_of(Node* n)
 {
     if (n == null) { return 0; }
-    if (n.kind != Nk.N_EXPR_QUOTE && n.kind != Nk.N_EXPR_SPLICE) { return 0; }
+    // `quote`/`stage` carry a target stage in p.aux; `~e` carries the stage
+    // it splices from. `eval`/`run`/`unbox` are value-level eliminations:
+    // they consume a code value at the current stage and carry no stage in
+    // p.aux, so they return 0 (current stage).
+    if (n.kind != Nk.N_EXPR_QUOTE && n.kind != Nk.N_EXPR_REIFY && n.kind != Nk.N_EXPR_SPLICE
+        && n.kind != Nk.N_EXPR_EVAL && n.kind != Nk.N_EXPR_UNBOX
+        && n.kind != Nk.N_EXPR_RUNTIME) { return 0; }
     return n.p.aux;
 }
 
@@ -134,6 +141,7 @@ struct FeatureScan
     usz  quotes;
     usz  splices;
     usz  boxes;
+    usz  modal_elims;
     usz  performs;
     usz  handles;
     usz  effect_decls;
@@ -155,6 +163,7 @@ fn void FeatureScan.init(FeatureScan* f)
     f.quotes = 0;
     f.splices = 0;
     f.boxes = 0;
+    f.modal_elims = 0;
     f.performs = 0;
     f.handles = 0;
     f.effect_decls = 0;
@@ -193,10 +202,34 @@ fn void FeatureScan.scan(FeatureScan* f, Node* n, int depth)
                 }
             }
         }
+        /*
+         `reify e` is the dual of `quote`: it takes a code value and
+         produces a boxed code value. It is a code-value producer, so it
+         sets the same features as a quotation.
+         */
+        case N_EXPR_REIFY:
+        {
+            f.features = f.features | FEAT_QUOTE;
+            f.quotes = f.quotes + 1;
+            if (n.p.aux != 0) { f.features = f.features | FEAT_STAGE; }
+        }
         case N_EXPR_SPLICE:
         {
             f.features = f.features | FEAT_SPLICE;
             f.splices = f.splices + 1;
+        }
+        case N_EXPR_EVAL:
+        case N_EXPR_UNBOX:
+        case N_EXPR_RUNTIME:
+        {
+            /*
+             Value-level modal eliminations: `eval e`, `run e`, `unbox e`,
+             `runtime e`. Each consumes a code value and produces its
+             payload. They are distinct from `~e` (splice), which is an
+             AST-level elimination that must sit inside a quotation.
+            */
+            f.features = f.features | FEAT_MODAL_ELIM;
+            f.modal_elims = f.modal_elims + 1;
         }
         case N_EXPR_PERFORM:
         {
@@ -402,6 +435,17 @@ fn Node* make_splice(Arena* a, Node* body, int stage, int line, int col)
     return s;
 }
 
+// `reify e` is the dual of `quote`: it takes a code value and produces a
+// boxed code value. The stage is carried in p.aux exactly like a quotation.
+fn Node* make_reify(Arena* a, Node* body, int stage, int line, int col)
+{
+    Node* r = a.node(Nk.N_EXPR_REIFY, line, col);
+    if (r == null) { return null; }
+    r.p.aux = stage;
+    a.add_child(r, body);
+    return r;
+}
+
 // Build a union type from two operands, flattening nested unions so the DNF
 // converter sees a wide node rather than a right-leaning chain.
 fn Node* make_union(Arena* a, Node* x, Node* y)
@@ -484,8 +528,8 @@ fn void ConventionAudit.walk(ConventionAudit* c, Node* n, int depth)
         }
     }
 
-    // A quotation's stage level must be non-negative.
-    if (n.kind == Nk.N_EXPR_QUOTE && n.p.aux < 0)
+    // A quotation's (or reification's) stage level must be non-negative.
+    if ((n.kind == Nk.N_EXPR_QUOTE || n.kind == Nk.N_EXPR_REIFY) && n.p.aux < 0)
     {
         c.violations = c.violations + 1;
         c.diags.warn(pfront_core::Phase.PH_RESOLVE, 4111, n.line, n.col,

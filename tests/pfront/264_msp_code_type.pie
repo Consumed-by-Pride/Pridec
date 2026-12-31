@@ -1,0 +1,27 @@
+-- CMTT modal necessity: `quote e`, `.<e>.`, `box[..] e` and `stage N e`
+-- produce a CODE VALUE of type `□ τ` (TyKind.TY_CODE), where τ is the type
+-- of the quoted body. `eval e`, `run e` and `splice e` eliminate one `□`
+-- layer, yielding τ. This fixture pins the type of each operator so a
+-- regression to the legacy `fn () -> T` shape (or a wildcard) is caught.
+--
+-- `good_code` types the quotation as `□ i64`; `bad_code` asks for `i64`
+-- and must report one type mismatch (□ i64 is not i64).
+fn good_code : () -> (□ i64)
+  | () -> quote (1i64 + 2i64)
+
+fn bad_code : () -> i64
+  | () -> quote (1i64 + 2i64)
+
+-- `eval` / `run` / `unbox` eliminate the modal: given `□ i64` they yield i64.
+fn good_eval : () -> i64
+  | () -> eval (quote (3i64 * 4i64))
+
+fn bad_eval : () -> (□ i64)
+  | () -> eval (quote (3i64 * 4i64))
+
+-- The ASCII spelling `code τ` is the same type as `□ τ`.
+fn good_code_kw : () -> (code i64)
+  | () -> quote (5i64)
+
+fn main : () -> i64
+  | () -> 2

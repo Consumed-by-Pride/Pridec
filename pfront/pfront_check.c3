@@ -1259,17 +1259,17 @@ fn void Checker.check_expr(Checker* ck, Node* e, int depth)
                     // No later pass can know more than the row says, so a
                     // miss here is an error even with strict mode off.
                     ck.errors = ck.errors + 1;
-                    ck.diags.error_hint(pfront_core::Phase.PH_RESOLVE, 3353, e.line, e.col,
+                    ck.diags.error_hint(pfront_core::Phase.PH_RESOLVE,
+                                        pfront_obligation::ob_fail_code(pfront_obligation::ObFail.OB_NO_FIELD,
+                                                                        pfront_obligation::OblKind.OB_FIELD),
+                                        e.line, e.col,
                                         "no field with this name is known on the required row",
                                         "name it in the row type { x : i64, .. } at the fn signature",
                                         ck.file);
                 }
-                else if (ck.strict)
-                {
-                    ck.errors = ck.errors + 1;
-                    ck.diags.advisory(pfront_core::Phase.PH_RESOLVE, 3353, e.line, e.col,
-                                      "unknown field: no field with this name is known on the base type", ck.file);
-                }
+                // A miss on a nominal struct is the inferencer's (E3104 at the member
+                // name, inferencer's N_DECL_STRUCT arm). Reporting it again here,
+                // at the dot, printed the same miss twice under --strict-types.
             }
             return;
         }

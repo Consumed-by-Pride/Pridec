@@ -344,6 +344,7 @@ fn bool is_ty_kind(pfront_core::NodeKind k)
         case Nk.N_TY_EFFECT_ELEM: case Nk.N_TY_WHERE: case Nk.N_TY_CONSTRAINT:
         case Nk.N_TY_FORALL: case Nk.N_TY_EXISTS: case Nk.N_TY_TYPEOF:
         case Nk.N_TY_REFINE: case Nk.N_TY_STRUCT: case Nk.N_TY_ANYTYPE:
+        case Nk.N_TY_CODE:
             return true;
         default:
             return false;
@@ -448,6 +449,11 @@ fn void wt(pfront_fmt::Fmt* f, pfront_core::PNode* n)
         case Nk.N_TY_INFER:     { fch(f, '_'); }
         case Nk.N_TY_SELF:      { fstr(f, "Self"); }
         case Nk.N_TY_ANYTYPE:   { fstr(f, "anytype"); }
+        case Nk.N_TY_CODE:
+        {
+            fstr(f, "□");
+            if (n.child_count > 0) { wt(f, n.children[0]); }
+        }
         case Nk.N_TY_TYPEOF:
         {
             fstr(f, "typeof(");
@@ -1365,10 +1371,18 @@ fn void w(pfront_fmt::Fmt* f, pfront_core::PNode* n)
         }
         case Nk.N_EXPR_REIFY:
         case Nk.N_EXPR_EVAL:
+        case Nk.N_EXPR_RUNTIME:
         {
-            fstr(f, n.kind == Nk.N_EXPR_REIFY ? "reify(" : "eval(");
+            // Prefix forms: `reify e`, `eval e`, `runtime e`. The call
+            // form `runtime(...)` is ambiguous — pfront_meta_is_name
+            // returns true before `(`, so the parser reads it as a call
+            // to a function named `runtime`. The prefix form is the
+            // spelling the parser's keyword-operator case accepts.
+            if (n.kind == Nk.N_EXPR_REIFY)      { fstr(f, "reify "); }
+            else if (n.kind == Nk.N_EXPR_EVAL)  { fstr(f, "eval "); }
+            else                                { fstr(f, "runtime "); }
             if (n.child_count > 0) { w(f, n.children[0]); }
-            fch(f, ')');
+            return;
         }
         case Nk.N_EXPR_RANGE:
         {
@@ -1432,6 +1446,17 @@ fn void w(pfront_fmt::Fmt* f, pfront_core::PNode* n)
             fstr(f, "splice(");
             if (n.child_count > 0) { w(f, n.children[0]); }
             fch(f, ')');
+        }
+        case Nk.N_EXPR_UNBOX:
+        {
+            // `run e` / `unbox e`: a prefix operator over one unary operand,
+            // the same shape the parser accepts. Emitting `unbox(e)` would
+            // not round-trip: the parser reads `unbox(...)` as a CALL to a
+            // function named `unbox`, not the modal elimination. Both
+            // spellings print as `unbox ` (the design-doc canonical form);
+            // the parser accepts either keyword.
+            fstr(f, "unbox ");
+            if (n.child_count > 0) { w(f, n.children[0]); }
         }
         case Nk.N_DECL_FN:
         {
@@ -2271,6 +2296,15 @@ fn void decl(pfront_fmt::Fmt* f, pfront_core::PNode* n)
                 }
                 fch(f, ')');
                 if (n.type_ann != null) { fstr(f, " -> "); wt(f, n.type_ann); }
+                // The paren form carries its effect row as a child N_TY_EFFECT_ROW
+                // (parse_fn_decl adds it after the return type). It must be printed:
+                // dropping it lets a formatted file compile with the effect erased.
+                for (usz i = 0; i < n.child_count; i++)
+                {
+                    if (n.children[i].kind != Nk.N_TY_EFFECT_ROW) { continue; }
+                    fstr(f, " ! ");
+                    wt(f, n.children[i]);
+                }
                 // The corpus paren-form body is ONE line: `fn f(n : i64)
                 // -> i64 { let x = n; { let y = 2; } return x; }`. Braced
                 // mode prints control flow the same way (`while c { ... }`).

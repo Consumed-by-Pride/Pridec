@@ -537,6 +537,24 @@ fn bool template_construct_ok(Node* n, int depth)
         case N_EXPR_NULL:
         case N_EXPR_CAST:
             break;
+        /*
+         MODAL OPERATORS IN TEMPLATES.
+
+         A quotation produces a code value and is a valid template construct:
+         it is a literal piece of data. Its reify/runtime duals likewise.
+         Modal eliminations (eval/unbox/splice/comptime) consume a code
+         value and yield a value; they are also valid template constructs
+         because the lowerer translates them as opaque primitives over
+         their operand.
+         */
+        case N_EXPR_QUOTE:
+        case N_EXPR_REIFY:
+        case N_EXPR_RUNTIME:
+        case N_EXPR_EVAL:
+        case N_EXPR_UNBOX:
+        case N_EXPR_SPLICE:
+        case N_EXPR_COMPTIME:
+            break;
         default:
             return false;
     }
@@ -567,6 +585,25 @@ fn bool operand_is_pure(Node* n, int depth)
         case N_EXPR_TUPLE:
         case N_EXPR_FIELD:
             break;
+        /*
+         MODAL OPERATORS.
+
+         A quotation (and its reify/runtime duals) produces a code value --
+         it is pure data construction, no effect is performed. A modal
+         elimination (eval/unbox/splice/comptime) evaluates code at the
+         current stage, and that code may perform effects, so it is NOT
+         pure. This mirrors the effect-analysis split: producers are
+         effect-neutral, eliminations are not.
+         */
+        case N_EXPR_QUOTE:
+        case N_EXPR_REIFY:
+        case N_EXPR_RUNTIME:
+            break;
+        case N_EXPR_EVAL:
+        case N_EXPR_UNBOX:
+        case N_EXPR_SPLICE:
+        case N_EXPR_COMPTIME:
+            return false;
         default:
             return false;
     }

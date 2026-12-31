@@ -1,0 +1,11 @@
+-- `runtime e` is the dual of `eval e`: it forces a value OUT of the
+-- comptime phase. While `eval` folds a quoted code value at compile time,
+-- `runtime` deliberately refuses to fold and residualises the operator as a
+-- code fragment, so the running program evaluates it instead.
+--
+-- This fixture pins the distinction: `eval` of a quote folds to a constant
+-- (the value is baked into the AIR at compile time), while `runtime` of the
+-- same quote keeps the closure call in the AIR (the value is computed at
+-- runtime). A regression that makes `runtime` fold would collapse the dual.
+fn main : () -> i64
+  | () -> comptime eval(quote 7i64 * 2i64) + runtime(quote 7i64 * 2i64)

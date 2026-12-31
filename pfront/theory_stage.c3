@@ -330,6 +330,28 @@ fn BindingTime PartialEvaluator.binding_time(PartialEvaluator* pe, Node* e, int 
             // An explicit `comptime` is a demand that this be static.
             return BindingTime.BT_STATIC;
 
+        /*
+         MODAL OPERATORS.
+
+         A quotation (and its reify/runtime duals) produces a code value.
+         The code value itself is static data when its operand is static:
+         if the quoted fragment can be evaluated at compile time, the
+         quotation is a compile-time constant. Otherwise it is dynamic.
+
+         A modal elimination (eval/unbox/splice) consumes a code value and
+         yields its payload. Its binding time is the operand's: if the
+         code value is static, the result is static.
+         */
+        case N_EXPR_QUOTE:
+        case N_EXPR_REIFY:
+        case N_EXPR_RUNTIME:
+            return pe.binding_time(e.child(0), depth + 1);
+
+        case N_EXPR_EVAL:
+        case N_EXPR_UNBOX:
+        case N_EXPR_SPLICE:
+            return pe.binding_time(e.child(0), depth + 1);
+
         default:
             // Calls, memory, effects, I/O: all dynamic. Refusing to evaluate is
             // always sound; the reverse is not.
@@ -454,10 +476,90 @@ fn Value PartialEvaluator.eval(PartialEvaluator* pe, Node* e, int depth)
         }
 
         case N_EXPR_REIFY:
-        case N_EXPR_EVAL:
-            // Same reasoning: MSP operators over a representation are
-            // compile-time constructs, not runtime dependencies.
+            /*
+             `reify e` turns a value into its code representation. A ground
+             value has no code form to extract, and a quoted tree is already
+             code, so reify is the identity on code and residualises as a
+             quoted tree otherwise. It is a compile-time construct, not a
+             runtime dependency.
+            */
             return v_quoted(e);
+
+        case N_EXPR_RUNTIME:
+        {
+            /*
+             `runtime e` is the dual of `eval e`: it forces a value OUT of
+             the comptime phase. While `eval` folds a code value at compile
+             time, `runtime` deliberately refuses to fold here and
+             residualises the operator as a code fragment, so the running
+             program evaluates it instead. A `runtime` of a quoted value
+             is a runtime dependency, never a compile-time constant.
+            */
+            return v_quoted(e);
+        }
+
+        case N_EXPR_EVAL:
+        case N_EXPR_UNBOX:
+        case N_EXPR_SPLICE:
+        {
+            /*
+             `eval q`, `run q` and `unbox q` each eliminate one `□` layer:
+             given a code value they produce the value it evaluates to. At
+             runtime this calls the closure (lower_splice). At COMPILE TIME
+             it must do the same: when the operand reduces to a quoted code
+             value (V_QUOTED), execute the quoted expression and return its
+             result.
+
+             The previous implementation returned `v_quoted(e)` unconditionally
+             for every MSP operator, so `comptime (eval (quote (1 + 2)))`
+             produced the operator node as a tree instead of folding to 3.
+             That is not modal elimination; it is wrapping the operator in a
+             box, which is the dual of what the operator is for.
+
+             The quoted code is evaluated in the current partial-evaluation
+             environment, which is the environment the quotation captured
+             against at its source point. A quoted expression that mentions
+             a value not static in this environment residualises unevaluated
+             -- a runtime call is always a correct answer, just less specific.
+            */
+            Value a = pe.eval(e.child(0), depth + 1);
+            if (a.kind != ValKind.V_QUOTED || a.code == null)
+            {
+                // Not a code value at compile time: residualise as a code
+                // fragment (cross-stage embedding preserves the value).
+                return v_quoted(e);
+            }
+            // The quoted payload. `quote e` / `box[Γ] e` store the whole
+            // quote node; the body is the last expression child (skipping
+            // the box-environment row when present).
+            Node* payload = a.code;
+            if (payload.kind == Nk.N_EXPR_QUOTE)
+            {
+                usz start = 0;
+                if (payload.child_count > 0 && payload.children[0] != null
+                    && payload.children[0].kind == Nk.N_TY_EFFECT_ROW
+                    && payload.children[0].p.aux == 2)
+                {
+                    start = 1;
+                }
+                payload = payload.child_count > start ? payload.children[start] : null;
+            }
+            if (payload == null)
+            {
+                return v_quoted(e);
+            }
+            // Execute the quoted expression at compile time. The result is
+            // the value the code value would produce when run.
+            Value r = pe.eval(payload, depth + 1);
+            if (!v_is_static(&r))
+            {
+                // The quoted body is not fully static here: keep the
+                // elimination as a residual code fragment so the runtime
+                // path still executes it correctly.
+                return v_code(e);
+            }
+            return r;
+        }
 
         case N_EXPR_BINARY:
         {

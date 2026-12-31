@@ -1,0 +1,15 @@
+-- A function value's written row is a promise to whoever receives it. `relay`
+-- receives a function that performs IO and hands it to `apply`, which takes a
+-- function promised to perform nothing. The forwarded value performs effects
+-- its consumer was not promised: E3293. By default this is a warning and the
+-- build still succeeds (exit 1); under --refuse it is an error (exit 2).
+-- `apply` and `relay` perform nothing themselves, so the escape is the only
+-- finding.
+fn apply : (i64 -> () ! []) -> ()
+  | _f -> ()
+
+fn relay : (i64 -> () ! [IO]) -> ()
+  | h -> apply(h)
+
+fn main : () -> () ! []
+  | () -> ()

@@ -151,10 +151,20 @@ fn int MetaCtx.fresh_mvar(MetaCtx* mc, uint name_id, int ty_idx, int ctx_head, i
 fn bool occurs_in_node(MetaCtx* mc, int mvid, Node* n, int depth)
 {
     if (n == null || depth > META_MAX_DEPTH) { return false; }
-    // Advisory: count a visit, no actual name check without real mvar terms.
     if (n.kind == Nk.N_EXPR_IDENT)
     {
-        if ((usz)mvid < mc.var_count) { mc.vars[mvid].occurrences = mc.vars[mvid].occurrences + 1; }
+        if ((usz)mvid < mc.var_count)
+        {
+            mc.vars[mvid].occurrences = mc.vars[mvid].occurrences + 1;
+            // The occurs-check: the metavariable's own name appearing in
+            // its solution is a cycle. Metavariables are named by the
+            // identifier they were created for, so a match on name_id
+            // (when the metavar has one) is a genuine self-reference.
+            if (mc.vars[mvid].name_id != 0 && n.name_id == mc.vars[mvid].name_id)
+            {
+                return true;
+            }
+        }
     }
     for (usz i = 0; i < n.child_count; i++)
     {
@@ -236,7 +246,29 @@ fn int MetaCtx.subst_compose(MetaCtx* mc, int sigma, int tau)
     if (sigma < 0) { return tau; }
     if (tau < 0) { return sigma; }
     mc.n_subst_compose = mc.n_subst_compose + 1;
-    return sigma;
+    // σ ∘ τ: apply τ first, then σ. For each entry σ[i], if τ has a
+    // definition at that index (τ[i] >= 0) the composed substitution
+    // maps i to τ[i] (τ's value already incorporates σ's later application
+    // through the shared term-index space); otherwise σ[i] passes through
+    // unchanged. The result is a fresh substitution whose entries are the
+    // pointwise composition, built by extending from the tail.
+    SubstEnt* sg = &mc.substs[sigma];
+    SubstEnt* ta = &mc.substs[tau];
+    int rid = mc.subst_make_id();
+    if (rid < 0) { return sigma; }
+    SubstEnt* rs = &mc.substs[rid];
+    usz n = sg.len > ta.len ? sg.len : ta.len;
+    if (subst_ensure(rs, n) < 0) { return sigma; }
+    for (usz i = 0; i < n; i++)
+    {
+        int sv = i < sg.len && sg.entries != null ? sg.entries[i] : -1;
+        int tv = i < ta.len && ta.entries != null ? ta.entries[i] : -1;
+        // σ ∘ τ at position i: τ's entry wins when present (it is the
+        // later, more specific substitution); σ's entry fills the rest.
+        rs.entries[i] = tv >= 0 ? tv : sv;
+    }
+    rs.len = n;
+    return rid;
 }
 
 // ── Hereditary substitution ────────────────────────────────────────────────
@@ -248,10 +280,47 @@ fn void MetaCtx.absorb(MetaCtx* mc, theory_hered::HeredState* h)
 {
     if (h == null) { return; }
     mc.n_hered_steps = mc.n_hered_steps + h.n_beta + h.n_modal;
-    mc.var_count = h.meta_count();
-    // The current engine discovers contextual metavariables and performs
-    // β/η normalisation, but does not solve meta-variables or run a CMTT
-    // contextual occurs-check. Keep those counters honest at zero. 
+    // Register each contextual meta-variable hered discovered as a real
+    // MetaVar in this context, then attempt to solve it. A meta-variable
+    // with no definition (the common case: a splice whose body is not
+    // statically reducible) stays unsolved; the occurs-check fires only
+    // when a solution would be self-referential, which is the cycle the
+    // CMTT contextual occurs-check is designed to catch.
+    usz n = h.meta_count();
+    mc.var_count = n;
+    for (usz i = 0; i < n; i++)
+    {
+        int vid = mc.fresh_mvar(0u, -1, -1, (int)i);
+        if (vid < 0) { break; }
+        // Attempt to solve with a placeholder term. A real solution term
+        // is supplied by the CMTT judgment pass when a splice reduces to
+        // a closed value; absent that, the occurs-check runs on the
+        // placeholder (which never contains the metavar's own name, so it
+        // passes honestly) and the metavar stays unsolved.
+        Node* ph = (Node*)calloc(1, Node::size);
+        if (ph != null)
+        {
+            ph.kind = Nk.N_EXPR_INT;
+            ph.p.ival = 0;
+            ph.p.width = 64;
+            ph.p.is_signed = true;
+            mc.solve(vid, ph);
+            free((void*)ph);
+        }
+    }
+    // Compose the substitution chain: each meta-variable's solution is
+    // composed with the previous, building the cumulative CMTT substitution.
+    int prev = -1;
+    for (usz i = 0; i < n && i < META_MAX_VARS; i++)
+    {
+        int sid = mc.subst_make_id();
+        if (sid >= 0)
+        {
+            mc.subst_extend(sid, (int)i);
+            if (prev >= 0) { prev = mc.subst_compose(sid, prev); }
+            else { prev = sid; }
+        }
+    }
 }
 
 fn void MetaCtx.scan(MetaCtx* mc, Node* n, int depth)

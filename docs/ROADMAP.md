@@ -298,10 +298,12 @@ Still open before Phase 2 is complete:
 
 1. **Row inference is not driven by the type IR.** `theory_rowinfer` reads the
    AST, not the `TypeTable`.
-2. **`pfront_check.c3` is only partly an obligation client.** Structural field
-   rows are answered through the solver (`OB_FIELD`, `1c046d3`). Its declaration
-   checks (duplicate names, enum payload width, duplicate discriminants) still
-   report directly; they are structural rules, not type obligations.
+2. **`pfront_check.c3` as an obligation client: decided and closed.** Field
+   misses are answered through the solver (`OB_FIELD`, `1c046d3`). The checker's
+   declaration checks (duplicate names, enum payload width, duplicate
+   discriminants) stay direct: they are structural rules, not type relations
+   (THEORY.md §7). The field-miss fallbacks that duplicated the inferencer are
+   removed, and E3353 now means only the enum payload rule.
 3. **`theory_subtype_engine`'s parallel union-find is not folded into
    `TypeTable`.** The bridge still translates between two stores.
 
@@ -310,6 +312,117 @@ are argument-checked, and a C-style variadic declaration accepts any count at
 or above its fixed parameters (`da25555`). A structural-row field miss is one
 decision, recorded by the inferencer and answered by the checker with E3705
 (`1c046d3`).
+
+Item 1 progress: the effect row is part of a function type's identity in
+the `TypeTable` (slice 1), and a function value that performs effects its
+expected row omits is E3293 (slice 2; warning by default, error under
+`--refuse`). Slice 3 reads a callee's inferred row (`TY_FN.eff`) in the row checker, so a call
+through an unannotated local is found (E3290 / W3290). The clause-body `let`
+gap found in slice 2 is closed: such a `let` is type-checked (fixture 161).
+Declaration typing now carries a parameter-list function's row to its type, and
+`() -> R` has zero parameters. Next: Phase 2 item 3's "parallel union-find" premise does
+not match the code. `theory_subtype_engine.c3` and `theory_setops.c3` have no
+union-find; their "union" is set union over `TypeStore` nodes. The only
+union-find is `TypeTable`'s variable links. The remaining question is whether
+the engine should work on `TypeTable` nodes directly (a design change, not a
+fold), so this item needs a decision before code.
+
+Decision (user, 2026-12-31): the subtype engine decides directly over
+`TypeTable` nodes, and `TypeStore` is retired. Scope, measured: `TypeStore` is
+used by ten files (about 4,000 lines of engine, mu, record, and bidi code, with
+`theory_subtype.c3` and `theory_subtype_full.c3` at 1,600 and 1,000 lines).
+`TypeTable` already has the set kinds (`TY_TOP`, `TY_UNION`, `TY_INTERSECT`,
+`TY_NEGATION`). It lacks `ST_MU`, `ST_OPTION`, and a structural record kind.
+Staged plan, each stage verified against the current engine by differential
+testing before `TypeStore` is removed: (1) a decision procedure over `TypeTable`
+for the core fragment (bottom, top, union, intersection, negation, primitives,
+named, tuple, function, array), cross-checked on every query the bridge already
+answers; (2) add record, option, and mu kinds to `TypeTable`; (3) move the
+remaining engine modules; (4) delete `TypeStore` and the bridge translation.
+
+*Stage 1 status (2027-01-01).* `pfront/theory_subtype_tt.c3` decides the core
+fragment over `TypeTable` nodes (`tt_subtype`: bottom, top, union, intersection,
+negation, primitives, closed rows). Two oracles check it:
+
+- The engine, through `SubtypeBridge.ask`, on every query both translations
+  accept. The engine's answer is still the one used.
+- The flat relation (`TypeTable.subtype`), which the solver consults for every
+  shaped type, on every query. It covers tuples, functions, and arrays, which the
+  bridge refuses to translate.
+
+`make test-subtype-tt` (`tests/subtype_tt/run.sh`) compiles a stride-5 sample of
+every ordered pair of set-type expressions over the primitive and closed-record
+pool with `--subtype-tt-diff`. It fails on any disagreement, and when either
+oracle sees no comparisons. Measured: 741 engine comparisons and 2,580 flat
+comparisons, 0 disagreements. The full stride-1 set (4,070 engine comparisons)
+agreed before the flat leg was added.
+
+The flat leg found real gaps in the flat relation, now fixed in
+`pfront_types.c3`: distinct integer widths and signedness were not disjoint
+(`i64 ∩ u64` was not empty); a negation on the left was refused (`¬u64 ≤
+¬(i64 ∩ u64)`); an intersection holding `A` and `¬A` was not empty; and a union on
+the right was tested only member by member. Each rule is a Boolean-algebra
+identity. The flat relation still disagrees on four corpus queries (fixtures
+146, 147, 152, 155): distinct structural declarations that the bridge accepts by
+row reasoning, which the flat relation does not do. Those are not new.
+
+Shapes are covered too. Tuples, arrays, slices, functions, references, pointers,
+and nominal types are a shape family in the procedure. A shape literal is empty
+only through a proof: a positive shape inside a negative one (flat `P ≤ N`). The
+procedure never answers "no" on a shape, because it builds no witness for one, so
+those queries come out unknown rather than wrong. The shape pool
+(`gen.py 5 shape`, 6,076 flat comparisons) agrees wherever it decides; 134 of them
+decide. Stage 1 counts as covered only for that proof-only shape behaviour.
+
+The shape pool also found that `[i64; 2] ∩ ¬[i64]` was not empty in the flat
+relation (an array is a slice), now fixed by `TypeTable.contradicts`, which
+generalizes the complement test to containment.
+
+Scale, found on the way: the identifier table had 16384 buckets for up to 65536
+names. Past 16384 names a lookup returned 0 silently, so a large file lost its
+prelude import and reported E3001 at 0:0. The table is now 131072 buckets, and a
+probe that finds no empty bucket sets `g_intern_overflow`. The type table
+and the obligation set also drop checks silently when full; a crash on a full
+obligation set (indexing with `OB_NO_ID`) is fixed. All three are reported as
+E3800, and `tests/pfront/scale.sh` (17,000 names) guards the name table. A
+diagnostic beyond the 4,096-item buffer is counted but not printed; the exit code
+still shows it.
+
+*Stage 2 status (2027-01-01).* Record, option, and mu kinds are now first-class
+`TypeTable` nodes, and the decision procedure decides over them:
+
+- `pfront/pfront_types.c3` gains `TY_OPTION` (payload in `args[0]`), `TY_MU`
+  (body in `args[0]`, bind depth in `length`), and `TY_RECORD` (fields stored
+  as sorted `(label, type)` pairs in `args`, so the existing hash-cons covers
+  them with no hash changes). Builders `mk_option`/`mk_mu`/`mk_record` mirror
+  the engine's `TypeStore` builders; `mk_record` sorts by label and keeps the
+  first type written for a duplicate label, so field order is canonical. The
+  flat relation gains matching `TY_OPTION`/`TY_RECORD` cases and the
+  disjointness rules the engine's semantics require: `t?` and `s?` share no
+  value exactly when their payloads do, and two closed records are disjoint
+  when their label sets differ or a field's types are.
+- `pfront/theory_subtype_tt.c3` classifies the new kinds (`CK_OPTION`,
+  `CK_RECORD` over both `TY_NAMED` rows and `TY_RECORD` atoms) and decides
+  them with the engine's rules: `t? ∧ s?` is empty exactly when the payload
+  intersection is, a positive option inside a negative one is empty exactly
+  when the payload intersection is contained in the negative's payload, and
+  records are exact (label sets must agree, then fieldwise). `TY_MU` is an
+  opaque atom, as in the engine.
+- `pfront/pfront_subtypebridge.c3` translates the three kinds into the engine's
+  store, so the engine remains an oracle for them.
+
+`make test-subtype-tt-kinds` (`tests/harness/subtype_tt_kinds.c3`, a C3 unit
+linked against the real modules) builds the pool directly on the `TypeTable` —
+the parser has no surface syntax for options or recursive types — and checks
+every stride-11 ordered pair against both oracles wherever the procedure
+decides. Measured: 8,513 pairs, 4,111 decided, 0 disagreements with the engine
+or the flat relation. The Stage-1 gate (`make test-subtype-tt`) and the engine
+self-test (47/47) remain green.
+
+Open: named, function, and array kinds still answer only by proof, and tuples
+have no positional-record encoding. Stage 3 (move the remaining engine modules
+onto `TypeTable`) is the next step, followed by Stage 4 (delete `TypeStore` and
+the bridge translation).
 
 *Landed: `theory_subtype_engine` → `ObligationSet.solve_subtype`.*
 `pfront/pfront_subtypebridge.c3` (352 lines) translates `TypeTable` ids into

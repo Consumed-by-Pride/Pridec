@@ -27,7 +27,7 @@ struct AstStats
     usz defers; usz trys; usz handles;
     usz binops; usz unops; usz index_ops; usz field_ops;
     usz derefs; usz refs; usz casts; usz tuples; usz arrays; usz lambdas;
-    usz quotes; usz splices;
+    usz quotes; usz splices; usz modal_elims;
     usz lit_int; usz lit_float; usz lit_bool; usz lit_char; usz lit_str;
     usz lit_null; usz lit_unit; usz idents; usz paths;
     usz effects_total; usz effects_io; usz effects_alloc;
@@ -49,7 +49,7 @@ fn void AstStats.init(AstStats* s, Arena* a)
     s.defers = 0; s.trys = 0; s.handles = 0;
     s.binops = 0; s.unops = 0; s.index_ops = 0; s.field_ops = 0;
     s.derefs = 0; s.refs = 0; s.casts = 0; s.tuples = 0; s.arrays = 0; s.lambdas = 0;
-    s.quotes = 0; s.splices = 0;
+    s.quotes = 0; s.splices = 0; s.modal_elims = 0;
     s.lit_int = 0; s.lit_float = 0; s.lit_bool = 0; s.lit_char = 0; s.lit_str = 0;
     s.lit_null = 0; s.lit_unit = 0; s.idents = 0; s.paths = 0;
     s.effects_total = 0; s.effects_io = 0; s.effects_alloc = 0;
@@ -122,6 +122,7 @@ fn void AstStats.walk(AstStats* s, Node* n, int depth)
     else if (k == Nk.N_EXPR_LAMBDA) { s.exprs++; s.lambdas++; s.fns++; }
     else if (k == Nk.N_EXPR_QUOTE) { s.exprs++; s.quotes++; }
     else if (k == Nk.N_EXPR_SPLICE) { s.exprs++; s.splices++; }
+    else if (k == Nk.N_EXPR_EVAL || k == Nk.N_EXPR_UNBOX || k == Nk.N_EXPR_RUNTIME) { s.exprs++; s.modal_elims++; }
     else if (k == Nk.N_EXPR_MATCH)
     {
         s.exprs++; s.matches++;
@@ -185,8 +186,9 @@ fn void AstStats.report(AstStats* s)
     printf("  ast literals     : int %d, float %d, bool %d, char %d, str %d, null %d\n",
            (int)s.lit_int, (int)s.lit_float, (int)s.lit_bool, (int)s.lit_char,
            (int)s.lit_str, (int)s.lit_null);
-    printf("  ast compounds    : tuple %d, array %d, lambda %d, quote %d, splice %d\n",
-           (int)s.tuples, (int)s.arrays, (int)s.lambdas, (int)s.quotes, (int)s.splices);
+    printf("  ast compounds    : tuple %d, array %d, lambda %d, quote %d, splice %d, modal-elim %d\n",
+           (int)s.tuples, (int)s.arrays, (int)s.lambdas, (int)s.quotes,
+           (int)s.splices, (int)s.modal_elims);
     printf("  ast modules      : %d, uses/imports %d, max depth %d\n",
            (int)s.modules, (int)s.imports, (int)s.max_depth);
 }

@@ -318,6 +318,7 @@ struct JudgmentChecker
     usz box_elims;
     usz splices;
     usz runs;
+    usz modal_elims;   // eval / run / unbox: explicit modal eliminations
     usz kind_errors;
     usz subsumption_failures;
     usz level_errors;
@@ -341,6 +342,7 @@ fn void JudgmentChecker.init(JudgmentChecker* jc, Arena* a,
     jc.box_elims = 0;
     jc.splices = 0;
     jc.runs = 0;
+    jc.modal_elims = 0;
     jc.kind_errors = 0;
     jc.subsumption_failures = 0;
     jc.level_errors = 0;
@@ -511,13 +513,85 @@ fn ModalType JudgmentChecker.check_splice(JudgmentChecker* jc, Node* splice,
         return modal_error();
     }
 
+    // The splice rule's side condition: the box's captured environment Γ'
+    // must be a subcontext of the current context Γ (Γ' ⊆ Γ). A splice of
+    // a box that captured a variable the current scope does not provide is
+    // a stage error. theory_msp enforces this operationally (E3203); this
+    // judgment pass contributes the subsumption analysis and counts it.
+    Node* operand = splice.child_count > 0 ? splice.children[0] : null;
+    if (operand != null)
+    {
+        Node* ann = operand.type_ann;
+        if (ann != null && ann.kind == Nk.N_TY_CODE && ann.child_count > 0)
+        {
+            // The code type's first child is the payload type; the box
+            // context index is carried in the type annotation's aux.
+            int need_ctx = ann.p.aux;
+            if (need_ctx >= 0 && !jc.pool.subsumes(jc.current_ctx, need_ctx))
+            {
+                jc.subsumption_failures = jc.subsumption_failures + 1;
+            }
+        }
+    }
+
     Level outer = level_shift(jc.current_level, -1);
+
+    // The splice rule requires the outer level (the level the spliced
+    // value comes FROM) to be strictly below the current level: a splice
+    // brings a value from a HIGHER stage down into the current quotation.
+    // When the levels are comparable, level_lt must hold; when they are
+    // not (one is symbolic), the ordering cannot be checked and the
+    // polymorphic count is incremented instead.
+    if (!jc.current_level.is_var)
+    {
+        if (!level_lt(outer, jc.current_level))
+        {
+            jc.level_errors = jc.level_errors + 1;
+        }
+    }
+    else
+    {
+        jc.polymorphic_levels = jc.polymorphic_levels + 1;
+    }
+
     Level saved = jc.current_level;
     jc.current_level = outer;
     for (usz i = 0; i < splice.child_count; i++) { jc.check(splice.children[i], depth + 1); }
     jc.current_level = saved;
 
     return modal_plain(null);
+}
+
+// RULE (modal elimination): `eval`, `run` and `unbox` each open one `□`
+// layer. Given a code value of type `□_{Γ'}^{L} τ` they produce `τ`.
+//
+//     Γ ⊢ e : □_{Γ'}^{L} τ  at L
+//     ──────────────────────────────────
+//     Γ ⊢ eval e / run e / unbox e : τ  at L
+//
+// These are VALUE-level eliminations: they consume a code value that exists
+// as a value in the current context, unlike the `~e` splice sigil (see
+// check_splice), which must sit INSIDE a quotation and brings an outer value
+// into the fragment. So the operand is checked at the CURRENT level (no
+// level shift), there is no level-0 guard, and the result is the payload
+// type. The Γ' ⊆ Γ side condition is enforced operationally by theory_msp's
+// box-closure check; this pass contributes the judgment bookkeeping.
+fn ModalType JudgmentChecker.check_modal_elim(JudgmentChecker* jc, Node* op,
+                                              int depth)
+{
+    jc.modal_elims = jc.modal_elims + 1;
+    jc.judgments = jc.judgments + 1;
+
+    // The operand produces the code value at the current level.
+    for (usz i = 0; i < op.child_count; i++) { jc.check(op.children[i], depth + 1); }
+
+    // The result type is the payload of the operand's box type, if the
+    // operand carries a type annotation. Without an annotation the judgment
+    // is structural only: the elimination is well-formed, its result type
+    // is whatever the operand's box type says.
+    Node* operand = op.child_count > 0 ? op.children[0] : null;
+    Node* ann = operand != null ? operand.type_ann : null;
+    return modal_plain(ann);
 }
 
 // The main judgment walk.
@@ -532,6 +606,48 @@ fn ModalType JudgmentChecker.check(JudgmentChecker* jc, Node* e, int depth)
             return jc.check_box_intro(e, depth);
         case N_EXPR_SPLICE:
             return jc.check_splice(e, depth);
+
+        /*
+         Modal eliminations: `eval e`, `run e`, `unbox e` each open one `□`
+         layer. Without these arms they fell through to the default walker,
+         so the CMTT judgment pass never recorded them as eliminations and the
+         modal bookkeeping (level shift, payload extraction) was skipped.
+        */
+        case N_EXPR_EVAL:
+        case N_EXPR_UNBOX:
+        case N_EXPR_RUNTIME:
+            return jc.check_modal_elim(e, depth);
+
+        /*
+         `comptime e` evaluates its body at compile time. It is a staging
+         construct that produces a value at the CURRENT level (no level
+         shift): the body is checked in the current context, and the result
+         is the body's value. It is a modal elimination in the sense that
+         it runs staged code, but unlike `eval` it takes a direct expression
+         (not a code value), so it shares the judgment bookkeeping without
+         the operand-is-a-box requirement.
+        */
+        case N_EXPR_COMPTIME:
+        {
+            jc.modal_elims = jc.modal_elims + 1;
+            jc.judgments = jc.judgments + 1;
+            for (usz i = 0; i < e.child_count; i++) { jc.check(e.children[i], depth + 1); }
+            return modal_plain(e.type_ann);
+        }
+
+        /*
+         `reify e` is the dual of box introduction: it turns a value into
+         its code representation. It introduces a code value at the current
+         level (no level shift), so it is checked like an ordinary
+         expression but counted separately.
+        */
+        case N_EXPR_REIFY:
+        {
+            jc.box_intros = jc.box_intros + 1;
+            jc.judgments = jc.judgments + 1;
+            for (usz i = 0; i < e.child_count; i++) { jc.check(e.children[i], depth + 1); }
+            return modal_plain(e.type_ann);
+        }
 
         case N_EXPR_IDENT:
         {
@@ -607,6 +723,45 @@ fn ModalType JudgmentChecker.check(JudgmentChecker* jc, Node* e, int depth)
             return modal_plain(null);
         }
 
+        /*
+         `match scrutinee { arms }` — each arm introduces its own context
+         for the pattern binders, checked at the current level. The
+         scrutinee is checked in the enclosing context (its variables must
+         be available before the match introduces new ones).
+        */
+        case N_EXPR_MATCH:
+        {
+            jc.check(e.child(0), depth + 1);
+            for (usz i = 1; i < e.child_count; i++)
+            {
+                Node* arm = e.children[i];
+                if (arm == null) { continue; }
+                int arm_ctx = jc.pool.new_context(jc.current_ctx, jc.current_level);
+                int saved = jc.current_ctx;
+                if (arm_ctx >= 0) { jc.current_ctx = arm_ctx; }
+                if (arm.child_count > 0) { jc.bind_pattern(arm.child(0)); }
+                for (usz k = 1; k < arm.child_count; k++) { jc.check(arm.children[k], depth + 1); }
+                jc.current_ctx = saved;
+            }
+            return modal_plain(e.type_ann);
+        }
+
+        /*
+         `fn | pat -> body` — a lambda introduces a new context, binds its
+         parameters at the current level, and checks the body inside it.
+         Lambdas are checked at the current level (no level shift): a
+         lambda is a value, not a staged computation.
+        */
+        case N_EXPR_LAMBDA:
+        {
+            int lam_ctx = jc.pool.new_context(jc.current_ctx, jc.current_level);
+            int saved = jc.current_ctx;
+            if (lam_ctx >= 0) { jc.current_ctx = lam_ctx; }
+            for (usz i = 0; i < e.child_count; i++) { jc.check(e.children[i], depth + 1); }
+            jc.current_ctx = saved;
+            return modal_plain(e.type_ann);
+        }
+
         default:
             break;
     }
@@ -635,8 +790,8 @@ fn void JudgmentChecker.run(JudgmentChecker* jc, Node* root)
 
 fn void JudgmentChecker.report(JudgmentChecker* jc)
 {
-    printf("  cmtt judgments   : %d checked (%d box-intro, %d splice)\n",
-           (int)jc.judgments, (int)jc.box_intros, (int)jc.splices);
+    printf("  cmtt judgments   : %d checked (%d box-intro, %d splice, %d modal-elim)\n",
+           (int)jc.judgments, (int)jc.box_intros, (int)jc.splices, (int)jc.modal_elims);
     printf("  cmtt contexts    : %d contexts, %d entries, %d boxes\n",
            (int)jc.pool.context_count, (int)jc.pool.entry_count, (int)jc.box_count);
     printf("  cmtt soundness   : %d level errors, %d subsumption failures, %d kind errors\n",

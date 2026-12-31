@@ -1,0 +1,10 @@
+-- A `let` written directly as a clause body (no block) must have its annotation
+-- checked, like the block form. `apply` receives a function that performs IO
+-- and binds it to a name that promises to perform nothing: an escape (E3293).
+-- It was not checked at all before (the clause-body let fell through the
+-- inferencer). Warning by default, error under --refuse.
+fn apply : (i64 -> () ! [IO]) -> ()
+  | f -> let _h : (i64 -> () ! []) = f
+
+fn main : () -> () ! []
+  | () -> ()

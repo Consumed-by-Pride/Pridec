@@ -96,6 +96,7 @@ struct Inferencer
     usz   mismatches;
     usz   occurs_errors;
     usz   arity_errors;
+    usz   row_escapes;      // value-flow effect-row escapes (E3293)
     usz   defaulted;
     usz   set_rejects;      // mismatches the set algebra proved, rejected (E3111)
     usz   suppressed;       // errors withheld because a subterm already failed
@@ -128,6 +129,7 @@ fn void Inferencer.init(Inferencer* inf, Types* tt, pfront_core::DiagBag* d,
     inf.mismatches = 0;
     inf.occurs_errors = 0;
     inf.arity_errors = 0;
+    inf.row_escapes = 0;
     inf.defaulted = 0;
     inf.suppressed = 0;
     inf.algebra_checks = 0;
@@ -180,7 +182,10 @@ fn void Inferencer.report_mismatch_in(Inferencer* inf, Node* at, Node* construct
         int oid = inf.obls.make(pfront_obligation::OblKind.OB_SUBTYPE, found, expected, at, construct);
         inf.obligations_asked = inf.obligations_asked + 1;
         inf.last_obligation = oid;
-        bool compatible = inf.obls.ask(oid);
+        // A full obligation table returns OB_NO_ID. That is no proof either way, so
+        // the mismatch is reported as a plain one: ask(OB_NO_ID) would say "compatible"
+        // and suppress a real error, and indexing obls[OB_NO_ID] crashed.
+        bool compatible = oid != pfront_obligation::OB_NO_ID && inf.obls.ask(oid);
         /*
          DEFERRED IS CHECKED FIRST, and the previous order was unreachable.
 
@@ -200,7 +205,7 @@ fn void Inferencer.report_mismatch_in(Inferencer* inf, Node* at, Node* construct
          suppressed (not an error, per OWNER_ANSWERS.md answer 4: an unresolved
          proof is information), and it must not claim the types agreed.
         */
-        if (inf.obls.obls[oid].deferred)
+        if (oid != pfront_obligation::OB_NO_ID && inf.obls.obls[oid].deferred)
         {
             inf.mismatches = inf.mismatches - 1;
             inf.suppressed = inf.suppressed + 1;
@@ -652,6 +657,21 @@ fn void Inferencer.unify_at_in(Inferencer* inf, Node* at, Node* construct, int a
     }
 }
 
+// Effect-row flow (Phase 2 item 1, slice 2). See TypeTable.row_escapes. The
+// finding is E3293: a warning by default, an error under --refuse (listed in
+// theory_refusal_code). `construct` names the construct so the message can say
+// where the value was used.
+fn void Inferencer.check_row_flow(Inferencer* inf, Node* at, Node* construct, int expected, int actual)
+{
+    if (at == null) { return; }
+    if (!inf.tt.row_escapes(actual, expected)) { return; }
+    inf.row_escapes = inf.row_escapes + 1;
+    inf.diags.error_hint(pfront_core::Phase.PH_RESOLVE, 3293, at.line, at.col,
+                         "function value performs an effect its expected type does not list",
+                         "the expected function type's `! [...]` row must list every effect the value performs (or be open with `..r`)",
+                         inf.file);
+}
+
 // Record what was being asked, without answering it.
 //
 // The inferencer makes its decision at the call site, but the REASON has to
@@ -714,7 +734,12 @@ fn void Inferencer.check_type_in(Inferencer* inf, Node* at, Node* construct,
     bool algebraic = inf.tt.has_set_type(er, 0) || inf.tt.has_set_type(ar, 0);
     if (!algebraic)
     {
+        // Row flow runs only when the shapes already agreed: a mismatch reported
+        // by unification is the answer, and a second finding about the same pair
+        // would be noise.
+        usz before = inf.mismatches;
         inf.unify_at_in(at, construct, er, ar);
+        if (inf.mismatches == before) { inf.check_row_flow(at, construct, er, ar); }
         return;
     }
     inf.algebra_checks++;
@@ -843,6 +868,28 @@ fn void Inferencer.specialize_set_members(Inferencer* inf, int actual,
 
 // ── Declaration types ───────────────────────────────────────────────────────
 // The type of a declaration, computed once and cached in `type_slot`.
+// The row a declaration writes, interned, or 0 when it writes none. Two places
+// can hold it: the declaration itself (parameter-list form, `fn f(x) -> R ! [..]`)
+// or the function-type annotation (`fn f : T -> R ! [..]`). Aux 2 is the box
+// environment row, which is not the function's effect row.
+fn int Inferencer.decl_written_row(Inferencer* inf, Node* d)
+{
+    for (usz i = 0; i < d.child_count; i++)
+    {
+        Node* c = d.children[i];
+        if (c != null && c.kind == Nk.N_TY_EFFECT_ROW && c.p.aux != 2) { return inf.tt.row_of_node(c); }
+    }
+    if (d.type_ann != null)
+    {
+        for (usz i = 0; i < d.type_ann.child_count; i++)
+        {
+            Node* c = d.type_ann.children[i];
+            if (c != null && c.kind == Nk.N_TY_EFFECT_ROW && c.p.aux != 2) { return inf.tt.row_of_node(c); }
+        }
+    }
+    return 0;
+}
+
 fn int Inferencer.type_of_decl(Inferencer* inf, Node* d)
 {
     if (d == null) { return inf.tt.t_error; }
@@ -890,13 +937,15 @@ fn int Inferencer.type_of_decl(Inferencer* inf, Node* d)
                                                 : inf.tt.fresh_var(false);
                     np = np + 1;
                 }
-                if (np > 0 || d.type_ann == null)
-                {
-                    int ret = d.type_ann != null ? inf.map_type(d.type_ann)
-                                                 : inf.tt.fresh_var(false);
-                    result = inf.tt.mk_fn(&ps[0], np, ret);
-                }
-                else { result = inf.map_type(d.type_ann); }
+                // Always a function type, including `fn f() -> R`. The guard used
+                // to be `np > 0 || d.type_ann == null`, so a zero-parameter
+                // function with a written result typed as that result: calls
+                // gave a false W3100 and its row was unreachable. The written
+                // row belongs to the function's type, not only to its
+                // declaration, so it is passed through.
+                int ret = d.type_ann != null ? inf.map_type(d.type_ann)
+                                             : inf.tt.fresh_var(false);
+                result = inf.tt.mk_fn_eff(&ps[0], np, ret, inf.decl_written_row(d));
             }
         }
         case N_DECL_STRUCT:
@@ -1051,6 +1100,19 @@ fn int Inferencer.infer_inner(Inferencer* inf, Node* e)
             return inf.infer_stmt(e);
 
         /*
+         A `let` written directly as a clause body (`| f -> let h : T = f`, with
+         no block) reaches here as the bare declaration. It fell to the default
+         arm, which never looked at its annotation, so `h : T` was unchecked:
+         an effect row in T was not compared with the value (E3293 missed), and
+         a wrong annotation was accepted. The block form already goes through
+         infer_stmt, so route the declaration kinds the same way.
+        */
+        case N_DECL_LET:
+        case N_DECL_CONST:
+        case N_DECL_STATIC:
+            return inf.infer_stmt(e);
+
+        /*
          String interpolation `"value \\{x}"` has kind N_EXPR_INTERP and had
          no arm here: it fell to the default walker, which inferred the parts
          and returned a fresh VARIABLE -- so the expression's type was unknown
@@ -1132,11 +1194,65 @@ fn int Inferencer.infer_inner(Inferencer* inf, Node* e)
          `fn () -> T { e }`". Type it the same way here -- the child's type is
          the result.
         */
+        /*
+         CMTT modal typing for quotations.
+
+         `quote e`, `.<e>.`, `box[Γ] e` and `stage N e` produce a CODE
+         VALUE whose type is `□^L τ`, where τ is the type of the quoted body
+         and L is the target stage (e.p.aux). The box-environment child, when
+         present, is a scope annotation (N_TY_EFFECT_ROW aux=2), not a value
+         expression, so it is skipped during inference.
+
+         The three reification sigils `~Tree`, `~Data`, `~Bytes` are NOT
+         staging quotations: they freeze an already-in-scope expression as a
+         tree/data/bytes value. They keep the legacy `() -> τ` shape that
+         `Low.lam_sig` and tests/pfront/124_quote_typed.pie expect.
+
+         Dually, `eval e`, `run`/`unbox e` and `splice e` ELIMINATE one
+         `□` layer: given `□^L τ` they produce τ. A non-code operand is
+         accepted permissively (Pride is untyped by default) and keeps its
+         own type, which is exactly the cross-stage embedding rule for
+         `splice x`.
+        */
         case N_EXPR_QUOTE:
         {
+            int sig = e.p.op;
+            bool is_sigil = sig == (int)Tk.TOKEN_SIGIL_TREE
+                         || sig == (int)Tk.TOKEN_SIGIL_DATA
+                         || sig == (int)Tk.TOKEN_SIGIL_BYTES;
+            usz start = 0;
+            if (e.child_count > 0 && e.children[0] != null
+                && e.children[0].kind == Nk.N_TY_EFFECT_ROW
+                && e.children[0].p.aux == 2) { start = 1; }
             int inner = inf.tt.t_unit;
-            if (e.child_count > 0 && e.children[0] != null) { inner = inf.infer(e.children[0]); }
-            return inf.tt.mk_fn(null, 0, inner);
+            if (e.child_count > start && e.children[start] != null)
+            {
+                inner = inf.infer(e.children[start]);
+            }
+            if (is_sigil) { return inf.tt.mk_fn(null, 0, inner); }
+            int stage = e.p.aux > 0 ? e.p.aux : 0;
+            if (e.p.stage_rel) { stage = 0; }
+            return inf.tt.mk_code(inner, stage);
+        }
+
+        case N_EXPR_EVAL:
+        case N_EXPR_UNBOX:
+        case N_EXPR_SPLICE:
+        case N_EXPR_RUNTIME:
+        {
+            int operand = e.child_count > 0 ? inf.infer(e.child(0)) : inf.tt.t_error;
+            int r = inf.tt.find(operand);
+            pfront_types::TyNode* tn = &inf.tt.nodes[r];
+            if (tn.kind == TyKind.TY_CODE && tn.arg_count == 1) { return tn.args[0]; }
+            // Legacy thunk representation `() -> τ` from a `~Tree` sigil.
+            if (tn.kind == TyKind.TY_FN && tn.arg_count >= 1) { return tn.args[tn.arg_count - 1]; }
+            return operand;
+        }
+
+        case N_EXPR_REIFY:
+        {
+            int operand = e.child_count > 0 ? inf.infer(e.child(0)) : inf.tt.t_error;
+            return inf.tt.mk_code(operand, 0);
         }
 
         case N_EXPR_INTERP:

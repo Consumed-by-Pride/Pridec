@@ -920,6 +920,7 @@ fn bool tok_starts_type(Tk t)
         case TOKEN_AMP:
         case TOKEN_KW_FN:
         case TOKEN_KW_SELF:
+        case TOKEN_BOX_MODAL:
         case TOKEN_BOTTOM:
         case TOKEN_NEGATION:
         case TOKEN_LIT_NULL:
@@ -1012,6 +1013,32 @@ fn Node* Parser.parse_type_prefix(Parser* p)
     Tok t = p.cur();
     switch (t.type)
     {
+        /*
+         `□ τ` (U+25A1) and the ASCII spelling `code τ` are the CMTT modal
+         necessity type: the type of a code value that evaluates to τ.
+         `code` is a soft keyword: only an operator when followed by a token
+         that can start a type on the same line, otherwise it stays an ordinary
+         type name (`type code = i64`).
+        */
+        case TOKEN_BOX_MODAL:
+        {
+            p.advance();
+            Node* n = p.mk_at(Nk.N_TY_CODE, t);
+            p.add(n, p.parse_type_prefix());
+            return n;
+        }
+        case TOKEN_IDENT:
+        {
+            if (tok_text_is(t, "code") && p.peek(1).line == t.line
+                && tok_starts_type(p.peek(1).type))
+            {
+                p.advance();
+                Node* n = p.mk_at(Nk.N_TY_CODE, t);
+                p.add(n, p.parse_type_prefix());
+                return n;
+            }
+            return p.parse_type_postfix();
+        }
         case TOKEN_STAR:
         {
             p.advance();
@@ -1458,6 +1485,16 @@ fn Node* Parser.parse_type_atom(Parser* p)
                 Node* rw = p.mk(Nk.N_TY_CONSTRAINT, t.line, t.col);
                 p.add(rw, ret);
                 p.add(fnty, rw);
+            }
+            // The keyword form takes an effect row exactly as the arrow form
+            // does. Without this, `fn(i64) -> () ! [IO]` in a let annotation
+            // lost its row, and the `!` was read as a unary NOT: `let h : T =
+            // g` became `(! [IO]) = g`, an assignment. The formatter exposed
+            // it (it prints the row after the result type).
+            if (p.check(Tk.TOKEN_BANG))
+            {
+                Node* row = p.parse_effect_row();
+                if (row != null) { p.add(fnty, row); }
             }
             return fnty;
         }
@@ -3125,6 +3162,64 @@ fn bool tok_text_is(Tok t, char* s)
     return i == t.len;
 }
 
+/*
+ Is `box[...]` at the current position a CMTT box environment rather than an
+ index into a variable named `box`?
+
+ A box environment is a comma-separated list of member names closed by `]`
+ and followed on the same line by an expression (the boxed body). An index
+ like `box[0]` or `box[i] = v` fails one of those tests and stays an index.
+ This matters because `box` is not a reserved keyword in Pride.
+*/
+fn bool Parser.looks_like_box_env(Parser* p)
+{
+    if (p.peek(1).type != Tk.TOKEN_LBRACK) { return false; }
+    usz k = 2;
+    usz names = 0;
+    while (true)
+    {
+        Tok v = p.peek(k);
+        if (!tok_is_member_name(v.type)) { break; }
+        names = names + 1;
+        k = k + 1;
+        if (p.peek(k).type != Tk.TOKEN_COMMA) { break; }
+        k = k + 1;
+    }
+    if (names == 0 || p.peek(k).type != Tk.TOKEN_RBRACK) { return false; }
+    Tok close = p.peek(k);
+    Tok after = p.peek(k + 1);
+    return after.line == close.line && tok_starts_expr(after.type);
+}
+
+// Parse `box[x, y] e`: same node shape as `quote[x, y] e` so the stage
+// checker, inference, partial evaluator and AIR emitter share one path.
+fn Node* Parser.parse_box_expr(Parser* p, Tok t)
+{
+    p.advance();                       // 'box'
+    p.advance();                       // '['
+    Node* q = p.mk_at(Nk.N_EXPR_QUOTE, t);
+    q.p.op = (int)Tk.TOKEN_KW_QUOTE;   // printer round-trips `box[Γ] e` as `quote[Γ] e`
+    q.p.aux = 1;                       // 1 = explicit box environment (CMTT)
+    Node* env = p.mk_at(Nk.N_TY_EFFECT_ROW, t);
+    env.p.aux = 2;                     // marks a box environment
+    while (!p.check(Tk.TOKEN_RBRACK) && !p.at_end())
+    {
+        Tok v = p.cur();
+        if (!tok_is_member_name(v.type)) { break; }
+        p.advance();
+        Node* b = p.mk_at(Nk.N_EXPR_IDENT, v);
+        b.name_id = p.intern_tok(v);
+        b.p.sptr = v.start;
+        b.p.slen = v.len;
+        p.add(env, b);
+        if (!p.accept(Tk.TOKEN_COMMA)) { break; }
+    }
+    p.expect(Tk.TOKEN_RBRACK, 1250, "expected ']' to close a box environment");
+    p.add(q, env);
+    p.add(q, p.parse_block_or_expr());
+    return q;
+}
+
 fn Node* Parser.parse_primary(Parser* p)
 {
     Tok t = p.cur();
@@ -3153,6 +3248,33 @@ fn Node* Parser.parse_primary(Parser* p)
             // the lexer so `perform`/`resume` stay usable as variable names.
             if (p.at_perform()) { return p.parse_perform(); }
             if (p.at_resume())  { return p.parse_resume(); }
+            /*
+             CMTT box / unbox operators, also contextual so `box` and `run`
+             remain ordinary identifiers (`let mut run = 1i64` in rle.pie).
+
+               box[x, y] e   -> N_EXPR_QUOTE carrying an N_TY_EFFECT_ROW
+                                with aux=2 listing the captured Γ variables.
+               run e / unbox e -> N_EXPR_UNBOX: execute a box's contents.
+            */
+            if (tok_text_is(t, "box") && p.looks_like_box_env())
+            {
+                return p.parse_box_expr(t);
+            }
+            if ((tok_text_is(t, "run") || tok_text_is(t, "unbox"))
+                && !pfront_meta_is_name(p)
+                // `run(...)` / `unbox(...)` is a CALL to a function of that
+                // name (a program may declare `fn run : () -> i32`), never the
+                // unbox operator. The operator form takes a bare unary
+                // operand: `run c`, `run x.y`, `run box[..] e`. A parenthesised
+                // call shape stays an identifier so a declared `run`/`unbox`
+                // function remains callable.
+                && p.peek(1).type != Tk.TOKEN_LPAREN)
+            {
+                p.advance();
+                Node* u = p.mk_at(Nk.N_EXPR_UNBOX, t);
+                p.add(u, p.parse_unary());
+                return u;
+            }
             p.advance();
             Node* id = p.mk_at(Nk.N_EXPR_IDENT, t);
             id.name_id = p.intern_tok(t);
@@ -3540,8 +3662,38 @@ fn Node* Parser.parse_primary(Parser* p)
 
         case TOKEN_DOT:
         {
-            // `.Variant`: a variant whose enum the context supplies.
+            /*
+             Design-doc MSP notations (docs/design/MSP_DESIGN.md §7):
+               .<e>.  bracket  -> N_EXPR_QUOTE  (freeze e as code)
+               .~e    escape   -> N_EXPR_SPLICE (run e now, graft result)
+               .!e    run      -> N_EXPR_UNBOX  (execute a box/code value)
+             These sit behind `.` so they never collide with `<` comparison,
+             unary `~` complement, or `!` not.
+            */
             Tok nm = p.peek(1);
+            if (nm.type == Tk.TOKEN_LT || nm.type == Tk.TOKEN_TILDE
+                || nm.type == Tk.TOKEN_BANG)
+            {
+                p.advance();       // '.'
+                p.advance();       // '<' / '~' / '!'
+                if (nm.type == Tk.TOKEN_LT)
+                {
+                    Node* q = p.mk_at(Nk.N_EXPR_QUOTE, t);
+                    p.add(q, p.parse_expr());
+                    p.expect(Tk.TOKEN_DOT, 1251, "expected '.' to close a bracket quotation");
+                    return q;
+                }
+                if (nm.type == Tk.TOKEN_TILDE)
+                {
+                    Node* s = p.mk_at(Nk.N_EXPR_SPLICE, t);
+                    p.add(s, p.parse_unary());
+                    return s;
+                }
+                Node* u = p.mk_at(Nk.N_EXPR_UNBOX, t);
+                p.add(u, p.parse_unary());
+                return u;
+            }
+            // `.Variant`: a variant whose enum the context supplies.
             if (nm.type == Tk.TOKEN_LBRACE)
             {
                 // `.{ f: v }`: a struct literal whose type the context supplies.
@@ -3830,6 +3982,7 @@ fn Node* Parser.parse_primary(Parser* p)
 
         case TOKEN_KW_REIFY:
         case TOKEN_KW_EVAL:
+        case TOKEN_KW_RUNTIME:
         {
             if (pfront_meta_is_name(p))
             {
@@ -3841,22 +3994,24 @@ fn Node* Parser.parse_primary(Parser* p)
                 return id;
             }
             /*
-             `reify e` and `eval e` — MSP operators (spec §20's keyword
-             list) with no parse rule at all. They fell through to the
-             identifier path, so `let r = reify x` bound `r` to a bare name
-             `reify` and left `x` dangling as a separate statement. The
-             error surfaced as "unresolved name" on a keyword, which is
-             about as misleading as a diagnostic gets.
+             `reify e`, `eval e` and `runtime e` — MSP operators (spec
+             §20's keyword list) with no parse rule at all. They fell
+             through to the identifier path, so `let r = reify x` bound
+             `r` to a bare name `reify` and left `x` dangling as a separate
+             statement. The error surfaced as "unresolved name" on a
+             keyword, which is about as misleading as a diagnostic gets.
 
              They are prefix operators over one expression, like `splice`
-             and `unquote` beside them. Both are stage-neutral: `reify`
-             turns a value into its representation, `eval` runs a
-             representation — neither defers to a later stage, so they must
-             NOT be modelled as quotation.
+             and `unquote` beside them. `reify` turns a value into its
+             representation and `eval` runs one; `runtime` forces a value
+             out of the comptime phase. All three are stage-neutral, so
+             none may be modelled as quotation.
             */
             p.advance();
             Node* n = p.mk_at(t.type == Tk.TOKEN_KW_REIFY
-                              ? Nk.N_EXPR_REIFY : Nk.N_EXPR_EVAL, t);
+                              ? Nk.N_EXPR_REIFY
+                              : (t.type == Tk.TOKEN_KW_RUNTIME
+                                  ? Nk.N_EXPR_RUNTIME : Nk.N_EXPR_EVAL), t);
             p.add(n, p.parse_unary());
             return n;
         }

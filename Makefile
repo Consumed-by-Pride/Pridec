@@ -91,7 +91,7 @@ PEAR_IR   := $(AIR_CORE) $(AIR4_EMIT)
 SOURCES   := $(PFRONT) $(PEAR_IR) $(THEORY)
 
 # ── Top-level targets ───────────────────────────────────────────────────
-.PHONY: all toolchain codes test-stdlib c3c lint-pride test test-exec test-pfront test-roundtrip test-conform test-fmt test-bounty test-grown test-tokei test-harness test-experiments test-subtype test-type-store test-runtime test-abi-gate test-opt-gate air-baseline air4-checker pieparser clean
+.PHONY: all toolchain codes test-stdlib c3c lint-pride test test-exec test-pfront test-roundtrip test-conform test-fmt test-bounty test-grown test-tokei test-harness test-experiments test-subtype test-subtype-tt test-subtype-tt-kinds test-type-store test-runtime test-abi-gate test-opt-gate air-baseline air4-checker pieparser clean
 
 # `make` builds the whole toolchain, not just the front end: the five tools a
 # release archive carries. `make pfrontc` is still there for the compiler alone
@@ -159,7 +159,7 @@ c3c:
 	@$(C3C) --version >/dev/null && echo "c3c available: $(C3C)"
 
 # ── Tests ───────────────────────────────────────────────────────────────
-test: test-vision test-version test-codes test-docs test-syntax-doc test-exec-table test-stdlib test-run test-exec test-pfront test-roundtrip test-conform test-fmt test-harness test-experiments test-subtype test-type-store test-bounty test-grown test-tokei test-runtime test-abi-gate test-opt-gate test-pfront-air4-coverage
+test: test-vision test-version test-codes test-docs test-syntax-doc test-exec-table test-stdlib test-run test-exec test-pfront test-roundtrip test-conform test-fmt test-harness test-experiments test-subtype test-subtype-tt test-subtype-tt-kinds test-type-store test-bounty test-grown test-tokei test-runtime test-abi-gate test-opt-gate test-pfront-air4-coverage
 
 # The version is written down in C3 by hand and stamped into the AIR tools from
 # VERSION at build time, so the copies are compared here: a bump that misses one
@@ -266,6 +266,8 @@ test-pfront: $(BINARY)
 	python3 tests/pfront/test_depth_limit.py
 	@echo "==> printer operator coverage"
 	python3 tests/pfront/test_printer_operators.py
+	@echo "==> tests/pfront scale (name table)"
+	bash tests/pfront/scale.sh
 	@echo "==> tests/pfront regression"
 	bash tests/pfront/run.sh
 	@echo "==> --emit-api contract view"
@@ -298,6 +300,11 @@ test-pfront-air4: pieparser air4-checker aireval-tool
 # the corpus now meets it (506/506 Pfront+conformance valid at last count),
 # so it runs as part of `make test` and blocks CI like every other gate.
 .PHONY: test-pfront-air4-coverage
+# Stage-1 differential: theory_subtype_tt agrees with the engine on every bridge query.
+test-subtype-tt: $(BINARY)
+	@echo "==> subtype: TypeTable procedure vs engine (differential)"
+	bash tests/subtype_tt/run.sh
+
 test-pfront-air4-coverage: pieparser air4-checker
 	PIEPARSER=./pieparser PFRONTC=./$(BINARY) AIR4=$${AIR4:-./AIR/build/air4} python3 tests/pfront/air4/coverage.py
 
@@ -328,6 +335,20 @@ test-type-store: c3c
 	  $(C3C) compile --stdlib $(C3C_LIB) $(filter-out pfront/pfront_main.c3,$(SOURCES)) tests/harness/type_store_records.c3 $(C3_STACK_FLAG) -o tmp/n3/type-store-records; \
 	fi
 	./tmp/n3/type-store-records
+
+# Stage-2 gate of the TypeTable subtype plan: the decision procedure over the
+# new kinds (options, structural records, recursive types) must agree with the
+# engine (through the bridge) and with the flat relation wherever it decides.
+test-subtype-tt-kinds: c3c
+	mkdir -p tmp/n3
+	@if $(C3C) --version 2>&1 | grep -q '0\.6\.2'; then \
+	  python3 scripts/c3c-062-shim.py --dest tmp/shim32 --extra tests/harness/subtype_tt_kinds.c3 >/dev/null; \
+	  rm -f tmp/shim32/pfront/pfront_main.c3; \
+	  $(C3C) compile --stdlib $(C3C_LIB) tmp/shim32/pfront/*.c3 tmp/shim32/pfront/pear_ir/*.c3 tmp/shim32/tests/harness/subtype_tt_kinds.c3 $(C3_STACK_FLAG) -o tmp/n3/subtype-tt-kinds; \
+	else \
+	  $(C3C) compile --stdlib $(C3C_LIB) $(filter-out pfront/pfront_main.c3,$(SOURCES)) tests/harness/subtype_tt_kinds.c3 $(C3_STACK_FLAG) -o tmp/n3/subtype-tt-kinds; \
+	fi
+	./tmp/n3/subtype-tt-kinds
 
 # The documents a program is written from, checked by the rules they teach.
 # Static only: no compiler, no LLVM, so this runs anywhere.

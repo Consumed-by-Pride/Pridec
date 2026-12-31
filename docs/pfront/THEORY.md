@@ -16,7 +16,10 @@ Read this before adding a pass.
 analysis in this directory fails a build by default. A proof the theory layer
 makes is reported as a warning. The owner may ask for refusals: `--refuse` makes
 every proof an error (exit 2), `--deny-leaks` makes the provable leak alone one,
-and `--strict-types` implies `--refuse`. The escape hatches (`--no-theory`,
+and `--strict-types` implies `--refuse`. `--subtype-tt-diff` is a development
+switch: it prints every comparison between the subtype engine and the
+TypeTable procedure (`theory_subtype_tt`, stage 1 of ROADMAP item 3); mismatches
+print without it. The escape hatches (`--no-theory`,
 `--no-verify`, `--no-opt`, `unsafe`, `asm`, `transmute`) remain.
 
 That is not a style preference — it changes what an analysis is *for*. A
@@ -751,10 +754,40 @@ reviewer can check nothing was missed:
 | field access on a scalar (`n.x` on `i64`) | silent (no check)    | `E3100`: warning; error under `--refuse` |
 | wrong argument count (HM, `W3102`)        | `E3102` under strict | warning; error under `--strict-types` |
 | unknown field on a nominal struct         | advisory / strict-only | `E3104`: warning; error under `--refuse` |
-| unknown field on a structural row         | `E3353`              | error (unchanged)          |
+| unknown field on a structural row         | `E3353` (a clash: also the enum payload rule) | `E3705`: error in every mode, answered by the checker through the solver (`OB_FIELD`) |
 | index out of bounds on every path         | `E3360` hard error   | advisory + optimizer fact  |
 | ambiguous overload / method               | `E3340`/`E3341`      | advisory; first match used |
 | duplicate impl / missing interface method | `E3320`/`E3321`      | advisory only              |
+
+**Effect rows in the type IR (Phase 2 item 1).** The decision is that a function
+type carries its effect row, so HM and the row rules share one representation.
+
+- *Slice 1 (done, verdict-neutral).* `TypeTable` keeps a side table of effect
+  rows (`EffRow`, interned by content: labels sorted by name id, plus an open
+  tail for `..r`). A `TY_FN` node names its row by a 1-based index (`eff`),
+  which is part of its hash-consed identity. `! []` (an explicit empty row) is a
+  row distinct from no row (0). The mapper fills the index from the written row.
+  Unification and printing do not read it yet, so no verdict changes. Limit: a
+  row with more than 16 labels, or a full table, interns as 0, which means
+  *unknown to the type table*. Slice 2 must not read 0 as pure.
+- *Slice 2 (next, needs a design first).* Row unification. HM's unify is
+  symmetric, but an effect row is checked in one direction: a declared
+  `! [IO]` parameter must accept a pure argument, and a function that performs
+  an undeclared effect must be rejected. Unifying rows as equal would reject
+  the pure argument, so this needs the variance of each position, which HM does
+  not track today. The design for that is the open question.
+- *Slice 3.* `theory_rowinfer` reads the rows from `TY_FN` instead of the AST,
+  and E3290 keeps its current verdicts. Until then the AST solver stays.
+
+**Declaration checks stay direct.** The checker still reports duplicate field
+names (E3350), duplicate variant names (E3351), duplicate discriminants (E3352)
+and an enum payload that does not fit one word (E3353) itself, without the
+solver. They ask about one declaration's own shape and make no type relation,
+so there is no obligation to record. The payload check is representation (a
+payload is an i64-valued word), not subtyping. E3353 had a second meaning in the
+checker, a structural-row field miss and a strict nominal miss; both are now the
+codes their decisions belong to (E3705, and E3104 from the inferencer), so E3353
+means only the payload rule.
 
 **The type checker is Hindley-Milner inference (`pfront_infer`).** It is on by
 default. Its findings, codes W3100–W3105 and W3112, are warnings. They become
@@ -784,6 +817,50 @@ and then accepted. It is now an error in the default build. The check is
 `theory_rowinfer`'s signature check, and the fixture is
 `tests/pfront/105_effect_row_undeclared.pie` (exits 2 under `--refuse`). A function with no written
 row has its effects inferred, so nothing is checked for it.
+
+**Function values keep their rows (E3293).** A function value whose written row
+performs an effect that the expected function type's row does not list is an
+escape: the value does something its consumer was not promised. The check is
+`TypeTable.row_escapes`, run by the inferencer where two function types have
+already matched by shape. Unification ignores rows (a row is not part of a
+function's shape), so the check cannot live in unify. It is decided only when
+both rows are written and closed. An absent row is unknown, and an open row
+(`..r`) on either side is not decided here. The finding is a warning by
+default and an error under `--refuse`. Fixture 157 forwards an IO function into
+a pure-row parameter (one error under `--refuse`); fixture 158 covers the
+accepted shapes and expects nothing. The check needed the row to survive
+instantiation: `subst_tparams` rebuilt every callee signature with no row, so
+call-site parameters lost theirs.
+
+A `let` written directly as a clause body (`| n -> let h : T = n`, with no
+block) used to skip checking altogether: its annotation was never compared with
+the value, so a row in the annotation could not catch an escape, and a wrong
+annotation was accepted. The inferencer now routes the declaration kinds to the
+statement checker, as the block form already was. Fixture 161 is the escape
+through such a clause body.
+
+**Rows from inferred types (slice 3).** A call through a local with no written
+row (`let f = g`, or `ident(g)` returning a function) carries its row in the
+inferred type. `RowInferencer` read only declarations, so a pure function that
+called such a value was not flagged (E3290 missed). The row checker now also
+reads the callee's `TY_FN.eff` through the inferencer's `TypeTable`, which the
+pipeline passes in. Fixture 159 is the flagged call (W3290 by default, E3290 under
+`--refuse`); fixture 160 is the same call with the row declared, and is clean.
+
+Two declaration-typing faults surfaced on the way and are fixed. A
+parameter-list function's written row (`fn f(x) -> R ! [..]`) did not reach
+its function type, so passing it as a value was not checked. And `fn f() -> R`
+(no parameters) was typed as its result, not as a function, so calls gave a
+false W3100. `() -> R` in type syntax also read as one unit parameter, where
+`fn f() -> R` has none, so a zero-argument function value failed to match
+`() -> R` (false W3102). The domain now counts as zero parameters, the same
+arity the declaration has.
+
+The keyword function type (`fn(i64) -> () ! [IO]`) did not take its effect row
+in the parser. The row's `!` was read as a unary NOT, so `let h : T = g` became
+an assignment to `! [IO]`. The arrow form already read the row; the keyword
+form now does too. The formatter gate exposed it, because the printed row is
+the form it must re-parse.
 
 Three fixtures were corrected because their declared rows left out a callee's
 effect: `conformance/cases/248_union_field_write.pie` and

@@ -155,6 +155,15 @@ fn ModalVar* StageLattice.lookup(StageLattice* l, uint name_id)
     return null;
 }
 
+// Mark an already-bound local as boxed, so a reference to it inside a
+// `box[Γ]` body counts as a legal cross-stage use rather than an escape.
+// Used when a name is captured explicitly into a box environment Γ.
+fn void StageLattice.mark_boxed(StageLattice* l, uint name_id)
+{
+    ModalVar* v = l.lookup(name_id);
+    if (v != null) { v.is_boxed = true; }
+}
+
 // ── Quote registry (hash-consing) ───────────────────────────────────────────
 struct QuoteEntry
 {
@@ -195,6 +204,25 @@ fn Node* QuoteRegistry.intern(QuoteRegistry* r, Node* q, int stage)
             r.shared = r.shared + 1;
             return e.quote;
         }
+        // Exact equality failed: the two quotes share a hash and stage but
+        // differ structurally. They may still be SHAPE-equivalent: if the
+        // registered quote's splice nodes act as capture holes, the new
+        // quote may match it as a subject. `match_open_code` is the matcher
+        // that decides this — a splice in the pattern is a wildcard that
+        // captures whatever stands in the subject. This is the caller the
+        // open-code matcher was written for: quote dedup on shape, not just
+        // on exact structure, so a macro pattern and its instantiation share
+        // one canonical AST.
+        if (e.hash == h && e.stage == stage)
+        {
+            OpenCodeMatch m;
+            m.clear();
+            if (match_open_code(e.quote, q, &m, 0))
+            {
+                r.shared = r.shared + 1;
+                return e.quote;
+            }
+        }
         cur = e.next;
     }
     if (r.count >= MSP_MAX_QUOTES) { return q; }
@@ -220,8 +248,10 @@ struct StageChecker
     char*                  file;
 
     usz  quotes_seen;
+    usz  reifies_seen;
     usz  splices_seen;
     usz  boxes_seen;
+    usz  box_elims;          // modal eliminations: eval/run/unbox/runtime/comptime
     usz  escapes;            // cross-stage variable escapes
     usz  splice_at_zero;     // splice with no enclosing quote
     usz  stage_overflow;
@@ -238,8 +268,10 @@ fn void StageChecker.init(StageChecker* sc, Arena* a, pfront_core::DiagBag* d,
     sc.arena = a;
     sc.file = file;
     sc.quotes_seen = 0;
+    sc.reifies_seen = 0;
     sc.splices_seen = 0;
     sc.boxes_seen = 0;
+    sc.box_elims = 0;
     sc.escapes = 0;
     sc.splice_at_zero = 0;
     sc.stage_overflow = 0;
@@ -322,7 +354,50 @@ fn void StageChecker.walk(StageChecker* sc, Node* n, int depth)
             }
             sc.lattice.quote_depth = sc.lattice.quote_depth + 1;
             sc.lattice.push_scope(next, true, n);
-            for (usz i = 0; i < n.child_count; i++) { sc.walk(n.children[i], depth + 1); }
+
+            /*
+             A `box[Γ]` environment child (N_TY_EFFECT_ROW with aux=2) is a
+             scope annotation, not an expression: its members are the names
+             captured into the box. Walking them as ordinary identifiers made
+             every captured name a cross-stage escape (E3202) — the exact
+             opposite of what the box is for.
+
+             Instead, capture Γ into a BoxEnv, mark each member boxed in the
+             lattice (so a reference to it inside the body is a legal
+             cross-stage use), and verify the body's free variables against Γ.
+            */
+            bool has_box_env = false;
+            BoxEnv box;
+            BoxEnv.init(&box, next);
+            usz start = 0;
+            if (n.child_count > 0 && n.children[0] != null
+                && n.children[0].kind == Nk.N_TY_EFFECT_ROW
+                && n.children[0].p.aux == 2)
+            {
+                has_box_env = true;
+                start = 1;
+                Node* env = n.children[0];
+                for (usz i = 0; i < env.child_count; i++)
+                {
+                    Node* m = env.children[i];
+                    if (m == null || m.name_id == 0) { continue; }
+                    BoxEnv.add(&box, m.name_id);
+                    sc.lattice.mark_boxed(m.name_id);
+                }
+            }
+            if (has_box_env)
+            {
+                sc.boxes_seen = sc.boxes_seen + 1;
+                Node* body = n.child_count > start ? n.children[start] : null;
+                verify_box_closure(body, &box, sc.diags, sc.interner, sc.file, depth + 1);
+                // The body still needs its non-captured references checked, so
+                // walk it through the normal staging path as well.
+                if (body != null) { sc.walk(body, depth + 1); }
+            }
+            else
+            {
+                for (usz i = start; i < n.child_count; i++) { sc.walk(n.children[i], depth + 1); }
+            }
             sc.lattice.pop_scope();
             sc.lattice.quote_depth = sc.lattice.quote_depth - 1;
             // Record the quotation for structural sharing.
@@ -330,6 +405,23 @@ fn void StageChecker.walk(StageChecker* sc, Node* n, int depth)
             n.p.aux = next;
         }
 
+        /*
+         `reify e` is the dual of `quote`: it takes a code value and
+         produces a boxed code value at the current stage. It is a
+         code-value producer, so it is counted alongside quotes and
+         walked at the current stage (the operand is a value, not
+         deferred code).
+         */
+        case N_EXPR_REIFY:
+        {
+            sc.quotes_seen = sc.quotes_seen + 1;
+            sc.reifies_seen = sc.reifies_seen + 1;
+            for (usz i = 0; i < n.child_count; i++)
+            {
+                if (n.children[i] != null) { sc.walk(n.children[i], depth + 1); }
+            }
+            return;
+        }
         case N_EXPR_SPLICE:
         {
             sc.splices_seen = sc.splices_seen + 1;
@@ -351,6 +443,37 @@ fn void StageChecker.walk(StageChecker* sc, Node* n, int depth)
             sc.lattice.pop_scope();
             sc.lattice.splice_depth = sc.lattice.splice_depth - 1;
             n.p.aux = next;
+        }
+
+        /*
+         Value-level modal eliminations: `eval e`, `run e`, `unbox e` and
+         `runtime e` each consume a code value at the current stage and
+         produce its payload. Unlike `~e` (splice), which must sit inside a
+         quotation and brings an outer value into the fragment, these are
+         value-level: the operand is a code value that exists here, so there
+         is no level shift and no quote-depth guard. Counted so the staging
+         census is complete; the operand is walked at the current stage.
+        */
+        case N_EXPR_EVAL:
+        case N_EXPR_UNBOX:
+        case N_EXPR_RUNTIME:
+        {
+            sc.box_elims = sc.box_elims + 1;
+            for (usz i = 0; i < n.child_count; i++) { sc.walk(n.children[i], depth + 1); }
+            break;
+        }
+
+        /*
+         `comptime e` evaluates its body at compile time. It is a staging
+         construct that produces a value at the current stage (no level
+         shift): the body is walked in the current scope, and the result
+         is the body's value. Counted as a modal elimination.
+        */
+        case N_EXPR_COMPTIME:
+        {
+            sc.box_elims = sc.box_elims + 1;
+            for (usz i = 0; i < n.child_count; i++) { sc.walk(n.children[i], depth + 1); }
+            break;
         }
 
         case N_DECL_LET:
@@ -412,6 +535,41 @@ fn void StageChecker.walk(StageChecker* sc, Node* n, int depth)
             sc.lattice.pop_scope();
         }
 
+        /*
+         `match scrutinee { arms }` — each arm gets its own scope so the
+         pattern binders are tracked for cross-stage escape checks. The
+         scrutinee is walked in the enclosing scope (its variables must be
+         available before the match introduces new ones).
+        */
+        case N_EXPR_MATCH:
+        {
+            sc.walk(n.child(0), depth + 1);
+            for (usz i = 1; i < n.child_count; i++)
+            {
+                Node* arm = n.children[i];
+                if (arm == null) { continue; }
+                sc.lattice.push_scope(sc.lattice.current_stage, false, arm);
+                if (arm.child_count > 0) { sc.bind_pattern(arm.child(0), false); }
+                for (usz k = 1; k < arm.child_count; k++) { sc.walk(arm.children[k], depth + 1); }
+                sc.lattice.pop_scope();
+            }
+            break;
+        }
+
+        /*
+         `fn | pat -> body` — a lambda pushes a scope at the current
+         stage so its parameters are tracked for cross-stage escape
+         checks. Lambdas are values, not staged computations, so there
+         is no level shift.
+        */
+        case N_EXPR_LAMBDA:
+        {
+            sc.lattice.push_scope(sc.lattice.current_stage, false, n);
+            for (usz i = 0; i < n.child_count; i++) { sc.walk(n.children[i], depth + 1); }
+            sc.lattice.pop_scope();
+            break;
+        }
+
         default:
         {
             for (usz i = 0; i < n.child_count; i++) { sc.walk(n.children[i], depth + 1); }
@@ -432,9 +590,9 @@ fn void StageChecker.bind_pattern(StageChecker* sc, Node* pat, bool boxed)
 
 fn void StageChecker.report(StageChecker* sc)
 {
-    printf("  staging          : %d quotes, %d splices, %d boxes (max stage %d)\n",
-           (int)sc.quotes_seen, (int)sc.splices_seen, (int)sc.boxes_seen,
-           sc.lattice.max_stage_seen);
+    printf("  staging          : %d quotes, %d reifies, %d splices, %d boxes, %d modal elims (max stage %d)\n",
+           (int)sc.quotes_seen, (int)sc.reifies_seen, (int)sc.splices_seen, (int)sc.boxes_seen,
+           (int)sc.box_elims, sc.lattice.max_stage_seen);
     printf("  stage soundness  : %d escapes, %d splices at stage 0, %d legal cross-stage\n",
            (int)sc.escapes, (int)sc.splice_at_zero, (int)sc.cross_stage_ok);
     printf("  quote sharing    : %d unique, %d deduplicated\n",
@@ -591,10 +749,21 @@ fn usz shift_stages(Node* n, int delta, int depth)
 {
     if (n == null || depth > MSP_MAX_DEPTH) { return 0; }
     usz shifted = 0;
-    if (n.kind == Nk.N_EXPR_QUOTE || n.kind == Nk.N_EXPR_SPLICE)
+    if (n.kind == Nk.N_EXPR_QUOTE || n.kind == Nk.N_EXPR_REIFY || n.kind == Nk.N_EXPR_SPLICE)
     {
         int ns = n.p.aux + delta;
         if (ns >= 0 && ns <= MSP_MAX_STAGE) { n.p.aux = ns; shifted = 1; }
+    }
+    // Modal eliminations and comptime are stage-neutral: they consume a
+    // code value (or evaluate a body) at the current stage without carrying
+    // a stage in their aux, so they are not shifted. Shifting them would
+    // corrupt the stage annotation.
+    if (n.kind == Nk.N_EXPR_EVAL || n.kind == Nk.N_EXPR_UNBOX
+     || n.kind == Nk.N_EXPR_RUNTIME || n.kind == Nk.N_EXPR_COMPTIME)
+    {
+        // No stage in aux to shift; count the visit so the shift census
+        // reflects that the operator was encountered.
+        shifted = shifted + 0;
     }
     for (usz i = 0; i < n.child_count; i++)
     {

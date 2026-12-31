@@ -198,9 +198,13 @@ enum NodeKind : int
     N_EXPR_SPLICE,
     // MSP operators (spec §20). Stage-NEUTRAL: `reify` turns a value into
     // its representation and `eval` runs one, so neither defers to a later
-    // stage and neither may be modelled as quotation.
+    // stage and neither may be modelled as quotation. `runtime` forces a
+    // compile-time value OUT of the comptime phase: the dual of `eval`
+    // (which evaluates a code value at compile time), `runtime` defersto
+    // the running program instead of folding here.
     N_EXPR_REIFY,
     N_EXPR_EVAL,
+    N_EXPR_RUNTIME,
     N_EXPR_PERFORM,     // perform E.op(args)
     N_EXPR_HANDLE,      // handle comp | arms
     N_EXPR_RESUME,
@@ -319,6 +323,20 @@ enum NodeKind : int
     */
     N_EXPR_ELIDED_VARIANT,
 
+    /*
+     MSP / CMTT second-class constructors, appended at the END so existing
+     NodeKind numbers are stable across every pass that switches on them.
+
+       N_TY_CODE   — `□ τ` / `code τ`: the type of a code value which, when
+                     evaluated or run, yields a τ. `p.aux` is the target
+                     stage level (0 = current stage's code value).
+       N_EXPR_UNBOX — `run e` / `unbox e` / `.!e`: extract and execute the
+                      contents of a `box[Γ] e` or `□ τ` value. Distinct from
+                      N_EXPR_EVAL (`eval e`), which evaluates any code value.
+    */
+    N_EXPR_UNBOX,
+    N_TY_CODE,
+
     N_KIND_COUNT
 }
 
@@ -333,9 +351,9 @@ const NodeKind N_TY_FIRST   = NodeKind.N_TY_NAME;
 const NodeKind N_TY_LAST    = NodeKind.N_TY_REFINE;
 
 fn bool is_decl(NodeKind k)    { return (int)k >= (int)N_DECL_FIRST && (int)k <= (int)N_DECL_LAST; }
-fn bool is_expr(NodeKind k)    { return (int)k >= (int)N_EXPR_FIRST && (int)k <= (int)N_EXPR_LAST; }
+fn bool is_expr(NodeKind k)    { return ((int)k >= (int)N_EXPR_FIRST && (int)k <= (int)N_EXPR_LAST) || k == N_EXPR_UNBOX; }
 fn bool is_pattern(NodeKind k) { return (int)k >= (int)N_PAT_FIRST  && (int)k <= (int)N_PAT_LAST; }
-fn bool is_type(NodeKind k)    { return (int)k >= (int)N_TY_FIRST   && (int)k <= (int)N_TY_LAST; }
+fn bool is_type(NodeKind k)    { return ((int)k >= (int)N_TY_FIRST   && (int)k <= (int)N_TY_LAST) || k == N_TY_CODE; }
 
 // ── Payload ─────────────────────────────────────────────────────────────────
 // A single struct rather than a union: C3 unions complicate zero-init, and the
@@ -733,8 +751,13 @@ fn PNode* PNode.child(PNode* n, usz i)
 
 // ── String interner ─────────────────────────────────────────────────────────
 // FNV-1a into open-addressed buckets. Ids are 1-based so 0 means "no name".
-const usz INTERN_BUCKETS = 16384;
+// The bucket table must stay at most half full: INTERN_MAX names live in it, and
+// a probe that finds no empty bucket used to return 0 silently at 16384 names
+// (a 25k-function file lost its prelude import and reported E3001 at 0:0).
+const usz INTERN_BUCKETS = 131072;
 const usz INTERN_MAX     = 65536;
+// Set when an intern past INTERN_MAX returned 0 (no name). The front end reports it.
+bool g_intern_overflow = false;
 
 struct InternEntry
 {
@@ -797,7 +820,7 @@ fn uint Interner.intern(Interner* it, char* s, usz len)
         InternEntry* e = &it.buckets[idx];
         if (e.ptr == null)
         {
-            if ((usz)it.count + 1 >= INTERN_MAX) { return 0; }
+            if ((usz)it.count + 1 >= INTERN_MAX) { g_intern_overflow = true; return 0; }
             char* copy = it.arena.dup(s, len);
             if (copy == null) { return 0; }
             it.count = it.count + 1;
@@ -813,6 +836,7 @@ fn uint Interner.intern(Interner* it, char* s, usz len)
         if (e.hash == h && span_eq(e.ptr, e.len, s, len)) { return e.id; }
         idx = (idx + 1) & (INTERN_BUCKETS - 1);
     }
+    g_intern_overflow = true;   // no empty bucket: the table is full, not a missing name
     return 0;
 }
 
@@ -906,6 +930,9 @@ fn void DiagBag.init(DiagBag* d)
 // (exit 2) for owners who want the compiler to enforce them. `--deny-leaks`
 // remains an explicit per-class opt-in and is honoured in either mode.
 bool g_theory_refuse = false;
+// --subtype-tt-diff: report every stage-1 differential comparison (theory_subtype_tt
+// vs the engine) on stdout. Off by default; mismatches print regardless.
+bool g_subtype_tt_diff = false;
 
 fn bool theory_refusal_code(int code)
 {
@@ -915,6 +942,7 @@ fn bool theory_refusal_code(int code)
         case 3104: return true;   // unknown field on a nominal struct
         case 3111: return true;   // written set type refuted by the algebra
         case 3290: return true;   // effect reaches an undeclared handler
+        case 3293: return true;   // function value performs effects its expected row does not list
         case 4055: return true;   // proven division by zero (via the gate)
         case 4057: return true;   // proven assertion failure (via the gate)
         case 4160: return true;   // double free (via the gate)
@@ -1386,6 +1414,7 @@ fn char* kind_name(NodeKind k)
         case N_EXPR_SPLICE:    return "splice";
         case N_EXPR_REIFY:     return "reify";
         case N_EXPR_EVAL:      return "eval";
+        case N_EXPR_RUNTIME:   return "runtime";
         case N_EXPR_PERFORM:   return "perform";
         case N_EXPR_HANDLE:    return "handle";
         case N_EXPR_RESUME:    return "resume";
@@ -1393,6 +1422,7 @@ fn char* kind_name(NodeKind k)
         case N_EXPR_ASSUME:    return "assume";
         case N_EXPR_UB:        return "ub";
         case N_EXPR_POISON:    return "poison";
+        case N_EXPR_UNBOX:     return "unbox";
         case N_EXPR_UNREACHABLE: return "unreachable";
         case N_EXPR_TRAP:      return "trap";
         case N_EXPR_ATOMIC:    return "atomic";
@@ -1436,6 +1466,7 @@ fn char* kind_name(NodeKind k)
         case N_TY_REFINE:      return "ty-refine";
         case N_TY_STRUCT:      return "ty-struct";
         case N_TY_ANYTYPE:     return "ty-anytype";
+        case N_TY_CODE:        return "ty-code";
         case N_KIND_COUNT:     return "?";
     }
 }

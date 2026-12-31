@@ -759,6 +759,19 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
             ckr.run(entry.ast);
         }
 
+        // A full type table or obligation set drops checks silently (intern returns
+        // the error type, add returns OB_NO_ID). That is an unsound result, so it
+        // is an error: the program was not fully checked.
+        bool tt_full = tt != null && tt.count >= pfront_types::MAX_TYPES;
+        bool obl_full = obls_check != null && obls_check.overflow;
+        bool name_full = pfront_core::g_intern_overflow;
+        if (tt_full || obl_full || name_full)
+        {
+            diags.error_hint(pfront_core::Phase.PH_RESOLVE, 3800, 1, 1,
+                             "type or obligation table is full: checks were dropped",
+                             "split the program into smaller modules", path);
+        }
+
         pfront_sema::ConstEval ce;
         ce.init(diags, path);
         ce.walk(entry.ast, 0);
@@ -826,6 +839,7 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
         bool theory_ok = false;
         if (tp != null && run_theory)
         {
+            tp.tt = tt;
             theory_ok = tp.init(arena, diags, it, path);
             if (theory_ok)
             {
@@ -1272,7 +1286,7 @@ fn void print_usage()
     printf("  --plain           one-line diagnostics (no snippets)\n");
     printf("  --strict-types    report type mismatches as errors (also implies --refuse)\n");
     printf("  --deny-leaks      a provable leak fails the build (exit 2), not just a warning\n");
-    printf("  --refuse          proven theory findings (E3100, E3104, E3111, E3290, E40xx gate, E4240, E4243, E4274) fail the build (exit 2); default is to report them as warnings\n");
+    printf("  --refuse          proven theory findings (E3100, E3104, E3111, E3290, E3293, E40xx gate, E4240, E4243, E4274) fail the build (exit 2); default is to report them as warnings\n");
     printf("  --dead-code       warn about functions no entry point reaches\n");
     printf("                    main/pub/extern are roots; no roots means a library (no warning)\n");
     printf("  --strict-vis      enforce pub/private across module boundaries\n");
@@ -1408,6 +1422,7 @@ fn int main(String[] args)
         // either way, but only fails the build when the owner says so.
         else if (streq(a, "--deny-leaks"))   { deny_leaks = true; }
         else if (streq(a, "--refuse"))       { pfront_core::g_theory_refuse = true; }
+        else if (streq(a, "--subtype-tt-diff")) { pfront_core::g_subtype_tt_diff = true; }
         else if (streq(a, "--lint"))         { lint = true; }
         else if (streq(a, "--emit-ast"))     { emit_ast = true; }
         else if (streq(a, "--emit-sexp"))    { emit_ast = true; emit_sexp = true; }

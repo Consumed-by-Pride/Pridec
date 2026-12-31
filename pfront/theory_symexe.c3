@@ -155,6 +155,8 @@ struct SymState
     usz assert_fail;
     usz assert_proved;
     usz havocs;
+    usz modal_ops;          // quote/reify/runtime code-value producers
+    usz modal_elims;        // eval/unbox/splice/comptime modal eliminations
     usz diags_emitted;
     SxBranch* branches;     // per-function verdict table, SX_MAX_BRANCHES
     usz       branch_count;
@@ -183,7 +185,8 @@ fn void SymState.init(SymState* s, Arena* a)
     s.fns_run = 0; s.paths_total = 0; s.paths_pruned = 0; s.forks = 0;
     s.bound_hits = 0; s.solver_rounds = 0; s.atoms_decided = 0;
     s.div_zero = 0; s.dead_branch = 0; s.assert_fail = 0; s.assert_proved = 0;
-    s.havocs = 0; s.diags_emitted = 0;
+    s.havocs = 0;
+    s.modal_ops = 0; s.modal_elims = 0; s.diags_emitted = 0;
     s.strict = false;
     s.cur_fn = null;
 }
@@ -947,6 +950,43 @@ fn int SymState.eval(SymState* s, SxPath* p, Node* n, int depth)
         case N_EXPR_UNCHECKED:
             if (n.child_count >= 1) { return s.eval(p, n.children[0], depth + 1); }
             return s.havoc(0);
+        case N_EXPR_QUOTE:
+        case N_EXPR_REIFY:
+        case N_EXPR_RUNTIME:
+        {
+            /*
+             A quotation (and its reify/runtime duals) produces a CODE VALUE
+             (a `box τ`), not a numeric value. Symbolic execution has no
+             model for a code value, so the result is a fresh unknown. The
+             operand is still evaluated: a quoted expression may mention a
+             variable or call that could fault.
+            */
+            for (usz i = 0; i < n.child_count; i++)
+            {
+                s.eval(p, n.children[i], depth + 1);
+            }
+            s.modal_ops = s.modal_ops + 1;
+            return s.havoc(0);
+        }
+        case N_EXPR_EVAL:
+        case N_EXPR_UNBOX:
+        case N_EXPR_SPLICE:
+        case N_EXPR_COMPTIME:
+        {
+            /*
+             Modal elimination: `eval q`, `unbox q`, `splice q` and
+             `comptime q` each consume a code value and produce the value the
+             code evaluates to. The symbolic executor cannot fold a quoted
+             code value (that is CTFE's job), so the result is a fresh
+             unknown. The operand is evaluated for side effects.
+            */
+            for (usz i = 0; i < n.child_count; i++)
+            {
+                s.eval(p, n.children[i], depth + 1);
+            }
+            s.modal_elims = s.modal_elims + 1;
+            return s.havoc(0);
+        }
         default:
         {
             // Anything unmodelled: visit children for faults, value unknown.
@@ -1303,7 +1343,10 @@ fn void SymState.walk_stmt_set(SymState* s, SxSet* in, SxSet* out, Node* n, int 
         case N_DECL_FN:
         case N_EXPR_LAMBDA:
         case N_EXPR_QUOTE:
+        case N_EXPR_REIFY:
         case N_EXPR_COMPTIME:
+            // Code-value producers define a new scope: values from before
+            // the quotation/reification/comptime do not flow through it.
             for (usz i = 0; i < in.count; i++) { out.add(in.ids[i]); }
             return;
         default: break;
@@ -1476,4 +1519,6 @@ fn void SymState.report(SymState* s)
            (int)s.solver_rounds);
     printf("  symexe-findings  : %d div-by-zero, %d branches decided by path, %d asserts failing, %d asserts proved, %d havocs\n",
            (int)s.div_zero, (int)s.dead_branch, (int)s.assert_fail, (int)s.assert_proved, (int)s.havocs);
+    printf("  symexe-modal    : %d code-value producers, %d modal eliminations\n",
+           (int)s.modal_ops, (int)s.modal_elims);
 }

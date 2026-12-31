@@ -1,0 +1,25 @@
+-- The row check must NOT fire where the value's row is contained in the
+-- expected one. Accepted shapes: a pure value where IO is allowed; an IO value
+-- where an open row `! [IO, ..r]` is expected (the tail is not decided here);
+-- an IO value where IO is expected; and a value or expected type with no
+-- written row, which is unknown and says nothing. Expect no findings at all.
+fn take_io : (i64 -> () ! [IO]) -> ()
+  | _f -> ()
+
+fn take_open : (i64 -> () ! [IO, ..r]) -> ()
+  | _f -> ()
+
+fn take_plain : (i64 -> ()) -> ()
+  | _f -> ()
+
+fn relay_pure : (i64 -> () ! []) -> ()
+  | p -> take_io(p)
+
+fn relay_io : (i64 -> () ! [IO]) -> ()
+  | p -> take_open(p)
+
+fn relay_plain : (i64 -> ()) -> ()
+  | p -> take_io(p)
+
+fn main : () -> () ! []
+  | () -> ()

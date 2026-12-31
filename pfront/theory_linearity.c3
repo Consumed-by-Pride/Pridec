@@ -155,6 +155,8 @@ struct LinAnalysis
     usz       n_maybe;
     usz       n_overwrite;
     usz       n_defer_frees;
+    usz       n_modal_ops;      // quote/reify/runtime code-value producers
+    usz       n_modal_elims;    // eval/unbox/splice/comptime eliminations
 }
 
 fn void LinAnalysis.attach(LinAnalysis* s, pfront_core::DiagBag* d, pfront_core::Interner* it, char* file)
@@ -735,6 +737,38 @@ fn void LinAnalysis.eval(LinAnalysis* s, Node* e, int ctx, int depth)
             // nested fn: its own analysis
             s.run_fn(e, depth + 1);
             return;
+        case N_EXPR_QUOTE:
+        case N_EXPR_REIFY:
+        case N_EXPR_RUNTIME:
+        {
+            /*
+             A quotation (and its reify/runtime duals) produces a CODE VALUE
+             (a `box τ`). The operand is walked as a USE (ctx == 1): the
+             quoted expression may mention a captured resource, and the
+             quote captures it into the code value's environment. The
+             code value itself is not an owned resource -- it is data, not
+             a pointer -- so no resource is created.
+            */
+            for (usz i = 0; i < e.child_count; i++) { s.eval(e.children[i], 1, depth + 1); }
+            s.n_modal_ops = s.n_modal_ops + 1;
+            return;
+        }
+        case N_EXPR_EVAL:
+        case N_EXPR_UNBOX:
+        case N_EXPR_SPLICE:
+        case N_EXPR_COMPTIME:
+        {
+            /*
+             Modal elimination: `eval q`, `unbox q`, `splice q` and
+             `comptime q` each consume a code value and produce the value
+             the code evaluates to. The operand is a USE (ctx == 1): the
+             code value is consumed. The result is a value, not a resource,
+             so no resource tracking applies to the elimination itself.
+            */
+            for (usz i = 0; i < e.child_count; i++) { s.eval(e.children[i], 1, depth + 1); }
+            s.n_modal_elims = s.n_modal_elims + 1;
+            return;
+        }
         default:
             break;
     }
@@ -1178,6 +1212,7 @@ fn void LinAnalysis.init(LinAnalysis* s, Arena* a)
     s.n_unused = 0; s.n_once = 0; s.n_multi = 0; s.n_affine = 0;
     s.n_fns = 0; s.n_allocs = 0; s.n_frees = 0; s.n_aliases = 0; s.n_escapes = 0;
     s.n_double_free = 0; s.n_uaf = 0; s.n_leaks = 0; s.n_maybe = 0; s.n_overwrite = 0; s.n_defer_frees = 0;
+    s.n_modal_ops = 0; s.n_modal_elims = 0;
 }
 
 fn void LinAnalysis.run(LinAnalysis* s, Node* root)
@@ -1196,6 +1231,8 @@ fn void LinAnalysis.report(LinAnalysis* s)
            (int)s.n_fns, (int)s.n_allocs, (int)s.n_frees, (int)s.n_defer_frees, (int)s.n_aliases, (int)s.n_escapes);
     printf("  ownership-bugs   : %d double free, %d use-after-free, %d leaks, %d overwritten-while-owned, %d path-dependent notes\n",
            (int)s.n_double_free, (int)s.n_uaf, (int)s.n_leaks, (int)s.n_overwrite, (int)s.n_maybe);
+    printf("  ownership-modal : %d code-value producers, %d modal eliminations\n",
+           (int)s.n_modal_ops, (int)s.n_modal_elims);
 }
 
 fn void LinAnalysis.destroy(LinAnalysis* s)

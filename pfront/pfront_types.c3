@@ -87,11 +87,39 @@ enum TyKind : int
     TY_TOP,          // all values: the type-level identity for intersection
     TY_UNION,
     TY_INTERSECT,
-    TY_NEGATION
+    TY_NEGATION,
+    /*
+     CMTT modal necessity: `□ τ` / `code τ` (stage in `length`).
+     `args[0]` is the payload τ — the type produced when the code value
+     is evaluated or run. A box `box[Γ] e` has type `□_{Γ}^{L} τ`, whose
+     payload captures the environment Γ through the free variables of e.
+     `TY_CODE` is deliberately a first-class type node so `infer` can
+     synthesise it for `<e>` / `quote e` and `subtype` can relate code
+     types covariantly in their payload.
+    */
+    TY_CODE,
+    TY_OPTION,       // the optional type `t?`; args[0] is the payload
+    TY_MU,           // a recursive type μx.t; args[0] is the body
+    TY_RECORD,       // a structural record atom; rows[] holds the fields
 }
 
 // A type node. `args` indexes back into the table, so the whole universe is a
 // flat array — no pointer chasing, and TypeId is stable across reallocation.
+// Effect rows (Phase 2 item 1). A written row `! [IO, Alloc, ..r]` is interned
+// once per distinct content; a function type names its row by a 1-based index
+// into `TypeTable.eff_rows` (0 = no row written). Labels are sorted by name id,
+// so one set written in two orders is one row. `! []` (an explicit empty row)
+// is a row, distinct from no row at all.
+const usz MAX_EFF_ROWS   = 1024;
+const usz MAX_EFF_LABELS = 16;
+
+struct EffRow
+{
+    uint[MAX_EFF_LABELS] labels;
+    usz  count;
+    bool open;     // the row ends in a tail variable (`..r`)
+}
+
 struct TyNode
 {
     TyKind kind;
@@ -103,6 +131,7 @@ struct TyNode
     uint   name_id;
     int[MAX_TYPE_ARGS] args;
     usz    arg_count;
+    int    eff;          // TY_FN: 1-based index into eff_rows, 0 = no row written
 
     // TY_VAR only.
     int    link;         // union-find parent (NO_TYPE if this is a root)
@@ -120,6 +149,10 @@ struct TypeTable
 
     // Structural hash-consing buckets.
     int[TYPE_HASH_SIZE] buckets;
+
+    // Interned effect rows (see EffRow).
+    EffRow[MAX_EFF_ROWS] eff_rows;
+    usz                  eff_count;
     int[MAX_TYPES]      next_in_bucket;
 
     // Cached primitives.
@@ -177,7 +210,7 @@ struct TypeTable
     usz  occurs_failures;
 }
 
-fn uint ty_hash(TyKind k, int bits, bool sg, ulong len, Node* decl, int* args, usz n)
+fn uint ty_hash(TyKind k, int bits, bool sg, ulong len, Node* decl, int* args, usz n, int eff)
 {
     uint h = 2166136261u;
     h = (h ^ (uint)(int)k) * 16777619u;
@@ -186,12 +219,14 @@ fn uint ty_hash(TyKind k, int bits, bool sg, ulong len, Node* decl, int* args, u
     h = (h ^ (uint)(len & 0xFFFFFFFFu)) * 16777619u;
     h = (h ^ (uint)((ulong)decl & 0xFFFFFFFFu)) * 16777619u;
     for (usz i = 0; i < n; i++) { h = (h ^ (uint)args[i]) * 16777619u; }
+    h = (h ^ (uint)eff) * 16777619u;
     return h;
 }
 
 fn void TypeTable.init(TypeTable* t)
 {
     t.count = 1;              // index 0 is reserved as "no type"
+    t.eff_count = 0;
     for (usz i = 0; i < TYPE_HASH_SIZE; i++) { t.buckets[i] = 0; }
     t.next_var_id = 1;
     t.current_level = 0;
@@ -220,14 +255,20 @@ fn void TypeTable.init(TypeTable* t)
 fn int TypeTable.intern(TypeTable* t, TyKind k, int bits, bool sg, bool mut_,
                         ulong len, Node* decl, uint name_id, int* args, usz n)
 {
-    uint h = ty_hash(k, bits, sg, len, decl, args, n);
+    return t.intern_eff(k, bits, sg, mut_, len, decl, name_id, args, n, 0);
+}
+
+fn int TypeTable.intern_eff(TypeTable* t, TyKind k, int bits, bool sg, bool mut_,
+                            ulong len, Node* decl, uint name_id, int* args, usz n, int eff)
+{
+    uint h = ty_hash(k, bits, sg, len, decl, args, n, eff);
     usz b = (usz)(h & (uint)(TYPE_HASH_SIZE - 1));
     int cur = t.buckets[b];
     while (cur != 0)
     {
         TyNode* c = &t.nodes[cur];
         if (c.kind == k && c.bits == bits && c.is_signed == sg && c.is_mut == mut_
-            && c.length == len && c.decl == decl && c.arg_count == n)
+            && c.length == len && c.decl == decl && c.arg_count == n && c.eff == eff)
         {
             bool same = true;
             for (usz i = 0; i < n; i++) { if (c.args[i] != args[i]) { same = false; break; } }
@@ -249,6 +290,7 @@ fn int TypeTable.intern(TypeTable* t, TyKind k, int bits, bool sg, bool mut_,
     nn.arg_count = n < MAX_TYPE_ARGS ? n : MAX_TYPE_ARGS;
     for (usz i = 0; i < nn.arg_count; i++) { nn.args[i] = args[i]; }
     nn.link = NO_TYPE;
+    nn.eff = eff;
     nn.level = 0;
     nn.is_numeric = false;
     nn.is_int_lit = false;
@@ -311,17 +353,209 @@ fn int TypeTable.mk_tuple(TypeTable* t, int* elems, usz n)
 // Function type: args[0..n-1] are parameters, args[n] is the result.
 fn int TypeTable.mk_fn(TypeTable* t, int* params, usz n, int ret)
 {
+    return t.mk_fn_eff(params, n, ret, 0);
+}
+
+// A function type with its written effect row (0 = none). See EffRow.
+fn int TypeTable.mk_fn_eff(TypeTable* t, int* params, usz n, int ret, int eff)
+{
     int[MAX_TYPE_ARGS] a;
     usz k = 0;
     for (usz i = 0; i < n && k + 1 < MAX_TYPE_ARGS; i++) { a[k] = params[i]; k = k + 1; }
     a[k] = ret;
     k = k + 1;
-    return t.intern(TyKind.TY_FN, 0, false, false, 0, null, 0, &a[0], k);
+    return t.intern_eff(TyKind.TY_FN, 0, false, false, 0, null, 0, &a[0], k, eff);
+}
+
+// Interns an effect row: labels in any order, `open` for a `..r` tail. Returns
+// the 1-based index, or 0 when the row cannot be represented (more than
+// MAX_EFF_LABELS labels, or the table is full). 0 is NOT a pure row: it means
+// the row is unknown to the type table, and a later consumer must not read it
+// as `! []`.
+fn int TypeTable.intern_row(TypeTable* t, uint* labels, usz n, bool open)
+{
+    if (n > MAX_EFF_LABELS) { return 0; }
+    uint[MAX_EFF_LABELS] s;
+    for (usz i = 0; i < n; i++) { s[i] = labels[i]; }
+    for (usz i = 1; i < n; i++)
+    {
+        uint key = s[i];
+        usz j = i;
+        while (j > 0 && s[j - 1] > key)
+        {
+            s[j] = s[j - 1];
+            j = j - 1;
+        }
+        s[j] = key;
+    }
+    usz m = 0;
+    for (usz i = 0; i < n; i++)
+    {
+        if (m == 0 || s[m - 1] != s[i]) { s[m] = s[i]; m = m + 1; }
+    }
+    for (usz r = 0; r < t.eff_count; r++)
+    {
+        EffRow* e = &t.eff_rows[r];
+        if (e.count != m || e.open != open) { continue; }
+        bool same = true;
+        for (usz i = 0; i < m; i++) { if (e.labels[i] != s[i]) { same = false; break; } }
+        if (same) { return (int)(r + 1); }
+    }
+    if (t.eff_count >= MAX_EFF_ROWS) { return 0; }
+    EffRow* ne = &t.eff_rows[t.eff_count];
+    ne.count = m;
+    ne.open = open;
+    for (usz i = 0; i < m; i++) { ne.labels[i] = s[i]; }
+    t.eff_count = t.eff_count + 1;
+    return (int)t.eff_count;
+}
+
+// Effect-row flow (Phase 2 item 1, slice 2). A function VALUE whose row performs
+// an effect the EXPECTED function type does not list is an escape: the value
+// was written to perform effects its consumer was promised it would not. This is
+// the check that unification cannot make, because unify ignores `eff` (a row is
+// identity on the function node, not part of its shape), so it runs only where
+// two function types have already been matched by shape.
+//
+// Decided only when both rows are written and closed. A row that is absent (0)
+// is unknown, not `! []`. An open row (`..r`) can absorb or perform anything, so
+// containment is not decidable there and the check says nothing. Only the top
+// level of the function type is compared; nested function types are not.
+fn bool TypeTable.row_escapes(TypeTable* t, int actual, int expected)
+{
+    int a = t.find(actual);
+    int e = t.find(expected);
+    if (t.nodes[a].kind != TyKind.TY_FN || t.nodes[e].kind != TyKind.TY_FN) { return false; }
+    if (t.nodes[a].arg_count != t.nodes[e].arg_count) { return false; }
+    int ra = t.nodes[a].eff;
+    int re = t.nodes[e].eff;
+    if (ra <= 0 || re <= 0) { return false; }
+    if ((usz)ra > t.eff_count || (usz)re > t.eff_count) { return false; }
+    EffRow* have = &t.eff_rows[ra - 1];
+    EffRow* need = &t.eff_rows[re - 1];
+    if (have.open || need.open) { return false; }
+    for (usz i = 0; i < have.count; i++)
+    {
+        bool listed = false;
+        for (usz j = 0; j < need.count; j++)
+        {
+            if (need.labels[j] == have.labels[i]) { listed = true; break; }
+        }
+        if (!listed) { return true; }
+    }
+    return false;
+}
+
+// The effect row a written N_TY_EFFECT_ROW node names, interned. This is the
+// one place a row's labels are read from the AST: the function-type mapper and
+// the declaration typing both call it, so a row cannot mean one thing in a
+// type and another on its declaration. Labels are name ids; `..r` is the open
+// tail. Returns 0 when the row cannot be represented (see intern_row).
+// Domain children of an N_TY_FN: its siblings other than the return constraint
+// and the effect row.
+fn usz fn_domain_count(Node* ty)
+{
+    usz n = 0;
+    for (usz i = 0; i < ty.child_count; i++)
+    {
+        Node* c = ty.children[i];
+        if (c == null || c.kind == Nk.N_TY_CONSTRAINT || c.kind == Nk.N_TY_EFFECT_ROW) { continue; }
+        n = n + 1;
+    }
+    return n;
+}
+
+fn int TypeTable.row_of_node(TypeTable* t, Node* row)
+{
+    uint[MAX_EFF_LABELS] labs;
+    usz nl = 0;
+    bool tail = false;
+    bool over = false;
+    for (usz k = 0; k < row.child_count; k++)
+    {
+        Node* el = row.children[k];
+        if (el == null || el.kind != Nk.N_TY_EFFECT_ELEM) { continue; }
+        if (el.p.aux == 1) { tail = true; continue; }
+        if (nl >= MAX_EFF_LABELS) { over = true; break; }
+        labs[nl] = el.name_id;
+        nl = nl + 1;
+    }
+    return t.intern_row(&labs[0], over ? MAX_EFF_LABELS + 1 : nl, tail);
+}
+
+// Modal code type `□^stage τ`. `stage` lives in `length` because `bits`
+// is reserved for integer/float widths in the hash-consing key and both
+// fields participate in equality; using `length` keeps stage distinct
+// from any scalar width.
+fn int TypeTable.mk_code(TypeTable* t, int payload, int stage)
+{
+    int[1] a;
+    a[0] = payload;
+    return t.intern(TyKind.TY_CODE, 0, false, false, (ulong)stage, null, 0, &a[0], 1);
 }
 
 fn int TypeTable.mk_named(TypeTable* t, Node* decl, uint name_id)
 {
     return t.intern(TyKind.TY_NAMED, 0, false, false, 0, decl, name_id, null, 0);
+}
+
+// Optional types, Stage 2 of the TypeTable subtype plan. `t?` carries its
+// payload in `args[0]`; the engine's `TypeStore.mk_option` is unary too.
+fn int TypeTable.mk_option(TypeTable* t, int payload)
+{
+    int[1] a;
+    a[0] = payload;
+    return t.intern(TyKind.TY_OPTION, 0, false, false, 0, null, 0, &a[0], 1);
+}
+
+// Recursive types, Stage 2. `μx.t` carries its body in `args[0]`; `length`
+// records the bind depth so distinct binders do not hash-cons together.
+// The subtype engine treats μ and μ-variables as opaque atoms (see
+// theory_subtype_tt.c3), so no folding happens here.
+fn int TypeTable.mk_mu(TypeTable* t, int body, ulong bind_depth)
+{
+    int[1] a;
+    a[0] = body;
+    return t.intern(TyKind.TY_MU, 0, false, false, bind_depth, null, 0, &a[0], 1);
+}
+
+// Structural record atoms, Stage 2. A record's fields are stored as
+// `(label, type)` pairs in `args`: `args[2i]` is the label's name id and
+// `args[2i+1]` the field's type. Fields are sorted by label and duplicate
+// labels keep the FIRST type written, mirroring the engine's
+// `TypeStore.mk_record`; two records written in different field orders
+// therefore hash-cons to one node. `count` is capped at MAX_TYPE_ARGS/2
+// (16 fields) by the args array.
+fn int TypeTable.mk_record(TypeTable* t, int* labels, int* types, usz count)
+{
+    usz cap = MAX_TYPE_ARGS / 2;
+    usz n = count < cap ? count : cap;
+    // Sort field indices by label with an insertion sort: n <= 16.
+    int[16] sorted;
+    for (usz i = 0; i < n; i++) { sorted[i] = (int)i; }
+    for (usz i = 1; i < n; i++)
+    {
+        int key = sorted[i];
+        int key_label = labels[key];
+        usz j = i;
+        while (j > 0 && labels[sorted[j - 1]] > key_label)
+        {
+            sorted[j] = sorted[j - 1];
+            j = j - 1;
+        }
+        sorted[j] = key;
+    }
+    int[MAX_TYPE_ARGS] args;
+    usz kept = 0;
+    for (usz i = 0; i < n; i++)
+    {
+        int idx = sorted[i];
+        if (i > 0 && labels[idx] == labels[sorted[i - 1]]) { continue; }
+        args[kept * 2]     = labels[idx];
+        args[kept * 2 + 1] = types[idx];
+        kept = kept + 1;
+    }
+    return t.intern(TyKind.TY_RECORD, 0, false, false, 0, null, 0, &args[0], kept * 2);
 }
 
 // True when no unification variable is reachable from `id`. A structural row
@@ -525,6 +759,15 @@ fn int TypeTable.subst_tparams(TypeTable* t, int id, int* from, int* to,
     for (usz i = 0; i < ac; i++)
     {
         a[i] = t.subst_tparams(n0.args[i], from, to, n, depth + 1);
+    }
+    // A function type keeps its written effect row through substitution. Plain
+    // `intern` writes eff = 0, which erased the row of every instantiated
+    // signature (so a parameter `(i64 -> () ! [])` was seen as row-less at the
+    // call site).
+    if (n0.kind == TyKind.TY_FN)
+    {
+        return t.intern_eff(n0.kind, n0.bits, n0.is_signed, n0.is_mut, n0.length,
+                            n0.decl, n0.name_id, &a[0], ac, n0.eff);
     }
     return t.intern(n0.kind, n0.bits, n0.is_signed, n0.is_mut, n0.length,
                     n0.decl, n0.name_id, &a[0], ac);
@@ -852,6 +1095,36 @@ fn bool TypeTable.disjoint(TypeTable* t, int a, int b, int depth)
     {
         case TyKind.TY_NAMED:
             return na.decl != nb.decl;
+        case TyKind.TY_OPTION:
+            // The engine's option model rewrites `t? ∧ s?` to `(t∧s)?`, which
+            // is empty exactly when the payload intersection is: two optionals
+            // share no value exactly when their payloads do.
+            if (na.arg_count == 1 && nb.arg_count == 1)
+            {
+                return t.disjoint(na.args[0], nb.args[0], depth + 1);
+            }
+            return false;
+        case TyKind.TY_RECORD:
+        {
+            // Closed records are exact: two records share no value when their
+            // label sets differ (the engine's positive-positive rule makes the
+            // intersection empty on a field-count or label mismatch), and
+            // otherwise when some field's types are disjoint.
+            if (na.arg_count != nb.arg_count || na.arg_count % 2 != 0) { return true; }
+            usz nf = na.arg_count / 2;
+            for (usz i = 0; i < nf; i++)
+            {
+                if (na.args[i * 2] != nb.args[i * 2]) { return true; }
+                if (t.disjoint(na.args[i * 2 + 1], nb.args[i * 2 + 1], depth + 1)) { return true; }
+            }
+            return false;
+        }
+        case TyKind.TY_INT:
+            // Distinct widths or signedness share no value: i64 and u64 are
+            // disjoint, as the set algebra treats them (fixture 107).
+            return na.bits != nb.bits || na.is_signed != nb.is_signed;
+        case TyKind.TY_FLOAT:
+            return na.bits != nb.bits;
         case TyKind.TY_PTR:
             // ptr(never) is the null pointer: no addressable value, so it
             // shares no value with a pointer into a real type. This is what
@@ -883,9 +1156,54 @@ fn bool TypeTable.disjoint(TypeTable* t, int a, int b, int depth)
             }
             return false;
         }
+        case TyKind.TY_CODE:
+            return na.length != nb.length
+                || (na.arg_count == 1 && nb.arg_count == 1
+                    && t.disjoint(na.args[0], nb.args[0], depth + 1));
         default:
             return false;
     }
+}
+
+// Two closed structural rows (no open tail) with the same labels in the same
+// order: `R ≤ S` when every field of R is a subtype of the matching field of S.
+// This is the row reasoning the bridge's engine already does (ST_RECORD); the
+// flat relation refused two distinct declarations before.
+fn bool TypeTable.closed_row_subtype(TypeTable* t, TyNode* na, TyNode* nb, int depth)
+{
+    Node* da = na.decl; Node* db = nb.decl;
+    if (da == null || db == null) { return false; }
+    if (da.kind != NodeKind.N_DECL_STRUCT || db.kind != NodeKind.N_DECL_STRUCT) { return false; }
+    if ((da.flags & pfront_core::NF_STRUCTURAL) == 0 || (da.flags & pfront_core::NF_OPENROW) != 0) { return false; }
+    // A closed row with an uninhabited field has no values: it is a subtype of
+    // any type (fixture 152, which has different labels on the two sides).
+    for (usz i = 0; i < na.arg_count && i < 64; i++)
+    {
+        if (t.is_empty(na.args[i], depth + 1)) { return true; }
+    }
+    if ((db.flags & pfront_core::NF_STRUCTURAL) == 0 || (db.flags & pfront_core::NF_OPENROW) != 0) { return false; }
+    if (na.arg_count != nb.arg_count || na.arg_count > 64) { return false; }
+    usz k = 0;
+    for (usz i = 0; i < da.child_count; i++)
+    {
+        Node* fa = da.children[i];
+        if (fa == null || fa.kind != NodeKind.N_DECL_FIELD) { continue; }
+        // The k-th field of the other declaration must carry the same label.
+        usz seen = 0;
+        uint lb = 0;
+        bool found = false;
+        for (usz j = 0; j < db.child_count; j++)
+        {
+            Node* fb = db.children[j];
+            if (fb == null || fb.kind != NodeKind.N_DECL_FIELD) { continue; }
+            if (seen == k) { lb = fb.name_id; found = true; break; }
+            seen = seen + 1;
+        }
+        if (!found || fa.name_id != lb) { return false; }
+        if (!t.subtype(na.args[k], nb.args[k], depth + 1)) { return false; }
+        k = k + 1;
+    }
+    return k == na.arg_count;
 }
 
 fn bool TypeTable.subtype(TypeTable* t, int a, int b, int depth)
@@ -936,6 +1254,22 @@ fn bool TypeTable.subtype(TypeTable* t, int a, int b, int depth)
         {
             if (t.subtype(ra, nb.args[i], depth + 1)) return true;
         }
+        // No single member contains `a`, but the union may: a ≤ (b₁ ∪ … ∪ bₙ) iff
+        // a ∩ ¬b₁ ∩ … ∩ ¬bₙ₋₁ ≤ bₙ. Exact in the Boolean algebra; it is what
+        // proves `¬i32 ≤ (i64 ∪ ¬i64)`. The depth guard bounds the recursion.
+        if (nb.arg_count >= 2)
+        {
+            int last = nb.args[nb.arg_count - 1];
+            int acc = ra;
+            for (usz i = 0; i + 1 < nb.arg_count; i++)
+            {
+                int[2] pair;
+                pair[0] = acc;
+                pair[1] = t.mk_negation(nb.args[i]);
+                acc = t.mk_intersect(&pair[0], 2);
+            }
+            return t.subtype(acc, last, depth + 1);
+        }
         return false;
     }
     if (nb.kind == TyKind.TY_INTERSECT)
@@ -953,6 +1287,23 @@ fn bool TypeTable.subtype(TypeTable* t, int a, int b, int depth)
             if (t.subtype(na.args[i], rb, depth + 1)) return true;
         }
         return false;
+    }
+    /*
+     Negation on the left, by complement (exact in the Boolean algebra):
+       ¬x ≤ ¬y  iff  y ≤ x          (antitone)
+       ¬x ≤ b   iff  ¬b ≤ x         (b is not a negation here)
+     Without these, `¬u64 ≤ ¬(i64 ∩ u64)` was refused although the right side is ⊤.
+    */
+    if (na.kind == TyKind.TY_NEGATION)
+    {
+        if (na.arg_count != 1) { return false; }
+        if (nb.kind == TyKind.TY_NEGATION)
+        {
+            if (nb.arg_count != 1) { return false; }
+            return t.subtype(nb.args[0], na.args[0], depth + 1);
+        }
+        int not_b = t.mk_negation(rb);
+        return t.subtype(not_b, na.args[0], depth + 1);
     }
     if (nb.kind == TyKind.TY_NEGATION)
     {
@@ -975,7 +1326,25 @@ fn bool TypeTable.subtype(TypeTable* t, int a, int b, int depth)
     switch (na.kind)
     {
         case TyKind.TY_NAMED:
-            return na.decl == nb.decl;
+            return na.decl == nb.decl || t.closed_row_subtype(na, nb, depth);
+        case TyKind.TY_OPTION:
+            // `t? ≤ s?` exactly when the payload is: an optional is the sum
+            // `⊤ + t` (none + some), and the none arm is identical on both
+            // sides, so the inclusion reduces to the payload inclusion.
+            return na.arg_count == 1 && nb.arg_count == 1
+                && t.subtype(na.args[0], nb.args[0], depth + 1);
+        case TyKind.TY_RECORD:
+            // Two structural record atoms: exact label set (fields are stored
+            // sorted by label, so equal sets mean equal label sequences) and
+            // fieldwise subtyping.
+            if (na.arg_count != nb.arg_count || na.arg_count % 2 != 0) { return false; }
+            usz nf = na.arg_count / 2;
+            for (usz i = 0; i < nf; i++)
+            {
+                if (na.args[i * 2] != nb.args[i * 2]) { return false; }
+                if (!t.subtype(na.args[i * 2 + 1], nb.args[i * 2 + 1], depth + 1)) { return false; }
+            }
+            return true;
         case TyKind.TY_INT:
             return na.bits == nb.bits && na.is_signed == nb.is_signed;
         case TyKind.TY_FLOAT:
@@ -1011,6 +1380,15 @@ fn bool TypeTable.subtype(TypeTable* t, int a, int b, int depth)
             }
             return t.subtype(na.args[ret], nb.args[ret], depth + 1);
         }
+        /*
+         Modal necessity is COVARIANT in its payload and INVARIANT in its
+         stage: `□^L τ_a <: □^L τ_b` iff `τ_a <: τ_b`. Two code types at
+         different stages are distinct shapes (stage 0 code is not stage 1
+         code), so the stage fields must agree exactly.
+        */
+        case TyKind.TY_CODE:
+            return na.length == nb.length && na.arg_count == 1 && nb.arg_count == 1
+                && t.subtype(na.args[0], nb.args[0], depth + 1);
         default:
             return false;
     }
@@ -1019,6 +1397,20 @@ fn bool TypeTable.subtype(TypeTable* t, int a, int b, int depth)
 fn bool TypeTable.overlaps(TypeTable* t, int a, int b, int depth)
 {
     return !t.disjoint(a, b, depth);
+}
+
+// `a ∩ b` is empty when one of them is a negation ¬x and the other lies inside x:
+// `a ∩ ¬x = ∅` iff `a ≤ x`. The identity case (a is x) is the same test. Found by
+// the stage-1 shape pool: `[i64; 2] ∩ ¬[i64]` is empty (an array is a slice), and the
+// flat relation kept it as inhabited.
+fn bool TypeTable.contradicts(TypeTable* t, int a, int b, int depth)
+{
+    if (depth > 64) { return false; }
+    int ra = t.find(a); int rb = t.find(b);
+    TyNode* na = &t.nodes[ra]; TyNode* nb = &t.nodes[rb];
+    if (nb.kind == TyKind.TY_NEGATION && nb.arg_count == 1 && t.subtype(ra, nb.args[0], depth + 1)) { return true; }
+    if (na.kind == TyKind.TY_NEGATION && na.arg_count == 1 && t.subtype(rb, na.args[0], depth + 1)) { return true; }
+    return false;
 }
 
 fn bool TypeTable.is_empty(TypeTable* t, int id, int depth)
@@ -1043,6 +1435,7 @@ fn bool TypeTable.is_empty(TypeTable* t, int id, int depth)
             for (usz j = i + 1; j < n.arg_count; j++)
             {
                 if (t.disjoint(n.args[i], n.args[j], depth + 1)) return true;
+                if (t.contradicts(n.args[i], n.args[j], depth + 1)) return true;
             }
         }
         return false;
@@ -1056,6 +1449,10 @@ fn bool TypeTable.is_empty(TypeTable* t, int id, int depth)
         return false;
     }
     if (n.kind == TyKind.TY_ARRAY && n.length > 0 && n.arg_count == 1)
+    {
+        return t.is_empty(n.args[0], depth + 1);
+    }
+    if (n.kind == TyKind.TY_CODE && n.arg_count == 1)
     {
         return t.is_empty(n.args[0], depth + 1);
     }
@@ -1122,6 +1519,36 @@ fn void TypeTable.write(TypeTable* t, int id, char* buf, usz cap, usz* pos, int 
         {
             append(buf, cap, pos, "¬");
             if (n.arg_count == 1) { t.write(n.args[0], buf, cap, pos, depth + 1); }
+        }
+        case TY_CODE:
+        {
+            append(buf, cap, pos, "□");
+            if (n.length > 0) { append_int(buf, cap, pos, (int)n.length); }
+            if (n.arg_count == 1) { t.write(n.args[0], buf, cap, pos, depth + 1); }
+        }
+        case TY_OPTION:
+        {
+            append(buf, cap, pos, "?");
+            if (n.arg_count > 0) { t.write(n.args[0], buf, cap, pos, depth + 1); }
+        }
+        case TY_MU:
+        {
+            append(buf, cap, pos, "μ");
+            if (n.length > 0) { append_int(buf, cap, pos, (int)n.length); }
+            append(buf, cap, pos, ".");
+            if (n.arg_count > 0) { t.write(n.args[0], buf, cap, pos, depth + 1); }
+        }
+        case TY_RECORD:
+        {
+            append(buf, cap, pos, "{");
+            for (usz i = 0; i + 1 < n.arg_count && *pos + 1 < cap; i = i + 2)
+            {
+                if (i > 0) { append(buf, cap, pos, ", "); }
+                append_int(buf, cap, pos, n.args[i]);
+                append(buf, cap, pos, ": ");
+                t.write(n.args[i + 1], buf, cap, pos, depth + 1);
+            }
+            append(buf, cap, pos, "}");
         }
         case TY_UNION:
         case TY_INTERSECT:
@@ -1485,6 +1912,12 @@ fn int TypeMapper.map(TypeMapper* m, Node* ty, int depth)
             }
             return m.tt.fresh_var(false);
         }
+        case N_TY_CODE:
+        {
+            int payload = ty.child_count > 0 ? m.map(ty.child(0), depth + 1) : m.tt.t_unit;
+            int stage = ty.p.aux > 0 ? ty.p.aux : 0;
+            return m.tt.mk_code(payload, stage);
+        }
         case N_TY_PTR:
             return m.tt.mk_ptr(m.map(ty.child(0), depth + 1),
                                (ty.flags & pfront_core::NF_MUT) != 0);
@@ -1538,6 +1971,12 @@ fn int TypeMapper.map(TypeMapper* m, Node* ty, int depth)
                     Node* c = ty.children[i];
                     // The return constraint and the effect row are siblings too.
                     if (c == null || c.kind == Nk.N_TY_CONSTRAINT || c.kind == Nk.N_TY_EFFECT_ROW) { continue; }
+                    // `() -> R` and `fn() -> R` write the empty domain as a unit
+                    // child (see the parser's B02 note). That is zero parameters,
+                    // the same arity `fn f() -> R` declares; counting it as one
+                    // unit parameter made a zero-argument function value
+                    // unassignable to a `() -> R` parameter (false W3102).
+                    if (c.kind == Nk.N_TY_UNIT && fn_domain_count(ty) == 1) { continue; }
                     params[np] = m.map(c, depth + 1);
                     np = np + 1;
                 }
@@ -1550,7 +1989,17 @@ fn int TypeMapper.map(TypeMapper* m, Node* ty, int depth)
                     ret = m.map(c.children[0], depth + 1);
                 }
             }
-            return m.tt.mk_fn(&params[0], np, ret);
+            // The written effect row, if any: its labels are interned, and the
+            // function type names it. Its absence leaves eff = 0.
+            int eff = 0;
+            for (usz i = 0; i < ty.child_count; i++)
+            {
+                Node* row = ty.children[i];
+                if (row == null || row.kind != Nk.N_TY_EFFECT_ROW) { continue; }
+                eff = m.tt.row_of_node(row);
+                break;
+            }
+            return m.tt.mk_fn_eff(&params[0], np, ret, eff);
         }
         case N_TY_GENERIC:
         {

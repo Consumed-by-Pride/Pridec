@@ -41,6 +41,7 @@ import pfront_lex;
 import pfront_core;
 import theory_term;
 import theory_effects;
+import pfront_types;
 
 alias Tk    = pfront_lex::TokenType;
 alias Node  = pfront_core::PNode;
@@ -468,6 +469,11 @@ struct RowInferencer
     SchemeTable schemes;
     RowEnv      env;
 
+    // The inferencer's type table, when available (null otherwise). Set by the
+    // pipeline after init. Read only for TY_FN.eff: the row a function value's
+    // inferred type carries (see callee_type_row).
+    pfront_types::TypeTable*      tt;
+
     theory_effects::HandlerCheck* handlers;
     pfront_core::DiagBag*         diags;
     pfront_core::Interner*        interner;
@@ -481,6 +487,8 @@ struct RowInferencer
     usz discharged;
     usz escaped;          // effects performed but never handled
     usz signature_errors; // inferred row exceeds the declared one
+    usz n_modal_ops;      // code-value producers (quote/reify/runtime)
+    usz n_modal_elims;    // modal eliminations (eval/unbox/splice/comptime)
     bool strict;
 }
 
@@ -504,6 +512,8 @@ fn void RowInferencer.init(RowInferencer* ri, Arena* a,
     ri.discharged = 0;
     ri.escaped = 0;
     ri.signature_errors = 0;
+    ri.n_modal_ops = 0;
+    ri.n_modal_elims = 0;
     ri.strict = false;
 }
 
@@ -611,6 +621,11 @@ fn int RowInferencer.infer(RowInferencer* ri, Node* e, int depth)
                     int latent = ri.latent_row(callee.resolved);
                     row = ri.store.union_rows(row, latent);
                 }
+                // The callee's inferred function type names its row even when
+                // no declaration does: `let f = g` or `ident(g)` calls f, and f
+                // has no written row of its own. Without this its effects were
+                // invisible to E3290 (see callee_type_row).
+                row = ri.store.union_rows(row, ri.callee_type_row(callee));
             }
             for (usz i = 1; i < e.child_count; i++)
             {
@@ -637,6 +652,52 @@ fn int RowInferencer.infer(RowInferencer* ri, Node* e, int depth)
             return row;
         }
 
+        /*
+         MODAL OPERATORS.
+
+         A quotation (and its reify/runtime duals) produces a code VALUE.
+         The quoted fragment is data, not executed code: effects inside it
+         are NOT performed at the current stage, so they must not be
+         attributed to the surrounding context. The operand is still
+         inferred (it may be a code value that itself mentions effects),
+         but its row is not unioned into the result.
+
+         A modal elimination (eval/unbox/splice/comptime) evaluates a code
+         value. The evaluated code may perform effects at the current
+         stage, so the operand's row IS attributed to the result.
+         */
+        case N_EXPR_QUOTE:
+        case N_EXPR_REIFY:
+        case N_EXPR_RUNTIME:
+        {
+            // Code-as-data: infer the operand for side effects (it may
+            // reference effect operations), but do not propagate its row.
+            for (usz i = 0; i < e.child_count; i++)
+            {
+                Node* c = e.children[i];
+                if (c == null || pfront_core::is_pattern(c.kind)) { continue; }
+                ri.infer(c, depth + 1);
+            }
+            ri.n_modal_ops = ri.n_modal_ops + 1;
+            return ri.store.empty_row();
+        }
+        case N_EXPR_EVAL:
+        case N_EXPR_UNBOX:
+        case N_EXPR_SPLICE:
+        case N_EXPR_COMPTIME:
+        {
+            // Modal elimination: the evaluated code's effects are performed
+            // here, so the operand's row is the result's row.
+            int row = ri.store.empty_row();
+            for (usz i = 0; i < e.child_count; i++)
+            {
+                Node* c = e.children[i];
+                if (c == null || pfront_core::is_pattern(c.kind)) { continue; }
+                row = ri.store.union_rows(row, ri.infer(c, depth + 1));
+            }
+            ri.n_modal_elims = ri.n_modal_elims + 1;
+            return row;
+        }
         default:
         {
             int row = ri.store.empty_row();
@@ -649,6 +710,29 @@ fn int RowInferencer.infer(RowInferencer* ri, Node* e, int depth)
             return row;
         }
     }
+}
+
+// The row a callee's inferred type carries, as a row of this store. Reads the
+// cached TypeId the inferencer left on the node (the same storage its
+// cached_type reads), follows the union-find to its root, and takes the labels
+// of a TY_FN whose row is written. An open tail is not followed (its labels are
+// the known part); an unwritten row contributes nothing, as latent_row does.
+fn int RowInferencer.callee_type_row(RowInferencer* ri, Node* callee)
+{
+    int row = ri.store.empty_row();
+    if (ri.tt == null || callee == null) { return row; }
+    if ((callee.flags & pfront_core::NF_TYPED) == 0) { return row; }
+    int ty = callee.type_slot != null ? (int)callee.type_slot.p.ival : callee.type_id;
+    int root = ri.tt.find(ty);
+    if (root <= 0) { return row; }
+    pfront_types::TyNode* tn = &ri.tt.nodes[root];
+    if (tn.kind != pfront_types::TyKind.TY_FN || tn.eff <= 0) { return row; }
+    pfront_types::EffRow* er = &ri.tt.eff_rows[tn.eff - 1];
+    for (usz i = 0; i < er.count; i++)
+    {
+        ri.store.add_label(row, er.labels[i]);
+    }
+    return row;
 }
 
 // The declared (latent) row of a function, or an open row when unwritten.
@@ -820,6 +904,8 @@ fn void RowInferencer.report(RowInferencer* ri)
 {
     printf("  row inference    : %d fns, %d exprs, %d performs, %d handles\n",
            (int)ri.fns_inferred, (int)ri.exprs, (int)ri.performs, (int)ri.handles);
+    printf("  row-modal        : %d code-value producers, %d modal eliminations\n",
+           (int)ri.n_modal_ops, (int)ri.n_modal_elims);
     printf("  effect discharge : %d discharged, %d escape to entry\n",
            (int)ri.discharged, (int)ri.escaped);
     printf("  row solving      : %d unifications, %d tails solved, %d occurs blocked\n",

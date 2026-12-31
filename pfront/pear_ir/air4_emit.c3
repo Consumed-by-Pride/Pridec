@@ -858,6 +858,18 @@ fn int ty_from_node(Node* type, Ctx* c, TyInfo* out)
         *out = ty_agg(c, fai);
         return 0;
     }
+    // A modal code value `□ τ` is runtime-represented by exactly the same
+    // {fnptr, env} closure pair as a function value: quoting a body is
+    // producing a value whose execution yields τ. The payload τ is the
+    // result of evaluation, not part of the representation, so the code
+    // value and a `() -> τ` function share one layout.
+    if (type.kind == Nk.N_TY_CODE)
+    {
+        AggInfo* fai = fn_agg_of(c, type);
+        if (fai == null) { return 2; }
+        *out = ty_agg(c, fai);
+        return 0;
+    }
     // Aggregates (decision 4): a tuple or named record is not an AIR value
     // type — a value of aggregate type is a pointer to its data-stack slot,
     // with the field offsets carried alongside the pointer type.
@@ -7783,6 +7795,8 @@ fn void emit_end(Ctx* c, Node* e, Dest d)
         case Nk.N_EXPR_QUOTE:
         case Nk.N_EXPR_SPLICE:
         case Nk.N_EXPR_EVAL:
+        case Nk.N_EXPR_UNBOX:
+        case Nk.N_EXPR_RUNTIME:
         case Nk.N_EXPR_REIFY:
         case Nk.N_EXPR_COMPTIME:
         case Nk.N_DECL_FN:
@@ -11435,7 +11449,8 @@ fn TyInfo quote_ret_ty(Ctx* c, Node* e)
     TyInfo t = infer_ty(c, body);
     if (t.set) { return t; }
     if (body.kind == Nk.N_EXPR_QUOTE || body.kind == Nk.N_EXPR_SPLICE ||
-        body.kind == Nk.N_EXPR_EVAL)
+        body.kind == Nk.N_EXPR_EVAL || body.kind == Nk.N_EXPR_UNBOX ||
+        body.kind == Nk.N_EXPR_RUNTIME)
     { return quote_ret_ty(c, body); }
     return ty_unset();
 }
@@ -12517,6 +12532,12 @@ fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
             return lower_lambda(c, e, preferred, exp);
         case Nk.N_EXPR_SPLICE:
         case Nk.N_EXPR_EVAL:
+        case Nk.N_EXPR_UNBOX:
+        case Nk.N_EXPR_RUNTIME:
+            // `splice e`, `eval e`, `run e`, `unbox e` and `runtime e` are
+            // modal eliminations: they execute a code value's closure. They
+            // share one lowerer because the runtime shape is identical — a
+            // code value is a {fnptr, env} pair and each operator calls it.
             return lower_splice(c, e, preferred, exp);
         case Nk.N_EXPR_REIFY:
             // `reify e` turns a value into its representation; for ground

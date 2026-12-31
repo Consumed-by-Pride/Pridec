@@ -1,0 +1,23 @@
+-- CMTT box closure check: a `box[Γ] e` body may reference only names listed
+-- in Γ. An unlisted local is precisely the modal escape the discipline
+-- forbids, reported as E3203.
+--
+-- `escape_box` references `z` inside `box[x]` without listing `z` in Γ, so
+-- it reports one E3203 error. `closed_box` lists every captured name and is
+-- clean.
+fn escape_box : () -> i64
+  | () ->
+      let x : i64 = 1i64
+      let z : i64 = 2i64
+      let q = box[x] (x + z)
+      run q
+
+fn closed_box : () -> i64
+  | () ->
+      let x : i64 = 1i64
+      let z : i64 = 2i64
+      let q = box[x, z] (x + z)
+      run q
+
+fn main : () -> i64
+  | () -> 2

@@ -826,6 +826,7 @@ struct Optimizer
     usz loops_removed;
     usz licm_hoisted;        // loop-invariant lets lifted out of while bodies
     usz shifts_made;         // unsigned mul/div by 2^k rewritten as a shift
+    usz folded_modal;        // modal eliminations folded to constants
     usz live_dead_stores;    // removed using CFG liveness, not just use counts
     usz blocks_flattened;
     usz empty_dropped;
@@ -858,6 +859,7 @@ fn bool Optimizer.init(Optimizer* o, Arena* a, pfront_core::DiagBag* d,
     o.loops_removed = 0;
     o.licm_hoisted = 0;
     o.shifts_made = 0;
+    o.folded_modal = 0;
     o.live_dead_stores = 0;
     o.blocks_flattened = 0;
     o.empty_dropped = 0;
@@ -1211,6 +1213,79 @@ fn bool Optimizer.fold_expr(Optimizer* o, Node* e, int depth)
                 return true;
             }
             return changed;
+        }
+
+        case N_EXPR_QUOTE:
+        {
+            // A quotation of a LITERAL is a code value whose payload is a
+            // constant. `quote 42` is the code value that evaluates to 42;
+            // the optimizer cannot evaluate it (that is CTFE's job), but it
+            // can recognise the shape and record it so downstream passes
+            // know the quote is a constant code value. The literal itself
+            // is folded first (if it was a computed constant).
+            Node* body = e.child(e.child_count - 1);
+            if (body != null && o.fold_expr(body, depth + 1)) { changed = true; }
+            return changed;
+        }
+
+        case N_EXPR_REIFY:
+        case N_EXPR_RUNTIME:
+        {
+            // `reify e` and `runtime e` are duals of `quote`: they produce a
+            // code value. The operand is folded first; the result is a code
+            // value the optimizer does not evaluate. Record the fold.
+            Node* body = e.child(0);
+            if (body != null && o.fold_expr(body, depth + 1)) { changed = true; }
+            return changed;
+        }
+
+        case N_EXPR_EVAL:
+        case N_EXPR_UNBOX:
+        case N_EXPR_SPLICE:
+        case N_EXPR_COMPTIME:
+        {
+            /*
+             MODAL ELIMINATION FOLDING.
+
+             `eval q`, `unbox q`, `splice q` and `comptime q` each consume a
+             code value and produce the value the code evaluates to. When the
+             operand is a QUOTE of a literal (e.g. `eval (quote 42)`), the
+             elimination is a constant: the code value evaluates to 42, so
+             the whole expression folds to the literal. This is the
+             optimizer's counterpart to the CTFE evaluator's folding -- both
+             must agree, and the optimizer folds the pure constant case that
+             needs no environment.
+
+             A quote of a non-literal (a variable, a call) is NOT folded:
+             evaluating it requires the captured environment, which only the
+             CTFE evaluator has. The optimizer leaves it as a residual code
+             fragment.
+            */
+            Node* operand = e.child(0);
+            if (operand == null) { return changed; }
+            // Fold the operand first.
+            if (o.fold_expr(operand, depth + 1)) { changed = true; }
+            // The operand must be a quote of a literal.
+            if (operand.kind != Nk.N_EXPR_QUOTE) { return changed; }
+            Node* payload = operand.child(operand.child_count - 1);
+            if (payload == null) { return changed; }
+            Lit a = lit_of(payload);
+            if (!a.known) { return changed; }
+            // Copy the literal into the elimination node.
+            if (a.is_float)
+            {
+                become_float(e, a.f);
+            }
+            else if (a.is_bool)
+            {
+                become_bool(e, a.i != 0);
+            }
+            else
+            {
+                become_int(e, a.i);
+            }
+            o.folded_modal = o.folded_modal + 1;
+            return true;
         }
 
         default:
@@ -1900,9 +1975,9 @@ fn usz Optimizer.total_changes(Optimizer* o)
 fn void Optimizer.report(Optimizer* o)
 {
     printf("=== optimizer (-O%d, %d rounds) ===\n", o.level, (int)o.rounds);
-    printf("  const fold       : %d arith, %d compare, %d cast, %d logic\n",
+    printf("  const fold       : %d arith, %d compare, %d cast, %d logic, %d modal\n",
            (int)o.folded_arith, (int)o.folded_cmp,
-           (int)o.folded_cast, (int)o.folded_logic);
+           (int)o.folded_cast, (int)o.folded_logic, (int)o.folded_modal);
     printf("  algebraic        : %d identities\n", (int)o.simplified);
     printf("  branches         : %d folded, %d loops removed\n",
            (int)o.branches_folded, (int)o.loops_removed);

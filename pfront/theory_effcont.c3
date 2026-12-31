@@ -169,7 +169,8 @@ struct EffCont
     usz n_stray_resume;
     usz n_escaping_resume;
     usz n_dead_arms;
-    usz n_arity;
+    usz n_arity;    usz n_modal_ops;      // quote/reify/runtime code-value producers
+    usz n_modal_elims;    // eval/unbox/splice/comptime eliminations
 }
 
 fn void EffCont.attach(EffCont* ec, pfront_core::DiagBag* d, pfront_core::Interner* it, char* file)
@@ -973,6 +974,36 @@ fn void EffCont.walk(EffCont* ec, Node* n, int depth)
             ec.cur_arm = saved_arm; ec.cur_k = saved_k; ec.lambda_depth = ec.lambda_depth - 1; ec.n_prompts = saved_prompts;
             return;
         }
+        case N_EXPR_QUOTE:
+        case N_EXPR_REIFY:
+        case N_EXPR_RUNTIME:
+        {
+            /*
+             A quotation (and its reify/runtime duals) produces a CODE VALUE.
+             It carries no effect of its own: the quoted fragment is data,
+             not a performed effect. The operand is walked so any effect
+             inside the quoted fragment is still accounted for, but the
+             quote itself does not perform anything.
+            */
+            ec.n_modal_ops = ec.n_modal_ops + 1;
+            for (usz i = 0; i < n.child_count; i++) { ec.walk(n.children[i], depth + 1); }
+            return;
+        }
+        case N_EXPR_EVAL:
+        case N_EXPR_UNBOX:
+        case N_EXPR_SPLICE:
+        case N_EXPR_COMPTIME:
+        {
+            /*
+             Modal elimination: `eval q`, `unbox q`, `splice q` and
+             `comptime q` each consume a code value. The elimination itself
+             performs no effect -- it evaluates code that was already
+             quoted. The operand is walked for any effect it may contain.
+            */
+            ec.n_modal_elims = ec.n_modal_elims + 1;
+            for (usz i = 0; i < n.child_count; i++) { ec.walk(n.children[i], depth + 1); }
+            return;
+        }
         default:
             break;
     }
@@ -995,6 +1026,7 @@ fn void EffCont.init(EffCont* ec, Arena* a)
     ec.n_performs = 0; ec.n_caught = 0; ec.n_escaping_declared = 0; ec.n_escaping_unannotated = 0;
     ec.n_undeclared = 0; ec.n_call_leaks = 0; ec.n_resumes = 0; ec.n_tail_arms = 0; ec.n_abort_arms = 0;
     ec.n_multishot_arms = 0; ec.n_stray_resume = 0; ec.n_escaping_resume = 0; ec.n_dead_arms = 0; ec.n_arity = 0;
+    ec.n_modal_ops = 0; ec.n_modal_elims = 0;
 }
 
 fn void EffCont.run(EffCont* ec, Node* root)
@@ -1014,6 +1046,8 @@ fn void EffCont.report(EffCont* ec)
     printf("  eff-resume       : %d resumes: %d tail-resumptive arms (NF_TAIL), %d abort arms, %d multi-shot arms, %d stray, %d escaping, %d dead arms, %d arity\n",
            (int)ec.n_resumes, (int)ec.n_tail_arms, (int)ec.n_abort_arms, (int)ec.n_multishot_arms, (int)ec.n_stray_resume,
            (int)ec.n_escaping_resume, (int)ec.n_dead_arms, (int)ec.n_arity);
+    printf("  eff-modal        : %d code-value producers, %d modal eliminations\n",
+           (int)ec.n_modal_ops, (int)ec.n_modal_elims);
 }
 
 fn void EffCont.destroy(EffCont* ec)
