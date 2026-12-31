@@ -1992,9 +1992,14 @@ fn Node* Optimizer.run(Optimizer* o, Node* root)
             if (o.drop_empty(root, 0)) { changed = true; }
         }
 
-        if (o.level >= 3)
+        // Pure-call merge is cheap and sound at -O2 as well (see its comment).
+        if (o.level >= 2)
         {
             if (o.merge_pure_calls(root, root, 0)) { changed = true; }
+        }
+
+        if (o.level >= 3)
+        {
             o.copies.init();
             o.collect_copies(root, 0);
             if (o.apply_copies(root, 0)) { changed = true; }
@@ -2045,11 +2050,14 @@ fn void Optimizer.report(Optimizer* o)
         printf("  cleanup          : %d blocks flattened, %d empties dropped\n",
                (int)o.blocks_flattened, (int)o.empty_dropped);
     }
+    if (o.level >= 2)
+    {
+        printf("  pure calls       : %d repeated calls merged\n", (int)o.calls_merged);
+    }
     if (o.level >= 3)
     {
         printf("  copy prop        : %d rewritten\n", (int)o.copies_propagated);
         printf("  cse              : %d redundant expressions\n", (int)o.cse_found);
-        printf("  pure calls       : %d repeated calls merged\n", (int)o.calls_merged);
     }
     long delta = (long)o.nodes_before - (long)o.nodes_after;
     int pct = o.nodes_before > 0 ? (int)((delta * 100) / (long)o.nodes_before) : 0;

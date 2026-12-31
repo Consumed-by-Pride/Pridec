@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Repeated pure-call merge (theory_opt merge_pure_calls, level >= 3).
+# Repeated pure-call merge (theory_opt merge_pure_calls, level >= 2).
 #   dup.pie: sum_sq calls sq(a) twice -> the second becomes a read of the first.
 #            other calls sq(a) and sq(a + 1): different operands, not merged.
 #   neg.pie: caller_rd calls a readonly fn (reads a static) twice: not merged.
@@ -13,8 +13,8 @@ trap 'rm -rf "$tmp"' EXIT
 fail=0
 fn_body() { sed -n "/def @$2(/,/^  }/p" "$1"; }
 
-"$BIN" tests/opt/callcse/dup.pie -O3 --out "$tmp/dup.air" >/dev/null 2>&1 || { echo "dup: compile failed"; fail=1; }
-"$BIN" tests/opt/callcse/neg.pie -O3 --out "$tmp/neg.air" >/dev/null 2>&1 || { echo "neg: compile failed"; fail=1; }
+"$BIN" tests/opt/callcse/dup.pie -O2 --out "$tmp/dup.air" >/dev/null 2>&1 || { echo "dup: compile failed"; fail=1; }
+"$BIN" tests/opt/callcse/neg.pie -O2 --out "$tmp/neg.air" >/dev/null 2>&1 || { echo "neg: compile failed"; fail=1; }
 
 check() { # check NAME FILE PATTERN EXPECTED_COUNT
   local got
