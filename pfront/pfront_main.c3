@@ -733,7 +733,11 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
             if (sbridge != null)
             {
                 sbridge.init(tt);
-                if (sbridge.attach() && obls != null) { obls.bridge = sbridge; }
+                if (sbridge.attach() && obls != null)
+                {
+                    obls.bridge = sbridge;
+                    if (pfront_core::g_subtype_tt_diff) { sbridge.option_selfcheck(); }
+                }
             }
             pfront_typequery::QueryTable* tq =
                 (pfront_typequery::QueryTable*)malloc(pfront_typequery::QueryTable::size);

@@ -87,7 +87,8 @@ enum TyKind : int
     TY_TOP,          // all values: the type-level identity for intersection
     TY_UNION,
     TY_INTERSECT,
-    TY_NEGATION
+    TY_NEGATION,
+    TY_OPTION        // nullable: t? = t ∪ {none} (Stage 2 decision A); one child
 }
 
 // A type node. `args` indexes back into the table, so the whole universe is a
@@ -577,6 +578,15 @@ fn int TypeTable.mk_union(TypeTable* t, int* members, usz count)
 fn int TypeTable.mk_intersect(TypeTable* t, int* members, usz count)
 {
     return t.mk_set(TyKind.TY_INTERSECT, members, count);
+}
+
+// t? = t ∪ {none}. Built on the one-child kind; an option of a negation or a
+// union is an ordinary child, not normalised here.
+fn int TypeTable.mk_option(TypeTable* t, int inner)
+{
+    int[1] a;
+    a[0] = inner;
+    return t.intern(TyKind.TY_OPTION, 0, false, false, 0, null, 0, &a[0], 1);
 }
 
 fn int TypeTable.mk_negation(TypeTable* t, int inner)
@@ -1229,6 +1239,10 @@ fn bool TypeTable.subtype(TypeTable* t, int a, int b, int depth)
             }
             return true;
         }
+        case TyKind.TY_OPTION:
+            // t? ≤ s? iff t ≤ s: the shared `none` inhabitant is in both.
+            return na.arg_count == 1 && nb.arg_count == 1
+                && t.subtype(na.args[0], nb.args[0], depth + 1);
         case TyKind.TY_SLICE:
             return na.arg_count == 1 && nb.arg_count == 1
                 && t.subtype(na.args[0], nb.args[0], depth + 1);

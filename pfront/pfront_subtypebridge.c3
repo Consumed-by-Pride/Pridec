@@ -228,7 +228,8 @@ fn bool tsb_has_set(SubtypeBridge* b, int id, int depth)
     if (r <= 0 || (usz)r >= b.tt.count) { return false; }
     if (depth > 24) { return false; }
     pfront_types::TyNode* n = &b.tt.nodes[(usz)r];
-    if (n.kind == pfront_types::TyKind.TY_INTERSECT || n.kind == pfront_types::TyKind.TY_NEGATION)
+    if (n.kind == pfront_types::TyKind.TY_INTERSECT || n.kind == pfront_types::TyKind.TY_NEGATION
+        || n.kind == pfront_types::TyKind.TY_OPTION)
     {
         return true;
     }
@@ -386,6 +387,16 @@ fn int SubtypeBridge.translate(SubtypeBridge* b, int id, int depth)
             result = b.ts.neg(inner);
             break;
         }
+
+        case pfront_types::TyKind.TY_OPTION:
+        {
+            // Nullable (decision A): the engine's option atom, with its shared `none`.
+            if (n.arg_count != 1) { result = TSB_NOT_TRANSLATABLE; break; }
+            int inner = b.translate(n.args[0], depth + 1);
+            if (inner < 0) { result = inner; break; }
+            result = b.ts.mk_option(inner);
+            break;
+        }
     }
 
     if (!named && (usz)r < TSB_MAP_CAP) { b.map[r] = result; }
@@ -449,8 +460,31 @@ fn int SubtypeBridge.translate_row(SubtypeBridge* b, pfront_types::TyNode* n, in
 // solver consults for every shaped type. It runs on every query, including the
 // ones the translation skips, so it covers tuples, functions, and arrays too.
 // Counted and printed only; the answer used is still the engine's.
+// Does a type contain an option anywhere? The flat relation does not reason
+// about option under the set operators, so it abstains on such queries; the
+// engine is the oracle there.
+fn bool tsb_has_option(SubtypeBridge* b, int id, int depth)
+{
+    if (id <= 0 || depth > 24) { return false; }
+    int r = b.tt.find(id);
+    if (r <= 0 || (usz)r >= b.tt.count) { return false; }
+    pfront_types::TyNode* n = &b.tt.nodes[(usz)r];
+    if (n.kind == pfront_types::TyKind.TY_OPTION) { return true; }
+    for (usz i = 0; i < n.arg_count; i++)
+    {
+        if (tsb_has_option(b, n.args[i], depth + 1)) { return true; }
+    }
+    return false;
+}
+
 fn void SubtypeBridge.flat_diff(SubtypeBridge* b, int a, int bb)
 {
+    if (tsb_has_option(b, a, 0) || tsb_has_option(b, bb, 0))
+    {
+        b.stats.flat_unknown = b.stats.flat_unknown + 1;
+        if (pfront_core::g_subtype_tt_diff) { printf("SUBTYPE-FLAT CMP unknown\n"); }
+        return;
+    }
     int tt_verdict = theory_subtype_tt::tt_subtype(b.tt, a, bb);
     if (tt_verdict == theory_subtype_engine::TRI_UNKNOWN)
     {
@@ -523,6 +557,68 @@ fn BridgeResult SubtypeBridge.ask(SubtypeBridge* b, int a, int bb)
     b.stats.engine_unknown = b.stats.engine_unknown + 1;
     b.stats.deferred = b.stats.deferred + 1;
     return BridgeResult.BR_DEFER;
+}
+
+// Option queries cannot come from source (no option syntax yet), so the
+// differential builds them here: option atoms over a base pool, their
+// intersections, and their differences, and asks every ordered pair. The bridge
+// reports any disagreement between the engine and the TypeTable procedure.
+// Run only under --subtype-tt-diff; it adds nodes to the table.
+fn void SubtypeBridge.option_selfcheck(SubtypeBridge* b)
+{
+    if (b.failed || b.ts == null || b.eng == null) { return; }
+    pfront_types::TypeTable* tt = b.tt;
+    int[6] base;
+    base[0] = tt.mk_simple(pfront_types::TyKind.TY_NEVER);
+    base[1] = tt.mk_simple(pfront_types::TyKind.TY_TOP);
+    base[2] = tt.mk_simple(pfront_types::TyKind.TY_BOOL);
+    base[3] = tt.mk_simple(pfront_types::TyKind.TY_CHAR);
+    base[4] = tt.mk_int(64, true);
+    base[5] = tt.mk_int(64, false);
+    int[2] bc;
+    bc[0] = base[2];
+    bc[1] = base[3];
+    int[8] inner;
+    for (usz i = 0; i < 6; i++) { inner[i] = base[i]; }
+    inner[6] = tt.mk_union(&bc[0], 2);
+    inner[7] = tt.mk_negation(base[2]);
+    int[8] opts;
+    for (usz i = 0; i < 8; i++) { opts[i] = tt.mk_option(inner[i]); }
+
+    int[256] e;
+    usz ne = 0;
+    for (usz i = 0; i < 6; i++) { e[ne] = base[i]; ne = ne + 1; }
+    for (usz i = 0; i < 8; i++) { e[ne] = opts[i]; ne = ne + 1; }
+    for (usz i = 0; i < 8; i++)
+    {
+        for (usz j = i + 1; j < 8; j++)
+        {
+            int[2] pr;
+            pr[0] = opts[i];
+            pr[1] = opts[j];
+            e[ne] = tt.mk_intersect(&pr[0], 2);
+            ne = ne + 1;
+        }
+    }
+    for (usz i = 0; i < 8; i++)
+    {
+        for (usz j = 0; j < 8; j++)
+        {
+            if (i == j) { continue; }
+            int[2] pr;
+            pr[0] = opts[i];
+            pr[1] = tt.mk_negation(opts[j]);
+            e[ne] = tt.mk_intersect(&pr[0], 2);
+            ne = ne + 1;
+        }
+    }
+    for (usz i = 0; i < ne; i++)
+    {
+        for (usz j = 0; j < ne; j++)
+        {
+            b.ask((int)e[i], (int)e[j]);
+        }
+    }
 }
 
 fn void SubtypeBridge.report(SubtypeBridge* b)

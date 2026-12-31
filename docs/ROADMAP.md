@@ -391,6 +391,19 @@ E3800, and `tests/pfront/scale.sh` (17,000 names) guards the name table. The dia
 an error takes the slot of the last stored warning, and the renderer never hides an
 error behind the warning cap. E3800 therefore prints even when the buffer is full.
 
+*Stage 2, option kind (decision A, user 2026-12-31).* `t?` means `t ∪ {none}`:
+every option is inhabited by `none`, so `option(⊥)` is `{none}`, not empty. The
+engine (`theory_subtype_engine.c3`) had the opposite rule (`elem ≤ ⊥ ⇒ empty`);
+that rule is removed, and the engine now agrees with `theory_subtype_full.c3`. `TypeTable`
+has `TY_OPTION` (`mk_option`, covariant in the flat relation). The procedure
+decides option-only clauses (`CK_OPTION`); the bridge translates options; and
+`option_selfcheck` builds option expressions in the table, since the surface
+language has no option syntax yet. Measured: 6,956 procedure decisions agree with
+the engine, 0 mismatches; a mutation restoring the old rule gives 1,205 mismatches.
+The flat relation abstains on queries containing an option (it does not reason about
+option under the set operators). Mu (`ST_MU`) and the record kind remain for
+stage 2.
+
 Open: named, function, array, slice, and reference kinds still answer only by
 proof. Arrays and references are invariant in the flat relation (`[T; n] ≤ [U; n]`
 needs `T ≡ U`), and functions use an arrow rule that is not Boolean-complete, so

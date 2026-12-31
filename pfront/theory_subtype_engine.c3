@@ -478,7 +478,10 @@ fn int Engine.clause_sat(Engine* e, Clause* c, int depth)
         }
     }
 
-    // ── options: t? ∧ s? ≃ (t∧s)? ───────────────────────────────────────────
+    // ── options (nullable, Stage 2 decision A): t? = t ∪ {none} ───────────────
+    // Every option carries `none`, so a set of positive options is never empty
+    // through its payload alone. A negative option `¬s?` removes `none` and the
+    // payload s, so `t? ∩ ¬s?` is empty exactly when t ≤ s.
     if (no > 0 && !empty)
     {
         int elem = e.ts.nodes[opt_pos[0]].children[0];
@@ -486,7 +489,6 @@ fn int Engine.clause_sat(Engine* e, Clause* c, int depth)
         {
             elem = e.ts.my_inter(elem, e.ts.nodes[opt_pos[i]].children[0]);
         }
-        if (e.decide_le(elem, e.ts.bot_idx, depth + 1) == TRI_TRUE) { empty = true; }
         for (usz j = 0; j < nno && !empty; j++)
         {
             int want = e.ts.nodes[opt_neg[j]].children[0];

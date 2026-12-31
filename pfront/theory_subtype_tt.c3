@@ -37,6 +37,7 @@ const int CK_PRIM    = 5;   // a primitive atom
 const int CK_RECORD  = 6;   // a closed structural row atom
 const int CK_UNKNOWN = 7;   // anything else: not decided here
 const int CK_SHAPE   = 8;   // a shaped atom: tuple, array, slice, fn, ref, ptr, or a nominal non-record
+const int CK_OPTION  = 9;   // a nullable atom t? = t ∪ {none} (decision A)
 
 struct TtLit
 {
@@ -200,6 +201,11 @@ fn int tt_classify(pfront_types::TypeTable* tt, int root)
         {
             if (tt_is_closed_row(n)) { return CK_RECORD; }
             return CK_SHAPE;
+        }
+        case pfront_types::TyKind.TY_OPTION:
+        {
+            if (n.arg_count != 1) { return CK_UNKNOWN; }
+            return CK_OPTION;
         }
         case pfront_types::TyKind.TY_TUPLE:
         case pfront_types::TyKind.TY_ARRAY:
@@ -418,6 +424,8 @@ fn int tt_clause_sat(pfront_types::TypeTable* tt, TtClause* c, int depth)
     int[TT_MAX_LITS] rec_neg;    usz nnr = 0;
     int[TT_MAX_LITS] shp_pos;    usz nsp = 0;
     int[TT_MAX_LITS] shp_neg;    usz nsn = 0;
+    int[TT_MAX_LITS] opt_pos;    usz nop = 0;
+    int[TT_MAX_LITS] opt_neg;    usz nnop = 0;
     bool unknown = false;
     bool empty = false;
 
@@ -445,6 +453,10 @@ fn int tt_clause_sat(pfront_types::TypeTable* tt, TtClause* c, int depth)
             case CK_SHAPE:
                 if (neg) { shp_neg[nsn] = ty; nsn = nsn + 1; }
                 else     { shp_pos[nsp] = ty; nsp = nsp + 1; }
+                break;
+            case CK_OPTION:
+                if (neg) { opt_neg[nnop] = ty; nnop = nnop + 1; }
+                else     { opt_pos[nop] = ty;  nop = nop + 1; }
                 break;
             default:
                 unknown = true;
@@ -552,6 +564,34 @@ fn int tt_clause_sat(pfront_types::TypeTable* tt, TtClause* c, int depth)
             else if (tr == theory_subtype_engine::TRI_UNKNOWN) { unknown = true; }
         }
         else { unknown = true; }
+    }
+
+    // ── options: t? = t ∪ {none}. Every option holds `none`, so positives alone
+    //    are never empty. A negative s? removes `none` and s: t? ∩ ¬s? is empty
+    //    exactly when t ≤ s. Only clauses made of options are decided here.
+    if (nop > 0 || nnop > 0)
+    {
+        bool only_opts = np == 0 && nnp == 0 && nr == 0 && nnr == 0 && nsp == 0 && nsn == 0 && !unknown;
+        if (!only_opts || nop == 0) { unknown = true; }
+        else
+        {
+            // Element of the positive intersection: t = ∧ tᵢ, as a conjunction list.
+            int[TT_MAX_LITS] elems;
+            for (usz i = 0; i < nop; i++) { elems[i] = tt.nodes[(usz)opt_pos[i]].args[0]; }
+            bool covered = false;
+            bool any_unknown = false;
+            for (usz j = 0; j < nnop && !covered; j++)
+            {
+                int want = tt.nodes[(usz)opt_neg[j]].args[0];
+                int r = tt_conj_le(tt, &elems[0], nop, want, depth + 1);
+                if (r == theory_subtype_engine::TRI_TRUE) { covered = true; }
+                else if (r == theory_subtype_engine::TRI_UNKNOWN) { any_unknown = true; }
+            }
+            if (covered) { empty = true; }
+            else if (nnop == 0) { /* inhabited by `none` */ }
+            else if (nnop == 1 && !any_unknown) { /* t ⊄ s: a witness of t ∖ s exists */ }
+            else { unknown = true; }
+        }
     }
 
     // Two families at once (a primitive and a row, say) is not decided here: the
