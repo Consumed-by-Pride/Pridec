@@ -366,13 +366,16 @@ identity. The flat relation still disagrees on four corpus queries (fixtures
 146, 147, 152, 155): distinct structural declarations that the bridge accepts by
 row reasoning, which the flat relation does not do. Those are not new.
 
-Shapes are covered too. Tuples, arrays, slices, functions, references, pointers,
-and nominal types are a shape family in the procedure. A shape literal is empty
-only through a proof: a positive shape inside a negative one (flat `P ≤ N`). The
-procedure never answers "no" on a shape, because it builds no witness for one, so
-those queries come out unknown rather than wrong. The shape pool
-(`gen.py 5 shape`, 6,076 flat comparisons) agrees wherever it decides; 134 of them
-decide. Stage 1 counts as covered only for that proof-only shape behaviour.
+Shapes are covered too. A clause made only of tuples gets a componentwise rule
+(`tt_tuple_clause`): positive tuples intersect per component; an empty component
+empties the clause; a negative tuple disjoint from the positives is dropped; a
+negative that covers them empties it; anything left is unknown. The rule answers
+"yes" only with a witness per component, so it never reports a tuple empty that
+the flat relation holds inhabited. Arrays, slices, functions, references, pointers,
+and nominal types stay proof-only: a positive shape inside a negative one (flat
+`P ≤ N`) is the only empty answer for them. The shape pool (`gen.py 5 shape`) now
+decides 1,637 of its flat comparisons (was 355), with 0 disagreements. A census of
+every repo `.pie` file (1,449 files) shows 0 mismatches.
 
 The shape pool also found that `[i64; 2] ∩ ¬[i64]` was not empty in the flat
 relation (an array is a slice), now fixed by `TypeTable.contradicts`, which
@@ -384,13 +387,15 @@ prelude import and reported E3001 at 0:0. The table is now 131072 buckets, and a
 probe that finds no empty bucket sets `g_intern_overflow`. The type table
 and the obligation set also drop checks silently when full; a crash on a full
 obligation set (indexing with `OB_NO_ID`) is fixed. All three are reported as
-E3800, and `tests/pfront/scale.sh` (17,000 names) guards the name table. A
-diagnostic beyond the 4,096-item buffer is counted but not printed; the exit code
-still shows it.
+E3800, and `tests/pfront/scale.sh` (17,000 names) guards the name table. The diagnostic buffer holds 4,096 items. A warning past that is counted and dropped;
+an error takes the slot of the last stored warning, and the renderer never hides an
+error behind the warning cap. E3800 therefore prints even when the buffer is full.
 
-Open: named, function, and array kinds still answer only by proof, and tuples
-have no positional-record encoding. Stage 2 (record, option, and mu kinds in
-`TypeTable`) is the next step.
+Open: named, function, array, slice, and reference kinds still answer only by
+proof. Arrays and references are invariant in the flat relation (`[T; n] ≤ [U; n]`
+needs `T ≡ U`), and functions use an arrow rule that is not Boolean-complete, so
+none of them can be decided by the set-theoretic procedure until their semantics
+are fixed. Stage 2 (record, option, and mu kinds in `TypeTable`) is the next step.
 
 *Landed: `theory_subtype_engine` → `ObligationSet.solve_subtype`.*
 `pfront/pfront_subtypebridge.c3` (352 lines) translates `TypeTable` ids into

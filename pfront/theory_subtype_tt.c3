@@ -327,6 +327,83 @@ fn void tt_clauses_of(pfront_types::TypeTable* tt, int ty, bool neg, TtClauseSet
     }
 }
 
+// A clause whose literals are all tuples: `P₁ ∧ … ∧ Pₚ ∧ ¬N₁ ∧ … ∧ ¬N_q`, where
+// every Pᵢ and Nⱼ is a tuple. A tuple is inhabited iff each component is, so the
+// positive tuples intersect componentwise: component k of the intersection is
+// `P₁k ∧ … ∧ Pₚk`. Then, for each negative tuple N:
+//   - N is disjoint from the positives when some component of N meets the
+//     positive intersection in nothing; N then excludes nothing and is dropped;
+//   - N covers the positives when every component of the positives is inside
+//     the matching component of N; the clause is then empty;
+//   - otherwise the clause is not decided here (unknown).
+// With no live negative left, the clause is inhabited when every component
+// intersection has a witness. Returns TRI_TRUE (inhabited), TRI_FALSE (empty),
+// or TRI_UNKNOWN.
+const usz TT_TUP_LANES = 32;
+
+fn int tt_tuple_clause(pfront_types::TypeTable* tt, int* pos, usz np, int* neg, usz nn, int depth)
+{
+    if (np == 0 || np >= TT_TUP_LANES) { return theory_subtype_engine::TRI_UNKNOWN; }
+    usz arity = tt.nodes[(usz)pos[0]].arg_count;
+    for (usz i = 1; i < np; i++)
+    {
+        // Tuples of different arity are disjoint.
+        if (tt.nodes[(usz)pos[i]].arg_count != arity) { return theory_subtype_engine::TRI_FALSE; }
+    }
+    if (arity == 0 || arity > TT_TUP_LANES) { return theory_subtype_engine::TRI_UNKNOWN; }
+
+    // comp[k * L + i] = component k of positive tuple i.
+    int[TT_TUP_LANES * TT_TUP_LANES] comp;
+    for (usz k = 0; k < arity; k++)
+    {
+        for (usz i = 0; i < np; i++)
+        {
+            comp[k * TT_TUP_LANES + i] = tt.nodes[(usz)pos[i]].args[k];
+        }
+    }
+
+    bool any_unknown = false;
+    for (usz k = 0; k < arity; k++)
+    {
+        // The intersection of component k is empty: the whole clause is empty.
+        int r = tt_conj_le(tt, &comp[k * TT_TUP_LANES], np, -1, depth + 1);
+        if (r == theory_subtype_engine::TRI_TRUE) { return theory_subtype_engine::TRI_FALSE; }
+        if (r == theory_subtype_engine::TRI_UNKNOWN) { any_unknown = true; }
+    }
+
+    bool live = false;
+    for (usz j = 0; j < nn; j++)
+    {
+        pfront_types::TyNode* nt = &tt.nodes[(usz)neg[j]];
+        if (nt.arg_count != arity) { continue; }   // a tuple of another arity excludes nothing here
+
+        // Disjoint: some component of N meets the positive intersection in nothing.
+        bool disjoint = false;
+        for (usz k = 0; k < arity && !disjoint; k++)
+        {
+            int[TT_TUP_LANES] lst;
+            for (usz i = 0; i < np; i++) { lst[i] = comp[k * TT_TUP_LANES + i]; }
+            lst[np] = nt.args[k];
+            int r = tt_conj_le(tt, &lst[0], np + 1, -1, depth + 1);
+            if (r == theory_subtype_engine::TRI_TRUE) { disjoint = true; }
+        }
+        if (disjoint) { continue; }
+
+        // Covered: every component of the positives lies inside N's component.
+        bool covered = true;
+        for (usz k = 0; k < arity && covered; k++)
+        {
+            int r = tt_conj_le(tt, &comp[k * TT_TUP_LANES], np, nt.args[k], depth + 1);
+            if (r != theory_subtype_engine::TRI_TRUE) { covered = false; }
+        }
+        if (covered) { return theory_subtype_engine::TRI_FALSE; }
+        live = true;
+    }
+
+    if (live || any_unknown) { return theory_subtype_engine::TRI_UNKNOWN; }
+    return theory_subtype_engine::TRI_TRUE;
+}
+
 // Is the conjunction of the given types empty? Clause by clause, as the engine's
 // clause_sat, over the families this module decides (primitives, rows). An
 // undecided atom makes the clause unknown unless another literal already empties it.
@@ -462,7 +539,18 @@ fn int tt_clause_sat(pfront_types::TypeTable* tt, TtClause* c, int depth)
                 if (tt.subtype(shp_pos[i], shp_neg[j], 0)) { covered = true; }
             }
         }
+        // A clause made only of tuples (and nothing else) gets the componentwise rule.
+        bool all_tuples = true;
+        for (usz i = 0; i < nsp; i++) { if (tt.nodes[(usz)shp_pos[i]].kind != pfront_types::TyKind.TY_TUPLE) { all_tuples = false; } }
+        for (usz j = 0; j < nsn; j++) { if (tt.nodes[(usz)shp_neg[j]].kind != pfront_types::TyKind.TY_TUPLE) { all_tuples = false; } }
+        bool only_shapes = np == 0 && nnp == 0 && nr == 0 && nnr == 0 && !unknown;
         if (covered) { empty = true; }
+        else if (all_tuples && only_shapes && nsp > 0)
+        {
+            int tr = tt_tuple_clause(tt, &shp_pos[0], nsp, &shp_neg[0], nsn, depth);
+            if (tr == theory_subtype_engine::TRI_FALSE) { empty = true; }
+            else if (tr == theory_subtype_engine::TRI_UNKNOWN) { unknown = true; }
+        }
         else { unknown = true; }
     }
 

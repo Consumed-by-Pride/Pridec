@@ -862,6 +862,7 @@ struct DiagBag
     usz             error_count;
     usz             warning_count;
     bool            overflow;
+    usz             dropped;     // items past MAX_DIAGS that were not stored
     bool            suppress;    // set during speculative parses
     bool            advisories;  // --lint: surface optional style advice
     usz             advisory_suppressed;
@@ -899,6 +900,7 @@ fn void DiagBag.init(DiagBag* d)
     d.error_count = 0;
     d.warning_count = 0;
     d.overflow = false;
+    d.dropped = 0;
     d.suppress = false;
     d.advisories = false;
     d.advisory_suppressed = 0;
@@ -950,7 +952,28 @@ fn void DiagBag.add(DiagBag* d, Severity sev, Phase ph, int code,
     }
     if (sev == Severity.SEV_ERROR) { d.error_count = d.error_count + 1; }
     if (sev == Severity.SEV_WARNING) { d.warning_count = d.warning_count + 1; }
-    if (d.count >= MAX_DIAGS) { d.overflow = true; return; }
+    if (d.count >= MAX_DIAGS)
+    {
+        // The buffer is full. A warning is dropped (counted). An error is not: it
+        // takes the slot of the last stored warning, so an error never disappears
+        // behind a flood of warnings. The exit code already counted it either way.
+        d.overflow = true;
+        d.dropped = d.dropped + 1;
+        if (sev != Severity.SEV_ERROR) { return; }
+        for (usz k = d.count; k > 0; k--)
+        {
+            if (d.items[k - 1].sev == Severity.SEV_WARNING)
+            {
+                Diag* slot = &d.items[k - 1];
+                slot.sev = sev; slot.phase = ph; slot.code = code;
+                slot.line = line; slot.col = col;
+                slot.msg = d.pool_dup(msg); slot.hint = d.pool_dup(hint);
+                slot.file = file;
+                return;
+            }
+        }
+        return;
+    }
     Diag* it = &d.items[d.count];
     it.sev = sev;
     it.phase = ph;
@@ -1085,7 +1108,7 @@ fn void DiagBag.dump(DiagBag* d)
                prefix, it.code, phase_name(it.phase), it.msg);
         if (it.hint != null) { printf("      hint: %s\n", it.hint); }
     }
-    if (d.overflow) { printf("  ... (diagnostic buffer full, further messages dropped)\n"); }
+    if (d.overflow) { printf("  ... (diagnostic buffer full: %d message(s) not shown; counts above are complete)\n", (int)d.dropped); }
 }
 
 // ── Symbols and scopes ──────────────────────────────────────────────────────

@@ -141,6 +141,12 @@ fn void SubtypeBridge.init(SubtypeBridge* b, pfront_types::TypeTable* tt)
     b.stats.engine_unknown = 0;
     b.stats.untranslatable_var = 0;
     b.stats.untranslatable_kind = 0;
+    b.stats.tt_agree = 0;
+    b.stats.tt_mismatch = 0;
+    b.stats.tt_unknown = 0;
+    b.stats.flat_agree = 0;
+    b.stats.flat_mismatch = 0;
+    b.stats.flat_unknown = 0;
     for (usz i = 0; i < TSB_MAP_CAP; i++) { b.map[i] = -1; }
 }
 
@@ -538,6 +544,18 @@ fn void SubtypeBridge.report(SubtypeBridge* b)
     {
         printf("    not translatable: %d involved a variable, %d outside the set store\n",
                (int)b.stats.untranslatable_var, (int)b.stats.untranslatable_kind);
+    }
+    // Stage-1 differential oracles (TypeTable procedure vs engine, flat relation).
+    // Mismatches are printed as they occur; these lines give the totals.
+    if (b.stats.tt_agree + b.stats.tt_mismatch + b.stats.tt_unknown > 0)
+    {
+        printf("    tt procedure   : %d agree, %d mismatch, %d unknown (vs engine)\n",
+               (int)b.stats.tt_agree, (int)b.stats.tt_mismatch, (int)b.stats.tt_unknown);
+    }
+    if (b.stats.flat_agree + b.stats.flat_mismatch + b.stats.flat_unknown > 0)
+    {
+        printf("    flat relation  : %d agree, %d mismatch, %d unknown (second oracle)\n",
+               (int)b.stats.flat_agree, (int)b.stats.flat_mismatch, (int)b.stats.flat_unknown);
     }
 }
 
