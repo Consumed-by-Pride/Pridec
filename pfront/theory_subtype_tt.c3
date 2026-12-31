@@ -117,6 +117,13 @@ fn void tt_cross(TtClauseSet* a, TtClauseSet* b, TtClauseSet* out)
 
 // The primitive identity of a node, or -1 when it is not a primitive this
 // procedure decides. Two primitives are disjoint exactly when their keys differ.
+// Public prim test for the μ-algebra's constructor classification: the same
+// primitive families the procedure decides, keyed on the node itself.
+fn bool tt_is_prim_node(pfront_types::TyNode* n)
+{
+    return tt_prim_key(n) >= 0;
+}
+
 fn int tt_prim_key(pfront_types::TyNode* n)
 {
     switch (n.kind)

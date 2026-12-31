@@ -322,6 +322,14 @@ fn int SubtypeBridge.translate(SubtypeBridge* b, int id, int depth)
             break;
         }
 
+        case pfront_types::TyKind.TY_MUVAR:
+        {
+            // De Bruijn recursion variables are theory_mu's working syntax;
+            // they never leave the μ-algebra, and the engine has no node for
+            // them. Refuse rather than mistranslate.
+            result = TSB_NOT_TRANSLATABLE;
+            break;
+        }
         case pfront_types::TyKind.TY_MU:
         {
             // μx.t is unary in both worlds: the body sits in args[0]. The

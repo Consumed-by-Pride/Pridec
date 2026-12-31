@@ -105,6 +105,7 @@ enum TyKind : int
     TY_CODE,
     TY_OPTION,       // the optional type `t?`; args[0] is the payload
     TY_MU,           // a recursive type μx.t; args[0] is the body
+    TY_MUVAR,        // a de Bruijn recursion variable inside a μ body (theory_mu); index in length
     TY_RECORD,       // a structural record atom; rows[] holds the fields
 }
 
@@ -522,6 +523,18 @@ fn int TypeTable.mk_mu(TypeTable* t, int body, ulong bind_depth)
     int[1] a;
     a[0] = body;
     return t.intern(TyKind.TY_MU, 0, false, false, bind_depth, null, 0, &a[0], 1);
+}
+
+// A de Bruijn recursion variable inside a μ body: index `idx` counts binders
+// from the occurrence outward (0 = innermost). Interned by index alone, which
+// is sound for de Bruijn terms -- a node's indices are relative to its own
+// binders, so two syntactically equal fragments are the same template where
+// they are shared. These nodes are theory_mu's working syntax: they never
+// enter solver queries or diagnostics, and the flat relation answers only
+// identity for them (see the subtype/disjoint cases below).
+fn int TypeTable.mk_muv(TypeTable* t, int idx)
+{
+    return t.intern(TyKind.TY_MUVAR, 0, false, false, (ulong)(idx < 0 ? 0 : idx), null, 0, null, 0);
 }
 
 // Structural record atoms, Stage 2. A record's fields are stored as
@@ -1109,6 +1122,11 @@ fn bool TypeTable.disjoint(TypeTable* t, int a, int b, int depth)
                 return t.disjoint(na.args[0], nb.args[0], depth + 1);
             }
             return false;
+        case TyKind.TY_MUVAR:
+            // A recursion variable denotes the type its binder names: whether
+            // it is disjoint from another type is not syntactically decidable
+            // here, so refuse to prove it.
+            return false;
         case TyKind.TY_RECORD:
         {
             // Closed records are exact: two records share no value when their
@@ -1338,6 +1356,11 @@ fn bool TypeTable.subtype(TypeTable* t, int a, int b, int depth)
             // sides, so the inclusion reduces to the payload inclusion.
             return na.arg_count == 1 && nb.arg_count == 1
                 && t.subtype(na.args[0], nb.args[0], depth + 1);
+        case TyKind.TY_MUVAR:
+            // Distinct de Bruijn variables are distinct binders' variables:
+            // identity was already handled at the top, so there is no proof
+            // here. (The μ-algebra decides variables by index itself.)
+            return false;
         case TyKind.TY_RECORD:
             // Two structural record atoms: exact label set (fields are stored
             // sorted by label, so equal sets mean equal label sequences) and
@@ -1542,6 +1565,11 @@ fn void TypeTable.write(TypeTable* t, int id, char* buf, usz cap, usz* pos, int 
             if (n.length > 0) { append_int(buf, cap, pos, (int)n.length); }
             append(buf, cap, pos, ".");
             if (n.arg_count > 0) { t.write(n.args[0], buf, cap, pos, depth + 1); }
+        }
+        case TY_MUVAR:
+        {
+            append(buf, cap, pos, "X");
+            append_int(buf, cap, pos, (int)n.length);
         }
         case TY_RECORD:
         {

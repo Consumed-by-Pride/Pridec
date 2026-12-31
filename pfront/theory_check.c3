@@ -729,7 +729,7 @@ fn bool TheoryPipeline.init(TheoryPipeline* tp, Arena* a, pfront_core::DiagBag* 
     // hints where the engine cannot translate a query (pointer atoms) or
     // answers unknown. The engine remains the primary oracle.
     tp.refiner.attach_tt(tp.tt);
-    if (tp.ts != null && tp.mustate != null) { tp.mustate.init(a, tp.ts); tp.mustate.attach(d, it, file); }
+    if (tp.ts != null && tp.mustate != null) { tp.mustate.init(a, tp.tt); tp.mustate.attach(d, it, file); }
     if (tp.meta != null) tp.meta.init(a);
     if (tp.issa != null) tp.issa.init(a);
     if (tp.eca != null) tp.eca.attach(tp.saturator);

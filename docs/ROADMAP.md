@@ -516,7 +516,53 @@ Measured after slice 3: full `make test` green (pfront 343/343 including
 `record_semantics`, roundtrip 854/857, conformance 291/291, fmt 713/713,
 stdlib 261/261 @ warning floor 524, abi/opt gates PASS), the subtype
 self-test 47/47, MSP probe 0/0, and the differential harness unchanged
-(pass=14 fail=0, gains intact). Remaining `TypeStore` consumers:
+(pass=14 fail=0, gains intact). The fourth slice moved the μ-type algebra. `theory_mu`'s working syntax is
+TypeTable itself now: the missing de Bruijn variable representation was added
+to TypeTable as `TY_MUVAR` (index in `length`, interned by index alone —
+sound for de Bruijn templates, whose indices are relative to their own
+binders), refused by the bridge (the engine never sees μ-terms), answered
+identity-only by the flat subtype/disjoint relations, and rendered `X<k>` by
+`write`. `MuState` holds a `TypeTable*`; contractivity, shift, substitution,
+unfolding, the coinductive `mu_subtype`, and inhabitation are rewritten over
+`TyNode`, with the constructors mapping to TypeTable builders (n-ary tuples,
+`mk_fn` arrows, flattened unions). TypeStore allocated a fresh node per
+construction while TypeTable hash-conses — which only ever strengthens the
+`a == b` identities the coinductive memo relies on. Two reconciliations came
+out of the differential. First, μ-term arrays are built with length 1: the
+TypeStore array carried no length and its emptiness treated `array(⊥)` as
+empty, which is exactly what flags `[S; n]` recursion cycles as uninhabited
+(W4250); a length-0 TypeTable array is provably inhabited (`[⊥; 0]` is the
+empty array) and would have silently disabled that detection — fixture
+`15_array_cycle` caught it. Second, primitive comparison is width-exact:
+the old prim tag merged all integer widths, so `struct A { x : i64 }` and
+`struct B { x : u32 }` counted as structurally identical; the TypeTable
+atoms distinguish them.
+
+Verified two ways. Fixture level: the μ report lines are byte-identical to
+the pre-port implementation on every μ-bearing fixture (`08_typecycle`,
+`15_array_cycle`, `95_mu`, the enum fixtures, `100_records_semantics`).
+Harness level: the differential gained a μ leg — the legacy TypeStore algebra
+is copied into `tests/harness/subtype_tt_kinds.c3` as the `hmu_*` oracle over
+its own fresh store, mirrored synthetic families are built over both stores
+(list / list′ / bool-payload / twice-unfolded, mutual recursion, non-
+contractive bodies, the uninhabited `μX.(tag × (i64 × X))` and
+`μX.(X × i64)`), and 23 decision probes must agree: contractivity, coinductive
+subtype pairs in both directions, unfold-below-and-above-μ, substitution and
+shift (including under a binder), and inhabitation. All 23 agree;
+`subtype-tt-kinds` is pass=39 fail=0 overall. One harness defect bit on the
+way: the legacy probes originally ran against the bridge's TypeStore, whose
+smart constructors return `bot_idx` once full — every degenerate probe
+answers "bot ≤ x = true" — so the oracle gets its own store.
+
+Measured after slice 4: full `make test` green (pfront 343/343, roundtrip
+854/857, conformance 291/291, fmt 713/713, stdlib 261/261 @ warning floor
+524, abi/opt gates PASS, type-store record regressions 10/0), subtype
+self-test 47/47, MSP probe 0/0. Remaining `TypeStore` consumers:
+`theory_subtype_full` (the substrate — differential oracle for the harness
+until Stage 5), the engine, the bridge. `theory_bidi`/`theory_cmtt_meta`
+were confirmed again not store consumers (bidi has its own `MTypeStore`).
+
+Remaining `TypeStore` consumers:
 `theory_subtype_full` (the substrate — its audit now has a TypeTable twin),
 `theory_mu`, `theory_bidi`, `theory_cmtt_meta` (not a store consumer), the
 bridge, and the engine.

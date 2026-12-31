@@ -34,16 +34,18 @@ module theory_mu;
 
 import pfront_lex;
 import pfront_core;
+import pfront_types;
 import theory_term;
-import theory_setops;
-import theory_subtype_full;
+import theory_subtype;
+import theory_subtype_tt;
 
 alias Tk    = pfront_lex::TokenType;
 alias Node  = pfront_core::PNode;
 alias Nk    = pfront_core::NodeKind;
 alias Arena = pfront_core::Arena;
-alias TypeStore = theory_setops::TypeStore;
-alias St = theory_setops::StKind;
+alias TypeTable = pfront_types::TypeTable;
+alias TyKind = pfront_types::TyKind;
+alias TyNode = pfront_types::TyNode;
 
 extern fn void* malloc(usz size);
 extern fn void* calloc(usz nmemb, usz size);
@@ -60,7 +62,7 @@ struct MemoPair { int l; int r; }
 
 struct MuState
 {
-    TypeStore* ts;
+    TypeTable* tt;
     Arena*     arena;
 
     // statistics
@@ -95,9 +97,9 @@ fn void MuState.attach(MuState* ms, pfront_core::DiagBag* d, pfront_core::Intern
     ms.diags = d; ms.interner = it; ms.file = file;
 }
 
-fn void MuState.init(MuState* ms, Arena* a, TypeStore* ts)
+fn void MuState.init(MuState* ms, Arena* a, TypeTable* tt)
 {
-    ms.arena = a; ms.ts = ts;
+    ms.arena = a; ms.tt = tt;
     ms.n_mu = 0; ms.n_contractive = 0; ms.n_non_contractive = 0;
     ms.n_unfold_left = 0; ms.n_unfold_right = 0; ms.n_memo_hit = 0;
     ms.n_subtype_calls = 0; ms.n_shift_steps = 0;
@@ -129,70 +131,140 @@ fn bool memo_seen(MuState* ms, int l, int r)
     return false;
 }
 
+// ── μ-terms over TypeTable ──────────────────────────────────────────────
+// The μ-algebra's working syntax is TypeTable itself: TY_MU is the binder
+// (body in args[0]; the stored bind depth is unused -- the algebra counts
+// binders syntactically), TY_MUVAR is the de Bruijn variable (index in
+// length, interned by index alone, which is sound for de Bruijn templates:
+// a node's indices are relative to its own binders, so syntactically equal
+// fragments are the same template wherever they are shared), and the
+// constructors map to their TypeTable kinds. TypeStore allocated a fresh
+// node per construction; TypeTable hash-conses, which only ever strengthens
+// the a == b identities the coinductive memo relies on. The algebra decides
+// contractivity, shift, substitution and unfolding over these nodes, and
+// hands μ-free, nominal-free terms to the TypeTable-backed set relation.
+// Arrays in μ-terms are built with length 1: the TypeStore array carried no
+// length and its emptiness treated array(⊥) as empty, which is what flags
+// [S; n] recursion cycles as uninhabited (W4250) -- a length-0 TypeTable
+// array would be provably inhabited ([⊥; 0] is the empty array) and would
+// silently disable that detection. Slices map to the same positive-length
+// atom, as the old translation did.
+fn int mu_tuple2(TypeTable* tt, int a, int b)
+{
+    int[2] k;
+    k[0] = a;
+    k[1] = b;
+    return tt.mk_tuple(&k[0], 2);
+}
+
+fn int mu_union2(TypeTable* tt, int a, int b)
+{
+    int[2] k;
+    k[0] = a < b ? a : b;
+    k[1] = a < b ? b : a;
+    return tt.mk_union(&k[0], 2);
+}
+
+fn int mu_inter2(TypeTable* tt, int a, int b)
+{
+    int[2] k;
+    k[0] = a < b ? a : b;
+    k[1] = a < b ? b : a;
+    return tt.mk_intersect(&k[0], 2);
+}
+
+fn int mu_arrow(TypeTable* tt, int domain, int ret)
+{
+    int[1] p;
+    p[0] = domain;
+    return tt.mk_fn(&p[0], 1, ret);
+}
+
+// The old fallback was theory_subtype_full::translate_type, which mapped a
+// non-recursive nominal name to an opaque atom keyed by name id. The
+// TypeTable atom is keyed by the resolved declaration instead -- same
+// distinctness, stronger identity. Unknown shapes widen to ⊤, never fail.
+fn int mu_translate_type(TypeTable* tt, Node* t, int depth)
+{
+    if (t == null || depth > 64) { return tt.t_top; }
+    int set_ty = theory_subtype::ast_type_to_tt_type(tt, t, depth);
+    if (set_ty >= 0) { return set_ty; }
+    if ((t.kind == Nk.N_TY_NAME || t.kind == Nk.N_TY_PATH) && t.resolved != null)
+    {
+        return tt.mk_named(t.resolved, t.name_id);
+    }
+    return tt.t_top;
+}
+
 // ── Contractivity check ──────────────────────────────────────────────────
 // A body is contractive iff every ST_VAR matching `bind_idx` appears under at
 // least one CONSTRUCTOR (prim/nominal/tuple/arrow/array/record).
 //
 // In De Bruijn terms for a single μ-binder the "bound variable" is index 0
 // (the innermost binder), which is what we are checking for.
-fn bool contractive_walk(TypeStore* ts, int ty, int depth, bool under_ctor, int bind_idx)
+fn bool contractive_walk(TypeTable* tt, int ty, int depth, bool under_ctor, int bind_idx)
 {
     if (ty < 0 || depth > MU_MAX_DEPTH) { return true; }
-    theory_setops::StNode* n = &ts.nodes[ty];
-    bool is_ctor = (n.kind == St.ST_PRIM || n.kind == St.ST_NOMINAL
-                    || n.kind == St.ST_TUPLE || n.kind == St.ST_ARROW
-                    || n.kind == St.ST_ARRAY || n.kind == St.ST_RECORD);
+    int root = tt.find(ty);
+    TyNode* n = &tt.nodes[root];
+    bool is_ctor = theory_subtype_tt::tt_is_prim_node(n)
+        || n.kind == TyKind.TY_NAMED
+        || n.kind == TyKind.TY_TUPLE || n.kind == TyKind.TY_FN
+        || n.kind == TyKind.TY_ARRAY || n.kind == TyKind.TY_RECORD;
     bool now_under = under_ctor || is_ctor;
     switch (n.kind)
     {
-        case St.ST_BOTTOM:
-        case St.ST_TOP:    return true;
-        case St.ST_VAR:
+        case TyKind.TY_NEVER:
+        case TyKind.TY_TOP:    return true;
+        case TyKind.TY_MUVAR:
             // If this var is the bound one, we must be under a constructor.
-            if (n.mu_var == bind_idx) { return now_under; }
+            if ((int)n.length == bind_idx) { return now_under; }
             return true;
-        case St.ST_PRIM:
-        case St.ST_NOMINAL: return true;
-        case St.ST_NEG:
-            if (n.child_count >= 1) { return contractive_walk(ts, n.children[0], depth+1, now_under, bind_idx); }
+        case TyKind.TY_NAMED: return true;
+        case TyKind.TY_NEGATION:
+            if (n.arg_count >= 1) { return contractive_walk(tt, n.args[0], depth+1, now_under, bind_idx); }
             return true;
-        case St.ST_MU:
+        case TyKind.TY_MU:
             // Nested μ: its body binds a new variable (index 0 shifts to 1).
             // Its body is under its own binder but our question is about
             // the OUTER binder (bind_idx+1 under the nested μ).
-            if (n.child_count >= 1)
+            if (n.arg_count >= 1)
             {
-                return contractive_walk(ts, n.children[0], depth+1, now_under, bind_idx + 1);
+                return contractive_walk(tt, n.args[0], depth+1, now_under, bind_idx + 1);
             }
             return true;
-        case St.ST_RECORD:
-        case St.ST_OPTION:
-            if (n.child_count >= 1) { return contractive_walk(ts, n.children[0], depth+1, true, bind_idx); }
+        case TyKind.TY_OPTION:
+            if (n.arg_count >= 1) { return contractive_walk(tt, n.args[0], depth+1, true, bind_idx); }
             return true;
+        case TyKind.TY_RECORD:
+        {
+            // args alternate (label, type): descend payloads only. (The μ-term
+            // syntax never builds records, but the guard keeps the walk total.)
+            for (usz i = 0; i + 1 < n.arg_count; i += 2)
+            {
+                if (!contractive_walk(tt, n.args[i + 1], depth+1, true, bind_idx)) { return false; }
+            }
+            return true;
+        }
         default: break;
     }
-    // UNION / INTER / TUPLE / ARROW / ARRAY: check children under current context
-    // (TUPLE/ARROW/ARRAY are themselves ctors, so children are now_under).
-    for (usz i = 0; i < n.child_count; i++)
+    // UNION / INTERSECT / TUPLE / FN / ARRAY: check children under the current
+    // context (TUPLE/FN/ARRAY are themselves ctors, so children are under one;
+    // UNION/INTERSECT are propositional connectives, not type formers).
+    for (usz i = 0; i < n.arg_count; i++)
     {
-        bool ctor_here = is_ctor || now_under;
-        // For UNION/INTER the children are NOT under a ctor (the connective
-        // isn't a type former — it's a propositional connective).
-        bool child_under = ctor_here;
-        if (n.kind == St.ST_UNION || n.kind == St.ST_INTER || n.kind == St.ST_NEG)
-        {
-            child_under = now_under;
-        }
-        if (n.kind == St.ST_TUPLE || n.kind == St.ST_ARROW || n.kind == St.ST_ARRAY
-            || n.kind == St.ST_RECORD) { child_under = true; }
-        if (!contractive_walk(ts, n.children[i], depth+1, child_under, bind_idx)) { return false; }
+        bool child_under = now_under;
+        if (n.kind == TyKind.TY_TUPLE || n.kind == TyKind.TY_FN
+            || n.kind == TyKind.TY_ARRAY) { child_under = true; }
+        if (!contractive_walk(tt, n.args[i], depth+1, child_under, bind_idx)) { return false; }
     }
     return true;
 }
 
+
 fn bool MuState.check_contractive(MuState* ms, int body)
 {
-    bool ok = contractive_walk(ms.ts, body, 0, false, 0);
+    bool ok = contractive_walk(ms.tt, body, 0, false, 0);
     if (ok) { ms.n_contractive = ms.n_contractive + 1; }
     else    { ms.n_non_contractive = ms.n_non_contractive + 1; }
     return ok;
@@ -201,173 +273,177 @@ fn bool MuState.check_contractive(MuState* ms, int body)
 // ── De Bruijn shifting ──────────────────────────────────────────────────
 // When substituting under a binder we must shift free variables by 1.
 // shift(ty, cutoff, d) adds d to every ST_VAR with index >= cutoff.
-fn int shift(TypeStore* ts, int ty, int cutoff, int d, int depth)
+fn int shift(TypeTable* tt, int ty, int cutoff, int d, int depth)
 {
     if (ty < 0 || depth > MU_MAX_DEPTH) { return ty; }
-    theory_setops::StNode* n = &ts.nodes[ty];
+    int root = tt.find(ty);
+    TyNode* n = &tt.nodes[root];
     switch (n.kind)
     {
-        case St.ST_VAR:
+        case TyKind.TY_MUVAR:
         {
-            int idx = n.mu_var;
-            if (idx >= cutoff) { return ts.mk_var(idx + d); }
+            int idx = (int)n.length;
+            if (idx >= cutoff) { return tt.mk_muv(idx + d); }
             return ty;
         }
-        case St.ST_BOTTOM:
-        case St.ST_TOP:
-        case St.ST_PRIM:
-        case St.ST_NOMINAL: return ty;
-        case St.ST_NEG:
-            if (n.child_count >= 1)
+        case TyKind.TY_NEVER:
+        case TyKind.TY_TOP:    return ty;
+        case TyKind.TY_NEGATION:
+            if (n.arg_count >= 1)
             {
-                int inner = shift(ts, n.children[0], cutoff, d, depth+1);
-                return ts.neg(inner);
+                int inner = shift(tt, n.args[0], cutoff, d, depth+1);
+                return tt.mk_negation(inner);
             }
             return ty;
-        case St.ST_MU:
+        case TyKind.TY_MU:
             // body is under a new binder: variables below cutoff stay the
             // same; the bound var is cutoff+1 inside.
-            if (n.child_count >= 1)
+            if (n.arg_count >= 1)
             {
-                int body = shift(ts, n.children[0], cutoff + 1, d, depth+1);
-                return ts.mk_mu(body);
+                int body = shift(tt, n.args[0], cutoff + 1, d, depth+1);
+                return tt.mk_mu(body, 0);
             }
             return ty;
-        default: break;
+        case TyKind.TY_UNION:
+            if (n.arg_count >= 1)
+            {
+                int acc = shift(tt, n.args[0], cutoff, d, depth+1);
+                for (usz i = 1; i < n.arg_count; i++) { acc = mu_union2(tt, acc, shift(tt, n.args[i], cutoff, d, depth+1)); }
+                return acc;
+            }
+            return ty;
+        case TyKind.TY_INTERSECT:
+            if (n.arg_count >= 1)
+            {
+                int acc = shift(tt, n.args[0], cutoff, d, depth+1);
+                for (usz i = 1; i < n.arg_count; i++) { acc = mu_inter2(tt, acc, shift(tt, n.args[i], cutoff, d, depth+1)); }
+                return acc;
+            }
+            return ty;
+        case TyKind.TY_TUPLE:
+        {
+            if (n.arg_count < 1) { return ty; }
+            int[32] kids;
+            usz m = n.arg_count < 32 ? n.arg_count : 32;
+            for (usz i = 0; i < m; i++) { kids[i] = shift(tt, n.args[i], cutoff, d, depth+1); }
+            return tt.mk_tuple(&kids[0], m);
+        }
+        case TyKind.TY_FN:
+        {
+            if (n.arg_count == 2)
+            {
+                int l = shift(tt, n.args[0], cutoff, d, depth+1);
+                int r = shift(tt, n.args[1], cutoff, d, depth+1);
+                return mu_arrow(tt, l, r);
+            }
+            return ty;
+        }
+        case TyKind.TY_ARRAY:
+            if (n.arg_count >= 1) { return tt.mk_array(shift(tt, n.args[0], cutoff, d, depth+1), 1); }
+            return ty;
+        case TyKind.TY_OPTION:
+            if (n.arg_count >= 1) { return tt.mk_option(shift(tt, n.args[0], cutoff, d, depth+1)); }
+            return ty;
+        default: return ty;
     }
-    // Compound: shift children then rebuild smartly
-    if (n.kind == St.ST_UNION && n.child_count >= 2)
-    {
-        int l = shift(ts, n.children[0], cutoff, d, depth+1);
-        int r = shift(ts, n.children[1], cutoff, d, depth+1);
-        return ts.my_union(l, r);
-    }
-    if (n.kind == St.ST_INTER && n.child_count >= 2)
-    {
-        int l = shift(ts, n.children[0], cutoff, d, depth+1);
-        int r = shift(ts, n.children[1], cutoff, d, depth+1);
-        return ts.my_inter(l, r);
-    }
-    if (n.kind == St.ST_TUPLE && n.child_count >= 2)
-    {
-        int l = shift(ts, n.children[0], cutoff, d, depth+1);
-        int r = shift(ts, n.children[1], cutoff, d, depth+1);
-        return ts.mk_binary(St.ST_TUPLE, l, r);
-    }
-    if (n.kind == St.ST_ARROW && n.child_count >= 2)
-    {
-        int l = shift(ts, n.children[0], cutoff, d, depth+1);
-        int r = shift(ts, n.children[1], cutoff, d, depth+1);
-        return ts.mk_arrow(l, r);
-    }
-    if (n.kind == St.ST_ARRAY && n.child_count >= 1)
-    {
-        int e = shift(ts, n.children[0], cutoff, d, depth+1);
-        return ts.mk_array(e);
-    }
-    if (n.kind == St.ST_OPTION && n.child_count >= 1)
-    {
-        int e = shift(ts, n.children[0], cutoff, d, depth+1);
-        return ts.mk_option(e);
-    }
-    if (n.kind == St.ST_RECORD && n.child_count >= 1)
-    {
-        int e = shift(ts, n.children[0], cutoff, d, depth+1);
-        return ts.mk_unary(St.ST_RECORD, e);
-    }
-    return ty;
 }
+
 
 // ── Substitution: subst(ty, j, s) replaces ST_VAR(j) in ty with s, and
 // decreases higher variables by 1 (closing the binder). We assume s has
 // been lifted already if substituting under a binder.
-fn int subst(TypeStore* ts, int ty, int j, int s, int depth)
+fn int subst(TypeTable* tt, int ty, int j, int s, int depth)
 {
     if (ty < 0 || depth > MU_MAX_DEPTH) { return ty; }
-    theory_setops::StNode* n = &ts.nodes[ty];
+    int root = tt.find(ty);
+    TyNode* n = &tt.nodes[root];
     switch (n.kind)
     {
-        case St.ST_VAR:
-            if (n.mu_var == j) { return s; }
-            if (n.mu_var > j) { return ts.mk_var(n.mu_var - 1); }
+        case TyKind.TY_MUVAR:
+        {
+            int idx = (int)n.length;
+            if (idx == j) { return s; }
+            if (idx > j) { return tt.mk_muv(idx - 1); }
             return ty;
-        case St.ST_BOTTOM:
-        case St.ST_TOP:
-        case St.ST_PRIM:
-        case St.ST_NOMINAL: return ty;
-        case St.ST_NEG:
-            if (n.child_count >= 1)
+        }
+        case TyKind.TY_NEVER:
+        case TyKind.TY_TOP:    return ty;
+        case TyKind.TY_NEGATION:
+            if (n.arg_count >= 1)
             {
-                int inner = subst(ts, n.children[0], j, s, depth+1);
-                return ts.neg(inner);
+                int inner = subst(tt, n.args[0], j, s, depth+1);
+                return tt.mk_negation(inner);
             }
             return ty;
-        case St.ST_MU:
-            if (n.child_count >= 1)
+        case TyKind.TY_MU:
+            if (n.arg_count >= 1)
             {
                 // under a binder: shift s up by 1, substitute body with j+1
-                int s_shifted = shift(ts, s, 0, 1, 0);
-                int body = subst(ts, n.children[0], j + 1, s_shifted, depth+1);
-                return ts.mk_mu(body);
+                int s_shifted = shift(tt, s, 0, 1, 0);
+                int body = subst(tt, n.args[0], j + 1, s_shifted, depth+1);
+                return tt.mk_mu(body, 0);
             }
             return ty;
-        default: break;
+        case TyKind.TY_UNION:
+            if (n.arg_count >= 1)
+            {
+                int acc = subst(tt, n.args[0], j, s, depth+1);
+                for (usz i = 1; i < n.arg_count; i++) { acc = mu_union2(tt, acc, subst(tt, n.args[i], j, s, depth+1)); }
+                return acc;
+            }
+            return ty;
+        case TyKind.TY_INTERSECT:
+            if (n.arg_count >= 1)
+            {
+                int acc = subst(tt, n.args[0], j, s, depth+1);
+                for (usz i = 1; i < n.arg_count; i++) { acc = mu_inter2(tt, acc, subst(tt, n.args[i], j, s, depth+1)); }
+                return acc;
+            }
+            return ty;
+        case TyKind.TY_TUPLE:
+        {
+            if (n.arg_count < 1) { return ty; }
+            int[32] kids;
+            usz m = n.arg_count < 32 ? n.arg_count : 32;
+            for (usz i = 0; i < m; i++) { kids[i] = subst(tt, n.args[i], j, s, depth+1); }
+            return tt.mk_tuple(&kids[0], m);
+        }
+        case TyKind.TY_FN:
+        {
+            if (n.arg_count == 2)
+            {
+                int l = subst(tt, n.args[0], j, s, depth+1);
+                int r = subst(tt, n.args[1], j, s, depth+1);
+                return mu_arrow(tt, l, r);
+            }
+            return ty;
+        }
+        case TyKind.TY_ARRAY:
+            if (n.arg_count >= 1) { return tt.mk_array(subst(tt, n.args[0], j, s, depth+1), 1); }
+            return ty;
+        case TyKind.TY_OPTION:
+            // `*T` / `&T` translate to an option: the recursion of every
+            // pointer-linked structure lives under it, so it must be substituted
+            if (n.arg_count >= 1) { return tt.mk_option(subst(tt, n.args[0], j, s, depth+1)); }
+            return ty;
+        default: return ty;
     }
-    if (n.kind == St.ST_UNION && n.child_count >= 2)
-    {
-        int l = subst(ts, n.children[0], j, s, depth+1);
-        int r = subst(ts, n.children[1], j, s, depth+1);
-        return ts.my_union(l, r);
-    }
-    if (n.kind == St.ST_INTER && n.child_count >= 2)
-    {
-        int l = subst(ts, n.children[0], j, s, depth+1);
-        int r = subst(ts, n.children[1], j, s, depth+1);
-        return ts.my_inter(l, r);
-    }
-    if (n.kind == St.ST_TUPLE && n.child_count >= 2)
-    {
-        int l = subst(ts, n.children[0], j, s, depth+1);
-        int r = subst(ts, n.children[1], j, s, depth+1);
-        return ts.mk_binary(St.ST_TUPLE, l, r);
-    }
-    if (n.kind == St.ST_ARROW && n.child_count >= 2)
-    {
-        int l = subst(ts, n.children[0], j, s, depth+1);
-        int r = subst(ts, n.children[1], j, s, depth+1);
-        return ts.mk_arrow(l, r);
-    }
-    if (n.kind == St.ST_ARRAY && n.child_count >= 1)
-    {
-        int e = subst(ts, n.children[0], j, s, depth+1);
-        return ts.mk_array(e);
-    }
-    if (n.kind == St.ST_OPTION && n.child_count >= 1)
-    {
-        // `*T` / `&T` translate to an option: the recursion of every
-        // pointer-linked structure lives under it, so it must be substituted
-        int e = subst(ts, n.children[0], j, s, depth+1);
-        return ts.mk_option(e);
-    }
-    if (n.kind == St.ST_RECORD && n.child_count >= 1)
-    {
-        int e = subst(ts, n.children[0], j, s, depth+1);
-        return ts.mk_unary(St.ST_RECORD, e);
-    }
-    return ty;
 }
+
 
 // One-step unfold: μα.t → t[μα.t/0]
 fn int MuState.unfold_once(MuState* ms, int mu_idx)
 {
     if (mu_idx < 0) { return mu_idx; }
-    theory_setops::StNode* n = &ms.ts.nodes[mu_idx];
-    if (n.kind != St.ST_MU || n.child_count < 1) { return mu_idx; }
-    int body = n.children[0];
-    int r = subst(ms.ts, body, 0, mu_idx, 0);
+    int root = ms.tt.find(mu_idx);
+    TyNode* n = &ms.tt.nodes[root];
+    if (n.kind != TyKind.TY_MU || n.arg_count < 1) { return mu_idx; }
+    int body = n.args[0];
+    int r = subst(ms.tt, body, 0, mu_idx, 0);
     ms.n_unfold_left = ms.n_unfold_left + 1;
     return r;
 }
+
 
 // ── Coinductive subtyping with μ ────────────────────────────────────────
 // Brandt–Henglein style: the pair (a, b) is ASSUMED while its unfolding is
@@ -385,88 +461,100 @@ fn int MuState.unfold_once(MuState* ms, int mu_idx)
 // Anything without a μ inside on either side is handed to the FCB
 // set-theoretic decision procedure (theory_subtype_full), which is exact
 // for finite types.
-fn bool has_mu(TypeStore* ts, int ty, int depth)
+fn bool has_mu(TypeTable* tt, int ty, int depth)
 {
     if (ty < 0 || depth > MU_MAX_DEPTH) { return false; }
-    theory_setops::StNode* n = &ts.nodes[ty];
-    // nominal atoms too: the set-theoretic layer compares them by node id,
-    // not by name, so they must be handled here
-    if (n.kind == St.ST_MU || n.kind == St.ST_VAR || n.kind == St.ST_NOMINAL) { return true; }
-    for (usz i = 0; i < n.child_count; i++) { if (has_mu(ts, n.children[i], depth + 1)) { return true; } }
+    int root = tt.find(ty);
+    TyNode* n = &tt.nodes[root];
+    // nominal atoms too: the set-theoretic layer compares them by declaration,
+    // so they must be handled by the structural algebra
+    if (n.kind == TyKind.TY_MU || n.kind == TyKind.TY_MUVAR || n.kind == TyKind.TY_NAMED) { return true; }
+    for (usz i = 0; i < n.arg_count; i++) { if (has_mu(tt, n.args[i], depth + 1)) { return true; } }
     return false;
 }
+
 
 fn bool mu_subtype(MuState* ms, int a, int b, int depth)
 {
     ms.n_subtype_calls = ms.n_subtype_calls + 1;
     if (ms.budget <= 0) { return true; }   // fail-open: untyped Pride
     if (depth > MU_MAX_DEPTH) { return true; }
-    TypeStore* ts = ms.ts;
+    TypeTable* tt = ms.tt;
     if (a == b) { return true; }
-    if (a == ts.bot_idx || b == ts.top_idx) { return true; }
-    if (a == ts.top_idx || b == ts.bot_idx) { return false; }
-    theory_setops::StNode* na = &ts.nodes[a];
-    theory_setops::StNode* nb = &ts.nodes[b];
-    if (na.kind == St.ST_BOTTOM) { return true; }
-    if (nb.kind == St.ST_TOP) { return true; }
+    if (a == tt.t_never || b == tt.t_top) { return true; }
+    if (a == tt.t_top || b == tt.t_never) { return false; }
+    int ra = tt.find(a);
+    int rb = tt.find(b);
+    TyNode* na = &tt.nodes[ra];
+    TyNode* nb = &tt.nodes[rb];
+    if (na.kind == TyKind.TY_NEVER) { return true; }
+    if (nb.kind == TyKind.TY_TOP) { return true; }
     // Coinduction: if we are already assuming a ≤ b, answer yes.
     if (memo_seen(ms, a, b)) { return true; }
-    if (na.kind == St.ST_MU)
+    if (na.kind == TyKind.TY_MU)
     {
         int ua = ms.unfold_once(a);
         ms.budget = ms.budget - 1;
         return mu_subtype(ms, ua, b, depth + 1);
     }
-    if (nb.kind == St.ST_MU)
+    if (nb.kind == TyKind.TY_MU)
     {
         int ub = ms.unfold_once(b);
         ms.n_unfold_right = ms.n_unfold_right + 1;
         ms.budget = ms.budget - 1;
         return mu_subtype(ms, a, ub, depth + 1);
     }
-    if (na.kind == St.ST_UNION)
+    if (na.kind == TyKind.TY_UNION)
     {
-        for (usz i = 0; i < na.child_count; i++) { if (na.children[i] >= 0 && !mu_subtype(ms, na.children[i], b, depth + 1)) { return false; } }
+        for (usz i = 0; i < na.arg_count; i++) { if (na.args[i] >= 0 && !mu_subtype(ms, na.args[i], b, depth + 1)) { return false; } }
         return true;
     }
-    if (nb.kind == St.ST_UNION)
+    if (nb.kind == TyKind.TY_UNION)
     {
-        for (usz i = 0; i < nb.child_count; i++) { if (nb.children[i] >= 0 && mu_subtype(ms, a, nb.children[i], depth + 1)) { return true; } }
+        for (usz i = 0; i < nb.arg_count; i++) { if (nb.args[i] >= 0 && mu_subtype(ms, a, nb.args[i], depth + 1)) { return true; } }
         return false;
     }
-    if (na.kind == St.ST_NOMINAL && nb.kind == St.ST_NOMINAL) { return na.name_id == nb.name_id; }
-    if (na.kind == St.ST_PRIM && nb.kind == St.ST_PRIM) { return na.prim == nb.prim; }
-    if (!has_mu(ts, a, 0) && !has_mu(ts, b, 0)) { return theory_subtype_full::semantic_subtype(ts, a, b); }
+    if (na.kind == TyKind.TY_NAMED && nb.kind == TyKind.TY_NAMED) { return na.name_id == nb.name_id; }
+    if (theory_subtype_tt::tt_is_prim_node(na) && theory_subtype_tt::tt_is_prim_node(nb))
+    {
+        // Same primitive = same interned node (caught by a == b above), so two
+        // distinct primitive nodes differ in kind, width, or signedness. The
+        // TypeStore original compared a width-free prim tag and called two
+        // different int widths equal; the TypeTable atoms are width-exact.
+        return na.kind == nb.kind && na.bits == nb.bits && na.is_signed == nb.is_signed;
+    }
+    if (!has_mu(tt, a, 0) && !has_mu(tt, b, 0)) { return theory_subtype_tt::tt_semantic_subtype(tt, a, b); }
     if (na.kind != nb.kind) { return false; }
     switch (na.kind)
     {
-        case St.ST_PRIM:    return na.prim == nb.prim;
-        case St.ST_NOMINAL: return na.name_id == nb.name_id;
-        case St.ST_VAR:     return na.mu_var == nb.mu_var;
-        case St.ST_TUPLE:
-        case St.ST_OPTION:
-        case St.ST_ARRAY:
-        case St.ST_INTER:
-            if (na.child_count != nb.child_count) { return false; }
-            for (usz i = 0; i < na.child_count; i++) { if (!mu_subtype(ms, na.children[i], nb.children[i], depth + 1)) { return false; } }
+        case TyKind.TY_MUVAR:   return (int)na.length == (int)nb.length;
+        case TyKind.TY_TUPLE:
+        case TyKind.TY_OPTION:
+        case TyKind.TY_ARRAY:
+        case TyKind.TY_INTERSECT:
+            if (na.arg_count != nb.arg_count) { return false; }
+            for (usz i = 0; i < na.arg_count; i++) { if (!mu_subtype(ms, na.args[i], nb.args[i], depth + 1)) { return false; } }
             return true;
-        case St.ST_ARROW:
-            if (na.child_count < 2 || nb.child_count < 2) { return false; }
-            return mu_subtype(ms, nb.children[0], na.children[0], depth + 1) && mu_subtype(ms, na.children[1], nb.children[1], depth + 1);
-        case St.ST_NEG:
-            if (na.child_count < 1 || nb.child_count < 1) { return false; }
-            return mu_subtype(ms, nb.children[0], na.children[0], depth + 1);
+        case TyKind.TY_FN:
+            if (na.arg_count != nb.arg_count || na.arg_count < 2) { return false; }
+            if (!mu_subtype(ms, nb.args[0], na.args[0], depth + 1)) { return false; }
+            for (usz i = 1; i < na.arg_count; i++) { if (!mu_subtype(ms, na.args[i], nb.args[i], depth + 1)) { return false; } }
+            return true;
+        case TyKind.TY_NEGATION:
+            if (na.arg_count < 1 || nb.arg_count < 1) { return false; }
+            return mu_subtype(ms, nb.args[0], na.args[0], depth + 1);
         default:
             return false;
     }
 }
+
 
 // ═══════════════════════════════════════════════════════════════════════
 // From Pride's nominal declarations to μ-types
 // ───────────────────────────────────────────────────────────────────────
 // Every recursive type declaration (struct / union / enum / newtype, found
 // by a bounded cycle search over resolved type names) is translated to a
-// closed μ-type in the TypeStore:
+// closed μ-type in the TypeTable:
 //
 //     struct S { f1 : T1; …; fn : Tn }   ⟼  μS. (⟦T1⟧ × … × ⟦Tn⟧)
 //     enum   E | V1(P…) | V2 …           ⟼  μE. (V1 × ⟦P⟧…) ∨ (V2 …) ∨ …
@@ -569,43 +657,47 @@ fn bool reaches_ty(Node* ty, Node* root, Node** stack, int sp, int depth)
 // translate a type expression; `stack` holds the decls whose μ-binders are open
 fn int MuState.tr(MuState* ms, Node* ty, Node** stack, int sp, int depth)
 {
-    TypeStore* ts = ms.ts;
-    if (ty == null || depth > MU_MAX_DEPTH) { return ts.top_idx; }
+    TypeTable* tt = ms.tt;
+    if (ty == null || depth > MU_MAX_DEPTH) { return tt.t_top; }
     switch (ty.kind)
     {
         case Nk.N_TY_PTR:
         case Nk.N_TY_REF:
         {
-            int inner = ty.child_count > 0 ? ms.tr(ty.children[0], stack, sp, depth + 1) : ts.top_idx;
-            return ts.mk_option(inner);
+            int inner = ty.child_count > 0 ? ms.tr(ty.children[0], stack, sp, depth + 1) : tt.t_top;
+            return tt.mk_option(inner);
         }
         case Nk.N_TY_ARRAY:
         case Nk.N_TY_SLICE:
-            return ts.mk_array(ty.child_count > 0 ? ms.tr(ty.children[0], stack, sp, depth + 1) : ts.top_idx);
+            // Positive-length sequence: see the length note below.
+            return tt.mk_array(ty.child_count > 0 ? ms.tr(ty.children[0], stack, sp, depth + 1) : tt.t_top, 1);
         case Nk.N_TY_TUPLE:
         {
-            int cur = ts.mk_prim(theory_setops::PrimTag.PRIM_UNIT);
-            for (usz i = 0; i < ty.child_count; i++)
+            int[32] kids;
+            usz n = 0;
+            for (usz i = 0; i < ty.child_count && n < 32; i++)
             {
-                int c = ms.tr(ty.children[i], stack, sp, depth + 1);
-                cur = i == 0 ? c : ts.mk_binary(St.ST_TUPLE, cur, c);
+                kids[n] = ms.tr(ty.children[i], stack, sp, depth + 1);
+                n = n + 1;
             }
-            return cur;
+            if (n == 0) { return tt.t_unit; }
+            if (n == 1) { return kids[0]; }
+            return tt.mk_tuple(&kids[0], n);
         }
         case Nk.N_TY_FN:
         {
             usz last = ty.child_count > 0 ? ty.child_count - 1 : 0;
-            int args = ts.top_idx;
+            int[16] params;
             usz seen = 0;
-            for (usz i = 0; i < last; i++)
+            for (usz i = 0; i < last && seen < 16; i++)
             {
                 if (ty.children[i] == null || ty.children[i].kind == Nk.N_TY_EFFECT_ROW) { continue; }
-                int a = ms.tr(ty.children[i], stack, sp, depth + 1);
-                args = seen == 0 ? a : ts.mk_binary(St.ST_TUPLE, args, a);
+                params[seen] = ms.tr(ty.children[i], stack, sp, depth + 1);
                 seen = seen + 1;
             }
-            int ret = ty.child_count > 0 ? ms.tr(ty.children[last], stack, sp, depth + 1) : ts.top_idx;
-            return ts.mk_arrow(args, ret);
+            int ret = ty.child_count > 0 ? ms.tr(ty.children[last], stack, sp, depth + 1) : tt.t_top;
+            if (seen == 0) { return mu_arrow(tt, tt.t_top, ret); }
+            return tt.mk_fn(&params[0], seen, ret);
         }
         case Nk.N_TY_NAME:
         case Nk.N_TY_PATH:
@@ -616,34 +708,38 @@ fn int MuState.tr(MuState* ms, Node* ty, Node** stack, int sp, int depth)
             {
                 for (int i = sp - 1; i >= 0; i = i - 1)
                 {
-                    if (stack[i] == t) { return ts.mk_var(sp - 1 - i); }
+                    if (stack[i] == t) { return tt.mk_muv(sp - 1 - i); }
                 }
                 return ms.tr_decl(t, stack, sp, depth + 1);
             }
-            if (t != null && t.kind == Nk.N_DECL_TYPEPARAM) { return ts.top_idx; }
-            return theory_subtype_full::translate_type(ts, ty, depth + 1);
+            if (t != null && t.kind == Nk.N_DECL_TYPEPARAM) { return tt.t_top; }
+            return mu_translate_type(tt, ty, depth + 1);
         }
         default:
-            return theory_subtype_full::translate_type(ts, ty, depth + 1);
+            return mu_translate_type(tt, ty, depth + 1);
     }
 }
+
 
 // body of a declaration under a fresh μ-binder for it
 fn int MuState.tr_decl(MuState* ms, Node* d, Node** stack, int sp, int depth)
 {
-    TypeStore* ts = ms.ts;
-    if (sp >= MU_MAX_STACK || depth > MU_MAX_DEPTH) { return ts.top_idx; }
+    TypeTable* tt = ms.tt;
+    if (sp >= MU_MAX_STACK || depth > MU_MAX_DEPTH) { return tt.t_top; }
     stack[sp] = d;
     int nsp = sp + 1;
-    int body = ts.top_idx;
+    int body = tt.t_top;
     if (d.kind == Nk.N_DECL_ENUM)
     {
-        body = ts.bot_idx;
+        body = tt.t_never;
         for (usz i = 0; i < d.child_count; i++)
         {
             Node* v = d.children[i];
             if (v == null || v.kind != Nk.N_DECL_VARIANT) { continue; }
-            int vt = ts.mk_nominal(v.name_id);
+            // Variant tags stay nominal atoms keyed by the variant's
+            // declaration, so two enums are equal only when shapes AND
+            // constructor names agree.
+            int vt = tt.mk_named(v, v.name_id);
             for (usz j = 0; j < v.child_count; j++)
             {
                 Node* pay = v.children[j];
@@ -651,14 +747,14 @@ fn int MuState.tr_decl(MuState* ms, Node* d, Node** stack, int sp, int depth)
                 int pt = -1;
                 if (pfront_core::is_type(pay.kind)) { pt = ms.tr(pay, stack, nsp, depth + 1); }
                 else if (pay.kind == Nk.N_DECL_FIELD && pay.type_ann != null) { pt = ms.tr(pay.type_ann, stack, nsp, depth + 1); }
-                if (pt >= 0) { vt = ts.mk_binary(St.ST_TUPLE, vt, pt); }
+                if (pt >= 0) { vt = mu_tuple2(tt, vt, pt); }
             }
-            body = ts.my_union(body, vt);
+            body = mu_union2(tt, body, vt);
         }
     }
     else if (d.kind == Nk.N_DECL_NEWTYPE)
     {
-        body = d.type_ann != null ? ms.tr(d.type_ann, stack, nsp, depth + 1) : ts.top_idx;
+        body = d.type_ann != null ? ms.tr(d.type_ann, stack, nsp, depth + 1) : tt.t_top;
     }
     else
     {
@@ -666,32 +762,35 @@ fn int MuState.tr_decl(MuState* ms, Node* d, Node** stack, int sp, int depth)
         // inhabitation and shape comparison the field list is what matters;
         // we take the union of its fields' types)
         bool is_union = d.kind == Nk.N_DECL_UNION;
-        body = is_union ? ts.bot_idx : ts.mk_prim(theory_setops::PrimTag.PRIM_UNIT);
+        body = is_union ? tt.t_never : tt.t_unit;
         usz seen = 0;
         for (usz i = 0; i < d.child_count; i++)
         {
             Node* f = d.children[i];
             if (f == null || f.kind != Nk.N_DECL_FIELD || f.type_ann == null) { continue; }
             int ft = ms.tr(f.type_ann, stack, nsp, depth + 1);
-            if (is_union) { body = ts.my_union(body, ft); }
-            else { body = seen == 0 ? ft : ts.mk_binary(St.ST_TUPLE, body, ft); }
+            if (is_union) { body = mu_union2(tt, body, ft); }
+            else { body = seen == 0 ? ft : mu_tuple2(tt, body, ft); }
             seen = seen + 1;
         }
     }
     // only wrap in μ when the body actually uses the binder
-    if (uses_var(ts, body, 0, 0)) { return ts.mk_mu(body); }
+    if (uses_var(tt, body, 0, 0)) { return tt.mk_mu(body, 0); }
     return body;
 }
 
-fn bool uses_var(TypeStore* ts, int ty, int idx, int depth)
+
+fn bool uses_var(TypeTable* tt, int ty, int idx, int depth)
 {
     if (ty < 0 || depth > MU_MAX_DEPTH) { return false; }
-    theory_setops::StNode* n = &ts.nodes[ty];
-    if (n.kind == St.ST_VAR) { return n.mu_var == idx; }
-    int inner = n.kind == St.ST_MU ? idx + 1 : idx;
-    for (usz i = 0; i < n.child_count; i++) { if (uses_var(ts, n.children[i], inner, depth + 1)) { return true; } }
+    int root = tt.find(ty);
+    TyNode* n = &tt.nodes[root];
+    if (n.kind == TyKind.TY_MUVAR) { return (int)n.length == idx; }
+    int inner = n.kind == TyKind.TY_MU ? idx + 1 : idx;
+    for (usz i = 0; i < n.arg_count; i++) { if (uses_var(tt, n.args[i], inner, depth + 1)) { return true; } }
     return false;
 }
+
 
 // ── Inhabitation: least fixpoint reading ────────────────────────────────
 // μX.B is inhabited by a finite value iff B[X := ∅] is non-empty (one
@@ -700,32 +799,54 @@ fn bool uses_var(TypeStore* ts, int ty, int idx, int depth)
 // same substitution (their own variables are shifted by subst).
 // a function value can always be written down (a closure), whatever its
 // domain says: for the inhabitation question arrows are just "some value"
-fn int erase_arrows(TypeStore* ts, int ty, int depth)
+fn int erase_arrows(TypeTable* tt, int ty, int depth)
 {
     if (ty < 0 || depth > MU_MAX_DEPTH) { return ty; }
-    theory_setops::StNode* n = &ts.nodes[ty];
+    int root = tt.find(ty);
+    TyNode* n = &tt.nodes[root];
     switch (n.kind)
     {
-        case St.ST_ARROW: return ts.mk_prim(theory_setops::PrimTag.PRIM_UNIT);
-        case St.ST_TUPLE: case St.ST_UNION: case St.ST_INTER:
-            if (n.child_count >= 2) { return ts.mk_binary(n.kind, erase_arrows(ts, n.children[0], depth + 1), erase_arrows(ts, n.children[1], depth + 1)); }
+        case TyKind.TY_FN: return tt.t_unit;
+        case TyKind.TY_TUPLE:
+        case TyKind.TY_UNION:
+        case TyKind.TY_INTERSECT:
+        {
+            if (n.arg_count < 2 || n.arg_count > 32) { return ty; }
+            int[32] kids;
+            for (usz i = 0; i < n.arg_count; i++) { kids[i] = erase_arrows(tt, n.args[i], depth + 1); }
+            if (n.kind == TyKind.TY_TUPLE) { return tt.mk_tuple(&kids[0], n.arg_count); }
+            if (n.kind == TyKind.TY_UNION) { return tt.mk_union(&kids[0], n.arg_count); }
+            return tt.mk_intersect(&kids[0], n.arg_count);
+        }
+        case TyKind.TY_OPTION:
+            if (n.arg_count >= 1) { return tt.mk_option(erase_arrows(tt, n.args[0], depth + 1)); }
             return ty;
-        case St.ST_OPTION: case St.ST_ARRAY: case St.ST_MU: case St.ST_NEG:
-            if (n.child_count >= 1) { return ts.mk_unary(n.kind, erase_arrows(ts, n.children[0], depth + 1)); }
+        case TyKind.TY_ARRAY:
+            if (n.arg_count >= 1) { return tt.mk_array(erase_arrows(tt, n.args[0], depth + 1), 1); }
+            return ty;
+        case TyKind.TY_MU:
+            if (n.arg_count >= 1) { return tt.mk_mu(erase_arrows(tt, n.args[0], depth + 1), 0); }
+            return ty;
+        case TyKind.TY_NEGATION:
+            if (n.arg_count >= 1) { return tt.mk_negation(erase_arrows(tt, n.args[0], depth + 1)); }
             return ty;
         default: return ty;
     }
 }
 
+
 fn bool MuState.inhabited(MuState* ms, int mu_ty)
 {
-    TypeStore* ts = ms.ts;
-    theory_setops::StNode* n = &ts.nodes[mu_ty];
-    if (n.kind != St.ST_MU || n.child_count < 1) { return true; }
-    int base = subst(ts, erase_arrows(ts, n.children[0], 0), 0, ts.bot_idx, 0);
-    int d = theory_setops::st_dnf(ts, base);
-    return !theory_subtype_full::is_empty(ts, d, 0);
+    TypeTable* tt = ms.tt;
+    int root = tt.find(mu_ty);
+    TyNode* n = &tt.nodes[root];
+    if (n.kind != TyKind.TY_MU || n.arg_count < 1) { return true; }
+    int base = subst(tt, erase_arrows(tt, n.args[0], 0), 0, tt.t_never, 0);
+    // The TypeStore original normalised base to DNF first (st_dnf); the
+    // TypeTable-backed emptiness decision walks unions/intersections directly.
+    return !theory_subtype_tt::tt_is_empty(tt, base);
 }
+
 
 // ── Driver over the AST ─────────────────────────────────────────────────
 fn void MuState.collect(MuState* ms, Node* n, int depth)
@@ -755,7 +876,7 @@ fn char* MuState.name(MuState* ms, uint id)
 fn void MuState.scan_ast(MuState* ms, Node* root, int depth)
 {
     (void)depth;
-    if (root == null || ms.ts == null) { return; }
+    if (root == null || ms.tt == null) { return; }
     ms.collect(root, 0);
     Node*[MU_MAX_STACK] stack;
     // 1. which declarations are recursive?
@@ -766,10 +887,10 @@ fn void MuState.scan_ast(MuState* ms, Node* root, int depth)
         if (!md.recursive) { continue; }
         ms.n_mu = ms.n_mu + 1;
         md.ty = ms.tr_decl(md.decl, &stack[0], 0, 0);
-        theory_setops::StNode* tn = &ms.ts.nodes[md.ty];
-        if (tn.kind == St.ST_MU)
+        TyNode* tn = &ms.tt.nodes[ms.tt.find(md.ty)];
+        if (tn.kind == TyKind.TY_MU)
         {
-            md.contractive = ms.check_contractive(tn.children[0]);
+            md.contractive = ms.check_contractive(tn.args[0]);
             md.inhabited = ms.inhabited(md.ty);
         }
         else
@@ -841,5 +962,5 @@ fn void MuState.destroy(MuState* ms)
 {
     if (ms.memo != null) { free((void*)ms.memo); ms.memo = null; }
     if (ms.mdecls != null) { free((void*)ms.mdecls); ms.mdecls = null; }
-    ms.ts = null; ms.arena = null;
+    ms.tt = null; ms.arena = null;
 }
