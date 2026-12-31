@@ -627,6 +627,35 @@ experiments 14/14), self-test 49/49, `subtype-tt-kinds` pass=33 fail=0
 (8,513-pair flat differential + 23 pinned μ checks). No `TypeStore` consumers
 remain.
 
+*Taken from the parent branch (`arena/38f62d5f-pridec`, tip `22623c7`).* The
+parent carries the same campaign on a parallel line — it kept the engine where
+Stage 5 here deletes it — so only two of its changes were portable, and both
+were taken:
+
+- The printer fixes (`78bd29f`): a function-typed parameter keeps its own
+  parentheses (`(i64 -> () ! [IO]) -> ()`), the arrow spelling closes its
+  parameter group when a row is present, a clause-body `let` prints as the
+  declaration it is, and a function-typed `let` annotation is parenthesised
+  (a bare row-bearing annotation is E1050 on reparse). Round trip went
+  854/857 → **857/857** (fixtures 157, 158, 161) and the floor rose to 857.
+- Errors are never hidden by the diagnostic render cap (`3f00c2e`): a late
+  error — E3800 taking a warning's slot on a full buffer — must print; only
+  non-errors are suppressed.
+
+Deliberately not taken, with reasons: the parent's μ decision machinery
+(`TY_BOUND`, `CK_MU`, the coinductive assumption stack in `tt_conj_le`) and
+its option mixed-clause rewrites (`t? ∩ P = t ∩ P`,
+`option(A ∪ B) ≐ option(A) ∪ option(B)`). The μ machinery conflicts with this
+line's design — μ decisions live in `theory_mu`'s algebra over `TY_MUVAR`, and
+the self-test and harness pin the procedure's μ verdicts as honestly unknown;
+adopting it would invalidate those pins for a partial decision procedure (the
+parent documents μ equality as incomplete). The option rewrites are precision
+only — this procedure's option cover logic is already sound (it marks unknown
+rather than manufacturing a witness, the exact bug the parent's differential
+caught in its engine) — and none of the corpus needs them; they can be ported
+later if a fixture wants the extra decisions. The parent's engine and bridge
+fixes have no destination here: both modules are deleted.
+
 *Landed: `theory_subtype_engine` → `ObligationSet.solve_subtype`.*
 `pfront/pfront_subtypebridge.c3` (352 lines) translates `TypeTable` ids into
 `theory_setops::TypeStore` and asks `theory_subtype_engine::Engine.decide_le`.

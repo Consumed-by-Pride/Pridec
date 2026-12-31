@@ -436,7 +436,13 @@ fn void print_caret_row(SourceFile* f, usz line, uint col, uint width)
 
 fn void Renderer.render(Renderer* r, pfront_core::Diag* d, Span sp)
 {
-    if (r.rendered >= r.max_render) { r.suppressed = r.suppressed + 1; return; }
+    // Errors are never hidden by the warning cap: a late error (for example E3800,
+    // which takes a warning's slot when the diagnostic buffer is full) must print.
+    if (r.rendered >= r.max_render && d.sev != pfront_core::Severity.SEV_ERROR)
+    {
+        r.suppressed = r.suppressed + 1;
+        return;
+    }
     r.rendered = r.rendered + 1;
 
     char* sev = pfront_core::sev_name(d.sev);
