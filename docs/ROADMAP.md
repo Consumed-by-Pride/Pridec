@@ -451,6 +451,21 @@ full `make test` green (pfront 343/343, roundtrip 854/857, conformance 291/291,
 fmt 713/713, stdlib 261/261 @ warning floor 524, abi/opt gates PASS, AIR4
 839/839).
 
+Item 4 (move the remaining engine modules onto `TypeTable`) has started with
+the thinnest consumer. `MatchRefiner` in `theory_subtype.c3` -- the advisory
+W3291/W3292 emptiness hints -- keeps the engine as its primary oracle and now
+consults `tt_subtype` only where the engine is silent: queries its translation
+cannot represent (pointer and reference atoms, which `TypeStore` has no node
+for) or answers unknown. A new `ast_type_to_tt_type` translates the same AST
+fragment the engine's `ast_type_to_set_type` does, plus pointer/reference
+atoms; the engine's query counts and verdicts are untouched. Verified:
+fixture `107_uninhabited_let` byte-for-byte in its diagnostics, a probe proves
+`*i32 ∩ ¬*i32` empty through the procedure where the engine stays silent, and
+`*i32 ∩ i32` correctly remains unrefuted. Remaining `TypeStore` consumers:
+`theory_mu`, `theory_records`, `theory_bidi`, `theory_cmtt_meta` (the μ-type
+algebra, the record lattice, the bidirectional checker, CMTT meta-variables),
+plus the bridge itself, which Stage 4 deletes.
+
 *Landed: `theory_subtype_engine` → `ObligationSet.solve_subtype`.*
 `pfront/pfront_subtypebridge.c3` (352 lines) translates `TypeTable` ids into
 `theory_setops::TypeStore` and asks `theory_subtype_engine::Engine.decide_le`.
