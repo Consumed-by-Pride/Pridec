@@ -1,4 +1,4 @@
--- By-value scalar parameters (pub aggregates) and scalar locals. Each
+-- By-value scalar parameters (non-pub aggregates) and scalar locals. Each
 -- function below pins one rule: scalarized ones have no slot in their body
 -- or at their call sites; the rest keep the pointer convention.
 struct Vec2
@@ -19,12 +19,16 @@ struct Outer
   n : i64
 
 -- scalarized: two i64 fields read only through `p.field`
-pub fn dot : (Vec2, Vec2) -> i64
+fn dot : (Vec2, Vec2) -> i64
   | (a, b) -> a.x * b.x + a.y * b.y
 
 -- scalarized: bool and f64 fields travel as their own scalars
-pub fn scaled : (Mixed) -> f64
+fn scaled : (Mixed) -> f64
   | (m) -> if m.flag then m.scale * 2.0 else m.scale
+
+-- NOT scalarized: pub signature keeps the pointer (published ABI)
+pub fn pdot : (Vec2, Vec2) -> i64
+  | (a, b) -> a.x * b.x + a.y * b.y
 
 -- NOT scalarized: the whole parameter is returned (needs its slot)
 pub fn echo : (Vec2) -> Vec2

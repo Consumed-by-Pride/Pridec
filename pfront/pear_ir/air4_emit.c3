@@ -1362,7 +1362,7 @@ struct FnEnt
     bool ext;         // signature-only `extern def` import
     bool ext_line;    // its AIR declaration line has been queued
     bool variadic;    // `...` after the fixed prefix — extra args are legal
-    // By-value scalar parameters (pub aggregates): param k travels as one
+    // By-value scalar parameters (non-pub aggregates): param k travels as one
     // scalar parameter per field instead of a slot pointer. scal_bind[k] is
     // the clause binder the body names the parameter by.
     bool[MAX_PARAMS] scal;
@@ -13860,14 +13860,15 @@ fn void emit_clauses(Ctx* c, Node* fn_decl, int idx, Dest d)
     region_pop(c);
 }
 
-// ── By-value scalar parameters (pub aggregates) ───────────────────────────
-// A `pub` function's aggregate parameter whose fields are all scalar travels
+// ── By-value scalar parameters (non-pub aggregates) ───────────────────────
+// A non-`pub` function's aggregate parameter whose fields are all scalar travels
 // as one AIR parameter per field instead of a slot pointer. The callee names
 // its fields directly; a call passes a struct literal's field values as they
 // are, and otherwise loads each field from the caller's slot.
 //
 // Eligibility is decided on the whole program, so every use is known:
-//   - the function is `pub`, a single clause, non-generic, not extern,
+//   - the function is not `pub` (the published ABI keeps `ptr`), a single
+//     clause, non-generic, not extern,
 //     not effectful, not variadic, not tail self-recursive;
 //   - the parameter is named by a plain binder and its layout has 1..4
 //     scalar fields;
@@ -13899,7 +13900,9 @@ fn bool sc_has_typeparams(Node* decl)
 fn bool sc_fields_ok(AggInfo* ai)
 {
     if (ai == null || ai.arr || ai.n < 1 || ai.n > SC_MAX_FIELDS) { return false; }
-    if (ai.decl != null && ai.decl.kind != Nk.N_DECL_STRUCT) { return false; }
+    // Named structs only: slices, strs and tuples are synthetic layouts with
+    // no declaration; slices keep the (ptr, extent) convention (RUNTIME_ABI 2a).
+    if (ai.decl == null || ai.decl.kind != Nk.N_DECL_STRUCT) { return false; }
     for (int j = 0; j < ai.n; j++)
     {
         if (!ai.f[j].ty.set || ai.f[j].ty.agg != null || ai.f[j].ty.air[0] == 0) { return false; }
@@ -14047,7 +14050,7 @@ fn void sc_analyse_all(FnEnt* fns, int n, Node* root, Node** imports, usz import
     {
         FnEnt* fe = &fns[i];
         for (int k = 0; k < MAX_PARAMS; k++) { fe.scal[k] = false; fe.scal_bind[k] = null; }
-        if (!fe.pub || fe.ext || fe.eff || fe.variadic || fe.arity < 1 || fe.decl == null) { continue; }
+        if (fe.pub || fe.ext || fe.eff || fe.variadic || fe.arity < 1 || fe.decl == null) { continue; }
         if (sc_has_typeparams(fe.decl) || decl_is_extern(fe.decl)) { continue; }
         if (tail_self_call(fe.decl, fe.decl, true)) { continue; }
         ScScan s;

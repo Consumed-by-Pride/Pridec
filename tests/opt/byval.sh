@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # By-value scalar parameters and scalar locals (air4_emit: sc_* / sl_*).
-#   cases.pie: dot, scaled     pub, small scalar aggregate   -> one param per field
+#   cases.pie: dot, scaled     non-pub, small scalar aggregate -> one param per field
+#              pdot                                      -> keeps the pointer (pub)
 #              echo, wide_sum, outer_n                        -> keep the pointer
 #              mutated, whole_use                             -> keep the slot
 #              local_use, branchy                             -> local kept as values
@@ -18,9 +19,11 @@ check() { # check NAME FN PATTERN EXPECTED_COUNT
   got=$(fn_body "$2" | grep -c -- "$3")
   if [ "$got" -ne "$4" ]; then echo "FAIL $1: '$3' x$got in $2, expected $4"; fail=1; else echo "PASS $1"; fi
 }
-check "dot takes one param per field"       dot   'pub def @dot(%a: i64, %a_1: i64, %b: i64, %b_1: i64)' 1
+check "dot takes one param per field"       dot   'def @dot(%a: i64, %a_1: i64, %b: i64, %b_1: i64)' 1
 check "dot body has no slot loads"          dot   'addr(' 0
-check "scaled: bool and f64 fields"         scaled 'pub def @scaled(%m: i1, %m_1: f64, %m_2: i64)' 1
+check "scaled: bool and f64 fields"         scaled 'def @scaled(%m: i1, %m_1: f64, %m_2: i64)' 1
+check "pdot keeps the pointer (pub)"        pdot  'pub def @pdot(%a: ptr, %b: ptr)' 1
+check "pdot body has no field scalars"      pdot  'pub def @pdot(%a: i64' 0
 check "echo keeps the pointer (returned)"   echo  'pub def @echo(%v: ptr)' 1
 check "wide_sum keeps the pointer (5 fields)" wide_sum 'pub def @wide_sum(%w: ptr)' 1
 check "outer_n keeps the pointer (nested)"  outer_n 'pub def @outer_n(%o: ptr)' 1

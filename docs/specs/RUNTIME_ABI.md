@@ -118,8 +118,8 @@ atomic_cmpxchg_<e>(%p0: ptr, %p1: <e>, %p2: <e>, %p3: i64) -> <e>  -- previous v
 
 ## 2a. Aggregate and array parameters
 
-Decided 2026-12-25 (backlog C8); the bullets below are the shape, with
-the by-value amendment at the end:
+Decided 2026-12-25 (backlog C8); implementation lands with backend
+bring-up, the ABI shape is frozen now:
 
 - **Aggregates** (structs) pass as `ptr` to the value — the shape
   AIR 4 / LAIR already emit. The callee loads fields from memory;
@@ -132,27 +132,14 @@ the by-value amendment at the end:
   is read-only and neither the aggregate nor the pointer escapes.
   Value semantics are preserved by construction (the callee cannot
   mutate, observe, or retain the value beyond the call).
-- **By-value scalar aggregates (amended):** a `pub` function's
-  aggregate parameter whose record or tuple has 1..4 fields, all
-  scalar (no nested aggregate, no array), is passed as one scalar
-  parameter per field, in declaration order (`%p: T0, %p_1: T1, …`).
-  The parameter is eligible only when the function is a single
-  clause, non-generic, not extern, not effectful, not variadic, not
-  tail self-recursive, and every use of the parameter is a field read
-  `p.x` (not an assignment target, not borrowed, not a method
-  receiver, not inside a lambda) and the function is only called
-  directly, never named as a value. Any other `pub` signature keeps
-  `ptr`. Non-`pub` functions are unchanged by this amendment.
-- **Call convention for those parameters:** a struct literal argument
-  passes its field values directly; any other aggregate argument is
-  read field by field from its slot (`addr` + `load`). Callers outside
-  the compiler that link against an eligible `pub` function must pass
-  the fields, not a pointer; `--emit-api` still shows the source
-  signature.
-- **Scalar locals:** an immutable `let p = S { … }` whose every use is a
-  field read or a by-value argument to such a parameter keeps its
-  field values as SSA names and builds no slot. Same eligibility shape
-  as above; any other use keeps the slot.
+- Small-struct scalarization into per-field scalar parameters is
+  **not** an ABI rule. A future emitter optimization may apply it
+  to non-exported functions only; `pub` signatures keep `ptr`.
+  Implemented in the AIR 4 emitter for non-`pub` functions only, and only
+  for named structs (slices, strs and tuples keep their convention); the
+  function must be a single clause, not extern/effectful/variadic, and
+  every use of the parameter a field read;
+  the emitted AIR shows the scalar parameters, and `--emit-api` is unchanged.
 
 Evidence: exp08 (struct dot = 24 LAIR lines, 6 `addr` + 6 `load`;
 scalar twin = 12 lines, 0 loads) — see
