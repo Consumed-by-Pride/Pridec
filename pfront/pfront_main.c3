@@ -68,6 +68,7 @@ extern fn int   fork();
 extern fn int   waitpid(int pid, int* status, int options);
 extern fn void  exit(int code);
 extern fn void* fopen(char* path, char* mode);
+extern fn int   fwrite(void* ptr, usz size, usz n, void* f);
 extern fn char* fgets(char* buf, int n, void* stream);
 extern fn int   fclose(void* stream);
 
@@ -258,6 +259,133 @@ struct RunResult
     usz resolved;
     usz unresolved;
     bool ok;
+}
+
+bool g_do_fix = false;
+
+// ── --fix: apply the diagnostics' machine-applicable edits ──────────────────
+// Phase 3a slice 2. Slice 1 gave every suggestion a structured carrier
+// (Diag.fixit_*); this consumes it: the edits are applied to the INPUT FILE
+// and the result written back in place. Imports are never rewritten -- a fix
+// belongs to the file the owner pointed the compiler at -- and an edit whose
+// region overlaps one already claimed is skipped rather than spliced.
+struct FixEdit
+{
+    usz      off;      // byte offset of the region, in the input file
+    usz      width;    // bytes replaced (0 = pure insertion)
+    char[160] text;    // replacement text
+    usz      tlen;
+    int      line;
+    int      col;
+    bool     skipped;
+}
+
+const usz FIX_MAX_EDITS = 64;
+
+fn void fix_apply(pfront_core::DiagBag* d, pfront_source::SourceMap* m, char* path)
+{
+    // The input file as the SourceMap holds it: its text, line table, length.
+    pfront_source::SourceFile* sf = null;
+    for (usz i = 0; i < m.file_count; i++)
+    {
+        pfront_source::SourceFile* f = &m.files[i];
+        if (path_eq(f.path, path)) { sf = f; break; }
+    }
+    if (sf == null) { printf("fix: input file is not in the source map; nothing to fix\n"); return; }
+
+    FixEdit[FIX_MAX_EDITS] edits;
+    usz ne = 0;
+    for (usz i = 0; i < d.count && ne < FIX_MAX_EDITS; i++)
+    {
+        pfront_core::Diag* dg = &d.items[i];
+        if (!dg.has_fixit || dg.fixit_text == null) { continue; }
+        if (!path_eq(dg.file, path)) { continue; }
+        if (dg.fixit_line <= 0) { continue; }
+        usz li = (usz)(dg.fixit_line - 1);
+        if (li >= sf.line_count) { continue; }
+        uint ls = sf.line_start(li);
+        uint le = sf.line_end(li);
+        // fixit_col is the same 1-based BYTE column the diagnostics record.
+        usz off = (usz)ls + (usz)(dg.fixit_col > 0 ? dg.fixit_col - 1 : 0);
+        if (off > (usz)le) { off = le; }
+        if (off + dg.fixit_width > sf.len) { continue; }
+        usz tl = 0;
+        while (dg.fixit_text[tl] != 0 && tl < 159) { tl = tl + 1; }
+        edits[ne].off = off;
+        edits[ne].width = (usz)dg.fixit_width;
+        pfront_core::memcpy(&edits[ne].text[0], dg.fixit_text, tl);
+        edits[ne].text[tl] = 0;
+        edits[ne].tlen = tl;
+        edits[ne].line = dg.fixit_line;
+        edits[ne].col = dg.fixit_col;
+        edits[ne].skipped = false;
+        ne = ne + 1;
+    }
+    if (ne == 0) { printf("fix: nothing machine-applicable to apply\n"); return; }
+
+    // Highest offset first: applying back to front keeps every earlier
+    // offset valid, and `cur_end` fences the region a previous (later-in-file)
+    // edit already claimed.
+    for (usz i = 1; i < ne; i++)
+    {
+        FixEdit key = edits[i];
+        usz j = i;
+        while (j > 0 && edits[j - 1].off < key.off) { edits[j] = edits[j - 1]; j = j - 1; }
+        edits[j] = key;
+    }
+    usz delta = 0;
+    for (usz i = 0; i < ne; i++) { delta = delta + edits[i].tlen - edits[i].width; }
+    usz new_len = sf.len + delta;
+    char* buf = (char*)malloc(new_len + 1);
+    if (buf == null) { printf("fix: out of memory\n"); return; }
+
+    usz cur_end = sf.len;   // source bytes after this are already copied
+    usz cur_w = new_len;    // write cursor in the new buffer
+    usz applied = 0;
+    usz skipped = 0;
+    for (usz i = 0; i < ne; i++)
+    {
+        FixEdit* e = &edits[i];
+        if (e.off + e.width > cur_end) { e.skipped = true; skipped = skipped + 1; continue; }
+        usz tail = cur_end - (e.off + e.width);
+        if (tail > 0) { pfront_core::memcpy(&buf[cur_w - tail], &sf.text[e.off + e.width], tail); }
+        cur_w = cur_w - tail;
+        if (e.tlen > 0) { pfront_core::memcpy(&buf[cur_w - e.tlen], &e.text[0], e.tlen); }
+        cur_w = cur_w - e.tlen;
+        cur_end = e.off;
+        applied = applied + 1;
+    }
+    if (cur_end > 0) { pfront_core::memcpy(&buf[0], &sf.text[0], cur_end); }
+
+    void* f = fopen(path, "wb");
+    if (f == null)
+    {
+        printf("fix: cannot write %s\n", path);
+        free((void*)buf);
+        return;
+    }
+    fwrite(&buf[0], 1, new_len, f);
+    fclose(f);
+    free((void*)buf);
+    if (skipped > 0)
+    {
+        printf("fix: applied %d edit(s), skipped %d (overlap) in %s\n",
+               (int)applied, (int)skipped, path);
+    }
+    else
+    {
+        printf("fix: applied %d edit(s) to %s\n", (int)applied, path);
+    }
+    for (usz i = 0; i < ne; i++)
+    {
+        FixEdit* e = &edits[i];
+        if (e.skipped) { continue; }
+        printf("  line %d:%d %s (%d bytes)", e.line, e.col,
+               e.width == 0 ? "insert" : e.tlen == 0 ? "delete" : "replace",
+               (int)(e.tlen - e.width));
+        if (e.tlen > 0) { printf(" -> `%s`", &e.text[0]); }
+        printf("\n");
+    }
 }
 
 // Diagnostics record (line, col) in the file they came from. Convert that back
@@ -1134,6 +1262,10 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
         }
         else { diags.dump(); }
     }
+    if (g_do_fix && smap != null)
+    {
+        fix_apply(diags, smap, path);
+    }
     if (!quiet && rs != null)
     {
         printf("=== resolution ===\n");
@@ -1278,6 +1410,7 @@ fn void print_usage()
     printf("  --no-theory       skip the MSP/TRS/IRDL/effects theory layer\n");
     printf("  --no-verify       skip AST verification\n");
     printf("  --lint            surface advisory notes (purity, reductions, read-only params, ...)\n");
+    printf("  --fix             apply the diagnostics' machine-applicable edits to the input file in place\n");
     printf("  --time-passes     report wall time per pass\n");
     printf("  --batch <list>    compile every line of <list> in one process:\n");
     printf("                    \"src.pie\" or \"src.pie<TAB>out.air\" per line; the\n");
@@ -1408,6 +1541,7 @@ fn int main(String[] args)
         else if (streq(a, "--deny-leaks"))   { deny_leaks = true; }
         else if (streq(a, "--refuse"))       { pfront_core::g_theory_refuse = true; }
         else if (streq(a, "--lint"))         { lint = true; }
+        else if (streq(a, "--fix"))          { g_do_fix = true; }
         else if (streq(a, "--emit-ast"))     { emit_ast = true; }
         else if (streq(a, "--emit-sexp"))    { emit_ast = true; emit_sexp = true; }
         else if (streq(a, "--print-src"))    { print_src = true; quiet = true; }

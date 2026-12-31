@@ -790,8 +790,19 @@ records, and the default build's sovereignty (still warnings, never errors).
 The old Span-based `FixItTable` in `pfront_source` had no producer and no
 caller — a suggestion nobody could make; the Diag-carried form is the one
 producers can fill (they hold line/col, not global spans) and is the one that
-renders. Remaining 3a scope: codes 155 → 400+ as failure modes earn them,
-cross-file labels, and the `--fix` applier that consumes the records.
+renders.
+
+*Landed (slice 2, same day): the applier.* `--fix` consumes the carried
+records: edits are collected from the finished bag, filtered to the INPUT FILE
+(imports are never rewritten — a fix belongs to the file the owner pointed the
+compiler at), and applied back to front so every earlier offset stays valid,
+with an overlap fence skipping any edit whose region reaches into one already
+claimed. The fixed file is written in place and the edits are listed
+(`line 17:11 replace (1 bytes) -> \`_unused_total\``). The `fix_apply` gate
+copies fixture 164, runs `--fix`, checks the summary and the rewritten text,
+and recompiles the fixed file clean (0 errors, 0 warnings). Remaining 3a
+scope: codes 155 → 400+ as failure modes earn them, cross-file labels,
+and producers for the next failure modes that deserve a fixit.
 
 **3b. AST pretty-printer with round-trip property (~5k). — IN PROGRESS**
 

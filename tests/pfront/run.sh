@@ -2245,6 +2245,31 @@ else
   fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "diag_rich" "$rich_why"
 fi
 
+# Phase 3a slice 2: --fix applies the carried edits to the INPUT FILE in
+# place (imports are never rewritten; overlapping edits are skipped). The
+# fixture's two suggestions -- the closest-field rename for the E3104 miss
+# and the underscore rename for W4001 -- must land, and the fixed file must
+# recompile with nothing to say.
+fw=$(mktemp -d)
+fix_ok=1; fix_why=""
+cp tests/pfront/164_diag_labels.pie "$fw/164.pie"
+fixout=$("$BIN" "$fw/164.pie" -I stdlib -I . --fix 2>&1)
+echo "$fixout" | grep -q 'fix: applied 2 edit(s)' || { fix_ok=0; fix_why="$fix_why summary missing"; }
+echo "$fixout" | grep -q 'line 17:11 replace.*`_unused_total`' || { fix_ok=0; fix_why="$fix_why binding fix not recorded"; }
+echo "$fixout" | grep -q 'line 12:9' || { fix_ok=0; fix_why="$fix_why field fix not recorded"; }
+grep -q '_unused_total' "$fw/164.pie" || { fix_ok=0; fix_why="$fix_why rename not applied"; }
+grep -qE 'p\.x[[:space:]]*$' "$fw/164.pie" || { fix_ok=0; fix_why="$fix_why field fix not applied"; }
+grep -q 'p\.xs' "$fw/164.pie" && { fix_ok=0; fix_why="$fix_why old spelling survived"; }
+fixref=$("$BIN" "$fw/164.pie" -I stdlib -I . 2>&1)
+echo "$fixref" | grep -q 'errors    : 0' || { fix_ok=0; fix_why="$fix_why fixed file errors"; }
+echo "$fixref" | grep -q 'warnings  : 0' || { fix_ok=0; fix_why="$fix_why fixed file still warns"; }
+rm -rf "$fw"
+if [ $fix_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (2 edits land; fixed file recompiles clean)\n' "fix_apply"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "fix_apply" "$fix_why"
+fi
+
 # Set-algebra types are first-class in inference, not merely analyzed by the
 # later theory checker: values flow into unions/complements, branches join to
 # unions, and disjoint/empty assignments are counted as rejected.
