@@ -1,0 +1,80 @@
+-- By-value scalar parameters (pub aggregates) and scalar locals. Each
+-- function below pins one rule: scalarized ones have no slot in their body
+-- or at their call sites; the rest keep the pointer convention.
+struct Vec2
+  x : i64
+  y : i64
+struct Mixed
+  flag : bool
+  scale : f64
+  id : i64
+struct Wide
+  a : i64
+  b : i64
+  c : i64
+  d : i64
+  e : i64
+struct Outer
+  v : Vec2
+  n : i64
+
+-- scalarized: two i64 fields read only through `p.field`
+pub fn dot : (Vec2, Vec2) -> i64
+  | (a, b) -> a.x * b.x + a.y * b.y
+
+-- scalarized: bool and f64 fields travel as their own scalars
+pub fn scaled : (Mixed) -> f64
+  | (m) -> if m.flag then m.scale * 2.0 else m.scale
+
+-- NOT scalarized: the whole parameter is returned (needs its slot)
+pub fn echo : (Vec2) -> Vec2
+  | (v) -> v
+
+-- NOT scalarized: five fields exceed the by-value width
+pub fn wide_sum : (Wide) -> i64
+  | (w) -> w.a + w.b + w.c + w.d + w.e
+
+-- NOT scalarized: a nested aggregate field
+pub fn outer_n : (Outer) -> i64
+  | (o) -> o.n
+
+-- NOT scalarized: a mutable local is the source
+fn mutated : i64 -> i64
+  | k ->
+      let mut m = Vec2 { x: k, y: k }
+      m.x = m.x + 1
+      dot(m, m)
+
+-- scalar local: built once, read by field, passed by value
+fn local_use : i64 -> i64
+  | k ->
+      let p = Vec2 { x: k, y: 2 }
+      let q = Vec2 { x: 3, y: k }
+      p.x + dot(p, q) + q.y
+
+-- NOT a scalar local: the whole value is passed to a non-scalar function
+fn whole_use : i64 -> Vec2
+  | k ->
+      let p = Vec2 { x: k, y: 5 }
+      echo(p)
+
+-- scalar local read across a loop and a branch (dominance holds: same body)
+fn branchy : i64 -> i64
+  | k ->
+      let p = Vec2 { x: k, y: 1 }
+      let mut acc : i64 = 0
+      let mut i : i64 = 0
+      while i < 3
+        if i == 1
+          acc = acc + p.x
+        else
+          acc = acc + dot(p, p)
+        i = i + 1
+      acc
+
+-- arguments built by the caller's own parameter: general field loads
+fn forward : Vec2 -> i64
+  | v -> dot(v, Vec2 { x: 1, y: 1 })
+
+fn main : () -> () ! [IO]
+  | () -> ()

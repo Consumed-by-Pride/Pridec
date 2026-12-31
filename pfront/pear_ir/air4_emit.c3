@@ -1343,6 +1343,7 @@ const usz MAX_FNS = 1024;
 const int MAX_TPS = 64;
 const usz FN_POOL_STRIDE = 96;
 const int MAX_PARAMS = 32;
+const int SC_MAX_FIELDS = 4; // widest aggregate passed by value (fields)
 
 struct FnEnt
 {
@@ -1361,6 +1362,11 @@ struct FnEnt
     bool ext;         // signature-only `extern def` import
     bool ext_line;    // its AIR declaration line has been queued
     bool variadic;    // `...` after the fixed prefix — extra args are legal
+    // By-value scalar parameters (pub aggregates): param k travels as one
+    // scalar parameter per field instead of a slot pointer. scal_bind[k] is
+    // the clause binder the body names the parameter by.
+    bool[MAX_PARAMS] scal;
+    Node*[MAX_PARAMS] scal_bind;
 }
 
 struct VarEnt
@@ -1510,6 +1516,21 @@ struct Ctx
     Buf extb; // `extern def @name = "sym";` lines, appended after the fn loop
     Buf rod;  // `global @air4cs_N : i8 = "...\0" : i8;` c-string blobs (.rodata)
     int rod_n;
+    // Scalarized parameters of the function being emitted: the binder, its
+    // layout, and one Val per field (slot i*SC_MAX_FIELDS + j).
+    bool[MAX_PARAMS] sc_on;
+    Node*[MAX_PARAMS] sc_bind;
+    AggInfo*[MAX_PARAMS] sc_agg;
+    Val[128] sc_val;
+    // Scalar locals: `let p = S { ... }` whose every use is a field read or a
+    // by-value argument, so the value never needs a slot. sl_mark names the
+    // candidate lets (whole program); sl_bind/sl_val are the lowered ones.
+    Node*[64] sl_mark;
+    int sl_mark_n;
+    Node*[64] sl_bind;
+    AggInfo*[64] sl_agg;
+    Val[256] sl_val;
+    int sl_n;
     Buf* cur;
     int depth;
     char* err;
@@ -5412,6 +5433,11 @@ fn Val lower_call_args(Ctx* c, Node* e, Node* callee, int arg0, char* preferred,
             Node* a = e.children[i];
             if (a != null && a.kind == Nk.N_EXPR_IDENT && a.resolved == c.k_pat)
             {
+                if (decl_has_scal(c, callee.resolved))
+                {
+                    fail(c, e, (char*)"a by-value aggregate parameter cannot reach an arm continuation yet");
+                    return val_lit(0, ty_default(), false);
+                }
                 return lower_cont_inline(c, callee.resolved, e, arg0, preferred, exp);
             }
         }
@@ -5919,16 +5945,23 @@ fn Val lower_call_args(Ctx* c, Node* e, Node* callee, int arg0, char* preferred,
         append_str(&args[0], 4096, hpn2);
         if (nargs > 0) { append_str(&args[0], 4096, ", "); }
     }
+    int np = 0;   // operands written so far (a scalarized argument writes several)
     for (int i = 0; i < nargs; i++)
     {
+        if (fe.scal[i])
+        {
+            if (!scal_call_args(c, fe, i, e.children[i + arg0], args, &np)) { free(args); return val_lit(0, ty_default(), false); }
+            continue;
+        }
         TyInfo want = fe.param_ty[i];
         Val a = lower_val(c, e.children[i + arg0], null, want.set ? &want : null);
         if (c.err != null) { free(args); return a; }
         if (!coerce(c, &a, want, e.children[i + arg0])) { free(args); return a; }
         char[160] piece;
         val_str(&a, &piece[0], 160);
-        if (i > 0) { append_str(args, 4096, ", "); }
+        if (np > 0) { append_str(args, 4096, ", "); }
         append_str(args, 4096, &piece[0]);
+        np = np + 1;
     }
     if (c.err != null) { free(args); return val_lit(0, ty_default(), false); }
     char* rname = fresh(c, preferred);
@@ -8377,6 +8410,7 @@ fn void emit_stmt(Ctx* c, Node* e)
             }
             char* src = c.names.text(pat.name_id);
             if (src == null || !global_name(src)) { fail(c, pat, (char*)"unsupported let binding"); return; }
+            if (sl_try_let(c, e, pat, init)) { return; }
             TyInfo exp;
             int rc = ty_from_node(pat.type_ann, c, &exp);
             if (rc == 2)
@@ -10863,6 +10897,7 @@ fn FnEnt* import_ent(Ctx* c, Node* at, char* sym, int arity, TyInfo* ptys, TyInf
         ne.decl = null; // synthetic import — no source declaration
         ne.name = nm;
         ne.pub = false;
+        for (int k = 0; k < MAX_PARAMS; k++) { ne.scal[k] = false; ne.scal_bind[k] = null; }
         ne.eff = false;
         ne.res = res;
         ne.arity = arity;
@@ -12684,6 +12719,21 @@ fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
         }
         case Nk.N_EXPR_FIELD:
         {
+            // `p.x` on a scalarized by-value parameter: the field's value.
+            if (e.child_count >= 1 && e.children[0] != null &&
+                e.children[0].kind == Nk.N_EXPR_IDENT && e.children[0].resolved != null)
+            {
+                int sslot = sc_slot_of(c, e.children[0].resolved);
+                if (sslot >= 0)
+                {
+                    return scal_field_read(c, e, c.sc_agg[sslot], &c.sc_val[sslot * SC_MAX_FIELDS], preferred, exp);
+                }
+                int lslot = sl_find(c, e.children[0].resolved);
+                if (lslot >= 0)
+                {
+                    return scal_field_read(c, e, c.sl_agg[lslot], &c.sl_val[lslot * SC_MAX_FIELDS], preferred, exp);
+                }
+            }
             // `mod.fn` used as a value (`&sched.on_tick`): a function, not a field.
             if (e.resolved != null && e.resolved.kind == Nk.N_DECL_FN)
             {
@@ -13670,11 +13720,19 @@ fn void emit_clauses(Ctx* c, Node* fn_decl, int idx, Dest d)
             region_pop(c);
             return;
         }
+        if (c.sc_on[0])
+        {
+            // scalarized by-value parameter: a plain binder, nothing to test
+            has_test = false;
+        }
+        else
+        {
         Val* pv = lookup_var(c, c.slot_src[0]);
         if (pv == null) { fail(c, clause, (char*)"parameter not bound"); region_pop(c); return; }
         Val pvv = *pv;
         has_test = pat_test(c, pat, pvv, &test);
         if (c.err != null) { region_pop(c); return; }
+        }
     }
     else if (pat.kind == Nk.N_PAT_WILDCARD)
     {
@@ -13695,6 +13753,7 @@ fn void emit_clauses(Ctx* c, Node* fn_decl, int idx, Dest d)
         Val acc;
         for (int i = 0; i < c.arity; i++)
         {
+            if (c.sc_on[i]) { continue; }   // scalarized: a plain binder, no test
             Val* pv = lookup_var(c, c.slot_src[i]);
             if (pv == null) { fail(c, clause, (char*)"parameter not bound"); region_pop(c); return; }
             Val pvv = *pv;
@@ -13801,6 +13860,533 @@ fn void emit_clauses(Ctx* c, Node* fn_decl, int idx, Dest d)
     region_pop(c);
 }
 
+// ── By-value scalar parameters (pub aggregates) ───────────────────────────
+// A `pub` function's aggregate parameter whose fields are all scalar travels
+// as one AIR parameter per field instead of a slot pointer. The callee names
+// its fields directly; a call passes a struct literal's field values as they
+// are, and otherwise loads each field from the caller's slot.
+//
+// Eligibility is decided on the whole program, so every use is known:
+//   - the function is `pub`, a single clause, non-generic, not extern,
+//     not effectful, not variadic, not tail self-recursive;
+//   - the parameter is named by a plain binder and its layout has 1..4
+//     scalar fields;
+//   - every use of the binder is a field READ (`p.x`, not an assignment
+//     target, `&p.x`, or a method receiver);
+//   - the function is only ever called directly, never named as a value.
+// Anything else keeps the pointer convention.
+
+struct ScScan
+{
+    FnEnt* fe;
+    Node*[MAX_PARAMS] bind;
+    bool[MAX_PARAMS] ok;
+    bool fn_ok;
+}
+
+fn bool sc_has_typeparams(Node* decl)
+{
+    for (usz i = 0; i < decl.child_count; i++)
+    {
+        Node* ch = decl.children[i];
+        if (ch != null && ch.kind == Nk.N_DECL_TYPEPARAM) { return true; }
+    }
+    return false;
+}
+
+// Layout check: a record or tuple of 1..4 fields, each a scalar (no nested
+// aggregate, no array).
+fn bool sc_fields_ok(AggInfo* ai)
+{
+    if (ai == null || ai.arr || ai.n < 1 || ai.n > SC_MAX_FIELDS) { return false; }
+    if (ai.decl != null && ai.decl.kind != Nk.N_DECL_STRUCT) { return false; }
+    for (int j = 0; j < ai.n; j++)
+    {
+        if (!ai.f[j].ty.set || ai.f[j].ty.agg != null || ai.f[j].ty.air[0] == 0) { return false; }
+    }
+    return true;
+}
+
+// The binder the body names parameter k by, or null when the clause does not
+// bind it by a plain identifier (wildcard, nested pattern, guard, several
+// clauses).
+fn Node* sc_binder_of(FnEnt* fe, int k)
+{
+    if (fe.decl == null || fe.arity < 1) { return null; }
+    Node* cl = null;
+    int ncl = 0;
+    for (usz ci = 0; ci < fe.decl.child_count; ci++)
+    {
+        Node* ch = fe.decl.children[ci];
+        if (ch != null && ch.kind == Nk.N_CLAUSE) { ncl++; cl = ch; }
+    }
+    if (ncl != 1 || cl.child_count != 2) { return null; }
+    Node* p = cl.children[0];
+    if (p == null) { return null; }
+    if (fe.arity == 1 && p.kind != Nk.N_PAT_TUPLE)
+    {
+        return p.kind == Nk.N_PAT_IDENT ? p : null;
+    }
+    if (p.kind == Nk.N_PAT_TUPLE && (int)p.child_count == fe.arity)
+    {
+        Node* b = p.children[k];
+        return (b != null && b.kind == Nk.N_PAT_IDENT) ? b : null;
+    }
+    return null;
+}
+
+// A use inside a lambda is lowered in the enclosing function's name space
+// and must not see its scalarized binders; such uses keep the slot path.
+fn bool sc_in_lambda(Node* n)
+{
+    for (Node* p = n; p != null; p = p.parent)
+    {
+        if (p.kind == Nk.N_EXPR_LAMBDA) { return true; }
+    }
+    return false;
+}
+
+// Field view of a struct declaration, read without building a layout: the
+// pre-pass runs outside any monomorphization, and a layout built there would
+// be cached for the declaration.
+fn int sl_decl_field_count(Node* decl)
+{
+    int cnt = 0;
+    for (usz i = 0; i < decl.child_count; i++)
+    {
+        Node* f = decl.children[i];
+        if (f != null && f.kind == Nk.N_DECL_FIELD) { cnt = cnt + 1; }
+    }
+    return cnt;
+}
+
+fn bool sl_decl_has_field(Node* decl, uint name_id)
+{
+    if (name_id == 0) { return false; }
+    for (usz i = 0; i < decl.child_count; i++)
+    {
+        Node* f = decl.children[i];
+        if (f != null && f.kind == Nk.N_DECL_FIELD && f.name_id == name_id) { return true; }
+    }
+    return false;
+}
+
+// Decl-based twin of sc_field_use_ok: `f` reads a named field of `decl`.
+fn bool sl_field_use_ok(Node* f, Node* id, Node* decl)
+{
+    if (f == null || f.kind != Nk.N_EXPR_FIELD || f.child_count < 1 || f.children[0] != id) { return false; }
+    if (sc_in_lambda(f)) { return false; }
+    if (f.resolved != null && f.resolved.kind != Nk.N_DECL_FIELD) { return false; }
+    if (f.p.aux == 1 || !sl_decl_has_field(decl, f.name_id)) { return false; }
+    Node* up = f.parent;
+    if (up != null)
+    {
+        if ((up.kind == Nk.N_EXPR_ASSIGN || up.kind == Nk.N_STMT_ASSIGN) &&
+            up.child_count > 0 && up.children[0] == f) { return false; }
+        if (up.kind == Nk.N_EXPR_REF) { return false; }
+        if (up.kind == Nk.N_EXPR_METHOD && up.child_count > 0 && up.children[0] == f) { return false; }
+    }
+    return true;
+}
+
+// `id` is the base of `f`, and `f` reads a field (not written, not borrowed).
+fn bool sc_field_use_ok(Node* f, Node* id, AggInfo* ai)
+{
+    if (f == null || f.kind != Nk.N_EXPR_FIELD || f.child_count < 1 || f.children[0] != id) { return false; }
+    if (sc_in_lambda(f)) { return false; }
+    if (f.resolved != null && f.resolved.kind != Nk.N_DECL_FIELD) { return false; }
+    int fi = -1;
+    if (f.p.aux == 1) { fi = (int)f.p.ival; }
+    else
+    {
+        for (int j = 0; j < ai.n; j++)
+        {
+            if (f.name_id != 0 && ai.f[j].name_id == f.name_id) { fi = j; break; }
+        }
+    }
+    if (fi < 0 || fi >= ai.n) { return false; }
+    Node* up = f.parent;
+    if (up != null)
+    {
+        if ((up.kind == Nk.N_EXPR_ASSIGN || up.kind == Nk.N_STMT_ASSIGN) &&
+            up.child_count > 0 && up.children[0] == f) { return false; }
+        if (up.kind == Nk.N_EXPR_REF) { return false; }
+        if (up.kind == Nk.N_EXPR_METHOD && up.child_count > 0 && up.children[0] == f) { return false; }
+    }
+    return true;
+}
+
+fn void sc_check_ref(ScScan* s, Node* n)
+{
+    Node* par = n.parent;
+    for (int k = 0; k < s.fe.arity; k++)
+    {
+        if (s.bind[k] != null && n.resolved == s.bind[k])
+        {
+            if (n.kind != Nk.N_EXPR_IDENT || !sc_field_use_ok(par, n, s.fe.param_ty[k].agg)) { s.ok[k] = false; }
+        }
+    }
+    if (s.fe.decl != null && n.resolved == s.fe.decl)
+    {
+        bool callee = par != null && par.kind == Nk.N_EXPR_CALL && par.child_count > 0 && par.children[0] == n;
+        if (!callee) { s.fn_ok = false; }
+    }
+}
+
+fn void sc_scan(ScScan* s, Node* n, int depth)
+{
+    if (n == null) { return; }
+    if (depth > 20000) { s.fn_ok = false; return; }
+    if (n.resolved != null && !pfront_core::is_pattern(n.kind)) { sc_check_ref(s, n); }
+    for (usz i = 0; i < n.child_count; i++) { sc_scan(s, n.children[i], depth + 1); }
+}
+
+fn void sc_analyse_all(FnEnt* fns, int n, Node* root, Node** imports, usz import_n)
+{
+    for (int i = 0; i < n; i++)
+    {
+        FnEnt* fe = &fns[i];
+        for (int k = 0; k < MAX_PARAMS; k++) { fe.scal[k] = false; fe.scal_bind[k] = null; }
+        if (!fe.pub || fe.ext || fe.eff || fe.variadic || fe.arity < 1 || fe.decl == null) { continue; }
+        if (sc_has_typeparams(fe.decl) || decl_is_extern(fe.decl)) { continue; }
+        if (tail_self_call(fe.decl, fe.decl, true)) { continue; }
+        ScScan s;
+        s.fe = fe;
+        s.fn_ok = true;
+        bool has_any = false;
+        for (int k = 0; k < MAX_PARAMS; k++) { s.bind[k] = null; s.ok[k] = false; }
+        for (int k = 0; k < fe.arity; k++)
+        {
+            if (!sc_fields_ok(fe.param_ty[k].agg)) { continue; }
+            Node* b = sc_binder_of(fe, k);
+            if (b == null) { continue; }
+            s.bind[k] = b;
+            s.ok[k] = true;
+            has_any = true;
+        }
+        if (!has_any) { continue; }
+        sc_scan(&s, root, 0);
+        for (usz r = 0; r < import_n; r++) { sc_scan(&s, imports[r], 0); }
+        if (!s.fn_ok) { continue; }
+        for (int k = 0; k < fe.arity; k++)
+        {
+            if (s.bind[k] != null && s.ok[k])
+            {
+                fe.scal[k] = true;
+                fe.scal_bind[k] = s.bind[k];
+            }
+        }
+    }
+}
+
+// Whether any function declared by `d` takes a scalarized parameter.
+fn bool decl_has_scal(Ctx* c, Node* d)
+{
+    for (int i = 0; i < c.fn_n; i++)
+    {
+        if (c.fns[i].decl == d)
+        {
+            for (int k = 0; k < c.fns[i].arity; k++) { if (c.fns[i].scal[k]) { return true; } }
+            return false;
+        }
+    }
+    return false;
+}
+
+// The parameter slot a binder names in the function being emitted, or -1.
+fn int sc_slot_of(Ctx* c, Node* b)
+{
+    if (b == null) { return -1; }
+    for (int i = 0; i < c.arity && i < MAX_PARAMS; i++)
+    {
+        if (c.sc_on[i] && c.sc_bind[i] == b) { return i; }
+    }
+    return -1;
+}
+
+// `p.x` on a scalarized parameter: the field's own value, no slot involved.
+
+// A full struct literal of layout `ai`: a named type, every field initialised
+// exactly once, and nothing else (no update base).
+fn bool sc_lit_ok(AggInfo* ai, Node* lit)
+{
+    if (ai == null || lit == null || lit.kind != Nk.N_EXPR_STRUCT_LIT) { return false; }
+    if (lit.resolved == null || lit.resolved.kind != Nk.N_DECL_STRUCT) { return false; }
+    if (lit.child_count != (usz)ai.n + 1) { return false; }
+    bool[SC_MAX_FIELDS] have;
+    for (int j = 0; j < SC_MAX_FIELDS; j++) { have[j] = false; }
+    for (usz k = 1; k < lit.child_count; k++)
+    {
+        Node* fi = lit.children[k];
+        if (fi == null || fi.kind != Nk.N_EXPR_FIELD_INIT || fi.child_count < 1) { return false; }
+        int fidx = -1;
+        for (int j = 0; j < ai.n; j++)
+        {
+            if (fi.name_id != 0 && ai.f[j].name_id == fi.name_id) { fidx = j; break; }
+        }
+        if (fidx < 0 || have[fidx]) { return false; }
+        have[fidx] = true;
+    }
+    return true;
+}
+
+// Lowers a checked literal's initialisers in source order into fv (by field).
+fn bool sc_lit_lower(Ctx* c, AggInfo* ai, Node* lit, Val* fv) @noinline
+{
+    for (usz k = 1; k < lit.child_count; k++)
+    {
+        Node* fi = lit.children[k];
+        int fidx = -1;
+        for (int j = 0; j < ai.n; j++)
+        {
+            if (ai.f[j].name_id == fi.name_id) { fidx = j; break; }
+        }
+        TyInfo ft = ai.f[fidx].ty;
+        Val v = lower_val(c, fi.children[0], null, &ft);
+        if (c.err != null) { return false; }
+        if (!coerce(c, &v, ft, fi.children[0])) { return false; }
+        fv[fidx] = v;
+    }
+    return true;
+}
+
+// Index of the scalar local a binder names (latest lowering wins), or -1.
+fn int sl_find(Ctx* c, Node* b)
+{
+    if (b == null) { return -1; }
+    for (int i = c.sl_n - 1; i >= 0; i--)
+    {
+        if (c.sl_bind[i] == b) { return i; }
+    }
+    return -1;
+}
+
+fn bool sl_marked(Ctx* c, Node* let)
+{
+    for (int i = 0; i < c.sl_mark_n; i++) { if (c.sl_mark[i] == let) { return true; } }
+    return false;
+}
+
+// `p.x` for a scalarized binder whose field values are `vals`.
+fn Val scal_field_read(Ctx* c, Node* e, AggInfo* ai, Val* vals, char* preferred, TyInfo* exp) @noinline
+{
+    int fi = -1;
+    if (e.p.aux == 1) { fi = (int)e.p.ival; }
+    else
+    {
+        for (int j = 0; j < ai.n; j++)
+        {
+            if (e.name_id != 0 && ai.f[j].name_id == e.name_id) { fi = j; break; }
+        }
+    }
+    if (fi < 0 || fi >= ai.n || fi >= SC_MAX_FIELDS)
+    {
+        fail(c, e, (char*)"scalar field not found");
+        return val_lit(0, ty_default(), false);
+    }
+    Val v = vals[fi];
+    if (exp != null && exp.set) { v = fit_to(c, v, *exp, preferred, e); }
+    return v;
+}
+
+// One by-value argument: its fields go into `args` as separate operands,
+// counted by *np. A struct literal naming every field passes the field values
+// it was built from; any other aggregate is read field by field from its slot.
+fn bool scal_call_args(Ctx* c, FnEnt* fe, int i, Node* argn, char* args, int* np) @noinline
+{
+    AggInfo* ai = fe.param_ty[i].agg;
+    if (ai == null || argn == null) { fail(c, argn, (char*)"by-value argument has no layout"); return false; }
+    // A scalar local of this layout: its field values are already in hand.
+    int ls = argn.kind == Nk.N_EXPR_IDENT ? sl_find(c, argn.resolved) : -1;
+    if (ls >= 0 && c.sl_agg[ls].decl == ai.decl && c.sl_agg[ls].n == ai.n)
+    {
+        for (int j = 0; j < ai.n; j++)
+        {
+            Val v = c.sl_val[ls * SC_MAX_FIELDS + j];
+            if (!coerce(c, &v, ai.f[j].ty, argn)) { return false; }
+            char[160] piece;
+            val_str(&v, &piece[0], 160);
+            if (*np > 0) { append_str(args, 4096, ", "); }
+            append_str(args, 4096, &piece[0]);
+            *np = *np + 1;
+        }
+        return true;
+    }
+    // Shape check first: lowering a literal emits code, so a fallback after
+    // partial lowering would duplicate its effects.
+    bool lit = sc_lit_ok(ai, argn);
+    if (lit)
+    {
+        Val[SC_MAX_FIELDS] fv;
+        if (!sc_lit_lower(c, ai, argn, &fv[0])) { return false; }
+        for (int j = 0; j < ai.n; j++)
+        {
+            char[160] piece;
+            val_str(&fv[j], &piece[0], 160);
+            if (*np > 0) { append_str(args, 4096, ", "); }
+            append_str(args, 4096, &piece[0]);
+            *np = *np + 1;
+        }
+        return true;
+    }
+    TyInfo want = fe.param_ty[i];
+    Val a = lower_val(c, argn, null, want.set ? &want : null);
+    if (c.err != null) { return false; }
+    if (!coerce(c, &a, want, argn)) { return false; }
+    char[160] bs;
+    val_str(&a, &bs[0], 160);
+    for (int j = 0; j < ai.n; j++)
+    {
+        char[32] ob;
+        snprintf(&ob[0], 32, "%ld", (long)ai.f[j].off);
+        char* on = fresh(c, null);
+        if (c.err != null) { return false; }
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, on);
+        emit_s(c, " = addr(");
+        emit_s(c, &bs[0]);
+        emit_s(c, ", ");
+        emit_s(c, &ob[0]);
+        emit_s(c, ":i64);\n");
+        char* vn = fresh(c, null);
+        if (c.err != null) { return false; }
+        emit_indent(c);
+        emit_s(c, "let %");
+        emit_s(c, vn);
+        emit_s(c, " = load(%");
+        emit_s(c, on);
+        emit_s(c, ") : ");
+        emit_s(c, &ai.f[j].ty.air[0]);
+        emit_s(c, ";\n");
+        Val fvv = val_name(vn, ai.f[j].ty);
+        char[160] piece;
+        val_str(&fvv, &piece[0], 160);
+        if (*np > 0) { append_str(args, 4096, ", "); }
+        append_str(args, 4096, &piece[0]);
+        *np = *np + 1;
+    }
+    return true;
+}
+
+// `let p = S { ... }` as scalar locals: the field values are kept, no slot.
+fn bool sl_try_let(Ctx* c, Node* e, Node* pat, Node* init) @noinline
+{
+    if (!sl_marked(c, e)) { return false; }
+    if (init == null || init.kind != Nk.N_EXPR_STRUCT_LIT || init.resolved == null) { return false; }
+    if (c.sl_n >= 64) { return false; }
+    AggInfo* ai = agg_build_decl(c, init.resolved);
+    if (!sc_fields_ok(ai) || !sc_lit_ok(ai, init)) { return false; }
+    Val[SC_MAX_FIELDS] fv;
+    if (!sc_lit_lower(c, ai, init, &fv[0])) { return false; }
+    int slot = c.sl_n;
+    c.sl_n = c.sl_n + 1;
+    c.sl_bind[slot] = pat;
+    c.sl_agg[slot] = ai;
+    for (int j = 0; j < ai.n; j++) { c.sl_val[slot * SC_MAX_FIELDS + j] = fv[j]; }
+    return true;
+}
+
+// The function a call-shaped node names, when it is a direct call.
+fn FnEnt* sl_callee_ent(Ctx* c, Node* call)
+{
+    if (call == null || call.kind != Nk.N_EXPR_CALL || call.child_count < 1) { return null; }
+    Node* d = call.children[0] != null ? call.children[0].resolved : null;
+    if (d == null) { return null; }
+    for (int i = 0; i < c.fn_n; i++)
+    {
+        if (c.fns[i].decl == d) { return &c.fns[i]; }
+    }
+    return null;
+}
+
+// Pre-pass over the whole program. A let is a scalar-local candidate when it
+// is an immutable plain binder of a full struct literal, and each use of the
+// binder is either a field read or a by-value argument to a scalarized
+// parameter of the same layout. Lowering can still decline (sl_try_let).
+fn void sl_scan_uses(Ctx* c, Node* decl, Node* pat, int nf, Node* n, bool* ok, int depth)
+{
+    if (n == null || !*ok) { return; }
+    if (depth > 20000) { *ok = false; return; }
+    if (n.resolved == pat && !pfront_core::is_pattern(n.kind))
+    {
+        Node* par = n.parent;
+        bool use_ok = false;
+        if (n.kind == Nk.N_EXPR_IDENT && par != null && !sc_in_lambda(n))
+        {
+            if (par.kind == Nk.N_EXPR_FIELD && sl_field_use_ok(par, n, decl)) { use_ok = true; }
+            else if (par.kind == Nk.N_EXPR_CALL && par.child_count > 1)
+            {
+                FnEnt* fe = sl_callee_ent(c, par);
+                if (fe != null)
+                {
+                    for (usz ai_i = 1; ai_i < par.child_count; ai_i++)
+                    {
+                        if (par.children[ai_i] != n) { continue; }
+                        int pi = (int)ai_i - 1;
+                        if (pi < fe.arity && fe.scal[pi] && fe.param_ty[pi].agg != null &&
+                            fe.param_ty[pi].agg.decl == decl && fe.param_ty[pi].agg.n == nf)
+                        {
+                            use_ok = true;
+                        }
+                    }
+                }
+            }
+        }
+        if (!use_ok) { *ok = false; return; }
+    }
+    for (usz i = 0; i < n.child_count; i++) { sl_scan_uses(c, decl, pat, nf, n.children[i], ok, depth + 1); }
+}
+
+fn void sl_collect_lets(Ctx* c, Node* n, Node* root, int depth)
+{
+    if (n == null || depth > 20000) { return; }
+    if (n.kind == Nk.N_DECL_LET && n.child_count >= 2 && c.sl_mark_n < 64)
+    {
+        Node* pat = n.children[0];
+        Node* init = n.children[1];
+        bool cand = pat != null && pat.kind == Nk.N_PAT_IDENT && init != null &&
+                    init.kind == Nk.N_EXPR_STRUCT_LIT && init.resolved != null &&
+                    init.resolved.kind == Nk.N_DECL_STRUCT && (n.flags & pfront_core::NF_MUT) == 0 &&
+                    (pat.flags & pfront_core::NF_MUT) == 0;
+        if (cand)
+        {
+            // full literal: one initialiser per declared field, each naming a
+            // distinct field
+            Node* decl = init.resolved;
+            int nf = sl_decl_field_count(decl);
+            bool shape = nf >= 1 && nf <= SC_MAX_FIELDS && init.child_count == (usz)nf + 1;
+            for (usz k = 1; shape && k < init.child_count; k++)
+            {
+                Node* fi = init.children[k];
+                if (fi == null || fi.kind != Nk.N_EXPR_FIELD_INIT || fi.child_count < 1 ||
+                    !sl_decl_has_field(decl, fi.name_id)) { shape = false; }
+            }
+            for (usz a = 1; shape && a < init.child_count; a++)
+            {
+                for (usz b = a + 1; shape && b < init.child_count; b++)
+                {
+                    if (init.children[a].name_id == init.children[b].name_id) { shape = false; }
+                }
+            }
+            if (shape)
+            {
+                bool ok = true;
+                sl_scan_uses(c, decl, pat, nf, root, &ok, 0);
+                if (ok) { c.sl_mark[c.sl_mark_n] = n; c.sl_mark_n = c.sl_mark_n + 1; }
+            }
+        }
+    }
+    for (usz i = 0; i < n.child_count; i++) { sl_collect_lets(c, n.children[i], root, depth + 1); }
+}
+
+fn void sl_analyse_all(Ctx* c, Node* root, Node** imports, usz import_n)
+{
+    c.sl_mark_n = 0;
+    sl_collect_lets(c, root, root, 0);
+    for (usz r = 0; r < import_n; r++) { sl_collect_lets(c, imports[r], imports[r], 0); }
+}
+
 fn void emit_fn(Ctx* c, FnEnt* fe)
 {
     if (fe.ext) { return; } // import: `extern def` line already queued in c.extb
@@ -13870,8 +14456,26 @@ fn void emit_fn(Ctx* c, FnEnt* fe)
     }
 
     char*[MAX_PARAMS] pnames;
+    for (int i = 0; i < MAX_PARAMS; i++) { c.sc_on[i] = false; c.sc_bind[i] = null; c.sc_agg[i] = null; }
+    c.sl_n = 0;
     for (int i = 0; i < fe.arity; i++)
     {
+        if (fe.scal[i])
+        {
+            // one parameter per field: the names are the body's field values
+            AggInfo* sai = fe.param_ty[i].agg;
+            pnames[i] = null;
+            c.sc_on[i] = true;
+            c.sc_bind[i] = fe.scal_bind[i];
+            c.sc_agg[i] = sai;
+            for (int j = 0; j < sai.n && j < SC_MAX_FIELDS; j++)
+            {
+                char* fnm = fresh(c, c.slot_src[i]);
+                if (c.err != null) { return; }
+                c.sc_val[i * SC_MAX_FIELDS + j] = val_name(fnm, sai.f[j].ty);
+            }
+            continue;
+        }
         if (synth[i]) { pnames[i] = c.slot_src[i]; }
         else
         {
@@ -13889,6 +14493,7 @@ fn void emit_fn(Ctx* c, FnEnt* fe)
 
     for (int i = 0; i < fe.arity; i++)
     {
+        if (fe.scal[i]) { continue; }   // bound by field, see scal_field_read
         reg_var(c, c.slot_src[i], val_name(pnames[i], fe.param_ty[i]));
     }
     if (fe.eff) { reg_var(c, "$hp", val_name(hpn, ty_ptr(c, ty_unset()))); }
@@ -13905,9 +14510,26 @@ fn void emit_fn(Ctx* c, FnEnt* fe)
         emit_s(c, hpn);
         emit_s(c, ": ptr");
     }
+    int hdr_n = fe.eff ? 1 : 0;
     for (int i = 0; i < fe.arity; i++)
     {
-        if (i > 0 || fe.eff) { emit_s(c, ", "); }
+        if (fe.scal[i])
+        {
+            int sfn = fe.param_ty[i].agg.n;
+            for (int j = 0; j < sfn && j < SC_MAX_FIELDS; j++)
+            {
+                Val* fv = &c.sc_val[i * SC_MAX_FIELDS + j];
+                if (hdr_n > 0) { emit_s(c, ", "); }
+                emit_s(c, "%");
+                emit_s(c, &fv.name[0]);
+                emit_s(c, ": ");
+                emit_s(c, &fv.ty.air[0]);
+                hdr_n++;
+            }
+            continue;
+        }
+        if (hdr_n > 0) { emit_s(c, ", "); }
+        hdr_n++;
         emit_s(c, "%");
         emit_s(c, pnames[i]);
         emit_s(c, ": ");
@@ -14574,6 +15196,7 @@ fn FnEnt* instantiate_generic(Ctx* c, Node* call, Node* decl, int arg0, TyInfo* 
     fe.decl = decl;
     fe.name = nm;
     fe.pub = (decl.flags & pfront_core::NF_PUB) != 0;
+    for (int k = 0; k < MAX_PARAMS; k++) { fe.scal[k] = false; fe.scal_bind[k] = null; }
     fe.eff = decl_eff(decl);
     fe.res = res;
     fe.arity = arity;
@@ -15840,6 +16463,8 @@ fn int emit(Node* root, pfront_core::Interner* names, char* source_path, char* o
     }
     c.fns = &fns[0];
     c.fn_n = n;
+    sc_analyse_all(&fns[0], n, root, imports, import_n);
+    sl_analyse_all(c, root, imports, import_n);
 
     g_emit_text_oom = false;
     buf_init(&c.out);
