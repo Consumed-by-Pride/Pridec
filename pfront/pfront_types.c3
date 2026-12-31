@@ -88,7 +88,9 @@ enum TyKind : int
     TY_UNION,
     TY_INTERSECT,
     TY_NEGATION,
-    TY_OPTION        // nullable: t? = t ∪ {none} (Stage 2 decision A); one child
+    TY_OPTION,       // nullable: t? = t ∪ {none} (Stage 2 decision A); one child
+    TY_MU,           // recursive μx.body; one child (the body), binds BOUND index 0
+    TY_BOUND         // a variable bound by the nearest enclosing TY_MU; index in `bits`
 }
 
 // A type node. `args` indexes back into the table, so the whole universe is a
@@ -587,6 +589,55 @@ fn int TypeTable.mk_option(TypeTable* t, int inner)
     int[1] a;
     a[0] = inner;
     return t.intern(TyKind.TY_OPTION, 0, false, false, 0, null, 0, &a[0], 1);
+}
+
+// μx.body. The body refers to the binder as TY_BOUND index 0 (de Bruijn).
+fn int TypeTable.mk_mu(TypeTable* t, int body)
+{
+    int[1] a;
+    a[0] = body;
+    return t.intern(TyKind.TY_MU, 0, false, false, 0, null, 0, &a[0], 1);
+}
+
+fn int TypeTable.mk_bound(TypeTable* t, int idx)
+{
+    return t.intern(TyKind.TY_BOUND, idx, false, false, 0, null, 0, null, 0);
+}
+
+// Replace TY_BOUND index `k` in `id` by `r` (a closed type), lowering the
+// indices above it, as a de Bruijn substitution. Nodes are rebuilt through
+// intern, so an unchanged subterm keeps its id.
+fn int TypeTable.subst_bound(TypeTable* t, int id, int k, int r, int depth)
+{
+    if (depth > 64) { return id; }
+    int root = t.find(id);
+    if (root <= 0 || (usz)root >= t.count) { return root; }
+    TyNode* n = &t.nodes[(usz)root];
+    if (n.kind == TyKind.TY_BOUND)
+    {
+        if (n.bits == k) { return r; }
+        if (n.bits > k) { return t.mk_bound(n.bits - 1); }
+        return root;
+    }
+    if (n.arg_count == 0) { return root; }
+    int[MAX_TYPE_ARGS] args;
+    usz nk = n.arg_count;
+    for (usz i = 0; i < nk; i++)
+    {
+        int inner_k = n.kind == TyKind.TY_MU ? k + 1 : k;
+        args[i] = t.subst_bound(n.args[i], inner_k, r, depth + 1);
+    }
+    return t.intern_eff(n.kind, n.bits, n.is_signed, n.is_mut, n.length, n.decl, n.name_id, &args[0], nk, n.eff);
+}
+
+// Unfold a μ node once: its body with the binder replaced by the node itself.
+fn int TypeTable.unfold(TypeTable* t, int mu_id)
+{
+    int root = t.find(mu_id);
+    if (root <= 0 || (usz)root >= t.count) { return root; }
+    TyNode* n = &t.nodes[(usz)root];
+    if (n.kind != TyKind.TY_MU || n.arg_count != 1) { return root; }
+    return t.subst_bound(n.args[0], 0, root, 0);
 }
 
 fn int TypeTable.mk_negation(TypeTable* t, int inner)

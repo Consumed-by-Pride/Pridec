@@ -38,6 +38,15 @@ const int CK_RECORD  = 6;   // a closed structural row atom
 const int CK_UNKNOWN = 7;   // anything else: not decided here
 const int CK_SHAPE   = 8;   // a shaped atom: tuple, array, slice, fn, ref, ptr, or a nominal non-record
 const int CK_OPTION  = 9;   // a nullable atom t? = t ∪ {none} (decision A)
+const int CK_MU      = 10;  // a recursive type μx.body: unfolded, never an atom
+
+// Coinductive assumptions: pairs (A, B) already assumed A ≤ B while deciding one of
+// them. Re-entering a pair answers yes, the greatest fixed point; the stack is
+// reset per top-level query.
+const usz TT_ASSUME = 64;
+int[TT_ASSUME] tt_assume_a;
+int[TT_ASSUME] tt_assume_b;
+usz tt_assume_n;
 
 struct TtLit
 {
@@ -207,6 +216,11 @@ fn int tt_classify(pfront_types::TypeTable* tt, int root)
             if (n.arg_count != 1) { return CK_UNKNOWN; }
             return CK_OPTION;
         }
+        case pfront_types::TyKind.TY_MU:
+        {
+            if (n.arg_count != 1) { return CK_UNKNOWN; }
+            return CK_MU;
+        }
         case pfront_types::TyKind.TY_TUPLE:
         case pfront_types::TyKind.TY_ARRAY:
         case pfront_types::TyKind.TY_SLICE:
@@ -249,6 +263,15 @@ fn void tt_clauses_of(pfront_types::TypeTable* tt, int ty, bool neg, TtClauseSet
         case CK_NEG:
             tt_clauses_of(tt, n.args[0], !neg, out, depth + 1);
             return;
+        case CK_MU:
+        {
+            // Unfold one level. Options and tuples stop the unfolding, so a
+            // contractive μ terminates; a non-contractive one hits the depth bound.
+            int u = tt.unfold(root);
+            if (u == root) { TtClause a; tt_clause_init(&a); tt_clause_push(&a, root, neg); tt_set_add(out, &a); return; }
+            tt_clauses_of(tt, u, neg, out, depth + 1);
+            return;
+        }
         case CK_UNION:
         {
             if (!neg)
@@ -283,6 +306,32 @@ fn void tt_clauses_of(pfront_types::TypeTable* tt, int ty, bool neg, TtClauseSet
             }
             for (usz i = 0; i < acc.count; i++) { tt_set_add(out, &acc.cs[i]); }
             free((void*)acc);
+            return;
+        }
+        case CK_OPTION:
+        {
+            // option(∪ parts) = ∪ option(part) under nullable semantics (t? = t ∪
+            // {none}, and none is shared). Normalising here keeps every option literal
+            // payload free of unions, so the clause rewrite in tt_clause_sat never
+            // sees a negated union.
+            int pr = tt.find(n.args[0]);
+            if (pr > 0 && (usz)pr < tt.count && tt.nodes[(usz)pr].kind == pfront_types::TyKind.TY_UNION && tt.nodes[(usz)pr].arg_count > 0)
+            {
+                int[TT_MAX_LITS] opts;
+                usz no = 0;
+                for (usz i = 0; i < tt.nodes[(usz)pr].arg_count && i < TT_MAX_LITS; i++)
+                {
+                    opts[no] = tt.mk_option(tt.nodes[(usz)pr].args[i]);
+                    no = no + 1;
+                }
+                int u = tt.mk_union(&opts[0], no);
+                tt_clauses_of(tt, u, neg, out, depth + 1);
+                return;
+            }
+            TtClause a;
+            tt_clause_init(&a);
+            tt_clause_push(&a, root, neg);
+            tt_set_add(out, &a);
             return;
         }
         case CK_INTER:
@@ -417,6 +466,35 @@ fn int tt_clause_sat(pfront_types::TypeTable* tt, TtClause* c, int depth)
 {
     if (depth > TT_MAX_DEPTH) { return theory_subtype_engine::TRI_UNKNOWN; }
     if (c.overflowed) { return theory_subtype_engine::TRI_UNKNOWN; }
+
+    // ── options under nullable semantics: t? = t ∪ {none}, and `none` is a value
+    //    of option types only. A positive primitive, row, or shape literal already
+    //    excludes `none`, so in such a clause t? ∩ P = t ∩ P and ¬s? ∩ P = ¬s ∩ P.
+    //    Rewrite the option literals to their payloads and decide the clause again.
+    //    (The rewritten clause has no option literal, so this recurses once.) ──
+    {
+        bool has_opt = false;
+        bool has_base_pos = false;
+        for (usz i = 0; i < c.count; i++)
+        {
+            int kk = tt_classify(tt, c.lits[i].ty);
+            if (kk == CK_OPTION) { has_opt = true; }
+            if (!c.lits[i].neg && (kk == CK_PRIM || kk == CK_RECORD || kk == CK_SHAPE)) { has_base_pos = true; }
+        }
+        if (has_opt && has_base_pos)
+        {
+            TtClause m2;
+            tt_clause_init(&m2);
+            for (usz i = 0; i < c.count; i++)
+            {
+                int ty2 = c.lits[i].ty;
+                if (tt_classify(tt, ty2) == CK_OPTION) { ty2 = tt.nodes[(usz)ty2].args[0]; }
+                tt_clause_push(&m2, ty2, c.lits[i].neg);
+            }
+            if (m2.overflowed) { return theory_subtype_engine::TRI_UNKNOWN; }
+            return tt_clause_sat(tt, &m2, depth + 1);
+        }
+    }
 
     int[TT_MAX_LITS] prims_pos;  usz np = 0;
     int[TT_MAX_LITS] prims_neg;  usz nnp = 0;
@@ -613,6 +691,33 @@ fn int tt_clause_sat(pfront_types::TypeTable* tt, TtClause* c, int depth)
 // containment test against ⊥ is the emptiness test of the conjunction.
 fn int tt_conj_le(pfront_types::TypeTable* tt, int* as, usz n, int b, int depth)
 {
+    if (n == 1 && b >= 0)
+    {
+        int ra = tt.find(as[0]);
+        int rb = tt.find(b);
+        if (ra == rb) { return theory_subtype_engine::TRI_TRUE; }
+        // Any pair may be assumed: cycles only come through μ unfolding, so a
+        // repeated pair is a fixed-point hypothesis (Amadio–Cardelli).
+        if (ra > 0 && rb > 0 && (usz)ra < tt.count && (usz)rb < tt.count)
+        {
+            for (usz i = 0; i < tt_assume_n; i++)
+            {
+                if (tt_assume_a[i] == ra && tt_assume_b[i] == rb) { return theory_subtype_engine::TRI_TRUE; }
+            }
+            if (tt_assume_n >= TT_ASSUME) { return theory_subtype_engine::TRI_UNKNOWN; }
+            tt_assume_a[tt_assume_n] = ra;
+            tt_assume_b[tt_assume_n] = rb;
+            tt_assume_n = tt_assume_n + 1;
+            int r = tt_conj_le_body(tt, as, n, b, depth);
+            tt_assume_n = tt_assume_n - 1;
+            return r;
+        }
+    }
+    return tt_conj_le_body(tt, as, n, b, depth);
+}
+
+fn int tt_conj_le_body(pfront_types::TypeTable* tt, int* as, usz n, int b, int depth)
+{
     if (depth > TT_MAX_DEPTH) { return theory_subtype_engine::TRI_UNKNOWN; }
     TtClauseSet* sa = (TtClauseSet*)malloc(TtClauseSet::size);
     TtClauseSet* sb = (TtClauseSet*)malloc(TtClauseSet::size);
@@ -680,5 +785,6 @@ fn int tt_conj_le_into(pfront_types::TypeTable* tt, int* as, usz n, int b, int d
 // Public entry point: is `a ≤ b` decided by this procedure?
 fn int tt_subtype(pfront_types::TypeTable* tt, int a, int b)
 {
+    tt_assume_n = 0;
     return tt_conj_le(tt, &a, 1, b, 0);
 }

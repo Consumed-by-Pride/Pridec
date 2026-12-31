@@ -103,6 +103,8 @@ struct BridgeStats
     usz tt_unknown;
     usz flat_agree;
     usz flat_mismatch;
+    usz mu_eq_ok;
+    usz mu_eq_fail;
     usz flat_unknown;
 }
 
@@ -146,6 +148,8 @@ fn void SubtypeBridge.init(SubtypeBridge* b, pfront_types::TypeTable* tt)
     b.stats.tt_unknown = 0;
     b.stats.flat_agree = 0;
     b.stats.flat_mismatch = 0;
+    b.stats.mu_eq_ok = 0;
+    b.stats.mu_eq_fail = 0;
     b.stats.flat_unknown = 0;
     for (usz i = 0; i < TSB_MAP_CAP; i++) { b.map[i] = -1; }
 }
@@ -229,7 +233,7 @@ fn bool tsb_has_set(SubtypeBridge* b, int id, int depth)
     if (depth > 24) { return false; }
     pfront_types::TyNode* n = &b.tt.nodes[(usz)r];
     if (n.kind == pfront_types::TyKind.TY_INTERSECT || n.kind == pfront_types::TyKind.TY_NEGATION
-        || n.kind == pfront_types::TyKind.TY_OPTION)
+        || n.kind == pfront_types::TyKind.TY_OPTION || n.kind == pfront_types::TyKind.TY_MU)
     {
         return true;
     }
@@ -388,6 +392,23 @@ fn int SubtypeBridge.translate(SubtypeBridge* b, int id, int depth)
             break;
         }
 
+        case pfront_types::TyKind.TY_MU:
+        {
+            // μx.body: the engine's ST_MU over the translated body, whose binder
+            // reads as ST_VAR index 0 (see TY_BOUND).
+            if (n.arg_count != 1) { result = TSB_NOT_TRANSLATABLE; break; }
+            int body = b.translate(n.args[0], depth + 1);
+            if (body < 0) { result = body; break; }
+            result = b.ts.mk_mu(body);
+            break;
+        }
+
+        case pfront_types::TyKind.TY_BOUND:
+        {
+            result = b.ts.mk_var((int)n.bits);
+            break;
+        }
+
         case pfront_types::TyKind.TY_OPTION:
         {
             // Nullable (decision A): the engine's option atom, with its shared `none`.
@@ -469,7 +490,7 @@ fn bool tsb_has_option(SubtypeBridge* b, int id, int depth)
     int r = b.tt.find(id);
     if (r <= 0 || (usz)r >= b.tt.count) { return false; }
     pfront_types::TyNode* n = &b.tt.nodes[(usz)r];
-    if (n.kind == pfront_types::TyKind.TY_OPTION) { return true; }
+    if (n.kind == pfront_types::TyKind.TY_OPTION || n.kind == pfront_types::TyKind.TY_MU) { return true; }
     for (usz i = 0; i < n.arg_count; i++)
     {
         if (tsb_has_option(b, n.args[i], depth + 1)) { return true; }
@@ -621,6 +642,84 @@ fn void SubtypeBridge.option_selfcheck(SubtypeBridge* b)
     }
 }
 
+// Recursive types cannot come from source yet either, so the differential builds
+// μx.(A ∪ x?) over the base atoms, with their pairwise intersections and
+// differences against negated recursions. The flat leg abstains on them.
+fn void SubtypeBridge.mu_selfcheck(SubtypeBridge* b)
+{
+    if (b.failed || b.ts == null || b.eng == null) { return; }
+    pfront_types::TypeTable* tt = b.tt;
+    int[5] atoms;
+    atoms[0] = tt.mk_simple(pfront_types::TyKind.TY_NEVER);
+    atoms[1] = tt.mk_simple(pfront_types::TyKind.TY_BOOL);
+    atoms[2] = tt.mk_simple(pfront_types::TyKind.TY_CHAR);
+    atoms[3] = tt.mk_int(64, true);
+    atoms[4] = tt.mk_simple(pfront_types::TyKind.TY_TOP);
+    // Family 1: μx.(A ∪ x?). Family 2: μx.(A ∪ x)?, whose clauses are options
+    // only, so the coinductive path is exercised (family 1 has a primitive literal).
+    int[10] mus;
+    for (usz i = 0; i < 5; i++)
+    {
+        int bound = tt.mk_bound(0);
+        int opt = tt.mk_option(bound);
+        int[2] ps;
+        ps[0] = atoms[i];
+        ps[1] = opt;
+        int body = tt.mk_union(&ps[0], 2);
+        mus[i] = tt.mk_mu(body);
+
+        int bound2 = tt.mk_bound(0);
+        int[2] qs;
+        qs[0] = atoms[i];
+        qs[1] = bound2;
+        int inner = tt.mk_union(&qs[0], 2);
+        mus[5 + i] = tt.mk_mu(tt.mk_option(inner));
+    }
+    int[256] e;
+    usz ne = 0;
+    for (usz i = 0; i < 5; i++) { e[ne] = atoms[i]; ne = ne + 1; }
+    for (usz i = 0; i < 10; i++) { e[ne] = mus[i]; ne = ne + 1; }
+    for (usz i = 0; i < 10; i++)
+    {
+        for (usz j = 0; j < 10; j++)
+        {
+            if (i == j) { continue; }
+            int[2] pr;
+            pr[0] = mus[i];
+            pr[1] = tt.mk_negation(mus[j]);
+            e[ne] = tt.mk_intersect(&pr[0], 2);
+            ne = ne + 1;
+        }
+    }
+    for (usz i = 0; i < ne; i++)
+    {
+        for (usz j = 0; j < ne; j++)
+        {
+            b.ask((int)e[i], (int)e[j]);
+        }
+    }
+    // Known-answer oracle: family 1 and family 2 denote the same type for each
+    // atom (a ∪ option(x) = option(a ∪ x) once option absorbs none), so the
+    // TypeTable procedure must say yes both ways. Equality needs the coinductive
+    // answer, and the engine often answers unknown on these pairs, so the
+    // differential above cannot catch a wrong revisit answer here.
+    for (usz i = 0; i < 5; i++)
+    {
+        int f1 = mus[i];
+        int f2 = mus[5 + i];
+        if (theory_subtype_tt::tt_subtype(tt, f1, f2) != theory_subtype_engine::TRI_TRUE ||
+            theory_subtype_tt::tt_subtype(tt, f2, f1) != theory_subtype_engine::TRI_TRUE)
+        {
+            b.stats.mu_eq_fail = b.stats.mu_eq_fail + 1;
+            printf("MU-EQ FAIL atom=%d f1=%d f2=%d\n", (int)i, f1, f2);
+        }
+        else
+        {
+            b.stats.mu_eq_ok = b.stats.mu_eq_ok + 1;
+        }
+    }
+}
+
 fn void SubtypeBridge.report(SubtypeBridge* b)
 {
     if (b.failed)
@@ -647,6 +746,10 @@ fn void SubtypeBridge.report(SubtypeBridge* b)
     {
         printf("    tt procedure   : %d agree, %d mismatch, %d unknown (vs engine)\n",
                (int)b.stats.tt_agree, (int)b.stats.tt_mismatch, (int)b.stats.tt_unknown);
+    }
+    if (b.stats.mu_eq_ok + b.stats.mu_eq_fail > 0)
+    {
+        printf("    mu equivalence : %d ok, %d fail (known-answer oracle)\n", (int)b.stats.mu_eq_ok, (int)b.stats.mu_eq_fail);
     }
     if (b.stats.flat_agree + b.stats.flat_mismatch + b.stats.flat_unknown > 0)
     {

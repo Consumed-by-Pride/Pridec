@@ -401,14 +401,25 @@ decides option-only clauses (`CK_OPTION`); the bridge translates options; and
 language has no option syntax yet. Measured: 6,956 procedure decisions agree with
 the engine, 0 mismatches; a mutation restoring the old rule gives 1,205 mismatches.
 The flat relation abstains on queries containing an option (it does not reason about
-option under the set operators). Mu (`ST_MU`) and the record kind remain for
-stage 2.
+option under the set operators).
+
+*Stage 2, option mixing (this step).* A clause with a positive primitive, nominal,
+tuple, record, array, or arrow literal excludes `none`, so there `t? ∩ P = t ∩ P`
+and `¬s? ∩ P = ¬s ∩ P`; both the procedure and the engine now rewrite that way.
+The procedure normalises `option(A ∪ B)` to `option(A) ∪ option(B)`. The engine's
+multi-negative rule answered "witness" when no single negative covered `t`; that
+answer is now UNKNOWN (`t ≤ s₁ ∪ … ∪ sₙ` is not a single-cover test). Against the
+engine, `--subtype-tt-diff` shows 7,368 procedure decisions agreeing, 0 mismatches.
+Mu is in the table (`TY_MU`, `TY_BOUND`, `CK_MU` unfolding, coinductive assumption
+stack), but it is not finished: the known-answer oracle `μx.(a ∪ x?) ≡ μx.(a ∪ x)?`
+is UNKNOWN on four of five atoms (reported as `mu equivalence … fail`), so mu
+equality is incomplete, not wrong. The record kind is not yet ported.
 
 Open: named, function, array, slice, and reference kinds still answer only by
 proof. Arrays and references are invariant in the flat relation (`[T; n] ≤ [U; n]`
 needs `T ≡ U`), and functions use an arrow rule that is not Boolean-complete, so
 none of them can be decided by the set-theoretic procedure until their semantics
-are fixed. Stage 2 (record, option, and mu kinds in `TypeTable`) is the next step.
+are fixed. Stage 2 (record kind, and mu equality) is the next step.
 
 *Landed: `theory_subtype_engine` → `ObligationSet.solve_subtype`.*
 `pfront/pfront_subtypebridge.c3` (352 lines) translates `TypeTable` ids into

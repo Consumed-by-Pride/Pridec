@@ -345,6 +345,39 @@ fn int Engine.clause_sat(Engine* e, Clause* c, int depth)
     if (c.overflowed) { return TRI_UNKNOWN; }
     if (c.count > e.max_clause) { e.max_clause = c.count; }
 
+    // ── options under nullable semantics (Stage 2 decision A): `none` is a value
+    //    of option types only. A positive primitive, nominal, tuple, record, array,
+    //    or arrow literal already excludes `none`, so there t? ∩ P = t ∩ P and
+    //    ¬s? ∩ P = ¬s ∩ P. Rewrite the option literals to their payloads and decide
+    //    again; the rewritten clause has no option literal, so this recurses once. ──
+    {
+        bool has_opt = false;
+        bool has_base_pos = false;
+        for (usz i = 0; i < c.count; i++)
+        {
+            if (c.lits[i].ty < 0) { continue; }
+            St kk = e.ts.nodes[c.lits[i].ty].kind;
+            if (kk == ST_OPTION) { has_opt = true; }
+            if (!c.lits[i].neg && (kk == ST_PRIM || kk == ST_NOMINAL || kk == ST_TUPLE ||
+                                   kk == ST_RECORD || kk == ST_ARRAY || kk == ST_ARROW))
+            {
+                has_base_pos = true;
+            }
+        }
+        if (has_opt && has_base_pos)
+        {
+            Clause m;
+            Clause.init(&m);
+            for (usz i = 0; i < c.count; i++)
+            {
+                int ty2 = c.lits[i].ty;
+                if (ty2 >= 0 && e.ts.nodes[ty2].kind == ST_OPTION) { ty2 = e.ts.nodes[ty2].children[0]; }
+                if (!Clause.push(&m, ty2, c.lits[i].neg)) { return TRI_UNKNOWN; }
+            }
+            return e.clause_sat(&m, depth + 1);
+        }
+    }
+
     // Partition the literals by atom family. Only positive atoms constrain
     // emptiness *by themselves*; negatives constrain it through containment.
     int[SE_MAX_LITS] prims_pos;  usz np = 0;
@@ -494,6 +527,10 @@ fn int Engine.clause_sat(Engine* e, Clause* c, int depth)
             int want = e.ts.nodes[opt_neg[j]].children[0];
             if (e.decide_le(elem, want, depth + 1) == TRI_TRUE) { empty = true; break; }
         }
+        // t? ∩ ¬s₁? ∩ … ∩ ¬sₙ? is empty when t ≤ s₁ ∪ … ∪ sₙ, which no single
+        // covering test shows. With two or more negatives and no single cover, the
+        // answer is unknown, never a witness.
+        if (!empty && nno >= 2) { unknown = true; }
     }
 
     // ── tuples: elementwise intersection, containment per negative ───────────

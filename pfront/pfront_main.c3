@@ -737,6 +737,7 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
                 {
                     obls.bridge = sbridge;
                     if (pfront_core::g_subtype_tt_diff) { sbridge.option_selfcheck(); }
+                    if (pfront_core::g_subtype_tt_diff) { sbridge.mu_selfcheck(); }
                 }
             }
             pfront_typequery::QueryTable* tq =

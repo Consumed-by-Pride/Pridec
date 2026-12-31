@@ -838,6 +838,13 @@ fn void sp_expr(Node* n, pfront_core::Interner* it, int min_prec, SrcOut* o)
         return;
     }
     if (n.kind == Nk.N_STMT_CONTINUE) { o.tok("continue"); return; }
+    // A `let` written as a clause body (`| f -> let h : T = f`): the parser keeps
+    // the declaration where the expression goes; print it as the declaration.
+    if (n.kind == Nk.N_DECL_LET)
+    {
+        sp_stmt(n, it, o);
+        return;
+    }
     if (n.kind == Nk.N_STMT_RETURN)
     {
         o.tok("return");
@@ -1907,7 +1914,13 @@ fn void sp_type(Node* n, pfront_core::Interner* it, SrcOut* o)
             }
             usz nparams = last > 0 ? last - 1 : 0;
 
-            if (!has_row)
+            // A single function-typed parameter (`(i64 -> () ! [IO]) -> ()`) can only
+            // be written in the arrow spelling: the `fn(...)` form cannot hold a row
+            // inside its parentheses, as above. It needs its own parentheses.
+            bool param_fn = nparams == 1 && n.children[0].kind == Nk.N_TY_FN;
+            bool fn_form = !has_row && !param_fn;
+            bool wrapped = false;
+            if (fn_form)
             {
                 // A function TYPE always parenthesises its parameters:
                 //   fn(i64) -> i64      -- one parameter, STILL parenthesised
@@ -1916,9 +1929,10 @@ fn void sp_type(Node* n, pfront_core::Interner* it, SrcOut* o)
                 // and that spelling is handled by sp_fn_signature_type.
                 o.tok("fn(");
             }
-            else if (nparams != 1 || n.children[0].kind == Nk.N_TY_TUPLE)
+            else if (nparams != 1 || n.children[0].kind == Nk.N_TY_TUPLE || param_fn)
             {
                 o.tok("(");
+                wrapped = true;
             }
 
             if (nparams > 0)
@@ -1943,7 +1957,7 @@ fn void sp_type(Node* n, pfront_core::Interner* it, SrcOut* o)
                 }
             }
 
-            if (!has_row)
+            if (fn_form)
             {
                 o.tok(") -> ");
                 if (last > 1) { sp_type(n.children[last - 1], it, o); }
@@ -1951,11 +1965,18 @@ fn void sp_type(Node* n, pfront_core::Interner* it, SrcOut* o)
             }
             else
             {
+                // The arrow spelling: the parameter group opened above is closed
+                // here. Before this, a row-bearing type with several parameters
+                // (or none) left its `(` unmatched.
+                if (wrapped) { o.tok(")"); }
                 o.tok(" -> ");
                 if (last > 1) { sp_type(n.children[last - 1], it, o); }
                 else { o.tok("()"); }
-                o.tok(" ");
-                sp_effect_row(n.children[n.child_count - 1], it, o);
+                if (has_row)
+                {
+                    o.tok(" ");
+                    sp_effect_row(n.children[n.child_count - 1], it, o);
+                }
             }
         }
         case N_TY_GENERIC:
@@ -2397,8 +2418,13 @@ fn void sp_stmt(Node* n, pfront_core::Interner* it, SrcOut* o)
             }
             if (ann != null)
             {
+                // A function-typed annotation is parenthesised: a bare
+                // `let h : i64 -> () ! [] = f` is E1050 (the row ends the type).
+                bool wrap_ann = ann.kind == Nk.N_TY_FN;
                 o.tok(" : ");
+                if (wrap_ann) { o.tok("("); }
                 sp_type(ann, it, o);
+                if (wrap_ann) { o.tok(")"); }
             }
             o.tok(" = ");
             // The initialiser is the last child that is an EXPRESSION. The
@@ -2582,7 +2608,11 @@ fn void sp_fn_signature_type(Node* n, pfront_core::Interner* it, SrcOut* o)
      unit was read as a parameter and dropped from the result position.
     */
     usz nres = sig.child_count - 1;
+    // A function-typed parameter keeps its own parentheses: `(i64 -> () ! [IO]) -> ()`.
+    bool wrap_param = sig.children[0].kind == Nk.N_TY_FN;
+    if (wrap_param) { o.tok("("); }
     sp_type(sig.children[0], it, o);
+    if (wrap_param) { o.tok(")"); }
     o.tok(" -> ");
     if (nres == 0) { o.tok("()"); return; }
     bool printed_result = false;
