@@ -30,9 +30,10 @@
 // ── Design constraints, and why each one exists ─────────────────────────────
 //
 // NO NEW UNION-FIND. `TypeTable` already has one, with path compression and
-// level-based generalisation (see pfront_types.c3). theory_subtype_engine.c3 has
-// a second, parallel copy. The roadmap's instruction is explicit: the one in
-// TypeTable must become the real one, not a third. This module therefore holds
+// level-based generalisation (see pfront_types.c3). The retired set engine
+// carried a second, parallel copy; the roadmap's instruction was explicit:
+// the one in TypeTable must become the real one, not a third. This module
+// therefore holds
 // NO substitution of its own -- it resolves every type through `tt.find` at the
 // moment it asks, so it always sees current bindings.
 //
@@ -57,8 +58,6 @@ module pfront_obligation;
 import pfront_core;
 import pfront_types;
 import pfront_typetrail;
-import pfront_subtypebridge;
-import theory_subtype_engine;
 import theory_subtype_tt;
 
 // ── What can be asked ───────────────────────────────────────────────────────
@@ -241,7 +240,6 @@ struct ObligationSet
      it also binds variables, and the flat relation still runs second because
      it is cheap and covers the shaped types the bridge cannot represent.
     */
-    pfront_subtypebridge::SubtypeBridge* bridge;
 }
 
 fn void ObligationSet.init(ObligationSet* s, pfront_types::TypeTable* tt)
@@ -259,7 +257,6 @@ fn void ObligationSet.init(ObligationSet* s, pfront_types::TypeTable* tt)
     s.cache_evictions = 0;
     s.overflow = false;
     s.tt = tt;
-    s.bridge = null;
     s.trail = null;
     for (usz i = 0; i < OB_CACHE_SIZE; i++)
     {
@@ -497,6 +494,79 @@ fn bool ob_has_set(pfront_types::TypeTable* tt, int id, int depth)
     return false;
 }
 
+// The pairs the retired bridge translated -- the grammar the set algebra can
+// see, and therefore the scope in which the procedure's verdict may reject or
+// admit an obligation. Everything else (shape atoms, unification variables,
+// ordinary nominals) stays with the structural diagnostics, which name the
+// mismatch far more precisely than a set sentence would. This mirrors the old
+// translate grammar faithfully: numerics only when the pair is set-shaped
+// (the bridge's numeric_ok), rows only for structural (non-open) struct
+// decls, no pointers, references, arrays, tuples, functions, or variables.
+fn bool ob_tt_scope(pfront_types::TypeTable* tt, int id, bool numeric_ok, int depth)
+{
+    if (depth > 32 || id < 0 || (usz)id >= tt.count) { return false; }
+    int r = tt.find(id);
+    if (r <= 0 || (usz)r >= tt.count) { return false; }
+    pfront_types::TyNode* n = &tt.nodes[(usz)r];
+    switch (n.kind)
+    {
+        case pfront_types::TyKind.TY_ERROR:
+        case pfront_types::TyKind.TY_NEVER:
+        case pfront_types::TyKind.TY_TOP:
+        case pfront_types::TyKind.TY_BOOL:
+        case pfront_types::TyKind.TY_CHAR:
+        case pfront_types::TyKind.TY_STRING:
+        case pfront_types::TyKind.TY_UNIT:
+            return true;
+        case pfront_types::TyKind.TY_INT:
+        case pfront_types::TyKind.TY_FLOAT:
+            return numeric_ok;
+        case pfront_types::TyKind.TY_INTERSECT:
+        case pfront_types::TyKind.TY_NEGATION:
+        case pfront_types::TyKind.TY_UNION:
+        {
+            if (n.arg_count == 0) { return false; }
+            for (usz i = 0; i < n.arg_count; i++)
+            {
+                if (!ob_tt_scope(tt, n.args[i], numeric_ok, depth + 1)) { return false; }
+            }
+            return true;
+        }
+        case pfront_types::TyKind.TY_OPTION:
+        case pfront_types::TyKind.TY_MU:
+            return n.arg_count > 0 && ob_tt_scope(tt, n.args[0], numeric_ok, depth + 1);
+        case pfront_types::TyKind.TY_RECORD:
+        {
+            if (n.arg_count == 0) { return false; }
+            for (usz i = 0; i + 1 < n.arg_count; i += 2)
+            {
+                if (!ob_tt_scope(tt, n.args[i + 1], numeric_ok, depth + 1)) { return false; }
+            }
+            return true;
+        }
+        case pfront_types::TyKind.TY_NAMED:
+        {
+            // Structural rows only, exactly as translate_row demanded.
+            pfront_core::PNode* d = n.decl;
+            if (d == null || d.kind != pfront_core::NodeKind.N_DECL_STRUCT
+                || (d.flags & pfront_core::NF_STRUCTURAL) == 0
+                || (d.flags & pfront_core::NF_OPENROW) != 0)
+            {
+                return false;
+            }
+            for (usz i = 0; i + 1 < n.arg_count; i += 2)
+            {
+                if (!ob_tt_scope(tt, n.args[i + 1], numeric_ok, depth + 1)) { return false; }
+            }
+            return true;
+        }
+        default:
+            // TY_VAR, TY_MUVAR, shapes (ptr/ref/slice/array/tuple/fn/code),
+            // and anything newer: not in the algebra's grammar.
+            return false;
+    }
+}
+
 // Map a unification failure onto the obligation algebra. The two enums are
 // deliberately separate -- UnifyResult belongs to the table and knows nothing
 // about obligations -- so this is the single place they meet.
@@ -648,29 +718,6 @@ fn void ObligationSet.solve_subtype(ObligationSet* s, int id)
         return;
     }
 
-    /*
-     Third attempt: the theory layer -- the TypeTable decision procedure, with
-     the set-theoretic engine behind it.
-
-     Reaching here means unify failed AND the flat relation says no containment.
-     That is exactly the pair of answers a structural walk is worst at: it has
-     no notion of a type being COVERED by a union it is not syntactically inside
-     of, it reduces intersections to a special case, and it cannot reason about
-     complements at all beyond `!X <= !Y`. The procedure decides containment in
-     a set algebra directly on the type nodes and can therefore prove
-     `(i64 & u64) <= u64` and refute a widened union without walking the node
-     graph; the engine behind it decides the same fragment through the bridge.
-
-     The verdict is honoured in one direction only. TRUE admits the obligation --
-     the theory layer proved it, so the program is accepted. FALSE does NOT
-     reject on its own: the layer only sees the set-shaped fragment of the type
-     language (see `translate`), and a fragment is not entitled to condemn a
-     whole type. A FALSE is recorded as a REASON for the rejection the flat
-     relation has already reached, which is what turns "these types differ" into
-     a sentence naming the algebra. UNKNOWN and SKIP leave everything as it was,
-     except that the procedure's own verdict is honoured wherever the engine
-     could not decide (see below).
-    */
     char* theory_reason = null;
     // Lossless integer widening is a subtype. The emitter extends the value to
     // the wider type (fit_to: zext for an unsigned source, sext for a signed).
@@ -684,32 +731,51 @@ fn void ObligationSet.solve_subtype(ObligationSet* s, int id)
         return;
     }
     ObFail f = ob_from_unify(u);
-    if (s.bridge != null)
+    /*
+     Third attempt: the theory layer -- the TypeTable decision procedure
+     (theory_subtype_tt), now without the engine behind it.
+
+     Reaching here means unify failed AND the flat relation says no containment.
+     That is exactly the pair of answers a structural walk is worst at: it has
+     no notion of a type being COVERED by a union it is not syntactically inside
+     of, it reduces intersections to a special case, and it cannot reason about
+     complements at all beyond `!X <= !Y`. The procedure decides containment in
+     a set algebra directly on the type nodes and can therefore prove
+     `(i64 & u64) <= u64` and refute a widened union without walking the node
+     graph.
+
+     The verdict is honoured in one direction only. TRUE admits the obligation --
+     the theory layer proved it, so the program is accepted. FALSE does NOT
+     reject on its own: the layer only sees the set-shaped fragment of the type
+     language, and a fragment is not entitled to condemn a whole type. A FALSE
+     is recorded as a REASON for the rejection the flat relation has already
+     reached, which is what turns "these types differ" into a sentence naming
+     the algebra. UNKNOWN leaves the failure as it was -- except that the
+     procedure's record-composition (flat + the record width overlay, the
+     relation theory_records certifies) still gets one more try, because the
+     flat walk has already said no and the width overlay is exactly the proof
+     class the old engine added on top of it.
+    */
+    /*
+     Two refutation sources, exactly as before Stage 5. (1) Any set-shaped
+     pair goes to the procedure regardless of the rest of its grammar: the
+     clause walk distributes negations and can refute a pair through one
+     decidable arm while an unrelated arm holds an opaque nominal (this is
+     what rejects `0i32` against `¬(Opaque ∪ i32) ∩ i32` without translating
+     the pointer). (2) Pairs inside the retired bridge's translation grammar
+     -- prims, rows, options -- are decided the same way, which keeps the
+     OB_DISJOINT sentence on plain prim mismatches like bool vs str. UNKNOWN
+     is silent: a fragment is not entitled to condemn a whole type, and an
+     unresolved proof is information, not agreement.
+    */
+    bool set_shaped = ob_has_set(tt, o.a, 0) || ob_has_set(tt, o.b, 0);
+    bool numeric_ok = set_shaped;
+    bool bridge_grammar = ob_tt_scope(tt, o.a, numeric_ok, 0)
+                       && ob_tt_scope(tt, o.b, numeric_ok, 0);
+    if (set_shaped || bridge_grammar)
     {
-        /*
-         The TypeTable decision procedure (theory_subtype_tt) is the primary
-         theory opinion: it decides the set-shaped fragment directly on the
-         type nodes, with no translation into the engine's store. It is asked
-         first, over exactly the fragment the bridge translates (a query with
-         a reachable intersection or negation); the engine stays in the loop as
-         the fallback and as a live differential -- its internal tt-vs-engine
-         check still runs on every query and counts disagreements.
-
-         The procedure's verdict is honoured where the engine cannot decide:
-         TRUE admits the obligation, FALSE records the same refusal reason the
-         bridge's own NO would. Where the engine DOES decide, its verdict is
-         final, so a procedure bug can never change an answer the engine has
-         already proven.
-        */
-        bool set_shaped = ob_has_set(tt, o.a, 0) || ob_has_set(tt, o.b, 0);
-        int tt_v = theory_subtype_engine::TRI_UNKNOWN;
-        if (set_shaped)
-        {
-            tt_v = theory_subtype_tt::tt_subtype(tt, o.a, o.b);
-        }
-
-        pfront_subtypebridge::BridgeResult br = s.bridge.ask(o.a, o.b);
-        if (br == pfront_subtypebridge::BridgeResult.BR_YES)
+        int tt_v = theory_subtype_tt::tt_subtype(tt, o.a, o.b);
+        if (tt_v == theory_subtype_tt::TRI_TRUE)
         {
             s.commit_trail();
             o.solved = true;
@@ -718,33 +784,15 @@ fn void ObligationSet.solve_subtype(ObligationSet* s, int id)
             s.solved = s.solved + 1;
             return;
         }
-        if (br == pfront_subtypebridge::BridgeResult.BR_NO)
+        if (tt_v == theory_subtype_tt::TRI_FALSE)
         {
             /*
              Record WHICH refusal this was, not just that it happened. A refuted
              set relation and a structural mismatch are different facts about a
              program, and a reader who is told the wrong one goes looking in the
-             wrong place. The bridge only refutes types it could fully represent,
-             so this class can be trusted for the set-shaped fragment.
+             wrong place. The procedure refutes only types it fully decided, so
+             this class can be trusted for the set-shaped fragment.
             */
-            f = ObFail.OB_DISJOINT;
-            theory_reason = sub_reason_string(tt, o.a, o.b);
-        }
-        else if (tt_v == theory_subtype_engine::TRI_TRUE)
-        {
-            // The engine deferred or skipped; the procedure proved the
-            // containment on the type nodes themselves.
-            s.commit_trail();
-            o.solved = true;
-            o.fail = ObFail.OB_OK;
-            o.epoch = s.epoch;
-            s.solved = s.solved + 1;
-            return;
-        }
-        else if (tt_v == theory_subtype_engine::TRI_FALSE)
-        {
-            // The engine deferred or skipped; the procedure refuted the
-            // containment on the type nodes themselves.
             f = ObFail.OB_DISJOINT;
             theory_reason = sub_reason_string(tt, o.a, o.b);
         }
@@ -1514,7 +1562,6 @@ fn void ObligationSet.report(ObligationSet* s)
            (int)s.created, (int)s.solved, (int)s.failed, (int)s.deferred_total, (int)s.retried);
     printf("  obligation cache : %d hits, %d misses, %d epoch evictions (epoch %d)\n",
            (int)s.cache_hits, (int)s.cache_misses, (int)s.cache_evictions, (int)s.epoch);
-    if (s.bridge != null) { s.bridge.report(); }
     usz pending = s.remaining();
     if (pending > 0)
     {

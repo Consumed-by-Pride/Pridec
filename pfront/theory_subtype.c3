@@ -36,8 +36,6 @@ import pfront_lex;
 import pfront_core;
 import pfront_types;
 import theory_term;
-import theory_setops;
-import theory_subtype_engine;
 import theory_subtype_tt;
 
 alias Tk    = pfront_lex::TokenType;
@@ -45,10 +43,6 @@ alias Node  = pfront_core::PNode;
 alias Nk    = pfront_core::NodeKind;
 alias Arena = pfront_core::Arena;
 alias TypeTable = pfront_types::TypeTable;
-alias SetStore = theory_setops::TypeStore;
-alias SetKind = theory_setops::StKind;
-alias PrimTag = theory_setops::PrimTag;
-alias Engine = theory_subtype_engine::Engine;
 
 extern fn void* malloc(usz size);
 extern fn void  free(void* ptr);
@@ -1229,13 +1223,13 @@ fn void SemanticSubtyper.report(SemanticSubtyper* s)
 struct MatchRefiner
 {
     SemanticSubtyper*      sub;
-    SetStore*              set_store;
-    Engine*                set_engine;
     TypeTable*             tt;          // the TypeTable decision procedure's store
     pfront_core::DiagBag*  diags;
     char*                  file;
     usz arms_checked;
+    usz tt_queries;        // set-form queries the procedure was asked
     usz tt_proved;         // emptiness proofs the TypeTable procedure supplied
+    usz tt_refuted;        // emptiness refutations (the type is inhabited)
     usz impossible_arms;
     usz refinements;
     usz aliases_checked;
@@ -1248,13 +1242,13 @@ fn void MatchRefiner.init(MatchRefiner* m, SemanticSubtyper* s,
                           pfront_core::DiagBag* d, char* file)
 {
     m.sub = s;
-    m.set_store = null;
-    m.set_engine = null;
     m.tt = null;
     m.diags = d;
     m.file = file;
     m.arms_checked = 0;
+    m.tt_queries = 0;
     m.tt_proved = 0;
+    m.tt_refuted = 0;
     m.aliases_checked = 0;
     m.empty_aliases = 0;
     m.bindings_checked = 0;
@@ -1263,16 +1257,9 @@ fn void MatchRefiner.init(MatchRefiner* m, SemanticSubtyper* s,
     m.refinements = 0;
 }
 
-fn void MatchRefiner.attach_engine(MatchRefiner* m, SetStore* store, Engine* engine)
-{
-    m.set_store = store;
-    m.set_engine = engine;
-}
-
 // Attach the TypeTable the decision procedure (theory_subtype_tt) decides
-// over. The engine stays the primary oracle: its verdict is final wherever it
-// decides. The procedure decides only the queries the engine cannot translate
-// (it has no node for a pointer or reference atom) or answers unknown.
+// over. The procedure IS the production oracle now: the engine, the bridge,
+// and the TypeStore behind them are gone (Stage 5 of the TypeTable plan).
 fn void MatchRefiner.attach_tt(MatchRefiner* m, TypeTable* tt)
 {
     m.tt = tt;
@@ -1343,7 +1330,7 @@ fn void MatchRefiner.walk(MatchRefiner* m, Node* n, int depth)
 fn void MatchRefiner.check_alias(MatchRefiner* m, Node* decl)
 {
     Node* ty = decl.type_ann;
-    if (ty == null || (m.sub == null && m.set_engine == null)) { return; }
+    if (ty == null || (m.sub == null && m.tt == null)) { return; }
 
     // Only the set-theoretic forms are interesting; a plain alias to a
     // nominal type has nothing to decide.
@@ -1352,33 +1339,15 @@ fn void MatchRefiner.check_alias(MatchRefiner* m, Node* decl)
 
     m.aliases_checked = m.aliases_checked + 1;
 
-    // Uninhabited alias: no value can ever have this type. The engine is the
-    // primary oracle and its verdict is final wherever it decides; the
-    // TypeTable decision procedure answers only the queries the engine cannot
-    // translate (no node for a pointer atom) or answers unknown. Unsupported
-    // forms on both sides remain unknown and do not manufacture a proof. The
-    // legacy semantic procedure is only a fallback for standalone callers
-    // without an engine or a type table.
+    // Uninhabited alias: no value can ever have this type. The TypeTable
+    // decision procedure is the primary oracle (the engine and its store are
+    // gone); the legacy AST DNF procedure is only a fallback for standalone
+    // callers without a type table. Unsupported forms remain unknown and do
+    // not manufacture a proof.
     bool proven_empty = false;
-    if (m.set_store != null && m.set_engine != null)
+    if (m.tt != null)
     {
-        int translated = ast_type_to_set_type(m.set_store, ty, 0);
-        if (translated >= 0)
-        {
-            int verdict = m.set_engine.subtype(translated, m.set_store.bot_idx);
-            if (verdict == theory_subtype_engine::TRI_TRUE)
-            {
-                proven_empty = true;
-            }
-            else if (verdict == theory_subtype_engine::TRI_UNKNOWN)
-            {
-                proven_empty = m.tt_decide_empty(ty);
-            }
-        }
-        else
-        {
-            proven_empty = m.tt_decide_empty(ty);
-        }
+        proven_empty = m.tt_decide_empty(ty);
     }
     else if (m.sub != null)
     {
@@ -1395,6 +1364,7 @@ fn void MatchRefiner.check_alias(MatchRefiner* m, Node* decl)
     }
 }
 
+
 fn bool ast_type_name_is(Node* t, char* literal, usz length)
 {
     if (t == null || t.p.sptr == null || t.p.slen != length) { return false; }
@@ -1405,22 +1375,7 @@ fn bool ast_type_name_is(Node* t, char* literal, usz length)
     return true;
 }
 
-fn int ast_type_prim(Node* t)
-{
-    if (ast_type_name_is(t, "int", 3) || ast_type_name_is(t, "i8", 2)
-        || ast_type_name_is(t, "i16", 3) || ast_type_name_is(t, "i32", 3)
-        || ast_type_name_is(t, "i64", 3) || ast_type_name_is(t, "u8", 2)
-        || ast_type_name_is(t, "u16", 3) || ast_type_name_is(t, "u32", 3)
-        || ast_type_name_is(t, "u64", 3)) { return (int)PrimTag.PRIM_INT; }
-    if (ast_type_name_is(t, "float", 5) || ast_type_name_is(t, "f32", 3)
-        || ast_type_name_is(t, "f64", 3)) { return (int)PrimTag.PRIM_FLOAT; }
-    if (ast_type_name_is(t, "bool", 4)) { return (int)PrimTag.PRIM_BOOL; }
-    if (ast_type_name_is(t, "char", 4)) { return (int)PrimTag.PRIM_CHAR; }
-    if (ast_type_name_is(t, "str", 3) || ast_type_name_is(t, "string", 6))
-    { return (int)PrimTag.PRIM_STRING; }
-    if (ast_type_name_is(t, "unit", 4)) { return (int)PrimTag.PRIM_UNIT; }
-    return -1;
-}
+
 
 const int AST_SET_UNKNOWN = -1;
 
@@ -1428,19 +1383,28 @@ const int AST_SET_UNKNOWN = -1;
 // the type into TypeTable nodes and ask whether it is a subtype of bottom.
 // Returns false when the translation fails or the procedure is unknown --
 // an unsupported form must never manufacture a proof.
+// Ask the procedure whether the annotated type is uninhabited, counting the
+// query, the proof, or the refutation. Translation failure and UNKNOWN leave
+// all three counters alone -- silence is not an answer.
 fn bool MatchRefiner.tt_decide_empty(MatchRefiner* m, Node* ty)
 {
     if (m.tt == null) { return false; }
     int id = ast_type_to_tt_type(m.tt, ty, 0);
     if (id < 0) { return false; }
-    if (theory_subtype_tt::tt_subtype(m.tt, id, m.tt.t_never)
-        == theory_subtype_engine::TRI_TRUE)
+    m.tt_queries = m.tt_queries + 1;
+    int v = theory_subtype_tt::tt_subtype(m.tt, id, m.tt.t_never);
+    if (v == theory_subtype_tt::TRI_TRUE)
     {
         m.tt_proved = m.tt_proved + 1;
         return true;
     }
+    if (v == theory_subtype_tt::TRI_FALSE)
+    {
+        m.tt_refuted = m.tt_refuted + 1;
+    }
     return false;
 }
+
 
 // The primitive TypeTable id for a written primitive type name, or -1 when the
 // name is not one the set fragment represents. Unlike the engine's store, which
@@ -1609,98 +1573,12 @@ fn int ast_type_to_tt_type(TypeTable* tt, Node* t, int depth)
 // interpretation. Unknown forms use a sentinel so negation can widen the
 // *whole* expression to TOP; directly mapping an unknown to TOP and then
 // negating it would unsoundly turn it into the empty type.
-fn int ast_type_to_set_type(SetStore* ts, Node* t, int depth)
-{
-    if (t == null || depth > 64) { return AST_SET_UNKNOWN; }
-    switch (t.kind)
-    {
-        case Nk.N_TY_BOTTOM: return ts.bot_idx;
-        case Nk.N_TY_SELF:
-        case Nk.N_TY_INFER: return AST_SET_UNKNOWN;
-        case Nk.N_TY_UNIT: return ts.mk_prim(PrimTag.PRIM_UNIT);
-        case Nk.N_TY_NAME:
-        case Nk.N_TY_PATH:
-        {
-            int prim = ast_type_prim(t);
-            if (prim >= 0) { return ts.mk_prim((PrimTag)prim); }
-            if (ast_type_name_is(t, "never", 5)) { return ts.bot_idx; }
-            if (ast_type_name_is(t, "any", 3) || ast_type_name_is(t, "top", 3))
-            { return ts.top_idx; }
-            // Follow only resolved transparent aliases. Nominal declarations
-            // stay unknown; depth bounds also break recursive alias cycles.
-            if (t.resolved != null && t.resolved.kind == Nk.N_DECL_TYPE
-                && t.resolved.type_ann != null)
-            {
-                return ast_type_to_set_type(ts, t.resolved.type_ann, depth + 1);
-            }
-            return AST_SET_UNKNOWN;
-        }
-        case Nk.N_TY_UNION:
-        {
-            int result = ts.bot_idx;
-            for (usz i = 0; i < t.child_count; i++)
-            {
-                int child = ast_type_to_set_type(ts, t.children[i], depth + 1);
-                if (child < 0) { return AST_SET_UNKNOWN; }
-                result = ts.my_union(result, child);
-            }
-            return result;
-        }
-        case Nk.N_TY_INTERSECT:
-        {
-            int result = ts.top_idx;
-            for (usz i = 0; i < t.child_count; i++)
-            {
-                int child = ast_type_to_set_type(ts, t.children[i], depth + 1);
-                if (child < 0) { return AST_SET_UNKNOWN; }
-                result = ts.my_inter(result, child);
-            }
-            return result;
-        }
-        case Nk.N_TY_NEGATION:
-        {
-            if (t.child_count == 0) { return AST_SET_UNKNOWN; }
-            int child = ast_type_to_set_type(ts, t.children[0], depth + 1);
-            return child < 0 ? ts.top_idx : ts.neg(child);
-        }
-        case Nk.N_TY_ARRAY:
-        case Nk.N_TY_SLICE:
-        {
-            if (t.child_count == 0) { return AST_SET_UNKNOWN; }
-            int elem = ast_type_to_set_type(ts, t.children[0], depth + 1);
-            return elem < 0 ? AST_SET_UNKNOWN : ts.mk_array(elem);
-        }
-        case Nk.N_TY_TUPLE:
-        {
-            if (t.child_count == 0) { return AST_SET_UNKNOWN; }
-            int result = ast_type_to_set_type(ts, t.children[0], depth + 1);
-            if (result < 0) { return AST_SET_UNKNOWN; }
-            for (usz i = 1; i < t.child_count; i++)
-            {
-                int child = ast_type_to_set_type(ts, t.children[i], depth + 1);
-                if (child < 0) { return AST_SET_UNKNOWN; }
-                result = ts.mk_binary(SetKind.ST_TUPLE, result, child);
-            }
-            return result;
-        }
-        case Nk.N_TY_FN:
-        {
-            if (t.child_count == 0) { return AST_SET_UNKNOWN; }
-            int result = ast_type_to_set_type(ts, t.children[t.child_count - 1], depth + 1);
-            if (result < 0) { return AST_SET_UNKNOWN; }
-            for (usz i = 0; i + 1 < t.child_count; i++)
-            {
-                int arg = ast_type_to_set_type(ts, t.children[i], depth + 1);
-                if (arg < 0) { return AST_SET_UNKNOWN; }
-                result = ts.mk_arrow(arg, result);
-            }
-            return result;
-        }
-        default: return AST_SET_UNKNOWN;
-    }
-}
+
 
 // Check an annotated value against the three-valued set-theoretic engine.
+// Unknown translations/results are deliberately silent; only a proved empty
+// type becomes an opt-in warning under the language's advisory policy.
+// Check an annotated value against the three-valued set-theoretic procedure.
 // Unknown translations/results are deliberately silent; only a proved empty
 // type becomes an opt-in warning under the language's advisory policy.
 fn void MatchRefiner.check_binding(MatchRefiner* m, Node* decl)
@@ -1713,27 +1591,11 @@ fn void MatchRefiner.check_binding(MatchRefiner* m, Node* decl)
     if (ty == null || m.sub == null || !has_set_operator(ty, 0)) { return; }
     m.bindings_checked = m.bindings_checked + 1;
     bool proven_empty = false;
-    if (m.set_store != null && m.set_engine != null)
+    if (m.tt != null)
     {
-        int translated = ast_type_to_set_type(m.set_store, ty, 0);
-        if (translated >= 0)
-        {
-            int verdict = m.set_engine.subtype(translated, m.set_store.bot_idx);
-            if (verdict == theory_subtype_engine::TRI_TRUE)
-            {
-                proven_empty = true;
-            }
-            else if (verdict == theory_subtype_engine::TRI_UNKNOWN)
-            {
-                proven_empty = m.tt_decide_empty(ty);
-            }
-        }
-        else
-        {
-            proven_empty = m.tt_decide_empty(ty);
-        }
+        proven_empty = m.tt_decide_empty(ty);
     }
-    else if (m.sub != null)
+    else
     {
         proven_empty = m.sub.is_empty(ty);
     }
@@ -1747,6 +1609,7 @@ fn void MatchRefiner.check_binding(MatchRefiner* m, Node* decl)
                               m.file);
     }
 }
+
 
 // Does this type mention any of ∩ / ∪ / ¬ anywhere inside?
 fn bool has_set_operator(Node* t, int depth)
@@ -1776,11 +1639,10 @@ fn void MatchRefiner.report(MatchRefiner* m)
         printf("  type annotations : %d bindings analysed, %d uninhabited\n",
                (int)m.bindings_checked, (int)m.empty_bindings);
     }
-    if (m.set_engine != null && m.set_engine.queries > 0) { m.set_engine.report(); }
-    if (m.tt_proved > 0)
+    if (m.tt_queries > 0)
     {
-        printf("  type procedure   : %d emptiness proofs from the TypeTable decision procedure\n",
-               (int)m.tt_proved);
+        printf("  type procedure   : %d queries, %d proved empty, %d refuted\n",
+               (int)m.tt_queries, (int)m.tt_proved, (int)m.tt_refuted);
     }
     if (m.arms_checked > 0)
     {

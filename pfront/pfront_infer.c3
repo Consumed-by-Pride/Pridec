@@ -223,9 +223,9 @@ fn void Inferencer.report_mismatch_in(Inferencer* inf, Node* at, Node* construct
     if (at == null) { return; }
 
     /*
-     Phase 2 seam (theory_subtype_engine). A value the algebra PROVES is outside
-     a type the author wrote as an intersection or a negation is rejected: the
-     engine's NO is the decision here, not a hint. Only the two forms the author
+     Phase 2 seam. A value the algebra PROVES is outside a type the author
+     wrote as an intersection or a negation is rejected: the procedure's NO is
+     the decision here, not a hint. Only the two forms the author
      writes are in scope. Inferred unions (the join of `if` branches) are not
      declarations, so a mismatch against one stays advisory. Shape mismatches
      also stay advisory, as the header above says.

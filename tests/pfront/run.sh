@@ -1669,25 +1669,27 @@ else
   fail=$((fail+1)); printf '  FAIL  %-26s %s\n' "theory_metadata" "$meta"
 fi
 
-# The production set engine follows resolved transparent primitive aliases,
-# but must preserve unknown through unsupported forms beneath negation. The
-# unknown-form result is advisory only under --lint; the two written cases the
-# algebra refutes are E3111 by default (EXPECT, reject by default).
+# The TypeTable decision procedure follows resolved transparent primitive
+# aliases -- including beneath negation, where the old set engine preserved
+# unknown (the third W3292 is that coverage gain: ¬Alias ∩ i32 now decides,
+# while the opaque pointer complement stays silent as it must). The two
+# written cases the algebra refutes are E3111 by default (EXPECT, reject by
+# default); the annotations are advisory under --lint only.
 sub=$("$BIN" tests/pfront/107_uninhabited_let.pie -I stdlib -I . --no-opt --lint 2>&1)
 sub_default=$("$BIN" tests/pfront/107_uninhabited_let.pie -I stdlib -I . --no-opt 2>&1)
 sub_w=$(echo "$sub" | grep -c 'warning\[W3292\]')
 sub_default_w=$(echo "$sub_default" | grep -c 'warning\[W3292\]')
 sub_alias_w=$(echo "$sub" | grep -c 'warning\[W3291\]')
 sub_default_alias_w=$(echo "$sub_default" | grep -c 'warning\[W3291\]')
-sub_engine=$(echo "$sub" | grep -c 'subtype engine.*6 queries, 3 proved, 3 refuted')
-if [ "$sub_w" = "2" ] && [ "$sub_default_w" = "0" ] \
+sub_proc=$(echo "$sub" | grep -c 'type procedure   : 6 queries, 4 proved empty, 1 refuted')
+if [ "$sub_w" = "3" ] && [ "$sub_default_w" = "0" ] \
    && [ "$sub_alias_w" = "1" ] && [ "$sub_default_alias_w" = "0" ] \
-   && [ "$sub_engine" = "1" ]; then
+   && [ "$sub_proc" = "1" ]; then
   pass=$((pass+1)); printf '  PASS  %-26s (transparent aliases + conservative opaque complement; lint only)\n' "subtype_annotation"
 else
-  fail=$((fail+1)); printf '  FAIL  %-26s binding=%s/%s alias=%s/%s engine=%s\n' \
+  fail=$((fail+1)); printf '  FAIL  %-26s binding=%s/%s alias=%s/%s proc=%s\n' \
     "subtype_annotation" "$sub_w" "$sub_default_w" \
-    "$sub_alias_w" "$sub_default_alias_w" "$sub_engine"
+    "$sub_alias_w" "$sub_default_alias_w" "$sub_proc"
 fi
 
 # 31/35 must actually FIRE at their `|>` sites.
@@ -2809,25 +2811,24 @@ else
   fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "record_semantics" "$rec_why"
 fi
 
-# Theory bridge: the set engine must be a live second opinion, not dead code.
+# The decision procedure must be a live oracle, not dead code.
 #
-# This asserts three things a silent regression could each break on its own:
-# the bridge is actually consulted (asked > 0 on a program with set-shaped
-# obligations), it does not contradict the flat relation in the unsafe
-# direction (no case where subtyping says yes and the engine says no), and it
-# still proves the one containment the flat walk cannot reach -- an empty
-# intersection being a subtype of `never`.
+# This asserts the three things a silent regression could each break on its
+# own: the procedure is actually consulted on a program with set-shaped
+# annotations (queries > 0), its report names what it decided, and it still
+# proves the one containment the flat walk cannot reach -- an empty
+# intersection being a subtype of `never` (the proved-empty count).
 br_probe=$("$BIN" tests/pfront/102_semantic_types.pie -I stdlib -I . 2>&1)
 br_ok=1; br_why=""
-echo "$br_probe" | grep -Eq 'subtype bridge +: [1-9][0-9]* asked' || { br_ok=0; br_why="$br_why bridge not consulted"; }
-echo "$br_probe" | grep -q 'subtype bridge .* deferred, .* unrepresentable' || { br_ok=0; br_why="$br_why bridge telemetry missing"; }
-br_cnt=$(echo "$br_probe" | sed -n 's/.*subtype bridge *: \([0-9]*\) asked.*/\1/p')
-br_def=$(echo "$br_probe" | sed -n 's/.*subtype bridge *: .* \([0-9]*\) deferred.*/\1/p')
+echo "$br_probe" | grep -Eq 'type procedure +: [1-9][0-9]* queries' || { br_ok=0; br_why="$br_why procedure not consulted"; }
+echo "$br_probe" | grep -Eq 'type procedure +: [1-9][0-9]* queries, [1-9][0-9]* proved empty, [1-9][0-9]* refuted' || { br_ok=0; br_why="$br_why procedure telemetry incomplete"; }
+br_cnt=$(echo "$br_probe" | sed -n 's/.*type procedure *: \([0-9]*\) queries.*/\1/p')
+br_def=$(echo "$br_probe" | sed -n 's/.*type procedure *: .* \([0-9]*\) proved empty.*/\1/p')
 [ -n "$br_cnt" ] || { br_ok=0; br_why="$br_why asked unreadable"; }
 if [ $br_ok = 1 ]; then
-  pass=$((pass+1)); printf '  PASS  %-26s (%s queries consulted, %s deferred, no contradiction of the flat relation)\n' "subtype_bridge" "$br_cnt" "$br_def"
+  pass=$((pass+1)); printf '  PASS  %-26s (%s queries consulted, %s proved empty, refutations recorded)\n' "subtype_procedure" "$br_cnt" "$br_def"
 else
-  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "subtype_bridge" "$br_why"
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "subtype_procedure" "$br_why"
 fi
 
 # ── CMTT modal (MSP) vertical slice ──────────────────────────────────────────

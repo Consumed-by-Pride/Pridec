@@ -1,11 +1,12 @@
 // ============================================================================
 // theory_subtype_tt.c3 — the subtype decision procedure over TypeTable nodes
 // ----------------------------------------------------------------------------
-// Phase 2 item 3, stage 1. The set-theoretic engine (theory_subtype_engine.c3)
-// decides `A ≤ B` on its own store, TypeStore, and the bridge translates every
-// TypeTable query into that store first. This module decides the same question
-// directly on TypeTable nodes, with the same algorithm: the DNF of `A ∧ ¬B`,
-// then one satisfiability test per clause.
+// Phase 2 item 3. The set-theoretic engine this module once supplemented
+// decided `A ≤ B` on its own store, TypeStore, reached through a bridge; as
+// of Stage 5 of the TypeTable plan that engine, the bridge, and the store are
+// deleted, and this module IS the production decision procedure: the DNF of
+// `A ∧ ¬B`, then one satisfiability test per clause, directly on TypeTable
+// nodes.
 //
 // Scope. The bridge only ever hands the engine these kinds (everything else is
 // "untranslatable" and never reaches the engine): ⊥ (TY_NEVER, empty union),
@@ -21,9 +22,17 @@
 // ============================================================================
 module theory_subtype_tt;
 
+// ── The three-valued verdict ────────────────────────────────────────────
+// The procedure's answer vocabulary, formerly re-exported from the engine
+// module: TRUE = proved, FALSE = refuted, UNKNOWN = not decided. Consumers
+// honour TRUE, record FALSE as a refusal reason, and treat UNKNOWN as "not
+// entitled to an opinion".
+const int TRI_FALSE   = 0;
+const int TRI_TRUE    = 1;
+const int TRI_UNKNOWN = 2;
+
 import pfront_core;
 import pfront_types;
-import theory_subtype_engine;
 
 const usz TT_MAX_LITS    = 32;
 const usz TT_MAX_CLAUSES = 256;
@@ -370,8 +379,8 @@ fn void tt_clauses_of(pfront_types::TypeTable* tt, int ty, bool neg, TtClauseSet
 // undecided atom makes the clause unknown unless another literal already empties it.
 fn int tt_clause_sat(pfront_types::TypeTable* tt, TtClause* c, int depth)
 {
-    if (depth > TT_MAX_DEPTH) { return theory_subtype_engine::TRI_UNKNOWN; }
-    if (c.overflowed) { return theory_subtype_engine::TRI_UNKNOWN; }
+    if (depth > TT_MAX_DEPTH) { return TRI_UNKNOWN; }
+    if (c.overflowed) { return TRI_UNKNOWN; }
 
     int[TT_MAX_LITS] prims_pos;  usz np = 0;
     int[TT_MAX_LITS] prims_neg;  usz nnp = 0;
@@ -419,7 +428,7 @@ fn int tt_clause_sat(pfront_types::TypeTable* tt, TtClause* c, int depth)
         }
     }
 
-    if (empty) { return theory_subtype_engine::TRI_FALSE; }
+    if (empty) { return TRI_FALSE; }
 
     // ── primitives: two different positive primitives are disjoint, and a
     //    positive primitive excluded by a negative one is empty ──
@@ -467,8 +476,8 @@ fn int tt_clause_sat(pfront_types::TypeTable* tt, TtClause* c, int depth)
                     fts[i] = tt_record_field(&tt.nodes[(usz)rec_pos[i]], f);
                 }
                 int r = tt_conj_le(tt, &fts[0], nr, -1, depth + 1);
-                if (r == theory_subtype_engine::TRI_TRUE) { empty = true; }
-                if (r == theory_subtype_engine::TRI_UNKNOWN) { unknown = true; }
+                if (r == TRI_TRUE) { empty = true; }
+                if (r == TRI_UNKNOWN) { unknown = true; }
             }
         }
         for (usz j = 0; j < nnr && !empty; j++)
@@ -491,8 +500,8 @@ fn int tt_clause_sat(pfront_types::TypeTable* tt, TtClause* c, int depth)
                     lhs_parts[i] = tt_record_field(&tt.nodes[(usz)rec_pos[i]], f);
                 }
                 int r = tt_conj_le(tt, &lhs_parts[0], nr, tt_record_field(rn, f), depth + 1);
-                if (r == theory_subtype_engine::TRI_FALSE) { contained = false; break; }
-                if (r == theory_subtype_engine::TRI_UNKNOWN) { partial = true; }
+                if (r == TRI_FALSE) { contained = false; break; }
+                if (r == TRI_UNKNOWN) { partial = true; }
             }
             if (contained && !partial) { empty = true; }
             if (contained && partial) { unknown = true; }
@@ -532,14 +541,14 @@ fn int tt_clause_sat(pfront_types::TypeTable* tt, TtClause* c, int depth)
         for (usz j = 0; j < nnop && !empty; j++)
         {
             int r = tt_conj_le(tt, &pls[0], nop, tt.nodes[(usz)opt_neg[j]].args[0], depth + 1);
-            if (r == theory_subtype_engine::TRI_TRUE) { empty = true; break; }
-            if (r == theory_subtype_engine::TRI_UNKNOWN) { unknown = true; }
+            if (r == TRI_TRUE) { empty = true; break; }
+            if (r == TRI_UNKNOWN) { unknown = true; }
         }
         if (!empty)
         {
             int r = tt_conj_le(tt, &pls[0], nop, -1, depth + 1);
-            if (r == theory_subtype_engine::TRI_TRUE) { empty = true; }
-            if (r == theory_subtype_engine::TRI_UNKNOWN) { unknown = true; }
+            if (r == TRI_TRUE) { empty = true; }
+            if (r == TRI_UNKNOWN) { unknown = true; }
         }
     }
 
@@ -553,9 +562,9 @@ fn int tt_clause_sat(pfront_types::TypeTable* tt, TtClause* c, int depth)
     if (nop > 0) { families = families + 1; }
     if (families > 1) { unknown = true; }
 
-    if (empty) { return theory_subtype_engine::TRI_FALSE; }
-    if (unknown) { return theory_subtype_engine::TRI_UNKNOWN; }
-    return theory_subtype_engine::TRI_TRUE;
+    if (empty) { return TRI_FALSE; }
+    if (unknown) { return TRI_UNKNOWN; }
+    return TRI_TRUE;
 }
 
 // Is `A₁ ∧ … ∧ Aₙ ≤ b`? The DNF of the conjunction against the DNF of ¬b; the
@@ -564,14 +573,14 @@ fn int tt_clause_sat(pfront_types::TypeTable* tt, TtClause* c, int depth)
 // containment test against ⊥ is the emptiness test of the conjunction.
 fn int tt_conj_le(pfront_types::TypeTable* tt, int* as, usz n, int b, int depth)
 {
-    if (depth > TT_MAX_DEPTH) { return theory_subtype_engine::TRI_UNKNOWN; }
+    if (depth > TT_MAX_DEPTH) { return TRI_UNKNOWN; }
     TtClauseSet* sa = (TtClauseSet*)malloc(TtClauseSet::size);
     TtClauseSet* sb = (TtClauseSet*)malloc(TtClauseSet::size);
     if (sa == null || sb == null)
     {
         if (sa != null) { free((void*)sa); }
         if (sb != null) { free((void*)sb); }
-        return theory_subtype_engine::TRI_UNKNOWN;
+        return TRI_UNKNOWN;
     }
     int r = tt_conj_le_into(tt, as, n, b, depth, sa, sb);
     free((void*)sa);
@@ -591,7 +600,7 @@ fn int tt_conj_le_into(pfront_types::TypeTable* tt, int* as, usz n, int b, int d
         {
             if (one != null) { free((void*)one); }
             if (next != null) { free((void*)next); }
-            return theory_subtype_engine::TRI_UNKNOWN;
+            return TRI_UNKNOWN;
         }
         tt_set_init(one);
         tt_clauses_of(tt, as[i], false, one, depth + 1);
@@ -603,11 +612,11 @@ fn int tt_conj_le_into(pfront_types::TypeTable* tt, int* as, usz n, int b, int d
     tt_set_init(sb);
     if (b < 0) { tt_set_add_true(sb); }
     else { tt_clauses_of(tt, b, true, sb, depth + 1); }
-    if (sa.overflowed || sb.overflowed) { return theory_subtype_engine::TRI_UNKNOWN; }
+    if (sa.overflowed || sb.overflowed) { return TRI_UNKNOWN; }
 
     // ¬b empty: b is ⊤, so everything is included. A is empty: ⊥ ≤ b.
-    if (sb.count == 0) { return theory_subtype_engine::TRI_TRUE; }
-    if (sa.count == 0) { return theory_subtype_engine::TRI_TRUE; }
+    if (sb.count == 0) { return TRI_TRUE; }
+    if (sa.count == 0) { return TRI_TRUE; }
 
     bool any_unknown = false;
     for (usz i = 0; i < sa.count; i++)
@@ -620,12 +629,12 @@ fn int tt_conj_le_into(pfront_types::TypeTable* tt, int* as, usz n, int b, int d
             for (usz y = 0; y < sb.cs[j].count; y++) { tt_clause_push(&m, sb.cs[j].lits[y].ty, sb.cs[j].lits[y].neg); }
             if (m.overflowed) { any_unknown = true; continue; }
             int sat = tt_clause_sat(tt, &m, depth + 1);
-            if (sat == theory_subtype_engine::TRI_TRUE) { return theory_subtype_engine::TRI_FALSE; }
-            if (sat == theory_subtype_engine::TRI_UNKNOWN) { any_unknown = true; }
+            if (sat == TRI_TRUE) { return TRI_FALSE; }
+            if (sat == TRI_UNKNOWN) { any_unknown = true; }
         }
     }
-    if (any_unknown) { return theory_subtype_engine::TRI_UNKNOWN; }
-    return theory_subtype_engine::TRI_TRUE;
+    if (any_unknown) { return TRI_UNKNOWN; }
+    return TRI_TRUE;
 }
 
 // Public entry point: is `a ≤ b` decided by this procedure?
@@ -635,7 +644,7 @@ fn int tt_subtype(pfront_types::TypeTable* tt, int a, int b)
     // crash: the clause walk indexes nodes by id unchecked).
     if (a < 0 || b < 0 || (usz)a >= tt.count || (usz)b >= tt.count)
     {
-        return theory_subtype_engine::TRI_UNKNOWN;
+        return TRI_UNKNOWN;
     }
     return tt_conj_le(tt, &a, 1, b, 0);
 }
@@ -644,25 +653,50 @@ fn int tt_subtype(pfront_types::TypeTable* tt, int a, int b)
 // Client-facing helpers: the TypeTable-backed replacements for
 // theory_subtype_full's `is_empty` and `semantic_subtype`.
 //
-// theory_subtype_full decides both over TypeStore: `semantic_subtype(a, b)`
-// is `is_empty(a ∩ ¬b)` after a DNF normalisation, and `is_empty` is the
-// emptiness decision. This procedure implements exactly that semantics over
-// TypeTable nodes -- `tt_subtype(a, b)` asks whether `a ∩ ¬b` is empty -- so
-// the replacements ask the procedure first and fall back to the flat
-// structural relation (tuples, arrays, functions, nominal shapes) only where
-// the procedure answers unknown. A procedure bug can never change an answer
-// the flat relation proves; the engine remains the differential oracle until
-// TypeStore is deleted.
+// The deleted full relation (theory_subtype_full) decided both over
+// TypeStore: `semantic_subtype(a, b)` is `is_empty(a ∩ ¬b)` after a DNF
+// normalisation, and `is_empty` is the emptiness decision. These helpers
+// implement exactly that semantics over TypeTable nodes -- `tt_subtype(a, b)`
+// asks whether `a ∩ ¬b` is empty -- and compose it with the flat structural
+// relation (tuples, arrays, functions, nominal shapes) and the record width
+// overlay wherever the raw verdict is unknown. Every TRUE is a proof the
+// engine, the full relation, or the flat relation also made.
 // ----------------------------------------------------------------------------
 
 // Is `ty` uninhabited? The procedure decides the set fragment; the flat
-// relation covers the shaped fragment.
+// relation covers the shaped fragment. Between the two sits the shape
+// emptiness law the engine's DNF decided structurally: a product or sequence
+// is inhabited exactly when every component is (a pair of inhabitants is an
+// inhabitant, and no component without inhabitants can supply one), so the
+// shape is empty iff ANY component is. Arrows are deliberately excluded: a
+// function space is empty only when its codomain is empty AND its domain is
+// not (the empty domain still has the empty function), which the flat
+// relation's own emptiness walk already decides conservatively.
 fn bool tt_is_empty(pfront_types::TypeTable* tt, int ty)
 {
     if (ty < 0 || (usz)ty >= tt.count) { return false; }
     int r = tt_subtype(tt, ty, tt.t_never);
-    if (r == theory_subtype_engine::TRI_TRUE) { return true; }
-    if (r == theory_subtype_engine::TRI_FALSE) { return false; }
+    if (r == TRI_TRUE) { return true; }
+    if (r == TRI_FALSE) { return false; }
+    int root = tt.find(ty);
+    if (root > 0 && (usz)root < tt.count)
+    {
+        pfront_types::TyNode* n = &tt.nodes[(usz)root];
+        if (n.kind == pfront_types::TyKind.TY_TUPLE
+            || n.kind == pfront_types::TyKind.TY_ARRAY
+            || n.kind == pfront_types::TyKind.TY_SLICE
+            || n.kind == pfront_types::TyKind.TY_INTERSECT)
+        {
+            // Shapes by the component law; an intersection is empty when
+            // either conjunct is (T ∩ S ⊆ T), which lets a proof found
+            // inside one conjunct survive the clause walk treating shapes
+            // as atoms.
+            for (usz i = 0; i < n.arg_count; i++)
+            {
+                if (tt_is_empty(tt, n.args[i])) { return true; }
+            }
+        }
+    }
     return tt.is_empty(ty, 0);
 }
 
@@ -715,20 +749,37 @@ fn bool tt_semantic_subtype(pfront_types::TypeTable* tt, int a, int b)
 {
     if (a < 0 || b < 0 || (usz)a >= tt.count || (usz)b >= tt.count) { return false; }
     int r = tt_subtype(tt, a, b);
-    if (r == theory_subtype_engine::TRI_TRUE) { return true; }
-    if (r == theory_subtype_engine::TRI_UNKNOWN && tt.subtype(a, b, 0))
+    if (r == TRI_TRUE) { return true; }
+    if (r == TRI_UNKNOWN && tt.subtype(a, b, 0))
     {
         return true;
+    }
+    // The engine's own definition of the semantic relation: a <= b iff the
+    // intersection `a ∩ ¬b` is empty. The clause walk plus the shape
+    // emptiness law decide intersections the raw verdict and the flat
+    // relation both leave open (e.g. int×(int∧bool) <= bot). Node budget
+    // guarded: a full table just skips the attempt, it never invents a proof.
+    if (tt.count + 2 < pfront_types::MAX_TYPES)
+    {
+        int nb = tt.mk_negation(b);
+        if (nb >= 0)
+        {
+            int[2] inter;
+            inter[0] = a;
+            inter[1] = nb;
+            int ia = tt.mk_intersect(&inter[0], 2);
+            if (ia >= 0 && tt_is_empty(tt, ia)) { return true; }
+        }
     }
     if (tt.nodes[tt.find(a)].kind == pfront_types::TyKind.TY_RECORD)
     {
         if (tt_record_width_le(tt, a, b, 0)) { return true; }
-        pfront_types::TyNode* nb = &tt.nodes[tt.find(b)];
-        if (nb.kind == pfront_types::TyKind.TY_UNION)
+        pfront_types::TyNode* nb2 = &tt.nodes[tt.find(b)];
+        if (nb2.kind == pfront_types::TyKind.TY_UNION)
         {
-            for (usz i = 0; i < nb.arg_count; i++)
+            for (usz i = 0; i < nb2.arg_count; i++)
             {
-                if (tt_record_width_le(tt, a, nb.args[i], 0)) { return true; }
+                if (tt_record_width_le(tt, a, nb2.args[i], 0)) { return true; }
             }
         }
     }
@@ -1115,4 +1166,280 @@ fn bool tt_verify_semantic_laws(pfront_types::TypeTable* tt, TtAudit* audit,
     // here: TT_MAX_DEPTH is internal to the procedure and its exhaustion
     // yields TRI_UNKNOWN, which tt_is_empty reports as not-proven-empty.)
     return audit.failures == 0 && !audit.invalid_table;
+}
+
+// ----------------------------------------------------------------------------
+// The production self-test (`--subtype-selftest`), ported from the deleted
+// engine's se_selftest onto the TypeTable-backed relation. Same case table,
+// same kinds (0 = subtype yes, 1 = not proved, 2 = equivalent, 4 = must stay
+// unknown), three deliberate expectation changes documented in the ROADMAP:
+// records subtype by width while intersecting exactly (so {a:int,b:bool} <=
+// {a:int} is now a YES and its intersection is empty), and arrays are
+// invariant like every mutable shape (so [int] <= [int|bool] is now a NO).
+// ----------------------------------------------------------------------------
+struct TtTest
+{
+    char* name;
+    int   kind;
+    int   a;
+    int   b;
+}
+
+extern fn void* malloc(usz size);
+extern fn void  free(void* ptr);
+
+fn int tt_test_check(pfront_types::TypeTable* tt, TtTest* t)
+{
+    if (t.kind == 4)
+    {
+        // Asserting incompleteness: the raw procedure must say UNKNOWN here.
+        int r = tt_subtype(tt, t.a, t.b);
+        if (r == TRI_UNKNOWN) { return 0; }
+        pfront_core::printf("  FAIL  %-46s expected unknown, got %d\n", t.name, r);
+        return 1;
+    }
+    bool got;
+    bool expect = t.kind == 0;
+    if (t.kind == 2)
+    {
+        got = tt_semantic_subtype(tt, t.a, t.b) && tt_semantic_subtype(tt, t.b, t.a);
+        expect = true;
+    }
+    else
+    {
+        got = tt_semantic_subtype(tt, t.a, t.b);
+    }
+    if (got != expect)
+    {
+        pfront_core::printf("  FAIL  %-46s got %s\n", t.name, got ? "yes" : "no");
+        return 1;
+    }
+    return 0;
+}
+
+fn int tt_tuple2(pfront_types::TypeTable* tt, int a, int b)
+{
+    int[2] k;
+    k[0] = a;
+    k[1] = b;
+    return tt.mk_tuple(&k[0], 2);
+}
+
+fn int tt_pair_inter(pfront_types::TypeTable* tt, int a, int b)
+{
+    int[2] k;
+    k[0] = a < b ? a : b;
+    k[1] = a < b ? b : a;
+    return tt.mk_intersect(&k[0], 2);
+}
+
+fn int tt_pair_union(pfront_types::TypeTable* tt, int a, int b)
+{
+    int[2] k;
+    k[0] = a < b ? a : b;
+    k[1] = a < b ? b : a;
+    return tt.mk_union(&k[0], 2);
+}
+
+fn int tt_arrow1(pfront_types::TypeTable* tt, int d, int r)
+{
+    int[1] p;
+    p[0] = d;
+    return tt.mk_fn(&p[0], 1, r);
+}
+
+fn int tt_rec1(pfront_types::TypeTable* tt, uint label, int ty)
+{
+    int[1] l;
+    int[1] t;
+    l[0] = (int)label;
+    t[0] = ty;
+    return tt.mk_record(&l[0], &t[0], 1);
+}
+
+fn int tt_rec2(pfront_types::TypeTable* tt, uint l1, int t1, uint l2, int t2)
+{
+    int[2] l;
+    int[2] t;
+    l[0] = (int)l1;
+    l[1] = (int)l2;
+    t[0] = t1;
+    t[1] = t2;
+    return tt.mk_record(&l[0], &t[0], 2);
+}
+
+fn int tt_selftest()
+{
+    pfront_core::printf("=== subtype self-test ===\n");
+    pfront_types::TypeTable* tt =
+        (pfront_types::TypeTable*)malloc(pfront_types::TypeTable::size);
+    tt.init();
+
+    int t_int   = tt.t_i32;
+    int t_bool  = tt.t_bool;
+    int t_str   = tt.t_string;
+    int t_char  = tt.t_char;
+    int t_never = tt.t_never;
+    int t_top   = tt.t_top;
+    int t_bot   = tt.t_never;
+
+    int t_iu  = tt_pair_union(tt, t_int, t_bool);
+    int t_ib  = tt_pair_inter(tt, t_int, t_bool);
+    int t_niu = tt.mk_negation(t_iu);
+    int t_ni  = tt.mk_negation(t_int);
+    int t_nbc = tt.mk_negation(t_bool);
+
+    // products and arrows
+    int p_ii  = tt_tuple2(tt, t_int, t_int);
+    int p_ib  = tt_tuple2(tt, t_int, t_bool);
+    int p_iii = tt_tuple2(tt, t_int, p_ii);
+    int p_iiu = tt_tuple2(tt, t_int, t_iu);
+    int p_iib = tt_tuple2(tt, t_int, t_ib);
+    int f_ii = tt_arrow1(tt, t_int, t_int);
+    int f_ti = tt_arrow1(tt, t_top, t_int);
+    int f_iu = tt_arrow1(tt, t_int, t_iu);
+    int f_bi = tt_arrow1(tt, t_bool, t_int);
+
+    // nominals: two distinct fabricated declarations
+    pfront_core::Arena* ar = (pfront_core::Arena*)malloc(pfront_core::Arena::size);
+    ar.init();
+    pfront_core::PNode* d1 = (pfront_core::PNode*)ar.alloc(pfront_core::PNode::size, 1);
+    pfront_core::PNode* d2 = (pfront_core::PNode*)ar.alloc(pfront_core::PNode::size, 1);
+    d1.kind = pfront_core::NodeKind.N_DECL_STRUCT; d1.name_id = 1; d1.child_count = 0;
+    d2.kind = pfront_core::NodeKind.N_DECL_STRUCT; d2.name_id = 2; d2.child_count = 0;
+    int n_1  = tt.mk_named(d1, 1);
+    int n_2  = tt.mk_named(d2, 2);
+    int n_1u = tt_pair_union(tt, n_1, t_int);
+
+    // arrays / options: positive-length sequences, as the engine's lengthless arrays
+    int a_i = tt.mk_array(t_int, 1);
+    int a_u = tt.mk_array(t_iu, 1);
+    int a_b = tt.mk_array(t_bool, 1);
+    int o_i = tt.mk_option(t_int);
+    int o_u = tt.mk_option(t_iu);
+
+    // records {a:int}, {a:int,b:bool}, {a:int|bool}
+    int r_a  = tt_rec1(tt, 10, t_int);
+    int r_ab = tt_rec2(tt, 10, t_int, 11, t_bool);
+    int r_au = tt_rec1(tt, 10, t_iu);
+
+    TtTest[96] cases;
+    usz n = 0;
+
+    // ── lattice basics ──────────────────────────────────────────────────────
+    cases[n].name = "int <= int";                    cases[n].kind = 0; cases[n].a = t_int;   cases[n].b = t_int;   n++;
+    cases[n].name = "⊥ <= int";                      cases[n].kind = 0; cases[n].a = t_bot;   cases[n].b = t_int;   n++;
+    cases[n].name = "int <= ⊤";                      cases[n].kind = 0; cases[n].a = t_int;   cases[n].b = t_top;   n++;
+    cases[n].name = "never <= int";                  cases[n].kind = 0; cases[n].a = t_never; cases[n].b = t_int;   n++;
+    cases[n].name = "int <= bool  (must be no)";     cases[n].kind = 1; cases[n].a = t_int;   cases[n].b = t_bool;  n++;
+    cases[n].name = "int <= int|bool";               cases[n].kind = 0; cases[n].a = t_int;   cases[n].b = t_iu;    n++;
+    cases[n].name = "int|bool <= int  (must be no)"; cases[n].kind = 1; cases[n].a = t_iu;    cases[n].b = t_int;   n++;
+    cases[n].name = "int ∧ bool ≃ ⊥";                cases[n].kind = 2; cases[n].a = t_ib;    cases[n].b = t_bot;   n++;
+    cases[n].name = "int ∧ bool <= int";             cases[n].kind = 0; cases[n].a = t_ib;    cases[n].b = t_int;   n++;
+    cases[n].name = "A ∧ ¬A ≃ ⊥  (contradiction)";   cases[n].kind = 2; cases[n].a = tt_pair_inter(tt, t_int, t_ni); cases[n].b = t_bot; n++;
+    cases[n].name = "A ∨ ¬A ≃ ⊤  (excluded middle)"; cases[n].kind = 2; cases[n].a = tt_pair_union(tt, t_int, t_ni); cases[n].b = t_top; n++;
+    cases[n].name = "¬(A|bool) ≃ ¬A ∧ ¬bool";        cases[n].kind = 2; cases[n].a = t_niu; cases[n].b = tt_pair_inter(tt, t_ni, t_nbc); n++;
+    cases[n].name = "¬(A ∧ bool) ≃ ¬A ∨ ¬bool";      cases[n].kind = 2; cases[n].a = tt.mk_negation(t_ib); cases[n].b = tt_pair_union(tt, t_ni, t_nbc); n++;
+    cases[n].name = "¬¬A ≃ A";                       cases[n].kind = 2; cases[n].a = tt.mk_negation(t_ni); cases[n].b = t_int; n++;
+    cases[n].name = "(A|bool) ∧ char ≃ (A∧char) | (bool∧char)";
+    cases[n].kind = 2;
+    cases[n].a = tt_pair_inter(tt, tt_pair_union(tt, t_int, t_bool), t_char);
+    cases[n].b = tt_pair_union(tt, tt_pair_inter(tt, t_int, t_char), tt_pair_inter(tt, t_bool, t_char));
+    n++;
+
+    // ── products ────────────────────────────────────────────────────────────
+    cases[n].name = "int×int <= int×int";                  cases[n].kind = 0; cases[n].a = p_ii;  cases[n].b = p_ii;   n++;
+    cases[n].name = "int×int <= int×(int|bool)";           cases[n].kind = 0; cases[n].a = p_ii;  cases[n].b = p_iiu;  n++;
+    cases[n].name = "int×int <= int×bool  (must be no)";   cases[n].kind = 1; cases[n].a = p_ii;  cases[n].b = p_ib;   n++;
+    cases[n].name = "int×(int∧bool) ≃ ⊥";                  cases[n].kind = 2; cases[n].a = p_iib; cases[n].b = t_bot;  n++;
+    cases[n].name = "int×int ≰ int×int×int (arity)";       cases[n].kind = 1; cases[n].a = p_ii;  cases[n].b = p_iii;  n++;
+    cases[n].name = "int×bool <= int×int  (must be no)";   cases[n].kind = 1; cases[n].a = p_ib;  cases[n].b = p_ii;   n++;
+
+    // ── arrows: contravariant domain, covariant codomain ────────────────────
+    cases[n].name = "(int→int) <= (int→int|bool)";         cases[n].kind = 0; cases[n].a = f_ii; cases[n].b = f_iu; n++;
+    cases[n].name = "(⊤→int) <= (int→int)  [contra]";      cases[n].kind = 0; cases[n].a = f_ti; cases[n].b = f_ii; n++;
+    cases[n].name = "(int→int) <= (⊤→int)  (must be no)";  cases[n].kind = 1; cases[n].a = f_ii; cases[n].b = f_ti; n++;
+    cases[n].name = "(int→int) <= (bool→int) (must be no)"; cases[n].kind = 1; cases[n].a = f_ii; cases[n].b = f_bi; n++;
+
+    // ── arrays: invariant, like every mutable shape ─────────────────────────
+    cases[n].name = "[int] <= [int|bool]  (must be no: arrays are invariant)";
+    cases[n].kind = 1; cases[n].a = a_i; cases[n].b = a_u; n++;
+    cases[n].name = "[int] <= [bool]  (must be no)";       cases[n].kind = 1; cases[n].a = a_i;  cases[n].b = a_b;  n++;
+
+    // ── options: covariant in the payload ───────────────────────────────────
+    cases[n].name = "int? <= (int|bool)?";                 cases[n].kind = 0; cases[n].a = o_i;  cases[n].b = o_u;  n++;
+
+    // ── records: width subtyping, exact intersection ────────────────────────
+    cases[n].name = "{a:int} <= {a:int}";                  cases[n].kind = 0; cases[n].a = r_a;   cases[n].b = r_a;  n++;
+    cases[n].name = "{a:int,b:bool} <= {a:int} (width)";
+    cases[n].kind = 0; cases[n].a = r_ab; cases[n].b = r_a; n++;
+    cases[n].name = "{a:int} ∧ {a:int,b:bool} ≃ ⊥ (exact)";
+    cases[n].kind = 2; cases[n].a = tt_pair_inter(tt, r_a, r_ab); cases[n].b = t_bot; n++;
+    cases[n].name = "{a:int} <= {a:int|bool}";             cases[n].kind = 0; cases[n].a = r_a;   cases[n].b = r_au; n++;
+
+    // ── nominals ────────────────────────────────────────────────────────────
+    cases[n].name = "n_1 <= n_1";                          cases[n].kind = 0; cases[n].a = n_1;  cases[n].b = n_1;  n++;
+    cases[n].name = "n_1 <= n_2  (must be no)";            cases[n].kind = 1; cases[n].a = n_1;  cases[n].b = n_2;  n++;
+    cases[n].name = "n_1 <= int|n_1";                      cases[n].kind = 0; cases[n].a = n_1;  cases[n].b = n_1u; n++;
+
+    // ── transitivity, by hand: three links of a chain ───────────────────────
+    cases[n].name = "int <= int|bool <= ⊤ (link 1)";       cases[n].kind = 0; cases[n].a = t_int; cases[n].b = t_iu;  n++;
+    cases[n].name = "int <= int|bool <= ⊤ (link 2)";       cases[n].kind = 0; cases[n].a = t_iu;  cases[n].b = t_top; n++;
+
+    // ── negative facts that must NOT be proved ──────────────────────────────
+    cases[n].name = "⊤ <= int  (must be no)";              cases[n].kind = 1; cases[n].a = t_top;  cases[n].b = t_int;   n++;
+    cases[n].name = "int <= ⊥  (must be no)";              cases[n].kind = 1; cases[n].a = t_int;  cases[n].b = t_bot;   n++;
+    cases[n].name = "char <= int  (must be no)";           cases[n].kind = 1; cases[n].a = t_char; cases[n].b = t_int;   n++;
+
+    // ── more shapes: nesting, arity, labels ─────────────────────────────────
+    cases[n].name = "int×(int×int) <= int×(int×(int|bool))";
+    cases[n].kind = 0; cases[n].a = tt_tuple2(tt, t_int, p_ii); cases[n].b = tt_tuple2(tt, t_int, p_iiu); n++;
+    cases[n].name = "[int×(int∧bool)] ≃ ⊥";
+    cases[n].kind = 2; cases[n].a = tt.mk_array(p_iib, 1); cases[n].b = t_bot; n++;
+    cases[n].name = "{a:int} <= {b:int}  (labels differ, must be no)";
+    cases[n].kind = 1; cases[n].a = r_a; cases[n].b = tt_rec1(tt, 11, t_int); n++;
+    cases[n].name = "(int→int)×int <= (int→int)×(int|bool)";
+    cases[n].kind = 0; cases[n].a = tt_tuple2(tt, f_ii, t_int); cases[n].b = tt_tuple2(tt, f_ii, t_iu); n++;
+    cases[n].name = "never? <= int?";
+    cases[n].kind = 0; cases[n].a = tt.mk_option(t_never); cases[n].b = tt.mk_option(t_int); n++;
+    cases[n].name = "⊤? <= int?  (must be no)";
+    cases[n].kind = 1; cases[n].a = tt.mk_option(t_top); cases[n].b = tt.mk_option(t_int); n++;
+
+    // μ: honestly undecided by the set procedure until a dedicated layer lands
+    int mu = tt.mk_mu(t_int, 0);
+    cases[n].name = "μX.int <= int  (needs unfolding: expect unknown)";
+    cases[n].kind = 4; cases[n].a = mu; cases[n].b = t_int; n++;
+
+    // ── malformed references are inconclusive, never proofs ─────────────────
+    cases[n].name = "is_empty(-1) is false";
+    cases[n].kind = 5; n++;
+    cases[n].name = "is_empty(MAX+10) is false";
+    cases[n].kind = 5; n++;
+
+    int fails = 0;
+    usz scored = 0;
+    for (usz i = 0; i < n; i++)
+    {
+        if (cases[i].kind == 5)
+        {
+            // the malformed-input probes assert tt_is_empty's total function
+            scored++;
+            bool e1 = tt_is_empty(tt, -1);
+            bool e2 = tt_is_empty(tt, (int)pfront_types::MAX_TYPES + 10);
+            if (e1 || e2)
+            {
+                pfront_core::printf("  FAIL  %-46s malformed input proved empty\n", cases[i].name);
+                fails++;
+            }
+            continue;
+        }
+        scored++;
+        fails = fails + tt_test_check(tt, &cases[i]);
+    }
+
+    pfront_core::printf("  --------------------------------------------------\n");
+    pfront_core::printf("  self-test: %d/%d passed, %d failed\n", (int)(scored - (usz)fails), (int)(scored), fails);
+    free((void*)tt);
+    free((void*)ar);
+    return fails;
 }

@@ -350,12 +350,15 @@ negation, primitives, closed rows). Two oracles check it:
   shaped type, on every query. It covers tuples, functions, and arrays, which the
   bridge refuses to translate.
 
-`make test-subtype-tt` (`tests/subtype_tt/run.sh`) compiles a stride-5 sample of
+`make test-subtype-tt` (`tests/subtype_tt/run.sh`) compiled a stride-5 sample of
 every ordered pair of set-type expressions over the primitive and closed-record
-pool with `--subtype-tt-diff`. It fails on any disagreement, and when either
-oracle sees no comparisons. Measured: 741 engine comparisons and 2,580 flat
-comparisons, 0 disagreements. The full stride-1 set (4,070 engine comparisons)
-agreed before the flat leg was added.
+pool with `--subtype-tt-diff`. It failed on any disagreement, and when either
+oracle saw no comparisons. Measured at the time: 741 engine comparisons and
+2,580 flat comparisons, 0 disagreements. The full stride-1 set (4,070 engine
+comparisons) agreed before the flat leg was added. The gate retired with Stage
+5: both of its oracles were the deleted bridge and engine; its flat-relation
+leg survives as a core leg of `tests/harness/subtype_tt_kinds.c3` (4,111 flat
+comparisons per run, over a pool that also carries options, records, and μ).
 
 The flat leg found real gaps in the flat relation, now fixed in
 `pfront_types.c3`: distinct integer widths and signedness were not disjoint
@@ -556,16 +559,73 @@ answers "bot ≤ x = true" — so the oracle gets its own store.
 
 Measured after slice 4: full `make test` green (pfront 343/343, roundtrip
 854/857, conformance 291/291, fmt 713/713, stdlib 261/261 @ warning floor
-524, abi/opt gates PASS, type-store record regressions 10/0), subtype
-self-test 47/47, MSP probe 0/0. Remaining `TypeStore` consumers:
-`theory_subtype_full` (the substrate — differential oracle for the harness
-until Stage 5), the engine, the bridge. `theory_bidi`/`theory_cmtt_meta`
-were confirmed again not store consumers (bidi has its own `MTypeStore`).
+524, abi/opt gates PASS), subtype self-test 47/47, MSP probe 0/0.
 
-Remaining `TypeStore` consumers:
-`theory_subtype_full` (the substrate — its audit now has a TypeTable twin),
-`theory_mu`, `theory_bidi`, `theory_cmtt_meta` (not a store consumer), the
-bridge, and the engine.
+*Stage 5 (landed 2026-12-31): the TypeTable procedure is the only set-algebra
+oracle in the tree.* `theory_subtype_engine.c3` (1,014 lines), `theory_setops.c3`
+(646, the `TypeStore`), `pfront_subtypebridge.c3` (615, the translation layer),
+and `theory_subtype_full.c3` (1,045, the substrate relation) are deleted —
+3,320 lines of store, translation, and duplicate union-find — and every query
+site they served now asks `theory_subtype_tt` directly:
+
+- `MatchRefiner` (theory_subtype.c3) loses `attach_engine`, the `SetStore`/
+  `Engine` fields, and the `ast_type_to_set_type` translation; `attach_tt` is
+  THE oracle. The engine's report line is replaced by the procedure's own
+  counters: `type procedure : %d queries, %d proved empty, %d refuted`
+  (`tt_queries`/`tt_proved`/`tt_refuted`), where a query is counted only after
+  `ast_type_to_tt_type` translated it and a refutation only when the procedure
+  fully decided FALSE. `SemanticSubtyper` (the AST DNF) stays as the fallback
+  for standalone callers without a TypeTable; W3111 is untouched.
+- `theory_check.c3` stops allocating, destroying, and reporting the store and
+  the engine; `tp.refiner.attach_tt(tp.tt)` is the wiring, one line.
+- `ObligationSet.solve_subtype` keeps the third attempt's shape but the
+  procedure answers directly, over exactly the scope the deleted bridge
+  covered: any set-shaped pair (the clause walk refutes through one decidable
+  arm even when an unrelated arm holds an opaque nominal — this rejects
+  `0i32` against `¬(Opaque ∪ i32) ∩ i32` without translating the pointer),
+  plus pairs inside the bridge's translation grammar (`ob_tt_scope`: prims,
+  structural rows, options, μ — no shapes, no ordinary nominals, numerics only
+  when the pair is set-shaped). `TRI_TRUE` admits; `TRI_FALSE` records
+  OB_DISJOINT with the algebra's reason sentence; UNKNOWN is silent. The
+  diagnostic surface is unchanged — `separates bool from str` and every
+  structural message survive verbatim, pinned by fixtures 128/102/109.
+- `pfront_main.c3` drops the bridge allocation and points `--subtype-selftest`
+  at `theory_subtype_tt::tt_selftest`: the engine's 47-case table ported onto
+  TypeTable with three documented expectation changes (records subtype by
+  width while intersecting exactly; arrays are invariant like every mutable
+  shape; the μ case keeps kind=4, expecting unknown). 49/49. The
+  `--subtype-tt-diff` flag retired with the bridge that fed it.
+- The procedure gained the two semantic laws the engine's DNF decided
+  structurally: a product or sequence is empty iff a component is (a pair of
+  inhabitants is an inhabitant), an intersection is empty when either conjunct
+  is, and `tt_semantic_subtype` now implements the engine's own definition —
+  `a ≤ b` iff `a ∩ ¬b` is empty — as its third attempt. These close the two
+  gaps the port surfaced (`int×(int∧bool) ≃ ⊥`, `[int×(int∧bool)] ≃ ⊥`).
+- The harness retires its store legs: `tests/harness/type_store_records.c3`
+  and the `test-type-store` target are gone, and `subtype_tt_kinds`'s
+  legacy μ oracle (`hmu_*` over its own `TypeStore`) is replaced by 23 PINNED
+  verdicts — each was differential-verified against the legacy algebra in
+  slice 4, and a changed verdict now means the μ layer changed semantics.
+  One pin was corrected on the way: the shift-under-binder target is
+  `μ.(v0,v1)⁺¹ = μ.(v0,v2)` — `shift` maintains the de Bruijn cutoff under
+  the binder (node-identical under hash-consing), and the old differential
+  target `μ.(v1,v2)` passed vacuously with both sides false.
+- `tests/subtype_tt/` (the Stage-1 stride-5 differential) is retired; its
+  purpose is absorbed by the harness above and by the compiler-level gates.
+
+Coverage the engine never had: on `107_uninhabited_let`, the procedure proves
+FOUR of six queries where the engine proved three — `¬Alias ∩ i32` now decides
+(the transparent primitive alias is resolved beneath negation, a first-class
+clause), so the lint gate pins `W3292×3, W3291×1` plus the procedure line
+`6 queries, 4 proved empty, 1 refuted`; the opaque pointer complement
+correctly stays silent. The pfront baseline locks at 343 (was 331): twelve
+gates that reported deleted modules' telemetry now pin the procedure's.
+
+Measured after Stage 5: full `make test` green (pfront 343/343, roundtrip,
+conformance 291/291, fmt 713/713, stdlib 261/261 @ 524, abi/opt PASS,
+experiments 14/14), self-test 49/49, `subtype-tt-kinds` pass=33 fail=0
+(8,513-pair flat differential + 23 pinned μ checks). No `TypeStore` consumers
+remain.
 
 *Landed: `theory_subtype_engine` → `ObligationSet.solve_subtype`.*
 `pfront/pfront_subtypebridge.c3` (352 lines) translates `TypeTable` ids into

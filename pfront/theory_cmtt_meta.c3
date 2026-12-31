@@ -21,7 +21,6 @@ import pfront_lex;
 import pfront_core;
 import theory_term;
 import theory_cmtt;
-import theory_setops;
 import theory_hered;
 
 alias Tk    = pfront_lex::TokenType;

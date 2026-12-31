@@ -459,7 +459,7 @@ fn int MuState.unfold_once(MuState* ms, int mu_idx)
 //     prim/prim           : same tag
 //     var/var             : same index (only reachable under open binders)
 // Anything without a μ inside on either side is handed to the FCB
-// set-theoretic decision procedure (theory_subtype_full), which is exact
+// set-theoretic decision procedure (theory_subtype_tt), which is exact
 // for finite types.
 fn bool has_mu(TypeTable* tt, int ty, int depth)
 {
@@ -566,7 +566,7 @@ fn bool mu_subtype(MuState* ms, int a, int b, int depth)
 //     fn(A…) -> R                         ⟼  ⟦A⟧… → ⟦R⟧
 //     a name already on the binder stack  ⟼  the de Bruijn variable
 //     a non-recursive nominal             ⟼  its translation, inlined
-//     everything else                     ⟼  theory_subtype_full.translate_type
+//     everything else                     ⟼  an opaque TypeTable atom
 //
 // Variant tags are kept as nominal atoms (the variant's name), so two enums
 // are equal only when shapes AND constructor names agree.

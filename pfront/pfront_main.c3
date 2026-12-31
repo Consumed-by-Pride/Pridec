@@ -35,7 +35,6 @@ import pfront_exhaust;
 import pfront_sema;
 import pfront_flow;
 import pfront_ovf;
-import theory_subtype_engine;
 import theory_check;
 import pfront_fmt;
 import theory_irdl;
@@ -44,7 +43,6 @@ import pfront_source;
 import pfront_types;
 import pfront_obligation;
 import theory_gate;
-import pfront_subtypebridge;
 import pfront_typequery;
 import pfront_typetrail;
 import pfront_infer;
@@ -54,6 +52,7 @@ import pfront_dump;
 import pfront_constfold;
 import pfront_sccp;
 import air4_emit;
+import theory_subtype_tt;
 
 bool g_air_failed = false;       // AIR allocation/lowering failed; no usable .air was published
 extern fn void* malloc(usz size);
@@ -720,20 +719,6 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
                 obls.init(tt);
                 if (trail != null) { obls.trail = trail; }
                 obls_check = obls;
-            }
-            /*
-             Attach the theory-backed second opinion. It owns a TypeStore and an
-             Engine, both large and both optional: if either allocation fails the
-             bridge reports itself unavailable and every query becomes BR_SKIP,
-             which leaves the solver exactly as it was. A missing second opinion
-             must never change an answer.
-            */
-            pfront_subtypebridge::SubtypeBridge* sbridge =
-                (pfront_subtypebridge::SubtypeBridge*)malloc(pfront_subtypebridge::SubtypeBridge::size);
-            if (sbridge != null)
-            {
-                sbridge.init(tt);
-                if (sbridge.attach() && obls != null) { obls.bridge = sbridge; }
             }
             pfront_typequery::QueryTable* tq =
                 (pfront_typequery::QueryTable*)malloc(pfront_typequery::QueryTable::size);
@@ -1406,8 +1391,8 @@ fn int main(String[] args)
         else if (streq(a, "--dump-mods")) { dump_mods = true; }
         else if (streq(a, "--quiet"))     { quiet = true; }
         // Runs the semantic-subtyping decision procedure against its own
-        // specification (see theory_subtype_engine.c3) and exits with the
-        // number of failed cases. No input file required.
+        // specification (the case table in theory_subtype_tt.c3) and exits
+        // with the number of failed cases. No input file required.
         else if (streq(a, "--subtype-selftest")) { subtype_selftest = true; }
         else if (streq(a, "--theory-metadata-selftest")) { theory_metadata_selftest = true; }
         else if (streq(a, "--no-verify")) { verify = false; }
@@ -1422,7 +1407,6 @@ fn int main(String[] args)
         // either way, but only fails the build when the owner says so.
         else if (streq(a, "--deny-leaks"))   { deny_leaks = true; }
         else if (streq(a, "--refuse"))       { pfront_core::g_theory_refuse = true; }
-        else if (streq(a, "--subtype-tt-diff")) { pfront_core::g_subtype_tt_diff = true; }
         else if (streq(a, "--lint"))         { lint = true; }
         else if (streq(a, "--emit-ast"))     { emit_ast = true; }
         else if (streq(a, "--emit-sexp"))    { emit_ast = true; emit_sexp = true; }
@@ -1523,7 +1507,7 @@ fn int main(String[] args)
 
     if (subtype_selftest)
     {
-        int fails = theory_subtype_engine::se_selftest();
+        int fails = theory_subtype_tt::tt_selftest();
         return fails;
     }
     if (theory_metadata_selftest)

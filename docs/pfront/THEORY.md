@@ -16,10 +16,7 @@ Read this before adding a pass.
 analysis in this directory fails a build by default. A proof the theory layer
 makes is reported as a warning. The owner may ask for refusals: `--refuse` makes
 every proof an error (exit 2), `--deny-leaks` makes the provable leak alone one,
-and `--strict-types` implies `--refuse`. `--subtype-tt-diff` is a development
-switch: it prints every comparison between the subtype engine and the
-TypeTable procedure (`theory_subtype_tt`, stage 1 of ROADMAP item 3); mismatches
-print without it. The escape hatches (`--no-theory`,
+and `--strict-types` implies `--refuse`. The escape hatches (`--no-theory`,
 `--no-verify`, `--no-opt`, `unsafe`, `asm`, `transmute`) remain.
 
 That is not a style preference — it changes what an analysis is *for*. A
