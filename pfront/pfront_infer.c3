@@ -448,6 +448,14 @@ fn void Inferencer.report_mismatch_in(Inferencer* inf, Node* at, Node* construct
 // Bounded copy, the diagnostic-layer twin of obl_append. Separate because the
 // obligation module's version takes a write cursor it owns, and this one is
 // composing a message rather than a single string.
+fn usz obl_len(char* s)
+{
+    if (s == null) { return 0; }
+    usz n = 0;
+    while (s[n] != 0) { n = n + 1; }
+    return n;
+}
+
 fn void obl_copy(char* buf, usz cap, usz* pos, char* s)
 {
     if (s == null) { return; }
@@ -872,6 +880,67 @@ fn void Inferencer.specialize_set_members(Inferencer* inf, int actual,
 // can hold it: the declaration itself (parameter-list form, `fn f(x) -> R ! [..]`)
 // or the function-type annotation (`fn f : T -> R ! [..]`). Aux 2 is the box
 // environment row, which is not the function's effect row.
+// Edit distance bounded at `cap` (classic DP, early-exit). Used only to pick
+// the closest field name for a suggestion -- never to decide anything.
+fn int obl_edit_dist(char* a, char* b, int cap)
+{
+    int la = a != null ? (int)obl_len(a) : 0;
+    int lb = b != null ? (int)obl_len(b) : 0;
+    if (la == 0 || lb == 0) { return la > lb ? la : lb; }
+    if (la - lb > cap || lb - la > cap) { return cap + 1; }
+    int[64] prev;
+    int[64] cur;
+    for (int j = 0; j <= lb && j < 64; j++) { prev[j] = j; }
+    for (int i = 1; i <= la && i < 64; i++)
+    {
+        cur[0] = i;
+        int best = cur[0];
+        for (int j = 1; j <= lb && j < 64; j++)
+        {
+            int cost = a[i - 1] == b[j - 1] ? 0 : 1;
+            int v = prev[j] + 1;
+            if (cur[j - 1] + 1 < v) { v = cur[j - 1] + 1; }
+            if (prev[j - 1] + cost < v) { v = prev[j - 1] + cost; }
+            cur[j] = v;
+            if (v < best) { best = v; }
+        }
+        if (best > cap) { return cap + 1; }
+        for (int j = 0; j <= lb && j < 64; j++) { prev[j] = cur[j]; }
+    }
+    return prev[lb] <= cap ? prev[lb] : cap + 1;
+}
+
+// The declared field whose name is closest to the one the author wrote, when
+// that distance is at most 2 -- the `did you mean` behind the E3104
+// suggestion. Scans the struct declaration's own fields.
+fn bool Inferencer.closest_field(Inferencer* inf, Node* sdecl, uint wrong_id,
+                                 uint* out_id, char** out_name)
+{
+    if (sdecl == null || sdecl.kind != Nk.N_DECL_STRUCT) { return false; }
+    char* wrong = inf.interner.text(wrong_id);
+    if (wrong == null) { return false; }
+    int best = 3;
+    uint best_id = 0;
+    char* best_name = null;
+    for (usz i = 0; i < sdecl.child_count; i++)
+    {
+        Node* f = sdecl.children[i];
+        if (f == null || f.kind != Nk.N_DECL_FIELD || f.name_id == wrong_id) { continue; }
+        char* fname = inf.interner.text(f.name_id);
+        int dist = obl_edit_dist(wrong, fname, 2);
+        if (dist < best)
+        {
+            best = dist;
+            best_id = f.name_id;
+            best_name = fname;
+        }
+    }
+    if (best_id == 0) { return false; }
+    *out_id = best_id;
+    *out_name = best_name;
+    return true;
+}
+
 fn int Inferencer.decl_written_row(Inferencer* inf, Node* d)
 {
     for (usz i = 0; i < d.child_count; i++)
@@ -2648,12 +2717,40 @@ fn int Inferencer.infer_field(Inferencer* inf, Node* e)
         if (sd.kind == Nk.N_DECL_STRUCT)
         {
             // The struct is known and has no such field: a real error, reported
-            // at the member name (the node itself sits on the dot).
+            // at the member name (the node itself sits on the dot). The
+            // declaration is the second place the reader must look, so it is a
+            // LABEL; and when a declared name is within edit distance 2 the
+            // miss is almost certainly a typo, which is a machine-applicable
+            // fix (replace the member with the closest field).
             int nl = e.p.name_line > 0 ? e.p.name_line : e.line;
             int nc = e.p.name_col > 0 ? e.p.name_col : e.col;
-            inf.diags.error_hint(pfront_core::Phase.PH_RESOLVE, 3104, nl, nc,
-                                 "unknown field: no field with this name is known on the base type",
-                                 "the struct declares no field of this name; check the spelling against its declaration", inf.file);
+            char* wrong = inf.interner.text(e.name_id);
+            pfront_core::DiagLabel[1] labs;
+            char[128] lb;
+            usz lp = 0;
+            lb[0] = 0;
+            obl_copy(&lb[0], 128, &lp, "struct `");
+            char* snm = inf.interner.text(sd.name_id);
+            if (snm != null) { obl_copy(&lb[0], 128, &lp, snm); }
+            obl_copy(&lb[0], 128, &lp, "` is declared here");
+            labs[0].line = sd.p.name_line > 0 ? sd.p.name_line : sd.line;
+            labs[0].col = sd.p.name_col > 0 ? sd.p.name_col : sd.col;
+            labs[0].width = snm != null ? (uint)obl_len(snm) : 1;
+            labs[0].text = &lb[0];
+            int di = inf.diags.add_labeled(pfront_core::Severity.SEV_ERROR,
+                                           pfront_core::Phase.PH_RESOLVE, 3104, nl, nc,
+                                           "unknown field: no field with this name is known on the base type",
+                                           "the struct declares no field of this name; check the spelling against its declaration", inf.file,
+                                           &labs[0], 1);
+            uint cand_id = 0;
+            char* cand_name = null;
+            if (inf.closest_field(sd, e.name_id, &cand_id, &cand_name)
+                && cand_name != null && wrong != null)
+            {
+                inf.diags.attach_fixit(di, pfront_core::FIXIT_REPLACE, nl, nc,
+                                       (uint)obl_len(wrong), cand_name,
+                                       "a field with a similar name is declared here");
+            }
         }
         return inf.tt.t_error;
     }
@@ -3262,9 +3359,34 @@ fn void Inferencer.bind_pattern_type(Inferencer* inf, Node* pat, int ty)
                         mb[0] = 0;
                         obl_copy(&mb[0], 128, &p2, "no such field on this struct: ");
                         if (fnm != null) { obl_copy(&mb[0], 128, &p2, fnm); }
-                        inf.diags.error_hint(pfront_core::Phase.PH_RESOLVE, 3104, fld.line, fld.col,
-                                           &mb[0],
-                                           "the struct declares no field of this name; check the spelling against its declaration", inf.file);
+                        // Same shape as the dot-access miss: the declaration as
+                        // a label, the closest declared name as the fix.
+                        pfront_core::DiagLabel[1] labs;
+                        char[128] lb;
+                        usz lp = 0;
+                        lb[0] = 0;
+                        obl_copy(&lb[0], 128, &lp, "struct `");
+                        char* snm2 = inf.interner.text(decl.name_id);
+                        if (snm2 != null) { obl_copy(&lb[0], 128, &lp, snm2); }
+                        obl_copy(&lb[0], 128, &lp, "` is declared here");
+                        labs[0].line = decl.p.name_line > 0 ? decl.p.name_line : decl.line;
+                        labs[0].col = decl.p.name_col > 0 ? decl.p.name_col : decl.col;
+                        labs[0].width = snm2 != null ? (uint)obl_len(snm2) : 1;
+                        labs[0].text = &lb[0];
+                        int di = inf.diags.add_labeled(pfront_core::Severity.SEV_ERROR,
+                                                       pfront_core::Phase.PH_RESOLVE, 3104, fld.line, fld.col,
+                                                       &mb[0],
+                                                       "the struct declares no field of this name; check the spelling against its declaration", inf.file,
+                                                       &labs[0], 1);
+                        uint cand_id = 0;
+                        char* cand_name = null;
+                        if (inf.closest_field(decl, fld.name_id, &cand_id, &cand_name)
+                            && cand_name != null && fnm != null)
+                        {
+                            inf.diags.attach_fixit(di, pfront_core::FIXIT_REPLACE, fld.line, fld.col,
+                                                   (uint)obl_len(fnm), cand_name,
+                                                   "a field with a similar name is declared here");
+                        }
                     }
                 }
                 if (fld.child_count > 0) { inf.bind_pattern_type(fld.children[0], ft); }

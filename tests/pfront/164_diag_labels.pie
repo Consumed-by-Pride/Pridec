@@ -1,0 +1,18 @@
+-- Phase 3a: diagnostics carry a second place and a machine-applicable fix.
+-- The field miss (E3104) labels the struct declaration it belongs to, and --
+-- when a declared name is within edit distance 2 -- suggests it as a replace
+-- edit (`= fix (replace) ... -- a field with a similar name is declared here`).
+-- The unused binding (W4001) carries the rename the hint describes
+-- (`= fix (replace) ... -- rename the binding to mark it intentionally unused`).
+struct Point { x : i64, y : i64 }
+
+fn f : () -> ()
+  | () ->
+      let p = Point { x = 1i64, y = 2i64 }
+      p.xs
+      ()
+
+fn g : () -> ()
+  | () ->
+      let unused_total = 5
+      ()

@@ -434,6 +434,73 @@ fn void print_caret_row(SourceFile* f, usz line, uint col, uint width)
     }
 }
 
+// The file a diagnostic came from, for rendering its secondary spans. Null
+// when the path is not in the map (stdin, synthesized files): labels and
+// suggestions are then skipped, never mislocated.
+fn bool renderer_path_eq(char* a, char* b)
+{
+    if (a == null || b == null) { return false; }
+    usz i = 0;
+    while (a[i] != 0 && b[i] != 0)
+    {
+        if (a[i] != b[i]) { return false; }
+        i = i + 1;
+    }
+    return a[i] == b[i];
+}
+
+fn SourceFile* Renderer.file_of(Renderer* r, char* path)
+{
+    if (path == null) { return null; }
+    for (usz i = 0; i < r.map.file_count; i++)
+    {
+        SourceFile* f = &r.map.files[i];
+        if (f.path != null && renderer_path_eq(f.path, path)) { return f; }
+    }
+    return null;
+}
+
+// A secondary span: the line, the caret, and the label text under it. This is
+// the OTHER place the reader must look; the primary span's snippet has
+// already printed above it.
+fn void Renderer.render_label(Renderer* r, pfront_core::Diag* d, pfront_core::DiagLabel* lab)
+{
+    SourceFile* f = r.file_of(d.file);
+    if (f == null || lab.text == null || lab.line <= 0) { return; }
+    usz li = (usz)(lab.line - 1);
+    if (li >= f.line_count) { return; }
+    if (r.show_snippets)
+    {
+        printf("%6d | ", (int)lab.line);
+        print_line_text(f, li);
+        printf("\n");
+        printf("       | ");
+        uint w = lab.width == 0 ? 1 : lab.width;
+        print_caret_row(f, li, (uint)lab.col, w);
+        printf(" %s\n", lab.text);
+    }
+    else
+    {
+        printf("       = note: %s (%s:%d:%d)\n", lab.text, d.file, lab.line, lab.col);
+    }
+}
+
+// The machine-applicable edit attached to a diagnostic. Rendered AFTER the
+// help line, as its own `= fix` record: an editor consumes it without reading
+// the text, which is the whole point of carrying it structured.
+fn void Renderer.render_diag_fixit(Renderer* r, pfront_core::Diag* d)
+{
+    if (!d.has_fixit || d.fixit_text == null) { return; }
+    char* kind = d.fixit_kind == pfront_core::FIXIT_INSERT ? "insert"
+               : d.fixit_kind == pfront_core::FIXIT_DELETE ? "delete"
+               : "replace";
+    char* fp = d.file == null ? (char*)"<input>" : d.file;
+    printf("       = fix (%s) at %s:%d:%d", kind, fp, d.fixit_line, d.fixit_col);
+    if (d.fixit_kind != pfront_core::FIXIT_DELETE) { printf(": `%s`", d.fixit_text); }
+    if (d.fixit_label != null) { printf("  -- %s", d.fixit_label); }
+    printf("\n");
+}
+
 fn void Renderer.render(Renderer* r, pfront_core::Diag* d, Span sp)
 {
     // Errors are never hidden by the warning cap: a late error (for example E3800,
@@ -455,6 +522,15 @@ fn void Renderer.render(Renderer* r, pfront_core::Diag* d, Span sp)
         char* fp = d.file == null ? (char*)"<input>" : d.file;
         printf("%s:%d:%d: %s[%c%04d]: %s\n", fp, d.line, d.col, sev, prefix, d.code, d.msg);
         if (d.hint != null) { printf("   = help: %s\n", d.hint); }
+        for (usz i = 0; i < d.label_count; i++)
+        {
+            pfront_core::DiagLabel* lab = &d.labels[i];
+            if (lab.text != null)
+            {
+                printf("       = note: %s (%s:%d:%d)\n", lab.text, fp, lab.line, lab.col);
+            }
+        }
+        r.render_diag_fixit(d);
         return;
     }
 
@@ -481,6 +557,11 @@ fn void Renderer.render(Renderer* r, pfront_core::Diag* d, Span sp)
         printf("\n");
     }
     if (d.hint != null) { printf("       = help: %s\n", d.hint); }
+    for (usz i = 0; i < d.label_count; i++)
+    {
+        r.render_label(d, &d.labels[i]);
+    }
+    r.render_diag_fixit(d);
 }
 
 fn void Renderer.render_fixit(Renderer* r, FixIt* f)

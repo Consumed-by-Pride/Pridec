@@ -5969,6 +5969,10 @@ fn Node* Parser.parse_struct_decl(Parser* p, bool is_pub, Nk kind)
     n.name_id = p.interner.intern(nm.start, nm.len);
     n.p.sptr = nm.start;
     n.p.slen = nm.len;
+    // The name's own position, so consumers can anchor at the NAME rather
+    // than at the keyword (the diagnostic labels do).
+    n.p.name_line = nm.line;
+    n.p.name_col = nm.col;
     p.parse_typarams(n);
 
     /*

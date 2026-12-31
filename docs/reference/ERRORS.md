@@ -114,7 +114,7 @@ snippet and help note.
 | 3426 | resolve | error | a `..rest` operand must be the last operand of an irdl rule | — | 1 |
 | 3427 | resolve | error | a `..rest` operand binds only as a call argument: write `f(a, rest)`, not `rest` alone or in a nested value | — | 1 |
 | 3800 | resolve | error | type or obligation table is full: checks were dropped | split the program into smaller modules | 1 |
-| 4001 | resolve | warning | unused binding (prefix with '_' if intentional) | — | 1 |
+| 4001 | resolve | add_labeled | unused binding (prefix with '_' if intentional) | — | 1 |
 | 4002 | resolve | warning | unreachable code (a previous statement always diverges) | — | 1 |
 | 4011 | resolve | warning | match is non-exhaustive | — | 1 |
 | 4013 | resolve | warning | match arm is unreachable | — | 1 |

@@ -108,6 +108,8 @@ declare -A EXPECT=(
   [161_clause_body_let]=1  # a let written as a clause body is type-checked: its annotation's row is compared (E3293)
   [162_paren_row_fmt]=1  # a paren-form declaration's row is kept by the formatter and enforced (E3290 / W3290)
   [163_row_open_tail]=0     # an open tail (`..`, named and anonymous) in a written row covers
+  [164_diag_labels]=1       # field miss (E3104) refuses by default; the label and the fix are
+                            # rendered with it (see diag_rich below)
                             # any superset: the signature check reads the interned EffRow,
                             # whose open flag is part of its identity
   [106_nonregular_type]=1     # non-regular generic recursion never terminates under monomorphisation (E4243); List<T> stays clean
@@ -243,7 +245,7 @@ done
 # exits 2 under --refuse (the loop above). Fixtures with a syntax, structure or
 # const-eval error are not listed: those stay errors by default.
 SOVEREIGN=(100_field_miss_struct 101_field_scalar 102_semantic_types 102_struct_literal_unknown
-  105_effect_row_undeclared 157_row_value_escape 159_row_latent_unannotated 161_clause_body_let 162_paren_row_fmt 163_row_open_tail 106_nonregular_type 107_uninhabited_let 108_set_intersect_reject 148_row_extra_labels_set 149_row_field_type_mismatch
+  105_effect_row_undeclared 157_row_value_escape 159_row_latent_unannotated 161_clause_body_let 162_paren_row_fmt 163_row_open_tail 106_nonregular_type 164_diag_labels 107_uninhabited_let 108_set_intersect_reject 148_row_extra_labels_set 149_row_field_type_mismatch
   153_row_width_up 154_row_width_down 156_row_order_type_mismatch
   113_set_negation_reject 132_struct_lit_fields 134_struct_pattern_field 40_interval_divzero
   82_symexe_paths 87_ownership 88_handlers 94_strata 95_mu 98_ownership_gate
@@ -2223,6 +2225,24 @@ if [ $rows_ok = 1 ]; then
   pass=$((pass+1)); printf '  PASS  %-26s (163: %s IR reads, 105: %s; syntax fallback idle)\n' "row_ir_seam" "$r163_ir" "$r105_ir"
 else
   fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "row_ir_seam" "$rows_why"
+fi
+
+# Phase 3a: diagnostics carry a second place (label) and a machine-applicable
+# suggestion. 164 misses a field (E3104): the diagnostic labels the struct
+# declaration, and because a declared name sits within edit distance 2 of the
+# miss, the closest name is offered as a replace edit. The unused binding
+# (W4001) carries the rename its hint describes. Both render without --lint
+# and without --refuse, straight to stdout.
+rich164=$("$BIN" tests/pfront/164_diag_labels.pie -I stdlib -I . 2>&1)
+rich_ok=1; rich_why=""
+echo "$rich164" | grep -q 'struct `Point` is declared here' || { rich_ok=0; rich_why="$rich_why label missing"; }
+echo "$rich164" | grep -q 'fix (replace).*`x`  -- a field with a similar name is declared here' || { rich_ok=0; rich_why="$rich_why field fix missing"; }
+echo "$rich164" | grep -q 'fix (replace).*`_unused_total`  -- rename the binding to mark it intentionally unused' || { rich_ok=0; rich_why="$rich_why binding fix missing"; }
+echo "$rich164" | grep -q 'errors    : 0' || { rich_ok=0; rich_why="$rich_why default build rejects"; }
+if [ $rich_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (E3104 label + closest-field fix; W4001 rename fix)\n' "diag_rich"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "diag_rich" "$rich_why"
 fi
 
 # Set-algebra types are first-class in inference, not merely analyzed by the

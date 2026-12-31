@@ -857,6 +857,26 @@ enum Severity : int { SEV_ERROR, SEV_WARNING, SEV_NOTE }
 
 enum Phase : int { PH_LEX, PH_PARSE, PH_RESOLVE, PH_MODULE }
 
+// A secondary span (Phase 3a). A diagnostic names a place; a label names
+// ANOTHER place the reader must see to understand it -- the struct a missing
+// field belongs to, the annotation a mismatch is against. Same file as the
+// diagnostic (cross-file labels are not produced); `text` is owned by the
+// bag's pool.
+struct DiagLabel
+{
+    int   line;
+    int   col;
+    uint  width;
+    char* text;
+}
+
+// Machine-applicable suggestion kinds (mirror of pfront_source's FixKind,
+// which pfront_core cannot import). 0 = insert before, 1 = replace the span,
+// 2 = delete the span.
+const int FIXIT_INSERT = 0;
+const int FIXIT_REPLACE = 1;
+const int FIXIT_DELETE = 2;
+
 struct Diag
 {
     Severity sev;
@@ -867,6 +887,20 @@ struct Diag
     char*    msg;
     char*    hint;      // may be null
     char*    file;      // owning file path, may be null
+    // Secondary spans (3a): other places in this file the reader must see.
+    DiagLabel[2] labels;
+    usz          label_count;
+    // Machine-applicable suggestion attached to THIS diagnostic (3a). The
+    // renderer prints it under the diagnostic; an editor can apply it without
+    // reading the text. Disabled (has_fixit = false) unless a producer
+    // attached one.
+    bool  has_fixit;
+    int   fixit_kind;   // FIXIT_INSERT / REPLACE / DELETE
+    int   fixit_line;
+    int   fixit_col;
+    uint  fixit_width;
+    char* fixit_text;   // owned by the pool; the replacement / insertion text
+    char* fixit_label;  // owned by the pool; human description, may be null
 }
 
 const usz MAX_DIAGS = 4096;
@@ -956,7 +990,17 @@ fn bool theory_refusal_code(int code)
 fn void DiagBag.add(DiagBag* d, Severity sev, Phase ph, int code,
                     int line, int col, char* msg, char* hint, char* file)
 {
-    if (d.suppress) { return; }
+    d.add_labeled(sev, ph, code, line, col, msg, hint, file, null, 0);
+}
+
+// The one real sink. Every emitter funnels here; labels ride along when the
+// producer has a second place to show. Sovereignty and the counts live here
+// and nowhere else.
+fn int DiagBag.add_labeled(DiagBag* d, Severity sev, Phase ph, int code,
+                           int line, int col, char* msg, char* hint, char* file,
+                           DiagLabel* labs, usz nl)
+{
+    if (d.suppress) { return -1; }
     // Sovereignty: a proven theory finding is advice unless the owner asked
     // for refusals (`--refuse`). See g_theory_refuse above.
     if (sev == Severity.SEV_ERROR && !g_theory_refuse && theory_refusal_code(code))
@@ -965,7 +1009,7 @@ fn void DiagBag.add(DiagBag* d, Severity sev, Phase ph, int code,
     }
     if (sev == Severity.SEV_ERROR) { d.error_count = d.error_count + 1; }
     if (sev == Severity.SEV_WARNING) { d.warning_count = d.warning_count + 1; }
-    if (d.count >= MAX_DIAGS) { d.overflow = true; return; }
+    if (d.count >= MAX_DIAGS) { d.overflow = true; return -1; }
     Diag* it = &d.items[d.count];
     it.sev = sev;
     it.phase = ph;
@@ -975,7 +1019,47 @@ fn void DiagBag.add(DiagBag* d, Severity sev, Phase ph, int code,
     it.msg = d.pool_dup(msg);
     it.hint = d.pool_dup(hint);
     it.file = file;
+    it.label_count = 0;
+    if (labs != null)
+    {
+        for (usz i = 0; i < nl && i < 2; i++)
+        {
+            it.labels[i].line = labs[i].line;
+            it.labels[i].col = labs[i].col;
+            it.labels[i].width = labs[i].width;
+            it.labels[i].text = d.pool_dup(labs[i].text);
+        }
+        it.label_count = nl < 2 ? nl : 2;
+    }
+    it.has_fixit = false;
+    it.fixit_kind = 0;
+    it.fixit_line = 0;
+    it.fixit_col = 0;
+    it.fixit_width = 0;
+    it.fixit_text = null;
+    it.fixit_label = null;
+    int id = (int)d.count;
     d.count = d.count + 1;
+    return id;
+}
+
+// Attach a machine-applicable suggestion to a diagnostic that add_labeled
+// returned. The edit is (kind, line, col, width) with the replacement text;
+// the label is the sentence an editor shows next to it. Returns false when
+// the diag id is stale -- the caller then simply has no suggestion.
+fn bool DiagBag.attach_fixit(DiagBag* d, int diag_id, int kind, int line, int col,
+                             uint width, char* text, char* label)
+{
+    if (diag_id < 0 || (usz)diag_id >= d.count) { return false; }
+    Diag* it = &d.items[(usz)diag_id];
+    it.has_fixit = true;
+    it.fixit_kind = kind;
+    it.fixit_line = line;
+    it.fixit_col = col;
+    it.fixit_width = width;
+    it.fixit_text = d.pool_dup(text);
+    it.fixit_label = d.pool_dup(label);
+    return true;
 }
 
 // An error the SITE asked for: a checked conversion (`@int`) or a strict-mode

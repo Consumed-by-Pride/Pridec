@@ -769,6 +769,30 @@ Four items are genuinely missing and each is independently verifiable:
   let them fall out of the solver's failure modes.
 - `rustc_lint_defs` alone is 6,624 lines — the definitions are the work.
 
+*Landed (slice 1, 2026-12-31): the diagnostic CARRIES its second place and its
+fix.* `Diag` gains secondary labels (up to two, same file, text owned by the
+bag's pool) and a machine-applicable suggestion (kind insert/replace/delete,
+span as line/col/width, replacement text and description). The renderer prints
+a label as its own snippet row with the caret under the label's span and the
+text beside it, and the suggestion as `= fix (replace) at FILE:L:C: \`text\`
+-- description` under the help line; in `--plain` mode both degrade to one
+`note:` line. Two producers, both falling out of failure modes that already
+existed — no new codes:
+
+- the E3104 field miss labels the struct declaration (the parser now records
+  the struct NAME's own position for this) and, when a declared name sits
+  within edit distance 2 of the miss, offers it as a replace edit —
+  the `did you mean` is a fixit, not prose;
+- W4001 (unused binding) carries the underscore rename its hint describes.
+
+Fixture `164` exercises both; the `diag_rich` gate pins label text, both fix
+records, and the default build's sovereignty (still warnings, never errors).
+The old Span-based `FixItTable` in `pfront_source` had no producer and no
+caller — a suggestion nobody could make; the Diag-carried form is the one
+producers can fill (they hold line/col, not global spans) and is the one that
+renders. Remaining 3a scope: codes 155 → 400+ as failure modes earn them,
+cross-file labels, and the `--fix` applier that consumes the records.
+
 **3b. AST pretty-printer with round-trip property (~5k). — IN PROGRESS**
 
 `pfront_dump.c3` was 374 lines (a debug renderer); `rustc_ast_pretty` is 5,211.

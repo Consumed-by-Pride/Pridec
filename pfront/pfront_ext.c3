@@ -1237,8 +1237,30 @@ fn void Linter.walk(Linter* l, Node* n, int depth)
         if (!used && !name_is_ignored(n))
         {
             l.unused_bindings = l.unused_bindings + 1;
-            l.diags.warn(pfront_core::Phase.PH_RESOLVE, 4001, n.line, n.col,
-                         "unused binding (prefix with '_' if intentional)", l.file);
+            // The advice is mechanical, so carry it mechanically (3a): a
+            // machine-applicable edit replacing the binding with its underscored
+            // self. The name comes from the node's own source slice -- no
+            // interner is needed and a synthesised binder (no slice) gets no fix.
+            char[128] fixed;
+            usz fp = 0;
+            bool have_name = n.p.sptr != null && n.p.slen > 0 && n.p.slen < 96;
+            if (have_name)
+            {
+                fixed[0] = '_';
+                for (usz i = 0; i < n.p.slen; i++) { fixed[1 + i] = n.p.sptr[i]; }
+                fp = (usz)n.p.slen + 1;
+                fixed[fp] = 0;
+            }
+            int di = l.diags.add_labeled(pfront_core::Severity.SEV_WARNING,
+                                         pfront_core::Phase.PH_RESOLVE, 4001, n.line, n.col,
+                                         "unused binding (prefix with '_' if intentional)", null, l.file,
+                                         null, 0);
+            if (have_name && di >= 0)
+            {
+                l.diags.attach_fixit(di, pfront_core::FIXIT_REPLACE, n.line, n.col,
+                                     (uint)n.p.slen, &fixed[0],
+                                     "rename the binding to mark it intentionally unused");
+            }
         }
     }
 
