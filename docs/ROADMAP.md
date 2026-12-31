@@ -421,8 +421,35 @@ self-test (47/47) remain green.
 
 Open: named, function, and array kinds still answer only by proof, and tuples
 have no positional-record encoding. Stage 3 (move the remaining engine modules
-onto `TypeTable`) is the next step, followed by Stage 4 (delete `TypeStore` and
-the bridge translation).
+onto `TypeTable`) is the next numbered stage, followed by Stage 4 (delete
+`TypeStore` and the bridge translation). The procedure itself is now wired
+into the real solver (item 3 of the staged plan, landed 2026-12-30):
+
+*Wiring status (2026-12-30).* The decision procedure is wired into the real
+solver: `ObligationSet.solve_subtype` in `pfront/pfront_obligation.c3` now asks
+`tt_subtype` **first** over the set-shaped fragment (a new `ob_has_set` gate
+mirroring the bridge's `tsb_has_set`, depth <= 24), and consults the engine
+through `SubtypeBridge.ask` only afterwards.
+
+The design rule the wiring obeys: the engine's verdict is **final wherever it
+decides**. `BR_YES` solves the obligation and `BR_NO` rejects it exactly as
+before; the procedure's `TRI_TRUE`/`TRI_FALSE` is honoured only where the
+engine defers (`BR_UNKNOWN`) or skips (`BR_SKIP`), with `TRI_FALSE` taking the
+same `OB_DISJOINT` + reason path. A bug in the procedure can therefore never
+change an engine-proven answer, while the engine's own tt-vs-engine
+differential still runs on every query the engine decides. The payoff is the
+queries the engine cannot represent: the procedure refutes `¬(*i32 ∪ i32) ∩
+i32` directly (the engine's `translate` skips pointer complements), which is
+why fixture `107_uninhabited_let` gains one W3111 -- a correct, fixture-intent
+matching refutation, baseline updated 2 -> 3.
+
+Measured after the wiring: `make test-subtype-tt-kinds` green (8,513 pairs,
+`tt_subtype` vs the flat relation vs the engine, 0 disagreements), Stage-1
+harness green (engine self-test 47/47; 56 queries 40 proved, 15 refuted, 1
+unknown), MSP probe `269_msp_runtime_eval.pie` 0 errors / 0 warnings, and
+full `make test` green (pfront 343/343, roundtrip 854/857, conformance 291/291,
+fmt 713/713, stdlib 261/261 @ warning floor 524, abi/opt gates PASS, AIR4
+839/839).
 
 *Landed: `theory_subtype_engine` → `ObligationSet.solve_subtype`.*
 `pfront/pfront_subtypebridge.c3` (352 lines) translates `TypeTable` ids into
