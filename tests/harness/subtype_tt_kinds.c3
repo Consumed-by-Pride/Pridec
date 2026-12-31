@@ -28,6 +28,7 @@ import pfront_types;
 import pfront_subtypebridge;
 import theory_subtype_tt;
 import theory_subtype_engine;
+import theory_subtype_full;
 
 
 
@@ -154,6 +155,38 @@ fn int main()
     usz engine_decided = 0;
     usz engine_skip = 0;
     usz flat_compared = 0;
+    usz full_empty_compared = 0;
+    usz full_empty_skip = 0;
+    usz full_empty_gain = 0;
+    usz full_pair_compared = 0;
+    usz full_pair_skip = 0;
+    usz full_pair_gain = 0;
+
+    // ── the full-relation differential, single-type leg ───────────────────
+    // theory_subtype_full::is_empty decides emptiness over TypeStore; the
+    // TypeTable replacement (tt_is_empty) must not lose a proof: wherever the
+    // full relation proves a type empty, the replacement must agree. A
+    // replacement-only proof is a coverage gain (the procedure or the flat
+    // relation proved something the full relation could not), logged and
+    // counted, never a failure -- both sides only say TRUE on a proof.
+    for (usz x = 0; x < pn; x++)
+    {
+        int ts_id = b.translate(pool[x], 0);
+        if (ts_id < 0) { full_empty_skip = full_empty_skip + 1; continue; }
+        full_empty_compared = full_empty_compared + 1;
+        bool full_v = theory_subtype_full::is_empty(b.ts, ts_id, 0);
+        bool tt_v = theory_subtype_tt::tt_is_empty(tt, pool[x]);
+        if (full_v && !tt_v)
+        {
+            char[64] sx;
+            printf("EMPTY-FULL MISMATCH [%d]=%s full=true tt=false\n",
+                   x, render(tt, pool[x], &sx[0]));
+            check(false, "replacement keeps every full-relation emptiness proof",
+                  &passed, &failed);
+        }
+        if (!full_v && tt_v) { full_empty_gain = full_empty_gain + 1; }
+    }
+
     for (usz x = 0; x < pn; x++)
     {
         for (usz y = 0; y < pn; y++)
@@ -206,6 +239,31 @@ fn int main()
                        x, render(tt, a, &sa[0]), y, render(tt, bb, &sb[0]), eng_v, tt_v);
                 check(false, "engine agrees with the procedure", &passed, &failed);
             }
+
+            // theory_subtype_full::semantic_subtype over the same pair: the
+            // TypeTable replacement (tt_semantic_subtype) must keep every
+            // proof the full relation makes.
+            int ta = b.translate(a, 0);
+            int tb = b.translate(bb, 0);
+            if (ta < 0 || tb < 0)
+            {
+                full_pair_skip = full_pair_skip + 1;
+            }
+            else
+            {
+                full_pair_compared = full_pair_compared + 1;
+                bool full_v = theory_subtype_full::semantic_subtype(b.ts, ta, tb);
+                bool tt_v2 = theory_subtype_tt::tt_semantic_subtype(tt, a, bb);
+                if (full_v && !tt_v2)
+                {
+                    char[64] sa; char[64] sb;
+                    printf("SEMANTIC-FULL MISMATCH [%d]=%s [%d]=%s full=true tt=false\n",
+                           x, render(tt, a, &sa[0]), y, render(tt, bb, &sb[0]));
+                    check(false, "replacement keeps every full-relation subtype proof",
+                          &passed, &failed);
+                }
+                if (!full_v && tt_v2) { full_pair_gain = full_pair_gain + 1; }
+            }
         }
     }
 
@@ -226,6 +284,11 @@ fn int main()
            "engine-decided=%d engine-skip=%d flat-compared=%d\n",
            (int)pairs, (int)tt_decided, (int)tt_unknown,
            (int)engine_decided, (int)engine_skip, (int)flat_compared);
+    printf("subtype-tt-kinds: full-empty=%d/%d (skip=%d gain=%d) "
+           "full-pair=%d/%d (skip=%d gain=%d)\n",
+           (int)full_empty_compared, (int)pn, (int)full_empty_skip,
+           (int)full_empty_gain, (int)full_pair_compared, (int)pairs,
+           (int)full_pair_skip, (int)full_pair_gain);
     printf("subtype-tt-kinds: pass=%d fail=%d\n", passed, failed);
     return failed;
 }

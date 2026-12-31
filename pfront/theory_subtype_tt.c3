@@ -619,3 +619,96 @@ fn int tt_subtype(pfront_types::TypeTable* tt, int a, int b)
 {
     return tt_conj_le(tt, &a, 1, b, 0);
 }
+
+// ----------------------------------------------------------------------------
+// Client-facing helpers: the TypeTable-backed replacements for
+// theory_subtype_full's `is_empty` and `semantic_subtype`.
+//
+// theory_subtype_full decides both over TypeStore: `semantic_subtype(a, b)`
+// is `is_empty(a ∩ ¬b)` after a DNF normalisation, and `is_empty` is the
+// emptiness decision. This procedure implements exactly that semantics over
+// TypeTable nodes -- `tt_subtype(a, b)` asks whether `a ∩ ¬b` is empty -- so
+// the replacements ask the procedure first and fall back to the flat
+// structural relation (tuples, arrays, functions, nominal shapes) only where
+// the procedure answers unknown. A procedure bug can never change an answer
+// the flat relation proves; the engine remains the differential oracle until
+// TypeStore is deleted.
+// ----------------------------------------------------------------------------
+
+// Is `ty` uninhabited? The procedure decides the set fragment; the flat
+// relation covers the shaped fragment.
+fn bool tt_is_empty(pfront_types::TypeTable* tt, int ty)
+{
+    int r = tt_subtype(tt, ty, tt.t_never);
+    if (r == theory_subtype_engine::TRI_TRUE) { return true; }
+    if (r == theory_subtype_engine::TRI_FALSE) { return false; }
+    return tt.is_empty(ty, 0);
+}
+
+// Is `a` a width subtype of the record `b`? Every label `b` requires must be
+// present in `a` with a payload that is itself a subtype; extra labels in `a`
+// are ignored. This is the record semantics theory_subtype_full implements
+// ("a positive row intersected with the complement of a negative row is empty
+// when the positive row is a width subtype of that row"), and the procedure
+// and the flat relation deliberately do NOT implement it: both are pinned to
+// the engine's exact record semantics by the differential gate. The
+// full-replacement composition therefore carries it as an overlay.
+fn bool tt_record_width_le(pfront_types::TypeTable* tt, int a, int b, int depth)
+{
+    if (depth > TT_MAX_DEPTH) { return false; }
+    int ra = tt.find(a);
+    int rb = tt.find(b);
+    pfront_types::TyNode* na = &tt.nodes[ra];
+    pfront_types::TyNode* nb = &tt.nodes[rb];
+    if (na.kind != pfront_types::TyKind.TY_RECORD
+        || nb.kind != pfront_types::TyKind.TY_RECORD)
+    {
+        return false;
+    }
+    for (usz i = 0; i + 1 < nb.arg_count; i += 2)
+    {
+        int want_label = nb.args[i];
+        int want_ty = nb.args[i + 1];
+        int have_ty = -1;
+        for (usz j = 0; j + 1 < na.arg_count; j += 2)
+        {
+            if (na.args[j] == want_label) { have_ty = na.args[j + 1]; break; }
+        }
+        if (have_ty < 0) { return false; }
+        if (!tt_semantic_subtype(tt, have_ty, want_ty)) { return false; }
+    }
+    return true;
+}
+
+// Is `a` a subtype of `b`? The composition the full-relation consumers
+// (theory_mu, theory_records) get after the TypeTable migration:
+//   1. the procedure's three-valued verdict, which is exact on records and
+//      engine-aligned everywhere else;
+//   2. the flat structural relation where the procedure is unknown;
+//   3. the record width overlay, which reproduces theory_subtype_full's
+//      width-subtyped record semantics -- the one place the full relation
+//      proves more than the procedure and the flat relation.
+// Every TRUE is a proof; the overlay only adds proofs the full relation
+// already makes, so the migration cannot lose a decision the consumers had.
+fn bool tt_semantic_subtype(pfront_types::TypeTable* tt, int a, int b)
+{
+    int r = tt_subtype(tt, a, b);
+    if (r == theory_subtype_engine::TRI_TRUE) { return true; }
+    if (r == theory_subtype_engine::TRI_UNKNOWN && tt.subtype(a, b, 0))
+    {
+        return true;
+    }
+    if (tt.nodes[tt.find(a)].kind == pfront_types::TyKind.TY_RECORD)
+    {
+        if (tt_record_width_le(tt, a, b, 0)) { return true; }
+        pfront_types::TyNode* nb = &tt.nodes[tt.find(b)];
+        if (nb.kind == pfront_types::TyKind.TY_UNION)
+        {
+            for (usz i = 0; i < nb.arg_count; i++)
+            {
+                if (tt_record_width_le(tt, a, nb.args[i], 0)) { return true; }
+            }
+        }
+    }
+    return false;
+}
