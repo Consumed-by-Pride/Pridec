@@ -436,6 +436,12 @@ fn Node* Folder.fold_match(Folder* f, Node* n)
             else { body = c; }
         }
         if (pat == null || guard != null) { continue; }
+        // Arms are ORDERED: the first pattern that matches the scrutinee
+        // wins, so an arm the folder cannot decide (ident, ref, range,
+        // tuple, struct, array, variant) must not be skipped silently —
+        // a later arm could wrongly win. Refuse the whole fold; the
+        // interpreter (which models those patterns) takes it from here.
+        if (!f.pat_is_lit_family(pat)) { return null; }
         if (f.pat_matches_lit(pat, scrut))
         {
             f.branches_killed = f.branches_killed + 1;
@@ -444,6 +450,25 @@ fn Node* Folder.fold_match(Folder* f, Node* n)
         }
     }
     return null;
+}
+
+// True when the folder can decide this pattern against a literal scrutinee
+// with no doubt: wildcard, literal, or an or-pattern of those. Anything else
+// (ident, ref, range, tuple, struct, array, variant) leaves the fold to the
+// interpreter.
+fn bool Folder.pat_is_lit_family(Folder* f, Node* pat)
+{
+    if (pat == null) { return false; }
+    if (pat.kind == N_PAT_WILDCARD || pat.kind == N_PAT_LITERAL) { return true; }
+    if (pat.kind == N_PAT_OR)
+    {
+        for (usz i = 0; i < pat.child_count; i++)
+        {
+            if (!f.pat_is_lit_family(pat.children[i])) { return false; }
+        }
+        return pat.child_count > 0;
+    }
+    return false;
 }
 
 fn bool Folder.pat_matches_lit(Folder* f, Node* pat, Node* lit)

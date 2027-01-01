@@ -387,6 +387,48 @@ fn Node* Interp.fold_root(Interp* i, Node* n, int depth)
     return null;
 }
 
+// ── enums: tag-only values are scalars ──────────────────────────────────────
+
+// A variant's tag is its DECLARATION INDEX — the same number the AIR 4
+// emitter's variant_ord assigns (the parser also seeds p.ival with it, but
+// written discriminants overwrite that field, and the emitter never reads
+// them for tags, so position is the one source of truth both sides share).
+fn bool variant_index(Node* vd, long* out)
+{
+    if (vd == null || vd.kind != Nk.N_DECL_VARIANT) { return false; }
+    Node* en = vd.parent;
+    if (en == null || en.kind != Nk.N_DECL_ENUM) { return false; }
+    long i = 0;
+    for (usz k = 0; k < en.child_count; k++)
+    {
+        Node* v = en.child(k);
+        if (v == null || v.kind != Nk.N_DECL_VARIANT) { continue; }
+        if (v == vd) { *out = i; return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+// True when no variant of the enum carries a payload: its values ARE the
+// variant index (an i32 scalar, exactly what the emitter lowers). A payload
+// enum's values are tagged aggregates — the interpreter refuses those and
+// the emitter's runtime machinery keeps them.
+fn bool enum_tag_only(Node* en)
+{
+    if (en == null || en.kind != Nk.N_DECL_ENUM) { return false; }
+    for (usz k = 0; k < en.child_count; k++)
+    {
+        Node* v = en.child(k);
+        if (v == null || v.kind != Nk.N_DECL_VARIANT) { continue; }
+        for (usz j = 0; j < v.child_count; j++)
+        {
+            Node* c = v.child(j);
+            if (c != null && pfront_core::is_type(c.kind)) { return false; }
+        }
+    }
+    return true;
+}
+
 // ── expressions ─────────────────────────────────────────────────────────────
 
 fn ICtrl Interp.eval_expr(Interp* i, Node* n, int depth, IVal* out)
@@ -405,6 +447,20 @@ fn ICtrl Interp.eval_expr(Interp* i, Node* n, int depth, IVal* out)
             // destructures and projects —, anything else through the fast path.
             IVal lv;
             if (i.frame != null && i.frame.lookup(n, &lv)) { *out = lv; return ICtrl.I_NONE; }
+            if (n.resolved != null && n.resolved.kind == Nk.N_DECL_VARIANT)
+            {
+                // A tag-only enum variant IS its index: the same scalar the
+                // emitter lowers the ident to. A payload enum's value is a
+                // tagged aggregate — folding it to a bare index would lie.
+                long ix = 0;
+                if (enum_tag_only(n.resolved.parent) && variant_index(n.resolved, &ix))
+                {
+                    *out = iv_s(pfront_sema::const_int(ix));
+                    return ICtrl.I_NONE;
+                }
+                i.refused_construct = i.refused_construct + 1;
+                return ICtrl.I_NONE;
+            }
             if (n.resolved != null && n.resolved.kind == Nk.N_DECL_CONST)
             {
                 Node* init = n.resolved.child_count > 0 ? n.resolved.child(n.resolved.child_count - 1) : null;
@@ -1229,8 +1285,66 @@ fn bool Interp.match_one(Interp* i, Node* pat, IVal v, int depth)
             }
             return true;
         }
+        case Nk.N_PAT_OR:
+        {
+            // First alternative that matches wins. A failed alternative may
+            // have bound its idents already; those bindings linger in the
+            // frame — the matched arm's own bindings are what the body
+            // reads, and referencing an alternative's binder the match did
+            // not take is a name-resolution error the checker owns.
+            for (usz k = 0; k < pat.child_count; k++)
+            {
+                Node* alt = pat.child(k);
+                if (alt == null) { continue; }
+                if (i.match_one(alt, v, depth)) { return true; }
+            }
+            return false;
+        }
+        case Nk.N_PAT_REF:
+        {
+            // `&x` / `&mut x`: constant values are immutable, so the
+            // reference binds the value — match the inner pattern.
+            if (pat.child_count < 1) { return false; }
+            bool r = i.match_one(pat.child(0), v, depth);
+            printf("DBG ref match -> %d kind=%d\n", (int)r, (int)pat.child(0).kind);
+            return r;
+        }
+        case Nk.N_MODULE_PATH:
+        {
+            // A bare variant pattern (`| Add ->`): the resolver bound the
+            // path to the variant decl; the value is the variant's tag.
+            Node* vd = pat.resolved;
+            if (vd == null || vd.kind != Nk.N_DECL_VARIANT) { i.refused_pattern = i.refused_pattern + 1; return false; }
+            if (!enum_tag_only(vd.parent)) { return false; }   // payload enum: the value is an aggregate this match cannot see
+            long ix = 0;
+            if (!variant_index(vd, &ix)) { return false; }
+            return iv_scalar(v) && v.v.ival == ix;
+        }
+        case Nk.N_PAT_VARIANT:
+        {
+            // `| Circle(r) ->`: child[0] is the variant path, the rest are
+            // payload subpatterns. A tag-only enum has no payload to bind;
+            // payload patterns need the tagged-aggregate value model.
+            // The resolver binds the variant on the N_PAT_VARIANT node
+            // itself (the dump shows `pat-variant 'Add' -> variant 'Add'`);
+            // the path child's own resolution is the fallback.
+            Node* vd = pat.resolved != null && pat.resolved.kind == Nk.N_DECL_VARIANT ? pat.resolved : null;
+            if (vd == null)
+            {
+                Node* path = pat.child_count > 0 ? pat.child(0) : null;
+                if (path != null && path.resolved != null && path.resolved.kind == Nk.N_DECL_VARIANT) { vd = path.resolved; }
+            }
+            if (vd == null) { i.refused_pattern = i.refused_pattern + 1; return false; }
+            if (pat.child_count > 1 || !enum_tag_only(vd.parent))
+            {
+                i.refused_pattern = i.refused_pattern + 1;
+                return false;
+            }
+            long ix = 0;
+            if (!variant_index(vd, &ix)) { return false; }
+            return iv_scalar(v) && v.v.ival == ix;
+        }
         default:
-            // or-patterns, ref-frames, variant payloads: slice 3.
             i.refused_pattern = i.refused_pattern + 1;
             return false;
     }
