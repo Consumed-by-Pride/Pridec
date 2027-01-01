@@ -46,6 +46,7 @@ struct MetaVar
     int     ctx_head;
     int     definition;
     bool    solved;
+    Node*   sol;          // the solution term when solved; null otherwise
     usz     occurrences;
     int     depth;
 }
@@ -172,14 +173,23 @@ fn bool occurs_in_node(MetaCtx* mc, int mvid, Node* n, int depth)
     return false;
 }
 
+// Solve a meta-variable with a REAL solution term. The term is stored (the
+// caller owns its lifetime: an arena node, or a node that outlives the
+// context) after the occurs-check passes; a solution that mentions the
+// meta-variable it solves is the self-reference cycle the contextual
+// occurs-check exists to catch, and is refused, leaving the meta-variable
+// unsolved. There is no placeholder solving: a meta-variable with no
+// statically reducible definition stays unsolved.
 fn bool MetaCtx.solve(MetaCtx* mc, int mvid, Node* sol)
 {
     if (mvid < 0 || (usz)mvid >= mc.var_count) { return false; }
     if (mc.vars[mvid].solved) { return false; }
+    if (sol == null) { return false; }
     bool cyc = occurs_in_node(mc, mvid, sol, 0);
     if (cyc) { mc.n_occurs_fail = mc.n_occurs_fail + 1; return false; }
     mc.n_occurs_ok = mc.n_occurs_ok + 1;
     mc.vars[mvid].solved = true;
+    mc.vars[mvid].sol = sol;
     mc.n_solved_mvars = mc.n_solved_mvars + 1;
     return true;
 }
@@ -280,32 +290,21 @@ fn void MetaCtx.absorb(MetaCtx* mc, theory_hered::HeredState* h)
     if (h == null) { return; }
     mc.n_hered_steps = mc.n_hered_steps + h.n_beta + h.n_modal;
     // Register each contextual meta-variable hered discovered as a real
-    // MetaVar in this context, then attempt to solve it. A meta-variable
-    // with no definition (the common case: a splice whose body is not
-    // statically reducible) stays unsolved; the occurs-check fires only
-    // when a solution would be self-referential, which is the cycle the
-    // CMTT contextual occurs-check is designed to catch.
+    // MetaVar in this context. A meta-variable with no definition (the common
+    // case: a splice whose body is not statically reducible) STAYS UNSOLVED —
+    // it is never given a placeholder solution, because a solved flag on a
+    // fake term is a lie the substitution layer cannot see through. The real
+    // solution term arrives through `solve` when the CMTT judgment pass
+    // reduces a splice to a closed value; the occurs-check guards exactly
+    // that call. (An earlier draft marked every meta-variable solved with a
+    // synthetic 0 term whose solution was never stored — the counters then
+    // claimed 100% solved on inputs with zero real solutions.)
     usz n = h.meta_count();
     mc.var_count = n;
     for (usz i = 0; i < n; i++)
     {
         int vid = mc.fresh_mvar(0u, -1, -1, (int)i);
         if (vid < 0) { break; }
-        // Attempt to solve with a placeholder term. A real solution term
-        // is supplied by the CMTT judgment pass when a splice reduces to
-        // a closed value; absent that, the occurs-check runs on the
-        // placeholder (which never contains the metavar's own name, so it
-        // passes honestly) and the metavar stays unsolved.
-        Node* ph = (Node*)calloc(1, Node::size);
-        if (ph != null)
-        {
-            ph.kind = Nk.N_EXPR_INT;
-            ph.p.ival = 0;
-            ph.p.width = 64;
-            ph.p.is_signed = true;
-            mc.solve(vid, ph);
-            free((void*)ph);
-        }
     }
     // Compose the substitution chain: each meta-variable's solution is
     // composed with the previous, building the cumulative CMTT substitution.
@@ -330,8 +329,9 @@ fn void MetaCtx.scan(MetaCtx* mc, Node* n, int depth)
 
 fn void MetaCtx.report(MetaCtx* mc)
 {
-    printf("  cmtt-meta        : %d meta-vars (%d solved), %d substitutions\n",
-           (int)mc.var_count, (int)mc.n_solved_mvars, (int)mc.subst_count);
+    printf("  cmtt-meta        : %d meta-vars (%d solved, %d unsolved), %d substitutions\n",
+           (int)mc.var_count, (int)mc.n_solved_mvars,
+           (int)(mc.var_count - (usz)mc.n_solved_mvars), (int)mc.subst_count);
     printf("  cmtt-subst       : %d compositions, %d lookups, %d hered steps\n",
            (int)mc.n_subst_compose, (int)mc.n_subst_lookup, (int)mc.n_hered_steps);
     printf("  cmtt-occurs      : %d passed, %d failed (occurs-check)\n",

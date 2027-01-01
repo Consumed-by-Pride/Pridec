@@ -22,11 +22,16 @@
 //      idom/DF reference equations, IDF closure, version identity, phi arity,
 //      use dominance, and each phi operand's variable and dominance.
 //
-// The current phi placement is classic unpruned IDF. Liveness is reported as
-// an independent checked fact set; this implementation does not yet use the
-// set to suppress dead phis. `pfront_cfg` adjacency is bounded inline storage,
-// so a saturated block makes the SSA result explicitly partial rather than
-// certifying a graph whose predecessor or successor edges may have been lost.
+// Phi placement is PRUNED IDF: a variable-specific phi is placed only where
+// the variable is live-in at the join, so a definition whose value nobody
+// reads past the merge contributes no phi. Liveness is not advisory here —
+// it is load-bearing for placement, and the IDF audit filters its expected
+// set by the same live-in test, so a regression to unpruned placement fails
+// the audit rather than silently re-adding dead phis; the `ssa-prune` report
+// line counts suppressed placements. `pfront_cfg` adjacency is bounded inline
+// storage, so a saturated block makes the SSA result explicitly partial rather
+// than certifying a graph whose predecessor or successor edges may have been
+// lost.
 //
 // References:
 //   Cytron et al. 1991, "Efficiently Computing Static Single Assignment Form"
@@ -98,6 +103,7 @@ struct SsaBuilder
     char* live_in;
     char* live_gen;
     char* live_kill;
+    usz   n_dead_phis;   // pruned IDF: placements suppressed (variable not live-in)
     usz live_iters;
     usz live_bits;
     usz live_equation_errors;
@@ -178,6 +184,7 @@ fn void SsaBuilder.init(SsaBuilder* b, Arena* a, Cfg* cfg)
     b.live_in=null;
     b.live_gen=null;
     b.live_kill=null;
+    b.n_dead_phis=0;
     b.live_iters=0;
     b.live_bits=0;
     b.live_equation_errors=0;
@@ -628,9 +635,9 @@ fn void SsaBuilder.live_use(SsaBuilder* b,Node* n,usz block,char* gen,char* kill
 }
 
 // Standard backward may-liveness over the same CFG and definition universe.
-// Liveness is kept as an independent fact table; this builder currently uses
-// classic unpruned IDF placement and does not infer variable live-in facts from
-// a phi count or from predecessor arity.
+// The fact table is not merely reported: phi placement consults it (pruned
+// IDF -- a join gets a variable's phi only when the variable is live-in
+// there), and the IDF audit filters its expected set by the same test.
 fn void SsaBuilder.compute_liveness(SsaBuilder* b)
 {
     usz cells=b.n_blocks*b.var_count;
@@ -734,7 +741,17 @@ fn void SsaBuilder.insert_phi(SsaBuilder* b)
                 }
                 usz cell=v*b.n_blocks+(usz)target;
                 if(placed[cell]!=0||b.cfg.blocks[target].pred_count<2)continue;
+                // Mark the join visited for this variable FIRST, so a
+                // suppressed placement is counted once, not once per def
+                // block whose front reaches it.
                 placed[cell]=1;
+                // Pruned IDF: the join needs the phi only when the variable is
+                // live-in there. Without this the phi is dead on arrival -- no
+                // use below the join reads it without a redefinition first.
+                if(b.live_in!=null&&b.live_in[(usz)target*b.var_count+(usz)v]==0) {
+                    b.n_dead_phis++;
+                    continue;
+                }
                 if(!b.push_phi((int)v,target,b.cfg.blocks[target].pred_count))continue;
                 if(defs[cell]==0&&queued[target]==0&&tail<b.n_blocks) {
                     work[tail]=target;
@@ -994,6 +1011,10 @@ fn void SsaBuilder.verify_idf(SsaBuilder* b)
             for(usz j=0;j<b.df_count[src];j++) {
                 int dst=b.df[src][j];
                 if(dst<0||(usz)dst>=b.n_blocks||b.cfg.blocks[dst].pred_count<2)continue;
+                // The audit states the PRUNED property: a phi is expected
+                // exactly at IDF joins where the variable is live-in. An
+                // unpruned expectation here would fail every pruned run.
+                if(b.live_in!=null&&b.live_in[(usz)dst*b.var_count+(usz)v]==0)continue;
                 expected[dst]=1;
                 if(defs[dst]==0&&queued[dst]==0&&tail<b.n_blocks) {
                     queued[dst]=1;
@@ -1317,6 +1338,7 @@ fn void SsaBuilder.scan(SsaBuilder* b,Node* root,int depth)
     b.live_in=null;
     b.live_gen=null;
     b.live_kill=null;
+    b.n_dead_phis=0;
     b.live_bits=0;
     b.live_iters=0;
     b.live_equation_errors=0;
@@ -1355,6 +1377,7 @@ fn void SsaBuilder.report(SsaBuilder* b)
 {
     printf("  ssa              : %d real blocks / %d entries, %d analyzed, %d dom iters, %d DF edges, %d vars / %d source defs / %d IDF phis (%s)\n",(int)b.n_blocks,(int)b.entry_count,(int)b.n_dom,(int)b.dom_iters,(int)b.n_df,(int)b.var_count,(int)b.def_count,(int)b.phi_count,b.overflow?"partial/capacity":"complete");
     printf("  ssa-live         : %d live-in facts, %d iterations, equation errors=%d\n",(int)b.live_bits,(int)b.live_iters,(int)b.live_equation_errors);
+    printf("  ssa-prune        : %d phi placements suppressed (variable not live-in at the join)\n",(int)b.n_dead_phis);
     printf("  ssa-rename       : %d versions, %d uses, %d no-reaching, critical=%d, cert dom=%d DF=%d CFG=%d use=%d phi-arg=%d SSA=%d\n",(int)b.n_renamed,(int)b.use_count,(int)b.unresolved_uses,(int)b.n_critical_edges,(int)b.idom_errors,(int)b.df_errors,(int)b.cfg_edge_errors,(int)b.use_dom_errors,(int)b.phi_arg_errors,(int)b.rename_errors);
     for(usz p=0;p<b.phi_count;p++) {
         SsaPhi* phi=&b.phis[p];

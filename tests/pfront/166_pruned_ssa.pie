@@ -1,0 +1,20 @@
+-- Pruned SSA (theory_ssa): phi placement is filtered by the liveness facts.
+-- `dead` is written in both arms of the diamond and never read after the
+-- join, so the join is in its dominance front but the variable is not
+-- live-in there: unpruned IDF would build a phi nobody reads, pruned IDF
+-- suppresses it (the `ssa-prune` line counts it). `x` IS read after the
+-- join, so its phi is placed — one phi, one suppression, and every audit
+-- (dom/DF/CFG/use/phi-arg/SSA) stays at 0 errors.
+-- EXPECT: 0 errors
+fn choose : (bool, i64, i64) -> i64
+  | (cond, left, right) ->
+      let mut x : i64 = 0i64
+      let mut dead : i64 = 0i64
+      if cond then {
+        x = left + 1i64
+        dead = left * 2i64
+      } else {
+        x = right + 1i64
+        dead = right * 3i64
+      }
+      x + 1i64

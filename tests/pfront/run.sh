@@ -108,6 +108,8 @@ declare -A EXPECT=(
   [161_clause_body_let]=1  # a let written as a clause body is type-checked: its annotation's row is compared (E3293)
   [162_paren_row_fmt]=1  # a paren-form declaration's row is kept by the formatter and enforced (E3290 / W3290)
   [163_row_open_tail]=0     # an open tail (`..`, named and anonymous) in a written row covers
+  [166_pruned_ssa]=0        # pruned SSA: the dead variable's phi is suppressed by the
+                            # liveness facts; the live variable's phi is placed
   [164_diag_labels]=1       # field miss (E3104) refuses by default; the label and the fix are
                             # rendered with it (see diag_rich below)
                             # rendered with it (see diag_rich below)
@@ -2288,6 +2290,26 @@ if [ $attr_ok = 1 ]; then
   pass=$((pass+1)); printf '  PASS  %-26s (unknown advised; kind/shape/dup warned; valid forms silent)\n' "attr_check"
 else
   fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "attr_check" "$attr_why"
+fi
+
+# Theory-layer finishes (no stubs). (1) Pruned SSA: phi placement is filtered
+# by the liveness facts -- a variable written in both arms of a diamond and
+# never read after the join gets NO phi (ssa-prune counts the suppression),
+# while the variable that is read keeps its phi, and every SSA certificate
+# stays at 0 errors. (2) CMTT meta-variables with no statically reducible
+# definition stay UNSOLVED -- the report says so instead of the placeholder
+# flow that marked every meta solved with a synthetic term.
+ssa166=$("$BIN" tests/pfront/166_pruned_ssa.pie -I stdlib -I . 2>&1)
+hered97=$("$BIN" tests/pfront/97_hered.pie -I stdlib -I . 2>&1)
+fin_ok=1; fin_why=""
+echo "$ssa166" | grep -q '1 IDF phis (complete)' || { fin_ok=0; fin_why="$fin_why live phi missing"; }
+echo "$ssa166" | grep -q 'ssa-prune        : 1 phi placements suppressed' || { fin_ok=0; fin_why="$fin_why dead phi not suppressed"; }
+echo "$ssa166" | grep -q 'phi-arg=0 SSA=0' || { fin_ok=0; fin_why="$fin_why ssa cert broken"; }
+echo "$hered97" | grep -q 'cmtt-meta        : 2 meta-vars (0 solved, 2 unsolved)' || { fin_ok=0; fin_why="$fin_why cmtt metas not honest"; }
+if [ $fin_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (dead phi suppressed, live phi placed, metas honest)\n' "theory_finishes"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "theory_finishes" "$fin_why"
 fi
 
 # Set-algebra types are first-class in inference, not merely analyzed by the

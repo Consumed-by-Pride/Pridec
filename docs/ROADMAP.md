@@ -114,7 +114,7 @@ refuses on purpose. Do not "fix" them without checking `EXPECT_*` lines first.
    `git show dc3b8ad^:docs/specs/AIR-1.0-vision.md`.
 3. **AIR 3.1** — the implemented text format (`docs/specs/AIR.md`). This is a
    **serialization boundary**, not an analysis site.
-4. **The theory layer** — 47 modules, **45,872 lines**, modelling types,
+4. **The theory layer** — 46 modules, **46,629 lines**, modelling types,
    records, effects, linearity, subtyping, session types, modal TT, SSA, … in
    47 separate worlds.
 5. **`legacy/pride1`** — the previous compiler, 47,187 lines — deleted at the owner's request (git history only).
@@ -873,6 +873,22 @@ names the emitted symbol (ext registry or attribute table, both read by the
 emitter); `cc`/`align`/`packed`/`inline` are validated and recorded — their
 lowerings (calling convention in the extern declaration, layout in the
 global) are the remaining slices of this item.
+
+*Landed (2026-12-31): the theory layer's stubs are gone.* The SSA builder's
+phi placement is pruned (Cytron pruned IDF): a join gets a variable's phi only
+when the variable is live-in there, the IDF audit filters its expected set by
+the same test (a regression to unpruned placement fails the audit instead of
+silently re-adding dead phis), and the `ssa-prune` report line counts the
+suppressed placements. Fixture `166` + the `theory_finishes` gate pin the
+property end to end — 1 suppression, 1 live phi, every SSA certificate at 0.
+The CMTT meta context no longer placeholder-solves: a meta-variable with no
+statically reducible definition stays unsolved (the report states the split:
+`N solved, M unsolved`), a real solution term is stored on the meta-variable
+when `solve` receives one, and a null solution is refused. The remaining
+"not yet" texts were audited and are honest: `theory_egraph`'s fixpoint
+extraction comment describes iteration order, the capacity-exceeded paths in
+`theory_live`/`theory_dataflow` report explicitly partial results, and the
+AIR lowering limits are hard `fail()` errors outside the theory layer.
 
 **3d. Parser error recovery (~4–5k).** Today a syntax error aborts the file.
 Real recovery produces a tree anyway, so one bad line does not hide the next
