@@ -194,9 +194,28 @@ fn Node* Folder.fold(Folder* f, Node* n)
         case N_EXPR_ARRAY:     r = f.fold_array(n);
         default: break;
     }
-    if (r == null && (node_is_pure(n) ||
-                      (f.const_ctx &&
-                       pfront_interp::call_is_foldable(n, f.eval.interp))))
+    if (r == null && f.const_ctx &&
+        (n.kind == Nk.N_EXPR_CALL || n.kind == Nk.N_EXPR_FIELD ||
+         n.kind == Nk.N_EXPR_INDEX || n.kind == Nk.N_EXPR_MATCH))
+    {
+        // Constructs ConstEval has no slot for: a call (scalar or aggregate
+        // result), a projection or an index over an aggregate the
+        // interpreter folded. The returned node IS the folded value — a
+        // literal, or the value's own literal tree.
+        Node* ir = pfront_interp::interp_fold(n, f.eval.interp, f.arena);
+        if (ir != null && ir != n)
+        {
+            if (ir.kind == Nk.N_EXPR_INT)
+            {
+                char lw_ = 0; bool lsg = true;
+                if (lit_type_of(n, &lw_, &lsg, 0)) { ir.p.width = lw_; ir.p.is_signed = lsg; ir.p.aux = 0; }
+            }
+            f.folded = f.folded + 1;
+            f.changed = true;
+            return ir;
+        }
+    }
+    if (r == null && node_is_pure(n))
     {
         ConstValue v = f.eval.eval(n, 0);
         if (v.status == ConstStatus.CONST_OK

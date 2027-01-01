@@ -889,7 +889,7 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
         pfront_sema::ConstEval ce;
         ce.init(diags, path);
         pfront_interp::Interp ip;
-        ip.init(&ce);
+        ip.init(&ce, arena);
         ce.interp = &ip;   // constfold receives &ce, so every fold site sees calls
         ce.walk(entry.ast, 0);
 
