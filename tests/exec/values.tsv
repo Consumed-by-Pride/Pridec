@@ -51,3 +51,7 @@ test_stage_passthrough.pie	compute	0	3	10 11 12 13
 94_var_index_field.pie	t_multi	at	-	10016
 95_unsigned_const_fold.pie	uc	0	1	6148914691236517835 6148914691236517836
 96_mixed_width_memory.pie	mixed	0	1	44222 44223
+68_align_layout.pie	size_probe	at	-	64
+68_align_layout.pie	align_probe	at	-	64
+68_align_layout.pie	field_probe	at	-	15
+68_align_layout.pie	field_probe	at	-	15

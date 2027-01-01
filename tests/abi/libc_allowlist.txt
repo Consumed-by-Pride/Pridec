@@ -5,6 +5,8 @@
 malloc free realloc memcpy memmove memset
 # Strings / math / stdio / POSIX:
 strlen strcmp sqrt fseek ftell read write
+# Data symbols (globals, not functions — the linker provides storage):
+environ
 # Integer helpers (legacy/tests/air3/prog/fp01_raw_fnptr calls labs):
 labs
 # Threads (tests/pfront/96_session, legacy tls01):

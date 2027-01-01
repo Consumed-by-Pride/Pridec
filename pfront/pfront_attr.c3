@@ -20,8 +20,18 @@
 //
 // What is carried where: `#extern("sym")` reaches AIR (the emitted
 // `extern def @sym` names the symbol, from the ext registry or the attribute
-// table). `#cc`, `#align`, `#packed`, and `#inline` are validated here and
-// recorded; their lowerings are later slices of this item.
+// table — the lowerer reads both). `#cc(c)` rides the emitted extern
+// declaration as a trailing comment (AIR 4's extern production has no
+// convention operand; the grammar is frozen until a native link path
+// consumes it). `#align(N)` rounds the record's size up to a multiple of N
+// — sizeof, alignof and array strides answer from the rounded rule.
+// `#packed` on an extern global is the promise that the other object's
+// layout packs fields contiguously (the layout the accessor offsets
+// assume); the lowerer refuses an extern aggregate global without it.
+// `#inline`/`#noinline`/`#test`/`#cold` stay validated and recorded: no
+// consumer exists for them yet (the inliner is the LAIR optimizer's, which
+// cannot see source attributes), and forcing advisory data no one reads
+// would be decoration, not a lowering.
 // ============================================================================
 
 module pfront_attr;
@@ -82,7 +92,7 @@ fn void spec_init()
     g_specs[0].name = "extern";   g_specs[0].nlen = 6; g_specs[0].kinds = AK_FN | AK_GLOBAL; g_specs[0].arg = ARG_STR;   g_specs[0].repeatable = true;
     g_specs[1].name = "cc";       g_specs[1].nlen = 2; g_specs[1].kinds = AK_FN;             g_specs[1].arg = ARG_IDENT; g_specs[1].repeatable = true;
     g_specs[2].name = "align";    g_specs[2].nlen = 5; g_specs[2].kinds = AK_STRUCT;         g_specs[2].arg = ARG_INT;   g_specs[2].repeatable = false;
-    g_specs[3].name = "packed";   g_specs[3].nlen = 6; g_specs[3].kinds = AK_STRUCT;         g_specs[3].arg = ARG_NONE;  g_specs[3].repeatable = false;
+    g_specs[3].name = "packed";   g_specs[3].nlen = 6; g_specs[3].kinds = AK_STRUCT | AK_GLOBAL; g_specs[3].arg = ARG_NONE; g_specs[3].repeatable = false;
     g_specs[4].name = "inline";   g_specs[4].nlen = 6; g_specs[4].kinds = AK_FN;             g_specs[4].arg = ARG_NONE;  g_specs[4].repeatable = false;
     g_specs[5].name = "noinline"; g_specs[5].nlen = 8; g_specs[5].kinds = AK_FN;             g_specs[5].arg = ARG_NONE;  g_specs[5].repeatable = false;
     g_specs[6].name = "test";     g_specs[6].nlen = 4; g_specs[6].kinds = AK_FN;             g_specs[6].arg = ARG_NONE;  g_specs[6].repeatable = false;
@@ -139,6 +149,7 @@ fn char* attr_kinds_name(uint kinds)
     if (kinds == AK_FN)     { return "functions"; }
     if (kinds == AK_GLOBAL) { return "globals"; }
     if (kinds == AK_STRUCT) { return "structs and unions"; }
+    if (kinds == (AK_STRUCT | AK_GLOBAL)) { return "structs, unions and extern globals"; }
     return "declarations";
 }
 
@@ -236,6 +247,31 @@ fn void AttrChecker.check_one(AttrChecker* ac, Node* n, usz k)
         ap_append(&mb[0], 160, &p, attr_shape_name(spec.arg));
         ac.diags.warn(pfront_core::Phase.PH_RESOLVE, 4282, n.line, n.col,
                       &mb[0], ac.file);
+    }
+
+    // An alignment value the layout cannot honour as written: #align(N)
+    // rounds the record's size up to a multiple of N, which is defined only
+    // for a power of two (1, 2, 4, ...), and an alignment beyond 2^20 would
+    // push every record size past any sane allocation. Same verdict class
+    // as the shape mismatch: a known attribute whose contract cannot be
+    // kept with this argument. (The lowerer parses the same spelling; a
+    // value warned here is never honoured there.)
+    if (spec.arg == ARG_INT && arg != null && al > 0)
+    {
+        long v = 0;
+        bool digits = true;
+        for (usz i = 0; i < al; i++)
+        {
+            if (arg[i] < '0' || arg[i] > '9') { digits = false; break; }
+            v = v * 10 + (long)(arg[i] - '0');
+        }
+        bool pow2 = digits && v > 0 && (v & (v - 1)) == 0;
+        if (!pow2 || v > 1048576)
+        {
+            ac.misuse = ac.misuse + 1;
+            ac.diags.warn(pfront_core::Phase.PH_RESOLVE, 4282, n.line, n.col,
+                          (char*)"`#align` takes a power-of-two alignment from 1 to 2^20 (this value cannot be honoured as written)", ac.file);
+        }
     }
 
     // Duplicate: the same known name twice on one declaration. The check is

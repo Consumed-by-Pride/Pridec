@@ -874,6 +874,44 @@ emitter); `cc`/`align`/`packed`/`inline` are validated and recorded — their
 lowerings (calling convention in the extern declaration, layout in the
 global) are the remaining slices of this item.
 
+*Landed (2026-12-31, slice 2): the lowerings.* `#extern("sym")` on a bodyless
+fn now names the emitted import through the attribute side table — the
+leading `#[extern("sym"), ...]` form filled the table but `register_fn` read
+only the ext registry, so the symbol silently fell back to the source name
+(the same fallback `emit_extern_global` always had for `let` globals).
+`#cc(c)` rides the emitted `extern def` as a trailing comment: AIR 4's
+extern production (`AIR/specs/air.md`) has no convention operand and the
+grammar stays frozen until a native link path consumes one, so the comment
+is the contract's artifact-level carrier — the checker lexes comments
+without interpreting them, and `air4`'s summary counts what it wrote.
+`#align(N)` is a real layout rule: the record's size rounds up to a multiple
+of N (field offsets stay packed), so sizeof, alignof and array strides
+answer from the rounded rule — a 9-byte packed record with `#align(64)`
+answers 64/64/64; a non-power-of-two or >2^20 N is W4282 at check time and
+never honoured. `#packed` on an extern aggregate global is load-bearing: the
+accessors address fields at this module's packed offsets, the other object's
+layout is undeclarable, so `#packed` is the author's promise that the other
+side packs the same way and the lowerer refuses (rc 3, no .air) without it —
+`c_line` joins the owed ledger so the promise stays pinned by the abi gate.
+The executable side is pinned too: exec `68_align_layout` drives the stride
+through the interpreter (size 64, align 64, overlay-free field writes). The
+formatter used to DROP attributes on print — invisible until a bodyless
+extern made the stripped reparse invalid, and silently meaning-changing for
+every other case — so the printer now carries them back as leading `#name`
+lines, including an ext-registry symbol the table does not know about.
+Two gate blind spots fell out of the first emitted `extern global` in the
+corpus: the abi gate's extraction regex covered `extern def` only, so the
+extern-global class (libc's `environ`, the linker's `__bss_start`,
+`__kernel_start`/`__kernel_end` in the bare-metal kernel) had never been
+resolution-checked at all — the regex now covers both spellings, `environ`
+joins the libc allowlist, the linker-script symbols join the owed ledger,
+and the checked extern count went 63 -> 68.
+`#inline`/`#noinline`/`#test`/`#cold` stay validated and recorded, honestly:
+the inliner is the LAIR optimizer's `inline_calls`, which cannot see source
+attributes, `pfront_inline`'s own buckets feed nothing that transforms, and
+there is no test harness or code-layout consumer — forcing advisory data no
+one reads would be decoration, not a lowering.
+
 *Landed (2026-12-31): the theory layer's stubs are gone.* The SSA builder's
 phi placement is pruned (Cytron pruned IDF): a join gets a variable's phi only
 when the variable is live-in there, the IDF audit filters its expected set by

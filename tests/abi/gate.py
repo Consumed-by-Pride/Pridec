@@ -2,7 +2,11 @@
 """Extern-resolution gate — docs/specs/RUNTIME_ABI.md §1 (rung 15a).
 
 Emits the active corpus with pfrontc, extracts every `extern def @name`
-from the resulting .air, and proves each name resolves:
+and `extern global @name` from the resulting .air, and proves each name
+resolves (a `global` names storage the linker must provide exactly as a
+`def` names code — the emit side had extern aggregate globals only from
+the #packed-promise fixture on, and the regex covered only `def` until
+then):
 
   provided  defined by a runtime/*.c provider (nm over the objects)
   libc      listed in tests/abi/libc_allowlist.txt
@@ -27,8 +31,15 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 ABI_DIR = Path(__file__).resolve().parent
 EMIT_DIRS = ["tests/pfront", "conformance/cases", "examples", "legacy/tests"]
 EXTERN_RE = re.compile(
-    r"^extern\s+def\s+@([A-Za-z0-9_]+)\s*\(", re.MULTILINE
+    r"^extern\s+(?:def\s+@([A-Za-z0-9_]+)\s*\(|global\s+@([A-Za-z0-9_]+))", re.MULTILINE
 )
+
+
+def extern_names(text: str) -> set[str]:
+    names = set()
+    for m in EXTERN_RE.finditer(text):
+        names.add(m.group(1) or m.group(2))
+    return names
 
 
 def die(msg: str) -> None:
@@ -127,7 +138,7 @@ def main() -> int:
         seen: dict[str, str] = {}  # name -> first emitting file (by order)
         for air in airs:
             text = air.read_text(encoding="utf-8", errors="replace")
-            for name in EXTERN_RE.findall(text):
+            for name in extern_names(text):
                 seen.setdefault(name, air.name)
 
         allow = load_allowlist()

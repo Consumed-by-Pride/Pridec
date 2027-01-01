@@ -1,0 +1,41 @@
+-- The attribute lowerings (Phase 3c, slice 2). Each known attribute now
+-- does what its contract says, observable in the emitted AIR:
+--   * `#[extern("sym")]` on a BODYLESS FN (leading bracket form) names the
+--     emitted import — the symbol comes from the attribute side table, the
+--     same fallback a `let` global always had;
+--   * `#cc(c)` rides the emitted `extern def` as a trailing comment — AIR
+--     4's extern production has no convention operand, so the comment is
+--     the contract's artifact-level carrier until a native link path exists;
+--   * `#align(64)` rounds the record's size up to a multiple of 64: sizeof
+--     is 64 (the packed size is 9), alignof is 64 (not the natural 8), and
+--     an array of the record strides by 64;
+--   * `#packed` on an extern AGGREGATE global is the promise that the other
+--     object's layout packs fields contiguously — the layout the accessor
+--     offsets assume. Without it the lowerer refuses (gate: attr_packed).
+-- EXPECT: 0 errors
+#align(64)
+struct Line { v : i8, w : i64 }
+
+#[extern("strlen"), cc(c)]
+fn slen : (i64) -> i64
+
+fn call_it : (i64) -> i64
+  | n -> slen(n)
+
+#extern("c_line")
+#packed
+static mut CL : Line
+
+fn read_cl : () -> i64
+  | () -> CL.w
+
+fn size_p : () -> i64
+  | () -> sizeof(Line)
+
+fn align_p : () -> i64
+  | () -> alignof(Line)
+
+static mut LINES : [Line; 2] = [Line { v : 0i8, w : 0i64 }, Line { v : 0i8, w : 0i64 }]
+
+fn stride_p : () -> i64
+  | () -> (((&LINES[1]) as u64) - ((&LINES[0]) as u64)) as i64

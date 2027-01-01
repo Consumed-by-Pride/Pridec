@@ -110,6 +110,8 @@ declare -A EXPECT=(
   [163_row_open_tail]=0     # an open tail (`..`, named and anonymous) in a written row covers
   [166_pruned_ssa]=0        # pruned SSA: the dead variable's phi is suppressed by the
                             # liveness facts; the live variable's phi is placed
+  [167_attr_lowerings]=0    # the attribute lowerings: symbol from the attr table, cc
+                            # comment on the extern def, aligned stride, packed promise
   [164_diag_labels]=1       # field miss (E3104) refuses by default; the label and the fix are
                             # rendered with it (see diag_rich below)
                             # rendered with it (see diag_rich below)
@@ -2310,6 +2312,45 @@ if [ $fin_ok = 1 ]; then
   pass=$((pass+1)); printf '  PASS  %-26s (dead phi suppressed, live phi placed, metas honest)\n' "theory_finishes"
 else
   fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "theory_finishes" "$fin_why"
+fi
+
+# Phase 3c slice 2: the attribute lowerings. The emitted artifact carries
+# what each attribute promised: the extern symbol named from the attribute
+# side table (the leading `#[extern("sym")]` form), the cc convention as the
+# extern declaration's trailing comment, the alignment in the record's
+# stride (a 9-byte packed record answers sizeof 64, alignof 64, and an
+# element stride of 64), and #packed on an extern aggregate global is
+# load-bearing -- without it the lowerer refuses to emit.
+attr167=$("$BIN" tests/pfront/167_attr_lowerings.pie -I stdlib -I . 2>&1)
+at_ok=1; at_why=""
+echo "$attr167" | grep -q 'errors    : 0' || { at_ok=0; at_why="$at_why checker not clean"; }
+tmpd=$(mktemp -d)
+"$BIN" tests/pfront/167_attr_lowerings.pie -I stdlib -I . -o "$tmpd/167.air" >"$tmpd/167.out" 2>&1
+grep -q 'extern def @strlen' "$tmpd/167.air" || { at_ok=0; at_why="$at_why extern symbol not from the attribute table"; }
+grep -q 'extern def @strlen.*; // cc(c)' "$tmpd/167.air" || { at_ok=0; at_why="$at_why cc comment missing"; }
+grep -q 'extern global @c_line' "$tmpd/167.air" || { at_ok=0; at_why="$at_why packed extern global missing"; }
+grep -q 'mul(1:i64, 64:i64)' "$tmpd/167.air" || { at_ok=0; at_why="$at_why aligned element stride missing"; }
+n64=$(grep -c '64:i64 | \^done' "$tmpd/167.air")
+[ "$n64" = 2 ] || { at_ok=0; at_why="$at_why sizeof/alignof not 64 ($n64)"; }
+grep -q 'attrs lowered: 1 extern sym(s) from the attribute table, 1 cc comment(s), 1 aligned layout(s), 1 packed promise(s)' "$tmpd/167.out" || { at_ok=0; at_why="$at_why attrs-lowered summary missing"; }
+# ... and the promise has teeth: an extern aggregate global WITHOUT #packed
+# is refused (rc 3: checker clean, lowering refused, no .air written).
+cat > "$tmpd/refuse.pie" <<'PREFUSE'
+#align(64)
+struct Line { v : i8, w : i64 }
+#extern("c_line")
+static mut CL : Line
+fn read_cl : () -> i64
+  | () -> CL.w
+PREFUSE
+rf_out=$("$BIN" "$tmpd/refuse.pie" -I stdlib -I . 2>&1); rf_rc=$?
+echo "$rf_out" | grep -q 'extern global of aggregate type needs #packed' || { at_ok=0; at_why="$at_why packed-promise refuse missing"; }
+[ "$rf_rc" = 3 ] || { at_ok=0; at_why="$at_why refuse rc=$rf_rc (want 3)"; }
+rm -rf "$tmpd"
+if [ $at_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (attr lowerings: symbol, cc comment, stride 64, packed promise)\n' "attr_lowerings"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "attr_lowerings" "$at_why"
 fi
 
 # Set-algebra types are first-class in inference, not merely analyzed by the

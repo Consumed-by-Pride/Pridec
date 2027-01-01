@@ -264,6 +264,7 @@ const int ARR_MEMO_CAP = 512;
 struct AggInfo
 {
     long size;
+    long align; // #align(N) on the record: 0 = none (the packed size stands)
     int n;
     bool un;    // tagged: a union or an enum carries an active-variant tag
     int tag_w;  // tag width in bytes (4 = union i32, 8 = enum i64); 0 = struct
@@ -394,6 +395,44 @@ fn long agg_prim_size(char* nm)
     return -1;
 }
 
+// The `#align(N)` value attached to a record declaration, read from the
+// attribute side table and parsed from its spelling; 0 when absent or not a
+// positive integer. The checker (pfront_attr) has already warned about
+// values that are not powers of two, so a surviving value is honoured.
+fn long decl_align(Node* decl)
+{
+    if (decl == null) { return 0; }
+    for (usz k = 0; ; k++)
+    {
+        char* an = null; usz anl = 0; char* aa = null; usz aal = 0; bool ais = false;
+        if (!pfront_core::attr_at(decl, k, &an, &anl, &aa, &aal, &ais)) { break; }
+        if (!ais && aa != null && aal > 0 && aal < 9 && pfront_core::span_eq(an, anl, (char*)"align", 5))
+        {
+            long v = 0;
+            bool digits = true;
+            for (usz i = 0; i < aal; i++)
+            {
+                if (aa[i] < '0' || aa[i] > '9') { digits = false; break; }
+                v = v * 10 + (long)(aa[i] - '0');
+            }
+            if (digits && v > 0) { return v; }
+            return 0;
+        }
+    }
+    return 0;
+}
+
+// Round a size up to a multiple of the alignment. Field offsets are packed
+// and untouched — the alignment lives in the record's stride: its size, an
+// array of it, and alignof all answer from the rounded rule, which is the
+// one observable consequence an alignment has on a layout this small.
+fn long round_to_align(long size, long a)
+{
+    if (a <= 1 || size <= 0) { return size; }
+    long r = size % a;
+    return r == 0 ? size : size + (a - r);
+}
+
 // Byte size of any type for layout purposes: scalars by name, aggregates
 // from their fields, arrays from element x count.  Independent of
 // size_of_type so a named record never falls into its 8-byte placeholder.
@@ -472,6 +511,8 @@ fn long agg_size(Ctx* c, Node* tn)
                 if (is_union) { if (fs > total) { total = fs; } }
                 else { total = total + fs; }
             }
+            long al = decl_align(decl);
+            if (al > 0) { total = round_to_align(total, al); }
             return total;
         }
         return 8;
@@ -487,6 +528,7 @@ fn AggInfo* agg_build_tuple(Ctx* c, Node* ty)
     AggInfo* ai = &c.agg_pool[c.agg_n];
     c.agg_n = c.agg_n + 1;
     ai.size = 0;
+    ai.align = 0;
     ai.n = 0;
     for (usz i = 0; i < ty.child_count && ai.n < 64; i++)
     {
@@ -527,6 +569,7 @@ fn AggInfo* agg_build_decl(Ctx* c, Node* decl)
     c.agg_map_ai[c.agg_map_n] = ai;
     c.agg_map_n = c.agg_map_n + 1;
     ai.size = 0;
+    ai.align = 0;
     ai.n = 0;
     ai.decl = decl;
     ai.un = decl.kind == Nk.N_DECL_UNION || decl.kind == Nk.N_DECL_ENUM;
@@ -554,6 +597,12 @@ fn AggInfo* agg_build_decl(Ctx* c, Node* decl)
             long fs = agg_size(c, f.type_ann);
             if (fs > ai.size) { ai.size = fs; }
             ai.n = ai.n + 1;
+        }
+        ai.align = decl_align(decl);
+        if (ai.align > 0)
+        {
+            ai.size = round_to_align(ai.size, ai.align);
+            c.attr_align_n = c.attr_align_n + 1;
         }
         return ai;
     }
@@ -593,6 +642,7 @@ fn AggInfo* agg_build_decl(Ctx* c, Node* decl)
                 AggInfo* pa = &c.agg_pool[c.agg_n];
                 c.agg_n = c.agg_n + 1;
                 pa.size = 0;
+                pa.align = 0;
                 pa.n = np;
                 pa.un = false;
                 pa.tag_w = 0;
@@ -627,6 +677,12 @@ fn AggInfo* agg_build_decl(Ctx* c, Node* decl)
         ai.size = ai.size + agg_size(c, f.type_ann);
         ai.n = ai.n + 1;
     }
+    ai.align = decl_align(decl);
+    if (ai.align > 0)
+    {
+        ai.size = round_to_align(ai.size, ai.align);
+        c.attr_align_n = c.attr_align_n + 1;
+    }
     return ai;
 }
 
@@ -649,6 +705,7 @@ fn AggInfo* str_agg_of(Ctx* c)
     AggInfo* ai = &c.agg_pool[c.agg_n];
     c.agg_n = c.agg_n + 1;
     ai.size = 16;
+    ai.align = 0;
     ai.n = 2;
     ai.un = false;
     ai.tag_w = 0;
@@ -731,6 +788,7 @@ fn AggInfo* slice_agg_of(Ctx* c)
     AggInfo* ai = &c.agg_pool[c.agg_n];
     c.agg_n = c.agg_n + 1;
     ai.size = 16;
+    ai.align = 0;
     ai.n = 2;
     ai.un = false;
     ai.tag_w = 0;
@@ -768,6 +826,7 @@ fn AggInfo* dyn_agg_of(Ctx* c, Node* iface)
     AggInfo* ai = &c.agg_pool[c.agg_n];
     c.agg_n = c.agg_n + 1;
     ai.size = 16;
+    ai.align = 0;
     ai.n = 2;
     ai.un = false;
     ai.tag_w = 0;
@@ -1550,6 +1609,14 @@ struct Ctx
     int fill_n;
     int itm_mask; // interpolation helpers in use: 1=itoa, 2=scop, 4=ccop
     int lam_n; // generated lambda counter (unique across the module)
+    // Attribute lowerings applied this module (air4's summary prints them
+    // when any fired): extern syms taken from the attribute table, cc
+    // conventions written as declaration comments, aligned layouts built,
+    // packed promises honoured.
+    int attr_sym_n;
+    int attr_cc_n;
+    int attr_align_n;
+    int attr_packed_n;
     char[64][128] gen_names; // adapters already generated
     int gen_n;
     char** gdef_names; // globals whose air4g_* defs were emitted; a heap
@@ -10928,6 +10995,28 @@ fn bool emit_extern_global(Ctx* c, Node* g, TyInfo gty, char* rd, char* wr, char
     char[176] sann;
     if (!san_name(&sann[0], 176, &sym[0])) { fail(c, g, (char*)"unsupported global name"); return false; }
     gdef_mark(c, rd);
+    // The accessors below read fields at THIS module's packed offsets. The
+    // symbol's layout is defined by the other object, and the language has
+    // no declaration for it: #packed is the author's promise that the other
+    // side packs fields contiguously too — the exact layout these offsets
+    // assume. Without the promise the refuse is honest; with it the
+    // attribute is load-bearing.
+    bool agg_packed = false;
+    if (gty.agg != null)
+    {
+        for (usz k = 0; ; k++)
+        {
+            char* an = null; usz anl = 0; char* aa = null; usz aal = 0; bool ais = false;
+            if (!pfront_core::attr_at(g, k, &an, &anl, &aa, &aal, &ais)) { break; }
+            if (pfront_core::span_eq(an, anl, (char*)"packed", 6)) { agg_packed = true; break; }
+        }
+        if (!agg_packed)
+        {
+            fail(c, g, (char*)"extern global of aggregate type needs #packed: the accessors use this module's packed field offsets, and #packed promises the other object's layout packs the same way");
+            return false;
+        }
+        c.attr_packed_n = c.attr_packed_n + 1;
+    }
 
     Buf lb;
     buf_init(&lb);
@@ -13495,7 +13584,16 @@ fn Val lower_val_inner(Ctx* c, Node* e, char* preferred, TyInfo* exp) @noinline
             long s = agg_size(c, e.type_ann);
             if (e.kind == Nk.N_EXPR_ALIGNOF)
             {
-                s = s <= 1 ? 1 : (s <= 2 ? 2 : (s <= 4 ? 4 : 8));
+                // An explicit #align(N) on the record is the answer; the
+                // natural 1/2/4/8 rule of the (rounded) size is the fallback.
+                long da = 0;
+                Node* ad = e.type_ann;
+                if (ad != null && ad.resolved != null &&
+                    (ad.resolved.kind == Nk.N_DECL_STRUCT || ad.resolved.kind == Nk.N_DECL_UNION))
+                { ad = ad.resolved; }
+                if (ad != null && (ad.kind == Nk.N_DECL_STRUCT || ad.kind == Nk.N_DECL_UNION))
+                { da = decl_align(ad); }
+                s = da > 0 ? da : (s <= 1 ? 1 : (s <= 2 ? 2 : (s <= 4 ? 4 : 8)));
             }
             TyInfo t = ty_unset();
             if (exp != null && exp.set) { t = *exp; }
@@ -14910,6 +15008,31 @@ fn int register_fn(Ctx* c, Node* ch, FnEnt* fns, int count)
                 sb0[esl0] = 0;
                 if (san_name(&sb0[0], 176, &sb0[0])) { copy_str(&nbuf[0], 176, &sb0[0]); }
             }
+            else if (esp0 == null)
+            {
+                // A leading `#[extern("sym")]` on a bodyless fn lives in the
+                // attribute side table, not the ext registry (a trailing
+                // #extern("sym") fills the registry). Read it the same way
+                // emit_extern_global does, so the import is named by its C
+                // symbol whichever form declared it.
+                for (usz k = 0; ; k++)
+                {
+                    char* an = null; usz anl = 0; char* aa = null; usz aal = 0; bool ais = false;
+                    if (!pfront_core::attr_at(ch, k, &an, &anl, &aa, &aal, &ais)) { break; }
+                    if (ais && aa != null && aal > 0 && aal < 176 && pfront_core::span_eq(an, anl, (char*)"extern", 6))
+                    {
+                        char[176] sb1;
+                        for (usz i = 0; i < aal; i++) { sb1[i] = aa[i]; }
+                        sb1[aal] = 0;
+                        if (san_name(&sb1[0], 176, &sb1[0]))
+                        {
+                            copy_str(&nbuf[0], 176, &sb1[0]);
+                            c.attr_sym_n = c.attr_sym_n + 1;
+                        }
+                        break;
+                    }
+                }
+            }
             // The shape of an extern's signature, needed BEFORE the dedup:
             // one C symbol can back several source shapes (glibc's variadic
             // `syscall` behind syscall0..syscall6), and each shape needs its
@@ -15351,7 +15474,47 @@ fn void register_extern(Ctx* c, FnEnt* fe)
     }
     buf_add(&c.extb, ") -> ");
     buf_add(&c.extb, &fe.res.air[0]);
-    buf_add(&c.extb, ";\n");
+    buf_add(&c.extb, ";");
+    // The calling convention rides the declaration as a trailing comment.
+    // AIR 4's extern production (AIR/specs/air.md: `extern = "extern",
+    // "def", global, params, "->", type, ";"`) has no convention operand,
+    // and the grammar stays frozen until a consumer exists (a native link
+    // path). The comment carries the author's #cc contract into the artifact
+    // where such a linker will read it; the checker lexes comments without
+    // interpreting them, so this documents an ABI promise and cannot change
+    // AIR semantics.
+    if (fe.decl != null)
+    {
+        bool first_cc = true;
+        char[96] ccline;
+        usz cpos = 0;
+        for (usz k = 0; ; k++)
+        {
+            char* an = null; usz anl = 0; char* aa = null; usz aal = 0; bool ais = false;
+            if (!pfront_core::attr_at(fe.decl, k, &an, &anl, &aa, &aal, &ais)) { break; }
+            if (!ais && aa != null && aal > 0 && aal < 32 && pfront_core::span_eq(an, anl, (char*)"cc", 2))
+            {
+                char[36] ccv;
+                usz cl = aal < 31 ? aal : 31;
+                for (usz i = 0; i < cl; i++) { ccv[i] = aa[i]; }
+                ccv[cl] = 0;
+                if (first_cc)
+                {
+                    usz pfx = (usz)snprintf(&ccline[0], 96, " // cc(%s", &ccv[0]);
+                    cpos = pfx < 96 ? pfx : 95;
+                    first_cc = false;
+                }
+                else
+                {
+                    int wr = snprintf(&ccline[cpos], 96 - cpos, ", %s", &ccv[0]);
+                    if (wr > 0 && cpos + (usz)wr < 96) { cpos = cpos + (usz)wr; }
+                }
+                c.attr_cc_n = c.attr_cc_n + 1;
+            }
+        }
+        if (!first_cc && cpos < 95) { ccline[cpos] = ')'; ccline[cpos + 1] = 0; buf_add(&c.extb, &ccline[0]); }
+    }
+    buf_add(&c.extb, "\n");
 }
 
 fn int scan_program(Ctx* c, Node* root, FnEnt* fns)
@@ -15927,6 +16090,11 @@ fn int emit(Node* root, pfront_core::Interner* names, char* source_path, char* o
         return 1;
     }
     printf("air4: %d function(s) lowered -> %s\n", n, output_path);
+    if (c.attr_sym_n > 0 || c.attr_cc_n > 0 || c.attr_align_n > 0 || c.attr_packed_n > 0)
+    {
+        printf("air4: attrs lowered: %d extern sym(s) from the attribute table, %d cc comment(s), %d aligned layout(s), %d packed promise(s)\n",
+               c.attr_sym_n, c.attr_cc_n, c.attr_align_n, c.attr_packed_n);
+    }
     buf_free(&c.out);
     free(c);
     return 0;

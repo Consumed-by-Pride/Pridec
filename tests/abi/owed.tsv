@@ -7,4 +7,8 @@
 emit	lowering-only test stub: source-declared extern, never linked (execution deferred)	defer_exec
 keep	lowering-only test stub: source-declared extern, never linked (execution deferred)	defer_exec
 sink	lowering-only test stub: source-declared extern, never linked (execution deferred)	defer_exec
+c_line	lowering-only extern aggregate global: pins the #packed promise on the accessor layout, never linked (execution deferred)	defer_exec
 take	lowering-only test stub: source-declared extern, never linked (execution deferred)	defer_exec
+__kernel_start	bare-metal linker-script symbols (legacy/tests/air3/prog_bare/kernel): the kernel image defines the storage, only its address means anything	linker_script
+__kernel_end	bare-metal linker-script symbols (legacy/tests/air3/prog_bare/kernel): the kernel image defines the storage, only its address means anything	linker_script
+__bss_start	default linker-script symbol (legacy/tests/air3/prog_native/eg01_extern_global): the image's own BSS edge, only its address is used	linker_script

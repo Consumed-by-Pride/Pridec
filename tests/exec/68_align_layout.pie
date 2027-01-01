@@ -1,0 +1,32 @@
+-- #align(64) on a record: the alignment lives in the record's STRIDE.
+-- `Line` packs to 9 bytes (i8 + i64), and the declared alignment rounds the
+-- size up to 64 — so sizeof is 64, alignof answers the declared value, and
+-- consecutive elements of an array of Line sit 64 bytes apart.
+--
+-- The stride is pinned by overlay arithmetic rather than by comparing
+-- element addresses: AIR 4 re-materializes a static aggregate through its
+-- accessor on every read, so addresses taken in separate reads are not
+-- comparable. What IS comparable is the storage the accessors address:
+-- with the correct stride, element 1's `v` (offset 64) is nowhere near
+-- element 0's `w` (offsets 8..16); with the packed stride instead, it
+-- would write INTO `w`'s bytes and the read-back sum would change.
+-- size_probe would answer 9, align_probe 8, field_probe 783 under the
+-- packed rule; the oracle pins 64, 64, 15.
+#align(64)
+struct Line { v : i8, w : i64 }
+
+static mut LINES : [Line; 3] = [Line { v : 0i8, w : 0i64 }, Line { v : 0i8, w : 0i64 }, Line { v : 0i8, w : 0i64 }]
+
+fn size_probe : () -> i64
+  | () -> sizeof(Line)
+
+fn align_probe : () -> i64
+  | () -> alignof(Line)
+
+fn field_probe : () -> i64
+  | () ->
+      LINES[0].w = 5i64
+      LINES[1].v = 1i8
+      LINES[1].w = 7i64
+      LINES[2].v = 2i8
+      LINES[0].w + LINES[1].w + (LINES[1].v as i64) + (LINES[2].v as i64)

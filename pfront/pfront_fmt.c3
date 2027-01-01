@@ -2183,6 +2183,62 @@ fn void wseq(pfront_fmt::Fmt* f, pfront_core::PNode* blk)
 
 // ── Declaration printer ─────────────────────────────────────────────────────
 
+// The attributes a declaration carries, printed back as leading `#name`
+// lines — one per line, the canonical leading spelling, whatever form the
+// source wrote (bracket groups normalize to separate lines, trailing
+// attributes move to the front). The formatter used to DROP them, which
+// silently changed what a bodyless extern or an extern global meant on
+// reparse — the roundtrip must carry the contract, not just the code.
+fn void wattrs(pfront_fmt::Fmt* f, pfront_core::PNode* n)
+{
+    for (usz k = 0; ; k++)
+    {
+        char* nm = null; usz nl = 0; char* arg = null; usz al = 0; bool isstr = false;
+        if (!pfront_core::attr_at(n, k, &nm, &nl, &arg, &al, &isstr)) { break; }
+        find(f);
+        fstr(f, "#");
+        fstrn(f, nm, nl);
+        if (arg != null && al > 0)
+        {
+            fstr(f, "(");
+            if (isstr) { fstr(f, "\""); fstrn(f, arg, al); fstr(f, "\""); }
+            else { fstrn(f, arg, al); }
+            fstr(f, ")");
+        }
+        fnl(f);
+    }
+    // A trailing `#extern("sym")` lives in the ext registry, not the
+    // attribute table; print it too, unless the table already carries the
+    // same symbol (the leading bracket form). The registry symbol is the
+    // emitted import name — losing it on print would change what the
+    // program links against, which the roundtrip must never do.
+    usz esl = 0;
+    char* esp = pfront_core::ext_sym_of(n, &esl);
+    if (esp != null && esl > 0)
+    {
+        bool dup = false;
+        for (usz k = 0; ; k++)
+        {
+            char* nm2 = null; usz nl2 = 0; char* arg2 = null; usz al2 = 0; bool isstr2 = false;
+            if (!pfront_core::attr_at(n, k, &nm2, &nl2, &arg2, &al2, &isstr2)) { break; }
+            if (isstr2 && al2 == esl && arg2 != null)
+            {
+                bool same = true;
+                for (usz i = 0; i < al2; i++) { if (arg2[i] != esp[i]) { same = false; break; } }
+                if (same && pfront_core::span_eq(nm2, nl2, (char*)"extern", 6)) { dup = true; break; }
+            }
+        }
+        if (!dup)
+        {
+            find(f);
+            fstr(f, "#extern(\"");
+            fstrn(f, esp, esl);
+            fstr(f, "\")");
+            fnl(f);
+        }
+    }
+}
+
 fn void wdoc(pfront_fmt::Fmt* f, pfront_core::PNode* d)
 {
     // Doc comment text is captured verbatim (starts with ---).
@@ -2270,6 +2326,7 @@ fn void decl(pfront_fmt::Fmt* f, pfront_core::PNode* n)
             {
                 if (n.children[i].kind == Nk.N_DOC) { find(f); wdoc(f, n.children[i]); }
             }
+            wattrs(f, n);
             // Paren-params form (`fn name(p : T) -> ret { body }`, no
             // clauses): params live as N_DECL_PARAM children and the body is
             // an N_BLOCK child. Print that shape back in its own spelling.
@@ -2447,6 +2504,7 @@ fn void decl(pfront_fmt::Fmt* f, pfront_core::PNode* n)
         case Nk.N_DECL_STRUCT:
         case Nk.N_DECL_UNION:
         {
+            wattrs(f, n);
             find(f);
             fstr(f, "type ");
             fname(f, n);
@@ -2470,6 +2528,7 @@ fn void decl(pfront_fmt::Fmt* f, pfront_core::PNode* n)
         }
         case Nk.N_DECL_ENUM:
         {
+            wattrs(f, n);
             find(f);
             fstr(f, "enum ");
             fname(f, n);
@@ -2501,6 +2560,7 @@ fn void decl(pfront_fmt::Fmt* f, pfront_core::PNode* n)
         }
         case Nk.N_DECL_NEWTYPE:
         {
+            wattrs(f, n);
             find(f);
             fstr(f, "newtype ");
             fname(f, n);
@@ -2510,6 +2570,7 @@ fn void decl(pfront_fmt::Fmt* f, pfront_core::PNode* n)
         }
         case Nk.N_DECL_TYPE:
         {
+            wattrs(f, n);
             find(f);
             fstr(f, "type ");
             fname(f, n);
@@ -2520,6 +2581,7 @@ fn void decl(pfront_fmt::Fmt* f, pfront_core::PNode* n)
         case Nk.N_DECL_CONST:
         case Nk.N_DECL_STATIC:
         {
+            wattrs(f, n);
             find(f);
             fstr(f, n.kind == Nk.N_DECL_CONST ? "const " : "static ");
             if ((n.flags & pfront_core::NF_MUT) != 0) { fstr(f, "mut "); }
@@ -2567,6 +2629,7 @@ fn void decl(pfront_fmt::Fmt* f, pfront_core::PNode* n)
         }
         case Nk.N_DECL_EXTERN_FN:
         {
+            wattrs(f, n);
             // Canonical extern spelling is ALWAYS the paren form:
             // `extern fn read() -> i64`, `extern fn emit(x : i64) -> i64`.
             // The sig field holds the RETURN type (a bare ty-name for
@@ -2603,6 +2666,7 @@ fn void decl(pfront_fmt::Fmt* f, pfront_core::PNode* n)
         case Nk.N_DECL_INTERFACE:
         case Nk.N_DECL_IMPL:
         {
+            wattrs(f, n);
             // irdl rule blocks arrive as an (anonymous) interface whose
             // children are clauses: [op-path, bindings, action].
             bool has_rules = false;
@@ -2712,6 +2776,7 @@ fn void decl(pfront_fmt::Fmt* f, pfront_core::PNode* n)
         }
         case Nk.N_DECL_LET:
         {
+            wattrs(f, n);
             // Top-level let (a module-level binding).
             find(f);
             stmt_inline(f, n);

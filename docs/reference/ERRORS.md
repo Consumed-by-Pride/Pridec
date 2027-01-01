@@ -178,5 +178,5 @@ snippet and help note.
 | 4274 | resolve | error | record certificate failed: the lattice did not verify its own laws | — | 1 |
 | 4280 | resolve | advisory | the known attributes are extern, cc, align, packed, inline, noinline, test, cold (spec section 9); an unknown one is ignored, so this may be a typo | — | 1 |
 | 4281 | resolve | warning | _(built at run time: `&mb[0]`)_ | — | 1 |
-| 4282 | resolve | warning | _(built at run time: `&mb[0]`)_ | — | 1 |
+| 4282 | resolve | warning | _(built at run time: `&mb[0]`)_ | — | 2 |
 | 4283 | resolve | warning | _(built at run time: `&mb[0]`)_ | — | 1 |
