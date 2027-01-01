@@ -1,7 +1,0 @@
-air 4.0;
-module @Pfront {
-  def @main(%air4_p0: i64) -> i64 as ^done {
-  let %x = add(1:i64, 4:i64);
-  ⟨ %x | ^done⟩
-  }
-}

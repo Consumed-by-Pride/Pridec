@@ -1,9 +1,0 @@
-air 4.0;
-module @Pfront {
-  def @main(%air4_p0: i64) -> i64 as ^done {
-    let %p = stack(16:i64) : ptr;
-  let %air4_tmp_0 = store(%p, 42:i64);
-    let %r = load(%p) : i64;
-  ⟨ %r | ^done⟩
-  }
-}

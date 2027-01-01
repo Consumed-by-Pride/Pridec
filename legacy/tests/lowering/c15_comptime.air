@@ -1,6 +1,0 @@
-air 4.0;
-module @Pfront {
-  def @main(%air4_p0: i64) -> i64 as ^done {
-  ⟨ 42:i64 | ^done⟩
-  }
-}
