@@ -26,6 +26,7 @@ module pfront_sema;
 import pfront_lex;
 import pfront_core;
 import pfront_resolve;
+import pfront_interp;
 
 alias Tk   = pfront_lex::TokenType;
 alias Node = pfront_core::PNode;
@@ -1200,6 +1201,13 @@ struct ConstEval
 {
     pfront_core::DiagBag* diags;
     char* file;
+    // The const-eval interpreter (pfront_interp), when one is attached.
+    // Null keeps every eval() verdict exactly as before; attached, the
+    // constructs an expression evaluator cannot model (calls, control flow,
+    // bindings) delegate to it. Set by main after init, so the ONE instance
+    // constfold also receives folds calls everywhere.
+    pfront_interp::Interp* interp;
+
     usz   evaluated;
     usz   folded;
     usz   overflows;
@@ -1212,6 +1220,7 @@ struct ConstEval
 
 fn void ConstEval.init(ConstEval* c, pfront_core::DiagBag* d, char* file)
 {
+    c.interp = null;
     c.diags = d;
     c.file = file;
     c.evaluated = 0;
@@ -1244,6 +1253,39 @@ fn ConstValue ConstEval.eval(ConstEval* c, Node* e, int depth)
     if (e == null) { return const_err(ConstStatus.CONST_NOT_CONST); }
     if (depth > 64) { return const_err(ConstStatus.CONST_DEPTH); }
     c.evaluated = c.evaluated + 1;
+
+    // With an interpreter attached, every construct that needs an ENVIRONMENT
+    // (calls, control flow, bindings, assignment) goes to it. The expression
+    // cases below stay: they run on values, and the interpreter delegates
+    // their leaf work back here — one arithmetic implementation, one set of
+    // overflow / div-zero / bad-shift counters.
+    if (c.interp != null)
+    {
+        switch (e.kind)
+        {
+            case Nk.N_EXPR_CALL:
+            case Nk.N_EXPR_IF:
+            case Nk.N_EXPR_MATCH:
+            case Nk.N_EXPR_WHILE:
+            case Nk.N_EXPR_FOR:
+            case Nk.N_EXPR_LOOP:
+            case Nk.N_BLOCK:
+            case Nk.N_EXPR_ASSIGN:
+            case Nk.N_STMT_ASSIGN:
+            case Nk.N_STMT_COMPOUND_ASSIGN:
+            case Nk.N_STMT_RETURN:
+            case Nk.N_STMT_BREAK:
+            case Nk.N_STMT_CONTINUE:
+            case Nk.N_STMT_EXPR:
+            case Nk.N_DECL_LET:
+            case Nk.N_EXPR_BINARY:
+            case Nk.N_EXPR_UNARY:
+            case Nk.N_EXPR_CAST:
+                return c.interp.const_value(e, depth);
+            default:
+                break;
+        }
+    }
 
     switch (e.kind)
     {

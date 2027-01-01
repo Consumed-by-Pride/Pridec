@@ -31,6 +31,7 @@ module pfront_constfold;
 import pfront_lex;
 import pfront_core;
 import pfront_sema;
+import pfront_interp;
 
 extern fn int printf(char* fmt, ...);
 
@@ -88,6 +89,12 @@ struct Folder
     int   identities;
     int   max_iter;
     bool  changed;
+    // True only while folding a `const` declaration's initialiser. The
+    // interpreter hook is gated on it: a call folded inside a function body
+    // would do the -O optimizer's work before the optimizer can count it
+    // (its gates measure exactly that), so body folding stays the
+    // optimizer's and const folding owns only what a constant names.
+    bool  const_ctx;
 }
 
 fn void Folder.init(Folder* f, Arena* a, pfront_core::DiagBag* d,
@@ -104,6 +111,7 @@ fn void Folder.init(Folder* f, Arena* a, pfront_core::DiagBag* d,
     f.identities = 0;
     f.max_iter = 5;
     f.changed = false;
+    f.const_ctx = false;
 }
 
 // the suffix type a folded arithmetic expression inherits from its literals (`1i32 - 1023i32` stays i32); false when none is written
@@ -186,7 +194,9 @@ fn Node* Folder.fold(Folder* f, Node* n)
         case N_EXPR_ARRAY:     r = f.fold_array(n);
         default: break;
     }
-    if (r == null && node_is_pure(n))
+    if (r == null && (node_is_pure(n) ||
+                      (f.const_ctx &&
+                       pfront_interp::call_is_foldable(n, f.eval.interp))))
     {
         ConstValue v = f.eval.eval(n, 0);
         if (v.status == ConstStatus.CONST_OK
@@ -295,6 +305,22 @@ fn void Folder.fold_decl_bodies(Folder* f, Node* n)
     if (n == null) { return; }
     switch (n.kind)
     {
+        // The program and module wrappers hold top-level declarations, and
+        // nothing else visited them: a top-level `const`'s initialiser was
+        // never tree-folded (the emitter re-evaluated it per accessor read,
+        // or refused it to a zero). Fold ONLY const initialisers here: fn
+        // bodies and `let`s at the top level stay untouched, because the -O
+        // optimizer's gates measure the folds it performs on them, and a
+        // pre-folded body would zero every one of those counts.
+        case N_PROGRAM:
+        case N_MODULE:
+            for (usz i = 0; i < n.child_count; i++)
+            {
+                Node* c = n.children[i];
+                if (c == null) { continue; }
+                if (c.kind == N_DECL_CONST) { f.fold_decl_bodies(c); }
+            }
+            break;
         case N_DECL_LET:
         case N_DECL_CONST:
         case N_DECL_STATIC:
@@ -304,7 +330,10 @@ fn void Folder.fold_decl_bodies(Folder* f, Node* n)
                 Node* c = n.children[last];
                 if (c != null && pfront_core::is_expr(c.kind))
                 {
+                    bool saved = f.const_ctx;
+                    f.const_ctx = n.kind == N_DECL_CONST;
                     Node* nc = f.fold(c);
+                    f.const_ctx = saved;
                     if (nc != c) { n.children[last] = nc; f.changed = true; }
                 }
             }

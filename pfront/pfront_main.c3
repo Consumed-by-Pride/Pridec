@@ -50,6 +50,7 @@ import pfront_narrow;
 import pfront_check;
 import pfront_dump;
 import pfront_constfold;
+import pfront_interp;
 import pfront_sccp;
 import air4_emit;
 import theory_subtype_tt;
@@ -887,6 +888,9 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
 
         pfront_sema::ConstEval ce;
         ce.init(diags, path);
+        pfront_interp::Interp ip;
+        ip.init(&ce);
+        ce.interp = &ip;   // constfold receives &ce, so every fold site sees calls
         ce.walk(entry.ast, 0);
 
         // ---- call graph, recursion, reachability, effect fixpoint ----
@@ -1205,6 +1209,7 @@ fn RunResult compile_one(char* path, char*[] roots, usz root_count, char* exe_di
             vc.report();
             pa.report();
             ce.report();
+            ip.report();
             tcc.report();
             if (cg != null) { cg.report(it); }
             printf("  effect fixpoint  : %d rounds\n", eff_rounds);
