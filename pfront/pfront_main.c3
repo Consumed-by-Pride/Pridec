@@ -54,6 +54,9 @@ import pfront_interp;
 import pfront_sccp;
 import air4_emit;
 import air4_verify;
+import air4_read;
+import air4_write;
+import air4_pass;
 import theory_subtype_tt;
 
 bool g_air_failed = false;       // AIR allocation/lowering failed; no usable .air was published
@@ -1482,6 +1485,7 @@ fn int main(String[] args)
     usz root_count = 0;
     char* input = null;
     char* verify_air_path = null;
+    char* air_opt_path = null;
     bool dump_ast = false;
     bool dump_mods = false;
     bool quiet = false;
@@ -1548,6 +1552,14 @@ fn int main(String[] args)
         {
             if (i + 1 < args.len) { verify_air_path = (char*)args[i + 1].ptr; i = i + 1; }
             else { printf("error: --verify-air requires a path\n"); return 2; }
+        }
+        // The Phase 5 rewrite loop as a tool: read IN.air, verify it, run the
+        // in-memory simplification pass, write canonical text, then re-read
+        // and re-verify THAT before publishing. Exits non-zero on any refusal.
+        else if (streq(a, "--air-opt"))
+        {
+            if (i + 1 < args.len) { air_opt_path = (char*)args[i + 1].ptr; i = i + 1; }
+            else { printf("error: --air-opt requires a path\n"); return 2; }
         }
 
         else if (streq(a, "--strict-types")) { strict_types = true; pfront_core::g_theory_refuse = true; }
@@ -1659,6 +1671,158 @@ fn int main(String[] args)
         }
     }
 
+    if (air_opt_path != null)
+    {
+        if (out_path == null)
+        {
+            printf("error: --air-opt requires -o OUT.air\n");
+            return 2;
+        }
+        void* af = fopen(air_opt_path, "rb");
+        if (af == null)
+        {
+            printf("error: --air-opt: cannot open '%s'\n", air_opt_path);
+            return 2;
+        }
+        (void)fseek(af, 0, 2);
+        long asz = ftell(af);
+        (void)fseek(af, 0, 0);
+        if (asz < 0)
+        {
+            fclose(af);
+            printf("error: --air-opt: cannot size '%s'\n", air_opt_path);
+            return 2;
+        }
+        char* abuf = (char*)malloc((usz)asz + 1);
+        if (abuf == null)
+        {
+            fclose(af);
+            printf("error: --air-opt: out of memory\n");
+            return 2;
+        }
+        usz aread = (usz)fread(abuf, (usz)1, (usz)asz, af);
+        fclose(af);
+
+        pfront_core::Arena* oa = (pfront_core::Arena*)malloc(pfront_core::Arena::size);
+        if (oa == null || !oa.init())
+        {
+            printf("error: --air-opt: arena init failed\n");
+            free(abuf);
+            if (oa != null) { free(oa); }
+            return 2;
+        }
+        A4Module* om = null;
+        A4Diag* odiags = null;
+        usz odn = 0;
+        A4Stats ost;
+        ost.defs = 0; ost.exts = 0; ost.globals = 0; ost.instrs = 0; ost.ends = 0;
+        if (!air4_read::air4_read_module(oa, abuf, aread, &om, &odiags, &odn, &ost))
+        {
+            printf("air4 opt : %s: read failed\n", air_opt_path);
+            for (usz k = 0; k < odn; k++)
+            {
+                printf("air4 opt :   %s:%d:%d: %s\n", air_opt_path, odiags[k].line, odiags[k].col, odiags[k].msg);
+            }
+            oa.destroy();
+            free(oa);
+            free(abuf);
+            return 1;
+        }
+        A4VDiag* vdiags = null;
+        usz vdn = 0;
+        usz vchecks = 0;
+        usz verrors = 0;
+        if (!air4_verify::air4_verify_module(om, oa, &vdiags, &vdn, &vchecks, &verrors))
+        {
+            printf("air4 opt : %s: verification failed (%d errors)\n", air_opt_path, (int)verrors);
+            for (usz k = 0; k < vdn; k++)
+            {
+                printf("air4 opt :   %s:%d:%d: %s\n", air_opt_path, vdiags[k].line, vdiags[k].col, vdiags[k].msg);
+            }
+            oa.destroy();
+            free(oa);
+            free(abuf);
+            return 1;
+        }
+        air4_pass::A4PStats pst;
+        air4_pass::air4_simplify(om, &pst);
+        air4_write::WBuf wb;
+        if (!air4_write::air4_write_module(om, &wb))
+        {
+            printf("air4 opt : %s: out of memory writing\n", air_opt_path);
+            oa.destroy();
+            free(oa);
+            free(abuf);
+            return 2;
+        }
+        // The loop must close: what the writer produced is read back and
+        // verified before anything is published.
+        pfront_core::Arena* ra = (pfront_core::Arena*)malloc(pfront_core::Arena::size);
+        if (ra == null || !ra.init())
+        {
+            printf("error: --air-opt: arena init failed (re-read)\n");
+            air4_write::air4_write_free(&wb);
+            oa.destroy();
+            free(oa);
+            free(abuf);
+            if (ra != null) { free(ra); }
+            return 2;
+        }
+        A4Module* rm = null;
+        A4Diag* rdiags = null;
+        usz rdn = 0;
+        A4Stats rst;
+        rst.defs = 0; rst.exts = 0; rst.globals = 0; rst.instrs = 0; rst.ends = 0;
+        bool rok = air4_read::air4_read_module(ra, wb.data, wb.len, &rm, &rdiags, &rdn, &rst);
+        A4VDiag* rvdiags = null;
+        usz rvdn = 0;
+        usz rvchecks = 0;
+        usz rverrors = 0;
+        bool rvok = rok && air4_verify::air4_verify_module(rm, ra, &rvdiags, &rvdn, &rvchecks, &rverrors);
+        if (!rvok)
+        {
+            printf("air4 opt : %s: the rewritten text does not verify (%d errors) -- nothing published\n",
+                   air_opt_path, (int)rverrors);
+            for (usz k = 0; k < rdn; k++)
+            {
+                printf("air4 opt :   %s:%d:%d: %s\n", air_opt_path, rdiags[k].line, rdiags[k].col, rdiags[k].msg);
+            }
+            for (usz k = 0; k < rvdn; k++)
+            {
+                printf("air4 opt :   %s:%d:%d: %s\n", air_opt_path, rvdiags[k].line, rvdiags[k].col, rvdiags[k].msg);
+            }
+            ra.destroy();
+            free(ra);
+            air4_write::air4_write_free(&wb);
+            oa.destroy();
+            free(oa);
+            free(abuf);
+            return 1;
+        }
+        ra.destroy();
+        free(ra);
+        void* of = fopen(out_path, "wb");
+        if (of == null)
+        {
+            printf("error: --air-opt: cannot write '%s'\n", out_path);
+            air4_write::air4_write_free(&wb);
+            oa.destroy();
+            free(oa);
+            free(abuf);
+            return 2;
+        }
+        fwrite(wb.data, (usz)1, wb.len, of);
+        fclose(of);
+        printf("air4 opt : %s -> %s: %d instrs -> %d instrs (%d folded, %d dropped), %d checks, 0 errors%s\n",
+               air_opt_path, out_path, (int)pst.instrs_before, (int)pst.instrs_after,
+               (int)pst.folded, (int)pst.dropped, (int)rvchecks,
+               pst.full ? " [some functions skipped: too many names]" : "");
+        air4_write::air4_write_free(&wb);
+        oa.destroy();
+        free(oa);
+        free(abuf);
+        return 0;
+    }
     if (verify_air_path != null)
     {
         void* vf = fopen(verify_air_path, "rb");

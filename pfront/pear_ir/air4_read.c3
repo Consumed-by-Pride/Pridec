@@ -64,11 +64,14 @@ enum A4ValKind : int { A4V_LOCAL, A4V_LIT }
 struct A4Val
 {
     A4ValKind kind;
-    char*     name;    // LOCAL: the name, sigil stripped
-    ulong     bits;    // LIT: the integer's bit pattern
-    double    fdec;    // LIT: the decimal spelling, when decimal
-    bool      is_dec;  // LIT: written as a decimal (float position only)
-    A4Ty      ty;      // LIT: always set; LOCAL: A4T_NONE (declared where bound)
+    char*     name;     // LOCAL: the name, sigil stripped
+    ulong     bits;     // LIT: the integer's bit pattern
+    double    fdec;     // LIT: the decimal value, when decimal
+    bool      is_dec;   // LIT: written as a decimal (float position only)
+    char*     dec_text; // LIT: the exact decimal spelling (the writer re-emits
+                        // it verbatim; a double has no shortest-round-trip
+                        // formatter in the core draft)
+    A4Ty      ty;       // LIT: always set; LOCAL: A4T_NONE (declared where bound)
 }
 
 struct A4Param
@@ -139,8 +142,10 @@ struct A4Instr
     usz    nargs;
     A4Ty   ann;      // the written result type where the grammar has one
     char*  callee;   // call / fnptr / gptr target (sigil stripped)
-    char*  str1;     // asm template
-    char*  str2;     // asm constraint list
+    char*  str1;     // asm template (unescaped bytes; escapes can make NULs)
+    usz    str1_len;
+    char*  str2;     // asm constraint list (same)
+    usz    str2_len;
     int    line;
     int    col;
 }
@@ -202,6 +207,7 @@ struct A4GDef
     ulong  bits;     // integer literal bits
     double fdec;     // decimal literal value
     bool   is_dec;
+    char*  dec_text; // the decimal's exact spelling (writer re-emits verbatim)
     A4Ty   init_ty;  // the initialiser's written type
     int    line;
 }
@@ -646,6 +652,7 @@ fn bool A4Parse.parse_value(A4Parse* p, A4Val* out)
     out.bits = 0;
     out.fdec = 0.0;
     out.is_dec = false;
+    out.dec_text = null;
     out.ty = A4Ty.A4T_NONE;
     if (p.l.failed) { return false; }
     if (p.l.tk == A4Tk.A4TK_LOCAL)
@@ -659,6 +666,7 @@ fn bool A4Parse.parse_value(A4Parse* p, A4Val* out)
         out.kind = A4ValKind.A4V_LIT;
         out.is_dec = p.l.tk == A4Tk.A4TK_DEC;
         out.fdec = out.is_dec ? p.l.tdec : 0.0;
+        out.dec_text = out.is_dec ? p.l.traw : null;
         out.bits = out.is_dec ? 0 : p.l.tnat;
         if (!p.l.next()) { return false; }
         if (!p.eat(A4Tk.A4TK_COLON, (char*)"expected ':' and the literal's type")) { return false; }
@@ -770,7 +778,9 @@ fn bool A4Parse.parse_op(A4Parse* p, A4Instr* in)
     in.ann = A4Ty.A4T_NONE;
     in.callee = null;
     in.str1 = null;
+    in.str1_len = 0;
     in.str2 = null;
+    in.str2_len = 0;
     if (p.l.failed) { return false; }
     if (p.l.tk != A4Tk.A4TK_NAME)
     {
@@ -908,6 +918,7 @@ fn bool A4Parse.parse_op(A4Parse* p, A4Instr* in)
             return false;
         }
         in.str1 = p.l.tstr;
+        in.str1_len = p.l.tstrlen;
         if (!p.l.next()) { return false; }
         if (!p.eat(A4Tk.A4TK_COMMA, (char*)"expected ',' between the asm strings")) { return false; }
         if (p.l.tk != A4Tk.A4TK_STR)
@@ -916,7 +927,9 @@ fn bool A4Parse.parse_op(A4Parse* p, A4Instr* in)
             return false;
         }
         in.str2 = p.l.tstr;
+        in.str2_len = p.l.tstrlen;
         if (!p.l.next()) { return false; }
+        if (!p.eat(A4Tk.A4TK_COMMA, (char*)"expected ',' between the constraint list and the operands")) { return false; }
         if (!p.parse_args(&in.args, &in.nargs)) { return false; }
         if (!p.eat(A4Tk.A4TK_COLON, (char*)"expected ':' and the result type")) { return false; }
         A4Ty t = p.parse_type();
@@ -1041,7 +1054,9 @@ fn A4Body* A4Parse.parse_body(A4Parse* p)
         in.ann = A4Ty.A4T_NONE;
         in.callee = null;
         in.str1 = null;
+        in.str1_len = 0;
         in.str2 = null;
+        in.str2_len = 0;
         in.line = p.l.tline;
         in.col = p.l.tcol;
         // let local {, local} = operation ;
@@ -1269,6 +1284,7 @@ fn bool A4Parse.parse_module(A4Parse* p, char* text, usz len, A4Module** out, A4
             g.is_dec = false;
             g.bits = 0;
             g.fdec = 0.0;
+            g.dec_text = null;
             g.sdata = null;
             g.slen = 0;
             g.line = l.tline;
@@ -1288,6 +1304,7 @@ fn bool A4Parse.parse_module(A4Parse* p, char* text, usz len, A4Module** out, A4
             {
                 g.is_dec = l.tk == A4Tk.A4TK_DEC;
                 g.fdec = g.is_dec ? l.tdec : 0.0;
+                g.dec_text = g.is_dec ? l.traw : null;
                 g.bits = g.is_dec ? 0 : l.tnat;
                 if (!l.next()) { break; }
             }
