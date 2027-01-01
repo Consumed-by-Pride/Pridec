@@ -64,6 +64,7 @@ import theory_records;
 import theory_matching;
 import theory_hered;
 import theory_dataflow;
+import pfront_cp;
 import theory_ub;
 import theory_cps;
 import theory_stratified;
@@ -585,6 +586,7 @@ struct TheoryPipeline
     theory_matching::MatchCompiler* matcher;
     theory_hered::HeredState*       hered;
     theory_dataflow::DfBundle*      dfb;
+    pfront_cp::CopyProp*            cprop;
     theory_ub::UbAnalysis*          uba;
     theory_cps::CpsXform*           cps;
     theory_stratified::StratChecker* strat;
@@ -728,6 +730,7 @@ fn bool TheoryPipeline.init(TheoryPipeline* tp, Arena* a, pfront_core::DiagBag* 
     tp.matcher = (theory_matching::MatchCompiler*)malloc(theory_matching::MatchCompiler::size);
     tp.hered = (theory_hered::HeredState*)malloc(theory_hered::HeredState::size);
     tp.dfb = (theory_dataflow::DfBundle*)malloc(theory_dataflow::DfBundle::size);
+    tp.cprop = (pfront_cp::CopyProp*)malloc(pfront_cp::CopyProp::size);
     tp.uba = (theory_ub::UbAnalysis*)malloc(theory_ub::UbAnalysis::size);
     tp.cps = (theory_cps::CpsXform*)malloc(theory_cps::CpsXform::size);
     tp.strat = (theory_stratified::StratChecker*)malloc(theory_stratified::StratChecker::size);
@@ -747,6 +750,7 @@ fn bool TheoryPipeline.init(TheoryPipeline* tp, Arena* a, pfront_core::DiagBag* 
     if (tp.matcher != null) { tp.matcher.init(a); tp.matcher.attach(d, it, file); }
     if (tp.hered != null) { tp.hered.init(a); tp.hered.attach(d, it, file); }
     if (tp.dfb != null) tp.dfb.init(a);
+    if (tp.cprop != null) tp.cprop.init(a);
     if (tp.uba != null) { tp.uba.init(a); tp.uba.attach(d, it, file); }
     if (tp.cps != null) { tp.cps.init(a); tp.cps.attach(d, it, file); }
     if (tp.strat != null) { tp.strat.init(a); tp.strat.attach(d, it, file); }
@@ -812,6 +816,7 @@ fn void TheoryPipeline.destroy(TheoryPipeline* tp)
     if (tp.matcher != null) { tp.matcher.destroy(); free((void*)tp.matcher); }
     if (tp.hered != null) { tp.hered.destroy(); free((void*)tp.hered); }
     if (tp.dfb != null) { tp.dfb.destroy(); free((void*)tp.dfb); }
+    if (tp.cprop != null) { free((void*)tp.cprop); }
     if (tp.uba != null) { tp.uba.destroy(); free((void*)tp.uba); }
     if (tp.cps != null) { tp.cps.destroy(); free((void*)tp.cps); }
     if (tp.strat != null) { tp.strat.destroy(); free((void*)tp.strat); }
@@ -925,7 +930,7 @@ fn Node* TheoryPipeline.run(TheoryPipeline* tp, Node* root)
     if (tp.crdt != null) { tp.crdt.walk(root, 0); tp.passes_run = tp.passes_run + 1; }   // after quals: uses NF_PURE_FN
     if (tp.sess != null) { tp.sess.scan(root, 0); tp.passes_run = tp.passes_run + 1; }
     if (tp.sct != null) { tp.sct.run(root); tp.passes_run = tp.passes_run + 1; }
-    if (tp.dfb != null) { tp.dfb.scan(root, 0); tp.passes_run = tp.passes_run + 1; }
+    if (tp.dfb != null) { tp.dfb.scan(root, 0); if (tp.cprop != null) tp.cprop.take_bundle(tp.dfb); tp.passes_run = tp.passes_run + 1; }
     if (tp.ssa != null) { tp.ssa.scan(root, 0); tp.passes_run = tp.passes_run + 1; }
     t0 = tp.tick("fcb+cmtt+irdl+eclass+eff", t0);
 
@@ -1230,6 +1235,7 @@ fn void TheoryPipeline.report(TheoryPipeline* tp)
     if (tp.matcher != null) { tp.matcher.report(); }
     if (tp.hered != null) { tp.hered.report(); }
     if (tp.dfb != null) { tp.dfb.report(); }
+    if (tp.cprop != null) { tp.cprop.report(); tp.passes_run = tp.passes_run + 1; }
     if (tp.uba != null) { tp.uba.report(); }
     if (tp.cps != null) { tp.cps.report(); }
     if (tp.strat != null) { tp.strat.report(); }

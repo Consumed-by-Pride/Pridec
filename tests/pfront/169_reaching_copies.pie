@@ -1,0 +1,52 @@
+-- Reaching copies on the shared dataflow engine (Phase 4). The engine's
+-- fifth analysis solves `copies` as an AVAILABLE-copies must-analysis
+-- (AND meet over predecessors, empty component entries): a fact `x = y`
+-- forwards only when every path to the use carries it. KILL fires on any
+-- redefinition of the target OR the source. The copy-propagation consumer
+-- reads its counters from the solved IN bits. The property the hand-rolled
+-- per-block pass could never see: a copy made in one block reaches a use
+-- in ANOTHER block, and the df-cert audit proves the fixpoint (monotone +
+-- equation violations must stay 0).
+--
+-- forward(n) : the copy b = a is made in the entry block and reaches BOTH
+-- arm blocks, so both uses of b are forwardable to a (cross-block).
+-- local(3)   : q = p is a copy; q's use forwards (its own block here).
+-- diverge(c, n): the two arms DISAGREE about t (t = n vs t = n + 2), so the
+--   arm-local copy t = n does NOT survive the AND-meet at the join and
+--   t + t forwards NOTHING (soundness probe: a may/union meet would let it
+--   through and misrewrite the else path).
+-- killed(n): b's redefinition kills the b = a copy (b's use forwards
+--   nothing) while a = n survives and a's use still forwards. The RHS of
+--   `let b = a` is itself a forwardable use of a -- the copy is installed
+--   before that statement's uses are counted.
+-- EXPECT: 0 errors
+fn forward : (i64) -> i64
+  | n ->
+      let a = n + 1i64
+      let b = a
+      if b > 10i64
+        b
+      else
+        b * 2i64
+
+fn local : () -> i64
+  | () ->
+      let p = 3i64
+      let q = p
+      q + p
+
+fn diverge : (bool, i64) -> i64
+  | (c, n) ->
+      let mut t = 0i64
+      if c
+        t = n
+      else
+        t = n + 2i64
+      t + t
+
+fn killed : (i64) -> i64
+  | n ->
+      let a = n
+      let mut b = a
+      b = n + 1i64
+      b + a

@@ -114,6 +114,9 @@ declare -A EXPECT=(
                             # comment on the extern def, aligned stride, packed promise
   [168_parser_recovery]=5   # one error per broken construct; every declaration
                             # after each of them still parses
+  [169_reaching_copies]=0   # the shared dataflow engine's available-copies
+                            # must-analysis: cross-block forwarding counts stay
+                            # sound (the diverging-arms probe forwards nothing)
   [164_diag_labels]=1       # field miss (E3104) refuses by default; the label and the fix are
                             # rendered with it (see diag_rich below)
                             # rendered with it (see diag_rich below)

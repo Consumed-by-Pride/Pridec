@@ -260,6 +260,14 @@ struct DfAnalysis
     usz         n_facts;
     bool        lattice_ok;   // number of tracked bits
     bool        ready;
+    // Boundary selection for components with no predecessors/successors.
+    // The default is df_boundary(meet): TOP for a must analysis, which is
+    // sound only when "every path does X" is vacuously true at a function
+    // entry (the classic available-expressions reading). Available COPIES
+    // must NOT read TOP at an entry: no copy exists before the function's
+    // first statement, and the copy table is module-wide, so TOP would leak
+    // every OTHER function's copy bits into this one. Opt-in per run.
+    bool        boundary_bottom;
 }
 
 fn void DfAnalysis.init(DfAnalysis* d, char* name, DfDirection dir, DfMeet m, Arena* a)
@@ -272,6 +280,7 @@ fn void DfAnalysis.init(DfAnalysis* d, char* name, DfDirection dir, DfMeet m, Ar
     d.n_facts = 0;
     d.in = null; d.out = null; d.gen = null; d.kill = null;
     d.ready = false;
+    d.boundary_bottom = false;
 }
 
 fn void DfAnalysis.alloc(DfAnalysis* d, usz blocks, usz facts)
@@ -350,7 +359,8 @@ fn void DfAnalysis.solve(DfAnalysis* d, Cfg* cfg)
         DfFact new_in;
         df_bottom(&new_in);
         bool boundary = d.direction == DfDirection.DF_FORWARD ? bb.pred_count == 0 : bb.succ_count == 0;
-        if (boundary) { df_boundary(&new_in, d.meet, d.n_facts); }
+        if (boundary && !d.boundary_bottom) { df_boundary(&new_in, d.meet, d.n_facts); }
+        // boundary_bottom: a component entry starts EMPTY (see the flag).
         else if (d.direction == DfDirection.DF_FORWARD)
         {
             for (usz i = 0; i < bb.pred_count; i++)
@@ -420,7 +430,7 @@ fn void DfAnalysis.verify(DfAnalysis* d, Cfg* cfg)
         Block* bb_unused = bb; (void)bb_unused;
         DfFact expected_in; df_bottom(&expected_in);
         bool boundary = d.direction == DfDirection.DF_FORWARD ? bb.pred_count == 0 : bb.succ_count == 0;
-        if (boundary) { df_boundary(&expected_in, d.meet, d.n_facts); }
+        if (boundary && !d.boundary_bottom) { df_boundary(&expected_in, d.meet, d.n_facts); }
         else if (d.direction == DfDirection.DF_FORWARD)
         {
             for (usz i = 0; i < bb.pred_count; i++) { int p = bb.preds[i]; if (p >= 0 && (usz)p < d.block_count) df_join(&expected_in, &d.out[(usz)p], d.meet); }
@@ -486,6 +496,18 @@ struct DfExpr
     int   bit;
 }
 
+// A COPY fact: `target = source`, where the source is a bare identifier
+// resolved to a binder. The fact holds at a program point exactly when no
+// redefinition of target OR source intervened on every path to it -- which
+// is precisely the engine's KILL discipline for this analysis, so "the copy
+// bit is set" reads directly as "target still names source's value".
+struct DfCopy
+{
+    Node* target;   // the binder being copied TO (a resolved ident pattern/assign base)
+    Node* source;   // the binder being copied FROM (a resolved ident)
+    int   def_block;
+}
+
 struct DfFnEntry { Node* fn_node; Node* clause_node; Node* body_node; int entry_block; }
 
 const usz DF_MAX_RUNS = 8;
@@ -510,6 +532,20 @@ struct DfBundle
     DfExpr*  exprs;
     DfFnEntry* fns;
     usz      n_fn_entries;
+    DfCopy*  copies;
+    usz      n_copies;
+    DfCopyOp* copy_ops;
+    usz      n_copy_ops;
+    bool     copy_ops_overflow;
+    // The copy-propagation consumer's counters, computed during scan while
+    // the CFG and the solved IN bits are both live: uses of a binder whose
+    // value a single reaching copy carries (the pass can forward them), of
+    // which the copy was made in a DIFFERENT block (cross-block -- the
+    // property the per-block hand-rolled walk could never see), and the
+    // same-block forwarding opportunities the old local map did see.
+    usz      n_cp_forwardable;
+    usz      n_cp_cross;
+    usz      n_cp_local;
 }
 
 fn void DfBundle.init(DfBundle* b, Arena* a)
@@ -521,11 +557,19 @@ fn void DfBundle.init(DfBundle* b, Arena* a)
     b.defs = (DfDef*)calloc(DF_MAX_DEFS, DfDef::size);
     b.exprs = (DfExpr*)calloc(DF_MAX_EXPRS, DfExpr::size);
     b.fns = (DfFnEntry*)calloc(DF_MAX_FNS, DfFnEntry::size);
+    b.copies = (DfCopy*)calloc(DF_MAX_EXPRS, DfCopy::size);
+    b.copy_ops = (DfCopyOp*)calloc(DF_MAX_COPY_OPS, DfCopyOp::size);
     b.n_fn_entries = 0;
+    b.n_copies = 0;
+    b.n_copy_ops = 0;
+    b.copy_ops_overflow = false;
+    b.n_cp_forwardable = 0; b.n_cp_cross = 0; b.n_cp_local = 0;
     b.runs[b.n_runs].init("reaching", DfDirection.DF_FORWARD, DfMeet.DF_OR, a); b.n_runs = b.n_runs + 1;
     b.runs[b.n_runs].init("avail", DfDirection.DF_FORWARD, DfMeet.DF_AND, a); b.n_runs = b.n_runs + 1;
     b.runs[b.n_runs].init("vbusy", DfDirection.DF_BACKWARD, DfMeet.DF_AND, a); b.n_runs = b.n_runs + 1;
     b.runs[b.n_runs].init("live", DfDirection.DF_BACKWARD, DfMeet.DF_OR, a); b.n_runs = b.n_runs + 1;
+    b.runs[b.n_runs].init("copies", DfDirection.DF_FORWARD, DfMeet.DF_AND, a); b.n_runs = b.n_runs + 1;
+    b.runs[b.n_runs - 1].boundary_bottom = true;   // no copies exist at a function entry
 }
 
 fn bool pure_expr(Node* n, int depth)
@@ -636,6 +680,25 @@ fn Node* assignment_base(Node* lhs)
         return lhs;
     }
     return null;
+}
+
+// Classify an assignment destination: the root binder of a field/index
+// path (s.x, arr[i] mutate that binder's value), or "unknown" when the
+// store goes through a dereference (*p may target any escaped local -- no
+// surviving copy is safe to keep).
+fn void assign_dest(Node* lhs, Node** base_out, bool* unknown_out)
+{
+    *base_out = null; *unknown_out = false;
+    Node* cur = lhs; int guard = 0;
+    while (cur != null && guard++ < 32)
+    {
+        if (cur.kind == Nk.N_EXPR_FIELD || cur.kind == Nk.N_EXPR_INDEX)
+        { cur = cur.child_count > 0 ? cur.children[0] : null; continue; }
+        if (cur.kind == Nk.N_EXPR_DEREF || cur.kind == Nk.N_EXPR_REF)
+        { *unknown_out = true; return; }
+        break;
+    }
+    *base_out = cur;
 }
 
 fn void DfBundle.collect_defs(DfBundle* b, Node* n, int block_entry, int depth)
@@ -880,6 +943,361 @@ fn void DfBundle.collect_functions(DfBundle* b, Node* n, Cfg* cfg, int depth)
     for (usz i = 0; i < n.child_count; i++) b.collect_functions(n.children[i], cfg, depth + 1);
 }
 
+// ── Reaching copies: collection and transfer construction ──────────────
+// A statement defines binder x when it is a `let` (the pattern's binders),
+// an assignment to x, or a compound assignment to x. A copy statement is a
+// `let x = y` or `x = y` whose RHS is a bare identifier resolved to a
+// binder and whose effects are zero. Everything else that defines x --
+// including an effectful call, which may write any escaped local -- kills
+// every copy whose target or source is x.
+//
+// The universe of copies must be frozen before the bitvectors are sized,
+// but GEN/KILL are discovered by the same walk. So the walk records an OP
+// LOG (binder-kill / kill-all / gen) with block attribution, the table is
+// frozen, the analysis is allocated, and the log is REPLAYED to build the
+// transfer sets. Two passes over the same statements, one table.
+struct DfCopyOp { int kind; Node* binder; int copy_id; int block; }
+const int DCOP_KILL_BINDER = 0;
+const int DCOP_KILL_ALL    = 1;
+const int DCOP_GEN         = 2;
+const usz DF_MAX_COPY_OPS  = 32768;
+
+fn bool copy_source_ident(Node* e, Node** src)
+{
+    if (e == null || e.kind != Nk.N_EXPR_IDENT) return false;
+    if (e.resolved == null || e.effects != 0) return false;
+    *src = e.resolved;
+    return true;
+}
+
+fn bool copy_collect_binders(Node* pat, Node** out, usz* n, usz cap, int depth)
+{
+    if (pat == null || depth > 64) return true;
+    if (pat.kind == Nk.N_PAT_IDENT)
+    {
+        if (*n < cap) { out[*n] = pat; *n = *n + 1; }
+        return true;
+    }
+    for (usz i = 0; i < pat.child_count; i++)
+    {
+        if (!copy_collect_binders(pat.children[i], out, n, cap, depth + 1)) return false;
+    }
+    return true;
+}
+
+fn void DfBundle.copy_op(DfBundle* b, int kind, Node* binder, int copy_id, int block)
+{
+    if (b.n_copy_ops >= DF_MAX_COPY_OPS) { b.copy_ops_overflow = true; return; }
+    b.copy_ops[b.n_copy_ops].kind = kind;
+    b.copy_ops[b.n_copy_ops].binder = binder;
+    b.copy_ops[b.n_copy_ops].copy_id = copy_id;
+    b.copy_ops[b.n_copy_ops].block = block;
+    b.n_copy_ops = b.n_copy_ops + 1;
+}
+
+fn void DfBundle.copy_stmt(DfBundle* b, Node* n, int block, int depth)
+{
+    if (n == null || depth > 128) return;
+    if (n.kind == Nk.N_DECL_LET)
+    {
+        Node* pat = null; Node* init = null;
+        for (usz i = 0; i < n.child_count; i++)
+        {
+            Node* c = n.children[i]; if (c == null) continue;
+            if (pfront_core::is_pattern(c.kind) && pat == null) { pat = c; }
+            else if (pfront_core::is_expr(c.kind)) { init = c; }
+        }
+        Node* src = null;
+        Node*[32] binders; usz nb2 = 0;
+        copy_collect_binders(pat, &binders[0], &nb2, 32, 0);
+        for (usz i = 0; i < nb2; i++) b.copy_op(DCOP_KILL_BINDER, binders[i], -1, block);
+        if (nb2 == 1 && copy_source_ident(init, &src))
+        {
+            if (b.n_copies < DF_MAX_EXPRS)
+            {
+                b.copies[b.n_copies].target = binders[0];
+                b.copies[b.n_copies].source = src;
+                b.copies[b.n_copies].def_block = block;
+                b.copy_op(DCOP_GEN, null, (int)b.n_copies, block);
+                b.n_copies = b.n_copies + 1;
+            }
+            else { b.overflow = true; }
+        }
+        else if (init != null && init.effects != 0)
+        {
+            b.copy_op(DCOP_KILL_ALL, null, -1, block);
+        }
+        return;
+    }
+    if (n.kind == Nk.N_STMT_ASSIGN || n.kind == Nk.N_STMT_COMPOUND_ASSIGN || n.kind == Nk.N_EXPR_ASSIGN)
+    {
+        Node* lhs = n.child_count > 0 ? n.children[0] : null;
+        Node* rhs = n.child_count > 1 ? n.children[1] : null;
+        Node* base = assignment_base(lhs);
+        bool assigns_ident = base != null && base.kind == Nk.N_EXPR_IDENT && base.resolved != null;
+        bool is_compound = n.kind != Nk.N_STMT_ASSIGN;
+        if (is_compound)
+        {
+            if (assigns_ident) b.copy_op(DCOP_KILL_BINDER, base.resolved, -1, block);
+            b.copy_op(DCOP_KILL_ALL, null, -1, block);
+            return;
+        }
+        Node* src = null;
+        if (assigns_ident && copy_source_ident(rhs, &src))
+        {
+            b.copy_op(DCOP_KILL_BINDER, base.resolved, -1, block);
+            if (b.n_copies < DF_MAX_EXPRS)
+            {
+                b.copies[b.n_copies].target = base.resolved;
+                b.copies[b.n_copies].source = src;
+                b.copies[b.n_copies].def_block = block;
+                b.copy_op(DCOP_GEN, null, (int)b.n_copies, block);
+                b.n_copies = b.n_copies + 1;
+            }
+            else { b.overflow = true; }
+        }
+        else if (assigns_ident)
+        {
+            b.copy_op(DCOP_KILL_BINDER, base.resolved, -1, block);
+        }
+        else if (n.effects != 0)
+        {
+            // A write through a field/index can mutate escaped locals
+            // through pointers: keep the pass's documented conservatism.
+            b.copy_op(DCOP_KILL_ALL, null, -1, block);
+        }
+        return;
+    }
+    if (n.kind == Nk.N_EXPR_CALL && n.effects != 0)
+    {
+        b.copy_op(DCOP_KILL_ALL, null, -1, block);
+        return;
+    }
+    for (usz i = 0; i < n.child_count; i++) b.copy_stmt(n.children[i], block, depth + 1);
+}
+
+fn void DfBundle.copy_replay(DfBundle* b, DfAnalysis* r)
+{
+    for (usz i = 0; i < b.n_copy_ops; i++)
+    {
+        DfCopyOp* op = &b.copy_ops[i];
+        if (op.kind == DCOP_KILL_BINDER)
+        {
+            for (usz c = 0; c < b.n_copies; c++)
+            {
+                if (b.copies[c].target == op.binder || b.copies[c].source == op.binder)
+                {
+                    r.mark_kill((usz)op.block, c);
+                    r.clear_gen((usz)op.block, c);
+                }
+            }
+        }
+        else if (op.kind == DCOP_KILL_ALL)
+        {
+            for (usz c = 0; c < b.n_copies; c++) { r.mark_kill((usz)op.block, c); r.clear_gen((usz)op.block, c); }
+        }
+        else if (op.kind == DCOP_GEN)
+        {
+            if (op.copy_id >= 0 && (usz)op.copy_id < b.n_copies) r.mark_gen((usz)op.block, (usz)op.copy_id);
+        }
+    }
+}
+
+// The consumer: walk each block with the solved IN[B] copies plus a local
+// visible map, counting identifier uses whose value a single copy carries.
+// This is the migration of pfront_cp onto the engine: the old pass rebuilt
+// a per-block name map by hand and could only ever see same-block copies;
+// the engine's IN facts give it cross-block reach for free, and the
+// terminator expressions -- which the old walk never read -- count too.
+fn void DfBundle.copy_count_uses(DfBundle* b, Node* n, Node** vis_target, Node** vis_source, int* vis_block, usz nvis, int block, int depth)
+{
+    if (n == null || depth > 128) return;
+    // The destination of an assignment is a write, not a read: never count
+    // it as a forwardable use (for compound `x += e` the read of x is
+    // implicit and cannot be rewritten either -- only the RHS side walks).
+    if ((n.kind == Nk.N_STMT_ASSIGN || n.kind == Nk.N_STMT_COMPOUND_ASSIGN || n.kind == Nk.N_EXPR_ASSIGN)
+        && n.child_count > 0)
+    {
+        for (usz i = 1; i < n.child_count; i++)
+        {
+            b.copy_count_uses(n.children[i], vis_target, vis_source, vis_block, nvis, block, depth + 1);
+        }
+        return;
+    }
+    if (n.kind == Nk.N_EXPR_IDENT && n.resolved != null)
+    {
+        for (usz v = 0; v < nvis; v++)
+        {
+            if (vis_target[v] == n.resolved)
+            {
+                b.n_cp_forwardable = b.n_cp_forwardable + 1;
+                if (vis_block[v] != block) { b.n_cp_cross = b.n_cp_cross + 1; }
+                else { b.n_cp_local = b.n_cp_local + 1; }
+                return;   // one count per use node
+            }
+        }
+        return;
+    }
+    if (pfront_core::is_pattern(n.kind) || pfront_core::is_type(n.kind)) return;
+    for (usz i = 0; i < n.child_count; i++)
+    {
+        b.copy_count_uses(n.children[i], vis_target, vis_source, vis_block, nvis, block, depth + 1);
+    }
+}
+
+// Update the visible-copy map for one statement's definitions. The map IS
+// the pass's fact state: a definition of x REPLACES every entry targeting x
+// (the old value of x is dead from here) and REMOVES every entry sourcing x
+// (that value just changed). `let x = y` / `x = y` with a pure identifier
+// RHS then installs the fresh copy. An effectful call may write any escaped
+// local, so it clears the map -- the pass's documented conservatism. The
+// IN-derived entries seed the map; this walk keeps it exact thereafter, so
+// no separate kill set is needed and a binder's FIRST definition (which is
+// not a redefinition) is handled by the same replace rule.
+fn void DfBundle.copy_stmt_visible(DfBundle* b, Node* n, Node** vis_target, Node** vis_source, int* vis_block, usz* nvis, usz vis_cap, int block, int depth)
+{
+    if (n == null || depth > 128) return;
+    if (n.kind == Nk.N_DECL_LET)
+    {
+        Node* pat = null; Node* init = null;
+        for (usz i = 0; i < n.child_count; i++)
+        {
+            Node* c = n.children[i]; if (c == null) continue;
+            if (pfront_core::is_pattern(c.kind) && pat == null) { pat = c; }
+            else if (pfront_core::is_expr(c.kind)) { init = c; }
+        }
+        Node* src = null;
+        Node*[32] binders; usz nb2 = 0;
+        copy_collect_binders(pat, &binders[0], &nb2, 32, 0);
+        for (usz i = 0; i < nb2; i++)
+        {
+            for (usz v = 0; v < *nvis; )
+            {
+                if (vis_target[v] == binders[i] || vis_source[v] == binders[i])
+                {
+                    vis_target[v] = vis_target[*nvis - 1]; vis_source[v] = vis_source[*nvis - 1]; vis_block[v] = vis_block[*nvis - 1];
+                    *nvis = *nvis - 1;
+                }
+                else { v = v + 1; }
+            }
+        }
+        if (nb2 == 1 && copy_source_ident(init, &src) && src != binders[0] && *nvis < vis_cap)
+        {
+            vis_target[*nvis] = binders[0]; vis_source[*nvis] = src; vis_block[*nvis] = block;
+            *nvis = *nvis + 1;
+        }
+        return;
+    }
+    if (n.kind == Nk.N_STMT_ASSIGN || n.kind == Nk.N_STMT_COMPOUND_ASSIGN || n.kind == Nk.N_EXPR_ASSIGN)
+    {
+        Node* lhs = n.child_count > 0 ? n.children[0] : null;
+        Node* rhs = n.child_count > 1 ? n.children[1] : null;
+        Node* base = null; bool unknown_dest = false;
+        assign_dest(lhs, &base, &unknown_dest);
+        bool is_compound = n.kind != Nk.N_STMT_ASSIGN;
+        // A deref store may write any escaped local: nothing survives.
+        if (unknown_dest) { *nvis = 0; return; }
+        // s.x = e / arr[i] = e mutate the base binder's value exactly like a
+        // rebind does; remove entries targeting AND sourcing it. A compound
+        // assign rewrites x from its OLD value, so the same removal applies,
+        // but it never installs a copy (x's new value is a function of x).
+        if (base != null && base.kind == Nk.N_EXPR_IDENT && base.resolved != null)
+        {
+            for (usz v = 0; v < *nvis; )
+            {
+                if (vis_target[v] == base.resolved || vis_source[v] == base.resolved)
+                {
+                    vis_target[v] = vis_target[*nvis - 1]; vis_source[v] = vis_source[*nvis - 1]; vis_block[v] = vis_block[*nvis - 1];
+                    *nvis = *nvis - 1;
+                }
+                else { v = v + 1; }
+            }
+            if (!is_compound)
+            {
+                Node* src = null;
+                if (copy_source_ident(rhs, &src) && src != base.resolved && *nvis < vis_cap)
+                {
+                    vis_target[*nvis] = base.resolved; vis_source[*nvis] = src; vis_block[*nvis] = block;
+                    *nvis = *nvis + 1;
+                }
+            }
+        }
+        else if (n.effects != 0) { *nvis = 0; }
+        return;
+    }
+    if (n.kind == Nk.N_EXPR_CALL && n.effects != 0) { *nvis = 0; return; }
+    for (usz i = 0; i < n.child_count; i++)
+    {
+        b.copy_stmt_visible(n.children[i], vis_target, vis_source, vis_block, nvis, vis_cap, block, depth + 1);
+    }
+}
+
+fn void DfBundle.count_copy_forwardable(DfBundle* b, Cfg* cfg)
+{
+    DfAnalysis* r = &b.runs[4];
+    if (!r.ready || b.copy_ops_overflow) return;
+    for (usz bi = 0; bi < cfg.block_count; bi++)
+    {
+        Block* bl = &cfg.blocks[bi];
+        // Visible copies at block entry: one per TARGET binder, only when
+        // exactly one copy of that target reaches IN[B] (two reaching copies
+        // of one target means the paths disagree -- nothing to forward).
+        Node*[64] vis_target; Node*[64] vis_source; int[64] vis_block; usz nvis = 0;
+        for (usz i = 0; i < b.n_copies && nvis < 64; i++)
+        {
+            if (!df_get(&r.in[bi], i)) continue;
+            bool seen = false;
+            for (usz v = 0; v < nvis; v++) { if (vis_target[v] == b.copies[i].target) { seen = true; break; } }
+            if (seen)
+            {
+                // A second copy of the same target reached the join: retract
+                // it, so the target has no visible copy here at all.
+                for (usz v = 0; v < nvis; )
+                {
+                    if (vis_target[v] == b.copies[i].target)
+                    {
+                        vis_target[v] = vis_target[nvis - 1]; vis_source[v] = vis_source[nvis - 1]; vis_block[v] = vis_block[nvis - 1];
+                        nvis = nvis - 1;
+                    }
+                    else { v = v + 1; }
+                }
+                continue;
+            }
+            vis_target[nvis] = b.copies[i].target; vis_source[nvis] = b.copies[i].source; vis_block[nvis] = b.copies[i].def_block;
+            nvis = nvis + 1;
+        }
+        // Boundary blocks read TOP (every fact true) for a may analysis --
+        // entry blocks have no predecessors, so no copy has been made yet
+        // and every IN bit is vacuously set. Retract entries whose fact is
+        // not backed by a real copy reaching this block: for a component
+        // entry, drop all IN-derived entries (nothing was copied before the
+        // function ran).
+        for (usz v = 0; v < nvis; )
+        {
+            bool real = false;
+            for (usz i = 0; i < b.n_copies; i++)
+            {
+                if (b.copies[i].target == vis_target[v] && b.copies[i].source == vis_source[v] && df_get(&r.in[bi], i)) { real = true; break; }
+            }
+            if (!real)
+            {
+                vis_target[v] = vis_target[nvis - 1]; vis_source[v] = vis_source[nvis - 1]; vis_block[v] = vis_block[nvis - 1];
+                nvis = nvis - 1;
+            }
+            else { v = v + 1; }
+        }
+        for (usz si = 0; si < bl.stmt_count; si++)
+        {
+            b.copy_count_uses(bl.stmts[si], &vis_target[0], &vis_source[0], &vis_block[0], nvis, (int)bi, 0);
+            b.copy_stmt_visible(bl.stmts[si], &vis_target[0], &vis_source[0], &vis_block[0], &nvis, 64, (int)bi, 0);
+        }
+        if (bl.term_node != null)
+        {
+            b.copy_count_uses(bl.term_node, &vis_target[0], &vis_source[0], &vis_block[0], nvis, (int)bi, 0);
+        }
+    }
+}
+
 fn void destroy_cfg(Cfg* c)
 {
     if (c.blocks != null)
@@ -935,12 +1353,22 @@ fn void DfBundle.scan(DfBundle* b, Node* root, int depth)
         for (usz i = 0; i < b.n_defs; i++) { if (b.defs[i].entry_block == fe.entry_block) b.defs[i].site = fe.clause_node != null ? fe.clause_node : fe.fn_node; }
     }
     if (b.n_defs > DF_MAX_DEFS || b.n_exprs > DF_MAX_EXPRS) b.overflow = true;
+    if (b.copy_ops_overflow) b.overflow = true;
 
+    // Reaching copies: one collection pass freezes the table and the op
+    // log, then the analysis is allocated and the log replayed.
+    for (usz bi = 0; bi < cfg.block_count; bi++)
+    {
+        Block* bl = &cfg.blocks[bi];
+        for (usz si = 0; si < bl.stmt_count; si++) b.copy_stmt(bl.stmts[si], (int)bi, 0);
+        if (bl.term_node != null) b.copy_stmt(bl.term_node, (int)bi, 0);
+    }
     for (usz d = 0; d < b.n_defs; d++) (void)b.var_id(b.defs[d].binder);
     b.runs[0].alloc(cfg.block_count, b.n_defs);
     b.runs[1].alloc(cfg.block_count, b.n_exprs);
     b.runs[2].alloc(cfg.block_count, b.n_exprs);
     b.runs[3].alloc(cfg.block_count, b.n_vars);
+    if (!b.copy_ops_overflow && b.n_copies <= DF_MAX_EXPRS) b.runs[4].alloc(cfg.block_count, b.n_copies);
     // Per block, construct KILL plus path-order-aware GEN sets.
     for (usz bi = 0; bi < cfg.block_count; bi++)
     {
@@ -1002,12 +1430,14 @@ fn void DfBundle.scan(DfBundle* b, Node* root, int depth)
             }
         }
     }
+    if (b.runs[4].ready) b.copy_replay(&b.runs[4]);
     for (usz k = 0; k < b.n_runs; k++)
     {
         (void)b.runs[k].check_lattice();
         b.runs[k].solve(&cfg);
         b.runs[k].verify(&cfg);
     }
+    if (b.runs[4].ready) b.count_copy_forwardable(&cfg);
     b.n_available_exprs = b.n_exprs;
     b.n_vbusy_exprs = b.n_exprs;
     destroy_cfg(&cfg);
@@ -1019,6 +1449,9 @@ fn void DfBundle.report(DfBundle* b)
     printf("  df-bundle        : %d functions, %d real CFG blocks / %d edges, %d reaching-def writes, %d defs, %d vars, %d pure exprs (%s)\n",
            (int)b.n_cfg_seen, (int)b.n_cfg_blocks, (int)b.n_real_edges, (int)b.n_reaching_sites,
            (int)b.n_defs, (int)b.n_vars, (int)b.n_exprs, b.overflow ? "capacity reached; partial" : "complete");
+    printf("  df-cp            : %d available copies, %d forwardable uses (%d in the copy's own block, %d in a later block) via the shared engine%s\n",
+           (int)b.n_copies, (int)b.n_cp_forwardable, (int)b.n_cp_local, (int)b.n_cp_cross,
+           b.copy_ops_overflow ? " (op log overflow; partial)" : "");
 }
 
 fn void DfBundle.destroy(DfBundle* b)
@@ -1028,4 +1461,6 @@ fn void DfBundle.destroy(DfBundle* b)
     if (b.exprs != null) { free((void*)b.exprs); b.exprs = null; }
     if (b.fns != null) { free((void*)b.fns); b.fns = null; }
     if (b.vars != null) { free((void*)b.vars); b.vars = null; }
+    if (b.copies != null) { free((void*)b.copies); b.copies = null; }
+    if (b.copy_ops != null) { free((void*)b.copy_ops); b.copy_ops = null; }
 }
