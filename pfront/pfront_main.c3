@@ -57,6 +57,7 @@ import air4_verify;
 import air4_read;
 import air4_write;
 import air4_pass;
+import air4_llvm;
 import theory_subtype_tt;
 
 bool g_air_failed = false;       // AIR allocation/lowering failed; no usable .air was published
@@ -1486,6 +1487,7 @@ fn int main(String[] args)
     char* input = null;
     char* verify_air_path = null;
     char* air_opt_path = null;
+    char* emit_ll_path = null;
     bool dump_ast = false;
     bool dump_mods = false;
     bool quiet = false;
@@ -1560,6 +1562,14 @@ fn int main(String[] args)
         {
             if (i + 1 < args.len) { air_opt_path = (char*)args[i + 1].ptr; i = i + 1; }
             else { printf("error: --air-opt requires a path\n"); return 2; }
+        }
+        // The first slice of the LLVM path: read an .air artifact, verify it,
+        // lower it to textual LLVM IR from the in-memory model -- exact AIR
+        // semantics, no invented facts -- and publish OUT.ll.
+        else if (streq(a, "--emit-ll"))
+        {
+            if (i + 1 < args.len) { emit_ll_path = (char*)args[i + 1].ptr; i = i + 1; }
+            else { printf("error: --emit-ll requires a path\n"); return 2; }
         }
 
         else if (streq(a, "--strict-types")) { strict_types = true; pfront_core::g_theory_refuse = true; }
@@ -1671,6 +1681,108 @@ fn int main(String[] args)
         }
     }
 
+    if (emit_ll_path != null)
+    {
+        if (out_path == null)
+        {
+            printf("error: --emit-ll requires -o OUT.ll\n");
+            return 2;
+        }
+        void* lf = fopen(emit_ll_path, "rb");
+        if (lf == null)
+        {
+            printf("error: --emit-ll: cannot open '%s'\n", emit_ll_path);
+            return 2;
+        }
+        (void)fseek(lf, 0, 2);
+        long lsz = ftell(lf);
+        (void)fseek(lf, 0, 0);
+        if (lsz < 0)
+        {
+            fclose(lf);
+            printf("error: --emit-ll: cannot size '%s'\n", emit_ll_path);
+            return 2;
+        }
+        char* lbuf = (char*)malloc((usz)lsz + 1);
+        if (lbuf == null)
+        {
+            fclose(lf);
+            printf("error: --emit-ll: out of memory\n");
+            return 2;
+        }
+        usz lread = (usz)fread(lbuf, (usz)1, (usz)lsz, lf);
+        fclose(lf);
+        pfront_core::Arena* la = (pfront_core::Arena*)malloc(pfront_core::Arena::size);
+        if (la == null || !la.init())
+        {
+            printf("error: --emit-ll: arena init failed\n");
+            free(lbuf);
+            if (la != null) { free(la); }
+            return 2;
+        }
+        A4Module* lm = null;
+        A4Diag* ldiags = null;
+        usz ldn = 0;
+        A4Stats lst;
+        lst.defs = 0; lst.exts = 0; lst.globals = 0; lst.instrs = 0; lst.ends = 0;
+        if (!air4_read::air4_read_module(la, lbuf, lread, &lm, &ldiags, &ldn, &lst))
+        {
+            printf("air4 llvm : %s: read failed\n", emit_ll_path);
+            for (usz k = 0; k < ldn; k++)
+            {
+                printf("air4 llvm :   %s:%d:%d: %s\n", emit_ll_path, ldiags[k].line, ldiags[k].col, ldiags[k].msg);
+            }
+            la.destroy();
+            free(la);
+            free(lbuf);
+            return 1;
+        }
+        A4VDiag* llvdiags = null;
+        usz llvdn = 0;
+        usz llchecks = 0;
+        usz llerrors = 0;
+        if (!air4_verify::air4_verify_module(lm, la, &llvdiags, &llvdn, &llchecks, &llerrors))
+        {
+            printf("air4 llvm : %s: verification failed (%d errors)\n", emit_ll_path, (int)llerrors);
+            for (usz k = 0; k < llvdn; k++)
+            {
+                printf("air4 llvm :   %s:%d:%d: %s\n", emit_ll_path, llvdiags[k].line, llvdiags[k].col, llvdiags[k].msg);
+            }
+            la.destroy();
+            free(la);
+            free(lbuf);
+            return 1;
+        }
+        air4_write::WBuf llbuf;
+        char[192] lerr;
+        if (!air4_llvm::air4_llvm_module(lm, &llbuf, &lerr[0], 192))
+        {
+            printf("air4 llvm : %s: refused: %s\n", emit_ll_path, &lerr[0]);
+            la.destroy();
+            free(la);
+            free(lbuf);
+            return 1;
+        }
+        void* lof = fopen(out_path, "wb");
+        if (lof == null)
+        {
+            printf("error: --emit-ll: cannot write '%s'\n", out_path);
+            air4_write::air4_write_free(&llbuf);
+            la.destroy();
+            free(la);
+            free(lbuf);
+            return 2;
+        }
+        fwrite(llbuf.data, (usz)1, llbuf.len, lof);
+        fclose(lof);
+        printf("air4 llvm : %s -> %s: %d defs, %d externs, %d globals, %d checks, 0 errors\n",
+               emit_ll_path, out_path, (int)lst.defs, (int)lst.exts, (int)lst.globals, (int)llchecks);
+        air4_write::air4_write_free(&llbuf);
+        la.destroy();
+        free(la);
+        free(lbuf);
+        return 0;
+    }
     if (air_opt_path != null)
     {
         if (out_path == null)

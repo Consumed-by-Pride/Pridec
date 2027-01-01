@@ -80,7 +80,7 @@ AIR_CORE  := pfront/pear_ir/air_ir.c3 pfront/pear_ir/air_text.c3 pfront/pear_ir/
 # modules, never the 3.1 IR. The AIR 4 reader + verifier sit beside it: the
 # compiler reads its own output back and checks the interchange contract
 # before publishing it (Phase 5: AIR becomes an analysis site).
-AIR4_EMIT := pfront/pear_ir/air4_emit.c3 pfront/pear_ir/air4_read.c3 pfront/pear_ir/air4_verify.c3 pfront/pear_ir/air4_write.c3 pfront/pear_ir/air4_pass.c3
+AIR4_EMIT := pfront/pear_ir/air4_emit.c3 pfront/pear_ir/air4_read.c3 pfront/pear_ir/air4_verify.c3 pfront/pear_ir/air4_write.c3 pfront/pear_ir/air4_pass.c3 pfront/pear_ir/air4_llvm.c3
 PEAR_IR   := $(AIR_CORE) $(AIR4_EMIT)
 # The theory layer is core: its modules (theory_*.c3) live directly in pfront/
 # and are picked up by PFRONT's wildcard. There is no separate theory source
@@ -161,7 +161,7 @@ c3c:
 	@$(C3C) --version >/dev/null && echo "c3c available: $(C3C)"
 
 # ── Tests ───────────────────────────────────────────────────────────────
-test: test-vision test-version test-codes test-docs test-syntax-doc test-exec-table test-stdlib test-run test-exec test-pfront test-roundtrip test-conform test-fmt test-harness test-experiments test-subtype test-subtype-tt-kinds test-bounty test-grown test-tokei test-runtime test-abi-gate test-opt-gate test-pfront-air4-coverage test-pfront-air4-read test-pfront-air4-rewrite
+test: test-vision test-version test-codes test-docs test-syntax-doc test-exec-table test-stdlib test-run test-exec test-pfront test-roundtrip test-conform test-fmt test-harness test-experiments test-subtype test-subtype-tt-kinds test-bounty test-grown test-tokei test-runtime test-abi-gate test-opt-gate test-pfront-air4-coverage test-pfront-air4-read test-pfront-air4-rewrite test-pfront-air4-llvm
 
 # The version is written down in C3 by hand and stamped into the AIR tools from
 # VERSION at build time, so the copies are compared here: a bump that misses one
@@ -325,6 +325,17 @@ test-pfront-air4-read: $(BINARY) pieparser
 .PHONY: test-pfront-air4-rewrite
 test-pfront-air4-rewrite: $(BINARY) pieparser air4-checker
 	PIEPARSER=./pieparser PFRONTC=./$(BINARY) AIR4=$${AIR4:-./AIR/build/air4} python3 tests/pfront/air4/rewrite.py
+
+# LLVM gate: the first slice of the long-term .ll goal. Every verified
+# artifact the coverage gate emits (the same 847 sources) is lowered by
+# `pfrontc --emit-ll` and parsed + module-verified by REAL LLVM (llvmlite,
+# installed on demand from PyPI); 14 probes pin the exact lowering (flags-free
+# arithmetic, guarded shifts, internal linkage, volatile memory, blobs,
+# vararg promotion, store-result substitution, trap -> unreachable, asm
+# refused with a named diagnostic). Nothing ships that LLVM itself refuses.
+.PHONY: test-pfront-air4-llvm
+test-pfront-air4-llvm: $(BINARY) pieparser
+	PIEPARSER=./pieparser PFRONTC=./$(BINARY) python3 tests/pfront/air4/llvm.py
 
 test-conform: $(BINARY)
 	@echo "==> conformance"
