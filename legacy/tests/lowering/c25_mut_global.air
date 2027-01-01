@@ -1,0 +1,33 @@
+air 4.0;
+module @Pfront {
+  def @main(%air4_p0: i64) -> i64 as ^done {
+      let %air4_tmp_1 = call @air4g_G_rd(
+    );
+    let %G = add(%air4_tmp_1, 5:i64);
+  let %air4_tmp_2 = call @air4g_G_wr(%G);
+    let %air4_tmp_3 = call @air4g_G_rd(
+    );
+  ⟨ %air4_tmp_3 | ^done⟩
+  }
+def @air4g_G_rd() -> i64 as ^done {
+  let %ginit = stack(8:i64) : ptr;
+  let %air4_tmp_0 = store(%ginit, 4:i64);
+  let %gcell = call @pride_gcell_init(0:i64, %ginit, 8:i64);
+  let %gval = load(%gcell) : i64;
+  ⟨ %gval | ^done⟩
+}
+def @air4g_G_wr(%p0: i64) -> i8 as ^done {
+  let %ginit = stack(8:i64) : ptr;
+  let %air4_tmp_0 = store(%ginit, 4:i64);
+  let %gcell_1 = call @pride_gcell_init(0:i64, %ginit, 8:i64);
+  let %gstor = store(%gcell_1, %p0);
+  ⟨ 0:i8 | ^done⟩
+}
+def @air4g_G_addr() -> ptr as ^done {
+  let %ginit = stack(8:i64) : ptr;
+  let %air4_tmp_0 = store(%ginit, 4:i64);
+  let %gcell_2 = call @pride_gcell_init(0:i64, %ginit, 8:i64);
+  ⟨ %gcell_2 | ^done⟩
+}
+extern def @pride_gcell_init(%p0: i64, %p1: ptr, %p2: i64) -> ptr;
+}

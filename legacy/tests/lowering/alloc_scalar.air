@@ -1,0 +1,14 @@
+air 4.0;
+module @Pfront {
+  def @make(%ehp: ptr) -> ptr as ^done {
+    let %air4_tmp_0 = stack(8:i64) : ptr;
+  ⟨ %air4_tmp_0 | ^done⟩
+  }
+  def @main(%ehp: ptr) -> i64 as ^done {
+    let %p = call @make(%ehp);
+  let %air4_tmp_0 = store(%p, 41:i32);
+      let %r = load(%p) : i32;
+    let %r_1 = sext(%r) : i64;
+  ⟨ %r_1 | ^done⟩
+  }
+}

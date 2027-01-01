@@ -1,0 +1,68 @@
+air 4.0;
+module @Pfront {
+  def @w(%ehp: ptr, %n: i64) -> i64 as ^done {
+    let %air4_tmp_0 = stack(8:i64) : ptr;
+    let %air4_tmp_1 = stack(8:i64) : ptr;
+    let %air4_tmp_2 = store(%air4_tmp_1, %n);
+    let %air4_tmp_3 = call @__pride_perform(0:i64, 1:i64, %air4_tmp_1, %air4_tmp_0, %air4_tmp_0, %air4_tmp_0, %air4_tmp_0, %air4_tmp_0, %air4_tmp_0, %air4_tmp_0);
+    let %air4_tmp_4 = load(%air4_tmp_3) : i64;
+    let %air4_tmp_5 = stack(8:i64) : ptr;
+      let %air4_tmp_6 = add(%air4_tmp_4, 1:i64);
+    let %air4_tmp_7 = stack(8:i64) : ptr;
+    let %air4_tmp_8 = store(%air4_tmp_7, %air4_tmp_6);
+    let %air4_tmp_9 = call @__pride_perform(1:i64, 1:i64, %air4_tmp_7, %air4_tmp_5, %air4_tmp_5, %air4_tmp_5, %air4_tmp_5, %air4_tmp_5, %air4_tmp_5, %air4_tmp_5);
+    let %air4_tmp_10 = load(%air4_tmp_9) : i64;
+  ⟨ %air4_tmp_10 | ^done⟩
+  }
+  def @main() -> i64 as ^done {
+    join ^air4_hj_0(%air4_tmp_7: i64) {
+    ⟨ %air4_tmp_7 | ^done⟩
+    }
+    in {
+      let %air4_tmp_8 = call @__pride_push_handler(1:i64, 2:i64, 1:i64, 2:i64, 0:i64, 0:i64, 0:i64, 0:i64, 0:i64, 0:i64, 0:i64, 0:i64, 0:i64, 0:i64, 0:i64, 0:i64, 0:i64, 0:i64);
+      let %air4_tmp_9 = eq(%air4_tmp_8, 0:i64);
+      if %air4_tmp_9 {
+  let %air4_tmp_0 = stack(24:i64) : ptr;
+  let %air4_tmp_1 = addr(%air4_tmp_0, 8:i64);
+  let %air4_tmp_2 = store(%air4_tmp_1, 0:i64);
+  let %air4_tmp_3 = addr(%air4_tmp_0, 16:i64);
+  let %air4_tmp_4 = store(%air4_tmp_3, 0:i64);
+  let %air4_tmp_5 = call @w(%air4_tmp_0, 0:i64);
+let %air4_tmp_6 = call @__pride_complete();
+⟨ %air4_tmp_5 | ^air4_hj_0⟩
+      } else {
+        let %air4_tmp_10 = eq(%air4_tmp_8, 1:i64);
+        if %air4_tmp_10 {
+          let %air4_tmp_11 = call @__pride_get_arm_arg(0:i64);
+          let %air4_tmp_12 = load(%air4_tmp_11) : i64;
+            let %air4_tmp_13 = stack(8:i64) : ptr;
+            let %air4_tmp_14 = store(%air4_tmp_13, 41:i64);
+            let %air4_tmp_15 = call @__pride_resume(%air4_tmp_13);
+            let %air4_tmp_16 = load(%air4_tmp_15) : i64;
+          let %air4_tmp_17 = stack(8:i64) : ptr;
+          let %air4_tmp_18 = store(%air4_tmp_17, %air4_tmp_16);
+          let %air4_tmp_19 = call @__pride_resume(%air4_tmp_17);
+          let %air4_tmp_20 = load(%air4_tmp_19) : i64;
+          trap;
+        } else {
+          let %air4_tmp_21 = call @__pride_get_arm_arg(0:i64);
+          let %air4_tmp_22 = load(%air4_tmp_21) : i64;
+            let %air4_tmp_23 = stack(8:i64) : ptr;
+            let %air4_tmp_24 = store(%air4_tmp_23, %air4_tmp_22);
+            let %air4_tmp_25 = call @__pride_resume(%air4_tmp_23);
+            let %air4_tmp_26 = load(%air4_tmp_25) : i64;
+          let %air4_tmp_27 = stack(8:i64) : ptr;
+          let %air4_tmp_28 = store(%air4_tmp_27, %air4_tmp_26);
+          let %air4_tmp_29 = call @__pride_resume(%air4_tmp_27);
+          let %air4_tmp_30 = load(%air4_tmp_29) : i64;
+          trap;
+        }
+      }
+    }
+  }
+extern def @__pride_perform(%p0: i64, %p1: i64, %p2: ptr, %p3: ptr, %p4: ptr, %p5: ptr, %p6: ptr, %p7: ptr, %p8: ptr, %p9: ptr) -> ptr;
+extern def @__pride_complete() -> ptr;
+extern def @__pride_push_handler(%p0: i64, %p1: i64, %p2: i64, %p3: i64, %p4: i64, %p5: i64, %p6: i64, %p7: i64, %p8: i64, %p9: i64, %p10: i64, %p11: i64, %p12: i64, %p13: i64, %p14: i64, %p15: i64, %p16: i64, %p17: i64) -> i64;
+extern def @__pride_get_arm_arg(%p0: i64) -> ptr;
+extern def @__pride_resume(%p0: ptr) -> ptr;
+}

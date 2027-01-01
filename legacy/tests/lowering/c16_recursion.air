@@ -1,0 +1,25 @@
+air 4.0;
+module @Pfront {
+  def @fib(%n: i64) -> i64 as ^done {
+  join ^air4_j_0() {
+          let %air4_tmp_0 = sub(%n, 1:i64);
+        let %air4_tmp_1 = call @fib(%air4_tmp_0);
+          let %air4_tmp_2 = sub(%n, 2:i64);
+        let %air4_tmp_3 = call @fib(%air4_tmp_2);
+      let %air4_tmp_4 = add(%air4_tmp_1, %air4_tmp_3);
+    ⟨ %air4_tmp_4 | ^done⟩
+    }
+    in {
+      let %air4_cond_0 = slt(%n, 2:i64);
+    if %air4_cond_0 {
+      ⟨ %n | ^done⟩
+    } else {
+      jump ^air4_j_0();
+    }
+    }
+  }
+  def @main(%air4_p0: i64) -> i64 as ^done {
+    let %air4_tmp_0 = call @fib(10:i64);
+  ⟨ %air4_tmp_0 | ^done⟩
+  }
+}

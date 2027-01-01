@@ -1,0 +1,15 @@
+air 4.0;
+module @Pfront {
+  def @getc(%c: ptr) -> i64 as ^done {
+    let %air4_tmp_0 = addr(%c, 0:i64);
+    let %air4_tmp_1 = load(%air4_tmp_0) : i64;
+  ⟨ %air4_tmp_1 | ^done⟩
+  }
+  def @main(%air4_p0: i64) -> i64 as ^done {
+    let %c = stack(8:i64) : ptr;
+    let %air4_tmp_0 = addr(%c, 0:i64);
+    let %air4_tmp_1 = store(%air4_tmp_0, 42:i64);
+    let %air4_tmp_2 = call @getc(%c);
+  ⟨ %air4_tmp_2 | ^done⟩
+  }
+}

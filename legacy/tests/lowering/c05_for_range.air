@@ -1,0 +1,22 @@
+air 4.0;
+module @Pfront {
+  def @main(%air4_p0: i64) -> i64 as ^done {
+  join ^air4_j_0(%s: i64) {
+    ⟨ %s | ^done⟩
+    }
+    in {
+    join ^air4_loop_3(%i: i64, %s_1: i64) {
+      let %air4_cond_0 = slt(%i, 5:i64);
+      if %air4_cond_0 {
+          let %s_2 = add(%s_1, %i);
+        jump ^air4_loop_3(%i, %s_2);
+      } else {
+        jump ^air4_j_0(%s_1);
+      }
+    }
+    in {
+      jump ^air4_loop_3(0:i64, 0:i64);
+    }
+    }
+  }
+}

@@ -707,6 +707,7 @@ fn void handle_bol(Lexer* self) @private
         //
         // Every name on the following lines then failed to resolve, and the
         // reported position was the comment rather than the real code.
+        bool reopened = false;
         while (!at_end(self))
         {
             char c = peek(self);
@@ -736,14 +737,49 @@ fn void handle_bol(Lexer* self) @private
             if (c == '\n')
             {
                 advance(self);
+                // An unclosed '(' or '[' that is STILL open when a column-1
+                // line begins is never closed: a group cannot legally
+                // continue at the top level (continuation lines are always
+                // indented). The group stops being a grouping here — layout
+                // emission resumes for this line and every line after, so
+                // the declarations that follow keep their structure and
+                // their own diagnostics. Before this rule, one unclosed
+                // paren suppressed every layout marker for the REST OF THE
+                // FILE: each later declaration lexed as a layout-free run
+                // and lost its body. (An unclosed { keeps the old behavior:
+                // its body legally reaches column 1 — `fn ... { ... }` with
+                // the closer at the margin.)
+                if (self.paren_depth > 0 || self.brack_depth > 0)
+                {
+                    usz scan = self.pos;
+                    while (scan < self.len && (self.source[scan] == ' ' || self.source[scan] == '\t' || self.source[scan] == '\r'))
+                    {
+                        scan = scan + 1;
+                    }
+                    bool blank_or_comment = scan >= self.len || self.source[scan] == '\n' ||
+                        (self.source[scan] == '-' && scan + 1 < self.len && self.source[scan + 1] == '-');
+                    if (!blank_or_comment)
+                    {
+                        self.paren_depth = 0;
+                        self.brack_depth = 0;
+                        reopened = true;
+                        break;
+                    }
+                }
                 continue;
             }
 
             break;
         }
 
-        self.bol = false;
-        return;
+        if (!reopened)
+        {
+            self.bol = false;
+            return;
+        }
+        // reopened: fall through to the normal layout computation. The cursor
+        // sits at the column-1 line's first character and `bol` is still set,
+        // so the line gets its NEWLINE plus the full INDENT/DEDENT machinery.
     }
 
     int indent = 0;

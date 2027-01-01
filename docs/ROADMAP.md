@@ -933,6 +933,32 @@ Real recovery produces a tree anyway, so one bad line does not hide the next
 twenty — which matters enormously for a compiler whose users are expected to
 make few mistakes but complex ones.
 
+*Landed (2026-12-31): parser error recovery.* The cascade had two layers.
+The lexer suppressed every INDENT/DEDENT/NEWLINE while a paren or bracket
+group was open — so one unclosed `(` lexed the REST OF THE FILE as a
+layout-free run and each later declaration lost its body before the parser
+even ran; and the expression scanners consumed whatever followed as operand
+soup (`skip_layout` crossed line boundaries freely, and the infix loop parsed
+operands unconditionally). Both are fixed: the lexer's suppression lifts at
+the first column-1 line while a paren/bracket group is still open (a group
+cannot legally continue at the top level — continuation lines are indented —
+so the group stops being a grouping there and layout resumes; an unclosed
+brace keeps the old behavior because `fn ... { ... }` legally closes at the
+margin), and the scanners cut at a declaration boundary: the group loops and
+the infix operand fetch stop when the cursor reaches a declaration-start
+spelling (E1041/E1042 report the cut). A first clause arm with a missing
+leading bar is parsed AS an arm, with E1084 at the bar's position; a garbage
+line inside a record body is E1088, skipped, and the fields after it attach.
+`fn` disambiguates from lambdas by its next two tokens (`fn NAME :` / `fn
+NAME (` are declarations; `fn (`, `fn |`, `fn x ->` are lambdas — the corpus
+pipes into `|> fn | t -> 0i64`), and every other declaration keyword requires
+a name after it, because B16 makes C-keyword spellings legal user identifiers
+(the corpus uses `union` as a variable; `float + union + short` keeps parsing
+as an operand). Fixture `168` + the `parser_recovery` gate: five errors, one
+per broken construct, twelve declarations reaching the checker. The
+round-trip floor rose 857 -> 861: two corpus files the old parser consumed
+now parse and print.
+
 **Exit:** all four with gates; round-trip property green across the corpus;
 cases where a single syntax error previously masked others now report all.
 

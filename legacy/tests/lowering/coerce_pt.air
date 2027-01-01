@@ -1,0 +1,22 @@
+air 4.0;
+module @Pfront {
+  def @take(%x: i64) -> i64 as ^done {
+  ⟨ %x | ^done⟩
+  }
+  def @main() -> i32 as ^done {
+      let %air4_tmp_0 = stack(8:i64) : ptr;
+      let %air4_tmp_1 = store(%air4_tmp_0, 41:i64);
+    join ^air4_j_0() {
+      let %r = call @take(0:i64);
+      let %air4_cond_0 = eq(%r, 41:i64);
+    if %air4_cond_0 {
+      ⟨ 0:i32 | ^done⟩
+    } else {
+      ⟨ 1:i32 | ^done⟩
+    }
+    }
+    in {
+      trap;
+    }
+  }
+}

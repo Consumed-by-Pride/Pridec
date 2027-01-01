@@ -365,6 +365,132 @@ fn bool Parser.expect(Parser* p, Tk t, int code, char* msg)
     return false;
 }
 
+// True for the token types that can only BEGIN a declaration, never continue
+// an expression. No expression form starts with any of these (a lambda head
+// is `fn (`, handled by the caller of at_decl_boundary), so seeing one where
+// an expression should continue is the boundary at which a runaway group or
+// operand list must be cut.
+fn bool tok_is_decl_start(Tk t)
+{
+    switch (t)
+    {
+        case Tk.TOKEN_KW_FN:
+        case Tk.TOKEN_KW_LET:
+        case Tk.TOKEN_KW_CONST:
+        case Tk.TOKEN_KW_STATIC:
+        case Tk.TOKEN_KW_STRUCT:
+        case Tk.TOKEN_KW_UNION:
+        case Tk.TOKEN_KW_ENUM:
+        case Tk.TOKEN_KW_TYPE:
+        case Tk.TOKEN_KW_EFFECT:
+        case Tk.TOKEN_KW_INTERFACE:
+        case Tk.TOKEN_KW_IMPL:
+        case Tk.TOKEN_KW_USE:
+        case Tk.TOKEN_KW_MOD:
+        case Tk.TOKEN_KW_NEWTYPE:
+        case Tk.TOKEN_KW_EXTERN:
+            return true;
+        default: { return false; }
+    }
+}
+
+// The expression scanners' recovery boundary: the cursor is on — or reaches
+// across a layout run to — a declaration-start token. This is where a
+// runaway group or operand list is cut, so one unclosed delimiter reports
+// its own error and every following declaration still parses, instead of
+// the rest of the file being consumed as expression soup. `fn` disambiguates:
+// a lambda head (`fn (x : i64) ...`) is an expression and must not cut, a
+// declaration (`fn name : ...`) must — the token after `fn` tells which.
+fn bool Parser.at_decl_boundary(Parser* p)
+{
+    usz i = 0;
+    while (i < LA_SIZE && (p.ring[i].type == Tk.TOKEN_NEWLINE ||
+                           p.ring[i].type == Tk.TOKEN_INDENT ||
+                           p.ring[i].type == Tk.TOKEN_DEDENT))
+    {
+        i = i + 1;
+    }
+    if (i >= LA_SIZE) { return false; }   // layout all the way out of the window: keep parsing
+    Tk t = p.ring[i].type;
+    if (t == Tk.TOKEN_KW_FN)
+    {
+        // Lambdas share the keyword: `fn (x : i64) -> i64 { ... }` (paren
+        // params), `fn | t -> e` (clause body), `fn x -> e` — all
+        // expressions, none of them a boundary. The DECLARATIONS are the
+        // colon-signature form (`fn name : (i64) -> i64`) and the
+        // paren-body form (`fn name(x : i64) -> i64 { ... }`): both are
+        // `fn NAME` followed by `:` or `(`. Only those two spellings cut;
+        // anything else after `fn` keeps parsing, so no legal lambda head
+        // ever looks like a boundary.
+        usz j = i + 1;
+        while (j < LA_SIZE && (p.ring[j].type == Tk.TOKEN_NEWLINE ||
+                               p.ring[j].type == Tk.TOKEN_INDENT ||
+                               p.ring[j].type == Tk.TOKEN_DEDENT))
+        {
+            j = j + 1;
+        }
+        if (j >= LA_SIZE || p.ring[j].type != Tk.TOKEN_IDENT) { return false; }
+        usz k2 = j + 1;
+        while (k2 < LA_SIZE && (p.ring[k2].type == Tk.TOKEN_NEWLINE ||
+                                p.ring[k2].type == Tk.TOKEN_INDENT ||
+                                p.ring[k2].type == Tk.TOKEN_DEDENT))
+        {
+            k2 = k2 + 1;
+        }
+        if (k2 >= LA_SIZE) { return false; }
+        return p.ring[k2].type == Tk.TOKEN_COLON || p.ring[k2].type == Tk.TOKEN_LPAREN;
+    }
+    // Every decl-start keyword can ALSO be a user identifier — B16: a name
+    // spelled like a C keyword is legal at every emission site, and the
+    // corpus uses `union` as a variable. The keyword reading (the one that
+    // cuts) requires the declaration's own next token: a name. `float +
+    // union + short` is an identifier use and must keep parsing as an
+    // operand; `union Cell { ... }` is the declaration and cuts.
+    if (!tok_is_decl_start(t)) { return false; }
+    usz j = i + 1;
+    while (j < LA_SIZE && (p.ring[j].type == Tk.TOKEN_NEWLINE ||
+                           p.ring[j].type == Tk.TOKEN_INDENT ||
+                           p.ring[j].type == Tk.TOKEN_DEDENT))
+    {
+        j = j + 1;
+    }
+    if (j >= LA_SIZE) { return false; }
+    return tok_is_member_name(p.ring[j].type);
+}
+
+// True when the cursor reaches across a layout run to a token that can only
+// head a clause PATTERN — the missing-bar arm shape. (The declaration-start
+// tokens are excluded by construction: at_decl_boundary answers those first,
+// and a declaration keyword never heads a pattern.)
+fn bool Parser.clause_pattern_ahead(Parser* p)
+{
+    usz i = 0;
+    while (i < LA_SIZE && (p.ring[i].type == Tk.TOKEN_NEWLINE ||
+                           p.ring[i].type == Tk.TOKEN_INDENT ||
+                           p.ring[i].type == Tk.TOKEN_DEDENT))
+    {
+        i = i + 1;
+    }
+    if (i >= LA_SIZE) { return false; }
+    // `pub` lexes as a plain identifier and heads declarations — so does any
+    // declaration keyword. A clause pattern never begins a line with either.
+    if (p.ring[i].type == Tk.TOKEN_IDENT && tok_text_is(p.ring[i], "pub")) { return false; }
+    if (tok_is_decl_start(p.ring[i].type)) { return false; }
+    switch (p.ring[i].type)
+    {
+        case Tk.TOKEN_IDENT:
+        case Tk.TOKEN_TYPEVAR:
+        case Tk.TOKEN_WILDCARD:
+        case Tk.TOKEN_LIT_INT:
+        case Tk.TOKEN_LIT_FLOAT:
+        case Tk.TOKEN_LIT_CHAR:
+        case Tk.TOKEN_LIT_STRING:
+        case Tk.TOKEN_LIT_BOOL:
+            return true;
+        default: { return false; }
+    }
+}
+
 // Error recovery: skip to something that plausibly starts a new statement or
 // declaration, so one syntax error does not cascade into fifty.
 fn void Parser.sync(Parser* p)
@@ -2240,6 +2366,12 @@ fn Node* Parser.parse_expr_prec(Parser* p, int min_prec)
         // Symmetric case: the operator is at END of line and the operand is on
         // the next. `x ||\n  y` — skip the layout run before the right side.
         p.skip_continuation_layout();
+        // Recovery: a right operand never begins a declaration. If one does,
+        // the operator was a leftover — cut the expression here and let the
+        // partial left operand flow up, instead of the operand scan eating
+        // the rest of the file. (The enclosing statement loop's sync starts
+        // the next line.)
+        if (p.at_decl_boundary()) { break; }
 
         if (op.type == Tk.TOKEN_KW_AS)
         {
@@ -3322,8 +3454,24 @@ fn Node* Parser.parse_primary(Parser* p)
             bool saved = p.no_struct_lit;
             p.no_struct_lit = false;
             p.skip_layout();
+            // Recovery: a declaration keyword here means the group's opener
+            // is never closed — cut instead of consuming the rest of the file
+            // as expression soup. The layout is left untouched so the
+            // enclosing statement loop's sync starts the next line cleanly.
+            if (p.at_decl_boundary())
+            {
+                p.err(1041, "unclosed '(' — a declaration begins where this group should close; the group is cut here");
+                p.no_struct_lit = saved;
+                return p.mk_error(t);
+            }
             Node* first = p.parse_expr();
             p.skip_layout();
+            if (p.at_decl_boundary())
+            {
+                p.err(1041, "unclosed '(' — a declaration begins where this group should close; the group is cut here");
+                p.no_struct_lit = saved;
+                return first;
+            }
             if (p.check(Tk.TOKEN_COMMA))
             {
                 Node* tup = p.mk_at(Nk.N_EXPR_TUPLE, t);
@@ -3332,6 +3480,7 @@ fn Node* Parser.parse_primary(Parser* p)
                 {
                     p.skip_layout();
                     if (p.check(Tk.TOKEN_RPAREN)) { break; }
+                    if (p.at_decl_boundary()) { p.err(1041, "unclosed '(' — a declaration begins where this group should close; the group is cut here"); break; }
                     p.add(tup, p.parse_expr());
                     p.skip_layout();
                 }
@@ -3347,6 +3496,7 @@ fn Node* Parser.parse_primary(Parser* p)
                 {
                     p.skip_layout();
                     if (p.check(Tk.TOKEN_RPAREN)) { break; }
+                    if (p.at_decl_boundary()) { p.err(1041, "unclosed '(' — a declaration begins where this group should close; the group is cut here"); break; }
                     p.add(seq, p.parse_expr());
                     p.skip_layout();
                 }
@@ -3371,6 +3521,7 @@ fn Node* Parser.parse_primary(Parser* p)
                 p.skip_layout();
                 while (!p.check(Tk.TOKEN_PIPE) && !p.at_end())
                 {
+                    if (p.at_decl_boundary()) { p.err(1042, "unclosed '[|' — a declaration begins where this literal should close; the literal is cut here"); break; }
                     p.add(arr, p.parse_expr());
                     p.skip_layout();
                     if (!p.accept(Tk.TOKEN_COMMA)) { break; }
@@ -3387,6 +3538,7 @@ fn Node* Parser.parse_primary(Parser* p)
             bool first_elem = true;
             while (!p.check(Tk.TOKEN_RBRACK) && !p.at_end())
             {
+                if (p.at_decl_boundary()) { p.err(1042, "unclosed '[' — a declaration begins where this literal should close; the literal is cut here"); break; }
                 Node* el = p.parse_expr();
                 p.add(arr, el);
                 p.skip_layout();
@@ -5821,9 +5973,30 @@ fn Node* Parser.parse_fn_decl(Parser* p, bool is_pub)
             p.skip_newlines();
         }
 
-        while (p.check(Tk.TOKEN_PIPE))
+        // The first arm's leading bar is the classic missing-token typo:
+        //
+        //     fn bad_clause : (i64) -> i64
+        //       x -> x
+        //
+        // The loop used to skip silently (no bar, no clause) and the arm's
+        // line fell to the enclosing context as garbage — one wrong
+        // character hid the arm and spray-diagnosed the lines after it.
+        // A pattern-shaped head across the layout run is parsed as the arm,
+        // with the missing bar reported where it belongs. Only the FIRST
+        // arm recovers this way: a later missing bar means the previous
+        // arm's body ate the line, and there is no honest way to know.
+        bool recovered_bar = false;
+        usz nclauses = 0;
+        while (p.check(Tk.TOKEN_PIPE) ||
+               (!recovered_bar && nclauses == 0 && p.clause_pattern_ahead()))
         {
-            Tok bar = p.advance();
+            Tok bar = p.cur();
+            if (p.check(Tk.TOKEN_PIPE)) { p.advance(); }
+            else
+            {
+                p.err(1084, "expected '|' to open the clause — the arm is parsed as if the bar were there");
+                recovered_bar = true;
+            }
             Node* cl = p.mk_at(Nk.N_CLAUSE, bar);
             bool sv2 = p.in_fn_sig;
             p.in_fn_sig = true;
@@ -5880,10 +6053,12 @@ fn Node* Parser.parse_fn_decl(Parser* p, bool is_pub)
                 p.err(1084, "expected '->' after a function clause pattern");
                 p.sync();
                 p.add(n, cl);
+                nclauses = nclauses + 1;
                 continue;
             }
             p.add(cl, p.parse_arm_body());
             p.add(n, cl);
+            nclauses = nclauses + 1;
             p.skip_newlines();
         }
         p.absorb_anytype(n);
@@ -6002,7 +6177,16 @@ fn Node* Parser.parse_struct_decl(Parser* p, bool is_pub, Nk kind)
         if (!tok_is_member_name(fname.type))
         {
             if (p.check(Tk.TOKEN_NEWLINE)) { p.advance(); continue; }
-            break;
+            // A declaration keyword ends the body (its closer was lost
+            // somewhere above) — leave it for the top-level loop. Any other
+            // garbage is a broken field line: report it, skip it, keep
+            // reading fields. The old silent break turned one bad line into
+            // a truncated record and hid every field after it.
+            if (p.at_decl_boundary()) { break; }
+            p.err(1088, "expected a field declaration — the line is skipped, the record continues");
+            p.sync();
+            p.skip_newlines();
+            continue;
         }
         p.advance();
         Node* f = p.mk_at(Nk.N_DECL_FIELD, fname);

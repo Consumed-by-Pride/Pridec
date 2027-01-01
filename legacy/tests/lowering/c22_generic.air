@@ -1,0 +1,10 @@
+air 4.0;
+module @Pfront {
+  def @main() -> i64 as ^done {
+    let %air4_tmp_0 = call @identity_i64(42:i64);
+  ⟨ %air4_tmp_0 | ^done⟩
+  }
+  def @identity_i64(%x: i64) -> i64 as ^done {
+  ⟨ %x | ^done⟩
+  }
+}

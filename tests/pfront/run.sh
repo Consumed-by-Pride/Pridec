@@ -112,6 +112,8 @@ declare -A EXPECT=(
                             # liveness facts; the live variable's phi is placed
   [167_attr_lowerings]=0    # the attribute lowerings: symbol from the attr table, cc
                             # comment on the extern def, aligned stride, packed promise
+  [168_parser_recovery]=5   # one error per broken construct; every declaration
+                            # after each of them still parses
   [164_diag_labels]=1       # field miss (E3104) refuses by default; the label and the fix are
                             # rendered with it (see diag_rich below)
                             # rendered with it (see diag_rich below)
@@ -2351,6 +2353,31 @@ if [ $at_ok = 1 ]; then
   pass=$((pass+1)); printf '  PASS  %-26s (attr lowerings: symbol, cc comment, stride 64, packed promise)\n' "attr_lowerings"
 else
   fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "attr_lowerings" "$at_why"
+fi
+
+# Phase 3d: parser error recovery. One bad construct must not hide the rest
+# of the file: the unclosed paren/bracket is cut at the next declaration
+# boundary (the lexer resumes layout emission at a column-1 line instead of
+# suppressing every marker for the rest of the file), a first clause arm with
+# a missing bar is parsed AS an arm, and a garbage record line is reported and
+# skipped with the fields after it intact. The fixture pins five errors, one
+# per broken construct, and -- the part that matters -- twelve declarations
+# (six good functions plus the four broken ones and their pieces) reaching the
+# checker, where the old parser delivered only the first error and a soup of
+# consumed tokens.
+rec168=$("$BIN" tests/pfront/168_parser_recovery.pie -I stdlib -I . 2>&1)
+rc_ok=1; rc_why=""
+echo "$rec168" | grep -q '22:1: error\[E1041\]: unclosed' || { rc_ok=0; rc_why="$rc_why paren cut missing"; }
+echo "$rec168" | grep -q '28:1: error\[E1042\]' || { rc_ok=0; rc_why="$rc_why bracket cut missing"; }
+echo "$rec168" | grep -q '32:3: error\[E1084\]: expected' || { rc_ok=0; rc_why="$rc_why missing-bar recovery missing"; }
+echo "$rec168" | grep -q '39:3: error\[E1088\]' || { rc_ok=0; rc_why="$rc_why field-garbage recovery missing"; }
+echo "$rec168" | grep -q '46:14: error\[E1050\]' || { rc_ok=0; rc_why="$rc_why operand error missing"; }
+echo "$rec168" | grep -q 'errors    : 5' || { rc_ok=0; rc_why="$rc_why expected 5 errors"; }
+echo "$rec168" | grep -q 'checker          : 12 decls' || { rc_ok=0; rc_why="$rc_why declarations lost to the soup"; }
+if [ $rc_ok = 1 ]; then
+  pass=$((pass+1)); printf '  PASS  %-26s (5 errors, one per construct, 12 decls survive)\n' "parser_recovery"
+else
+  fail=$((fail+1)); printf '  FAIL  %-26s%s\n' "parser_recovery" "$rc_why"
 fi
 
 # Set-algebra types are first-class in inference, not merely analyzed by the

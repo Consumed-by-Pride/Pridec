@@ -1,0 +1,49 @@
+-- Parser error recovery (Phase 3d): one bad construct reports its own error
+-- and every declaration after it still parses. Four recovery mechanisms are
+-- pinned here:
+--   * the unclosed '(' is CUT at the next declaration boundary (E1041) — the
+--     lexer stops suppressing layout at a column-1 line, so the rest of the
+--     file keeps its structure instead of lexing as one layout-free run;
+--   * the unclosed '[' cuts the same way (E1042 is its cut message);
+--   * a first clause arm with a missing leading bar is parsed AS an arm
+--     (E1084 reports where the bar belongs);
+--   * a garbage line inside a record body is reported (E1088) and skipped,
+--     and the fields after it still attach.
+-- The good functions around them (good_one..good_six) must all reach the
+-- checker — before this slice, everything after the unclosed paren was
+-- consumed as expression soup and only the first error was reported.
+-- EXPECT: 5 errors
+fn good_one : (i64) -> i64
+  | x -> x + 1i64
+
+fn unclosed_paren : (i64) -> i64
+  | x -> (x + 1i64
+
+fn good_two : () -> i64
+  | () -> 2i64
+
+fn unclosed_bracket : (i64) -> i64
+  | x -> [x, x + 1i64
+
+fn good_three : () -> i64
+  | () -> 3i64
+
+fn missing_bar : (i64) -> i64
+  y -> y * 2i64
+
+fn good_four : () -> i64
+  | () -> 4i64
+
+struct Garbled
+  a : i64
+  = = =
+  b : u8
+
+fn good_five : () -> i64
+  | () -> 5i64
+
+fn bad_operand : (i64) -> i64
+  | z -> z + +
+
+fn good_six : () -> i64
+  | () -> 6i64

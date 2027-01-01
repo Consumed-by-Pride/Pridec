@@ -1,0 +1,17 @@
+air 4.0;
+module @Pfront {
+  def @guarded(%a: i64, %b: i64) -> i64 as ^done {
+    let %air4_tmp_0 = slt(%b, %a);
+  if %air4_tmp_0 {
+    ⟨ %a | ^done⟩
+  } else {
+    ⟨ 0:i64 | ^done⟩
+  }
+  }
+  def @main(%air4_p0: i64) -> i64 as ^done {
+      let %air4_tmp_0 = call @guarded(5:i64, 2:i64);
+      let %air4_tmp_1 = call @guarded(1:i64, 2:i64);
+    let %air4_tmp_2 = add(%air4_tmp_0, %air4_tmp_1);
+  ⟨ %air4_tmp_2 | ^done⟩
+  }
+}

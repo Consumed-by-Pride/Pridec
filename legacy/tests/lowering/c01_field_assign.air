@@ -1,0 +1,18 @@
+air 4.0;
+module @Pfront {
+  def @main(%air4_p0: i64) -> i64 as ^done {
+    let %p = stack(16:i64) : ptr;
+    let %air4_tmp_0 = addr(%p, 0:i64);
+    let %air4_tmp_1 = store(%air4_tmp_0, 1:i64);
+    let %air4_tmp_2 = addr(%p, 8:i64);
+    let %air4_tmp_3 = store(%air4_tmp_2, 2:i64);
+  let %air4_tmp_4 = addr(%p, 8:i64);
+  let %air4_tmp_5 = store(%air4_tmp_4, 40:i64);
+      let %air4_tmp_6 = addr(%p, 0:i64);
+      let %air4_tmp_7 = load(%air4_tmp_6) : i64;
+      let %air4_tmp_8 = addr(%p, 8:i64);
+      let %air4_tmp_9 = load(%air4_tmp_8) : i64;
+    let %air4_tmp_10 = add(%air4_tmp_7, %air4_tmp_9);
+  ⟨ %air4_tmp_10 | ^done⟩
+  }
+}

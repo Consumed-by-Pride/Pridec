@@ -1,0 +1,26 @@
+air 4.0;
+module @Pfront {
+  def @main() -> i32 as ^done {
+    let %marker = call @__pride_prompt_install(99:i64);
+    let %a = call @__pride_is_in_scope(99:i64);
+      let %air4_tmp_0 = stack(8:i64) : ptr;
+      let %air4_tmp_1 = store(%air4_tmp_0, %marker);
+    join ^air4_j_0() {
+      let %air4_tmp_2 = call @__pride_prompt_unwind(0:i64);
+      let %b = call @__pride_is_in_scope(99:i64);
+        let %air4_tmp_3 = sub(1:i1, %b);
+      let %air4_tmp_3_1 = mul(%a, %air4_tmp_3);
+    if %air4_tmp_3_1 {
+      ⟨ 0:i32 | ^done⟩
+    } else {
+      ⟨ 1:i32 | ^done⟩
+    }
+    }
+    in {
+      trap;
+    }
+  }
+extern def @__pride_prompt_install(%p0: i64) -> i64; // cc(c)
+extern def @__pride_is_in_scope(%p0: i64) -> i1; // cc(c)
+extern def @__pride_prompt_unwind(%p0: i64) -> i8; // cc(c)
+}

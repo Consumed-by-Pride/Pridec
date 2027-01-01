@@ -1,0 +1,49 @@
+air 4.0;
+module @Pfront {
+  def @main(%air4_p0: i64) -> i64 as ^done {
+  join ^air4_j_0(%s: i64, %i: i64) {
+    ⟨ %s | ^done⟩
+    }
+    in {
+      let %i_u2_0 = add(0:i64, 1:i64);
+    join ^air4_j_1(%s_1: i64, %i_1: i64, %s_u2_0: i64, %i_u2_0_1: i64) {
+      join ^air4_j_3(%s_4: i64, %i_4: i64) {
+          let %s_7 = add(%s_4, %s_u2_0);
+        jump ^air4_j_0(%s_7, %i_4);
+        }
+        in {
+        join ^air4_loop_4(%s_5: i64, %i_5: i64) {
+            let %air4_cond_1 = slt(%i_5, 10:i64);
+          if %air4_cond_1 {
+              let %s_6 = add(%s_5, %i_5);
+              let %i_6 = add(%i_5, 1:i64);
+            jump ^air4_loop_4(%s_6, %i_6);
+          } else {
+            jump ^air4_j_3(%s_5, %i_5);
+          }
+        }
+        in {
+          jump ^air4_loop_4(%s_1, %i_1);
+        }
+        }
+        }
+        in {
+      join ^air4_loop_2(%s_2: i64, %i_2: i64, %s_u2_0_1: i64, %i_u2_0_2: i64) {
+          let %air4_cond_0 = slt(%i_u2_0_2, 10:i64);
+        if %air4_cond_0 {
+            let %s_3 = add(%s_2, %i_2);
+            let %i_3 = add(%i_u2_0_2, 1:i64);
+            let %s_u2_0_2 = add(%s_u2_0_1, %i_u2_0_2);
+            let %i_u2_0_3 = add(%i_3, 1:i64);
+          jump ^air4_loop_2(%s_3, %i_3, %s_u2_0_2, %i_u2_0_3);
+        } else {
+          jump ^air4_j_1(%s_2, %i_2, %s_u2_0_1, %i_u2_0_2);
+        }
+      }
+      in {
+        jump ^air4_loop_2(0:i64, 0:i64, 0:i64, %i_u2_0);
+      }
+        }
+    }
+  }
+}
