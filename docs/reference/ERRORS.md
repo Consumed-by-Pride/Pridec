@@ -10,8 +10,8 @@ A code whose message is composed at run time (into a buffer, by
 some other statement's string. `help` is the suggestion the call site
 attaches, which is what `--help`-style output prints under the message.
 
-**162 distinct codes**: 119 pass the message literally,
-43 compose it at run time, 38 attach a help note. A code is
+**167 distinct codes**: 120 pass the message literally,
+47 compose it at run time, 39 attach a help note. A code is
 stable; the message is not a contract. Run the compiler on a
 file (`./pfrontc FILE.pie`) to see a code with its line, column,
 snippet and help note.
@@ -45,6 +45,8 @@ snippet and help note.
 | 3040 | resolve | error | binding is used in its own initialiser | the name is not in scope until the `let` completes | 2 |
 | 3050 | resolve | error | this declaration is private to its module | mark it `pub` to export it | 2 |
 | 3051 | resolve | error | public declaration exposes a private type | make the type `pub`, or the declaration private | 1 |
+| 3060 | resolve | error | _(built at run time: `m`)_ | — | 1 |
+| 3061 | resolve | error | _(built at run time: `m`)_ | — | 1 |
 | 3100 | resolve | error | _(built at run time: `&inf.composed_buf[0]`)_ | only structs have fields; this value is a scalar | 10 |
 | 3101 | resolve | warning | inferred type refers to itself | an indirection (`*T`) would make the shape finite | 1 |
 | 3102 | resolve | warning | _(built at run time: `inf.arity_text(at, a, b)`)_ | — | 4 |
@@ -113,6 +115,7 @@ snippet and help note.
 | 3424 | resolve | error | a guard needs operands to decide over: write `D.op [x, y], guard ↦ action` | — | 3 |
 | 3426 | resolve | error | a `..rest` operand must be the last operand of an irdl rule | — | 1 |
 | 3427 | resolve | error | a `..rest` operand binds only as a call argument: write `f(a, rest)`, not `rest` alone or in a nested value | — | 1 |
+| 3705 | resolve | error | no field with this name is known on the required row | name it in the row type { x : i64, .. } at the fn signature | 2 |
 | 3800 | resolve | error | type or obligation table is full: checks were dropped | split the program into smaller modules | 1 |
 | 4001 | resolve | add_labeled | unused binding (prefix with '_' if intentional) | — | 1 |
 | 4002 | resolve | warning | unreachable code (a previous statement always diverges) | — | 1 |
@@ -152,7 +155,7 @@ snippet and help note.
 | 4150 | resolve | warning | _(built at run time: `msg`)_ | — | 1 |
 | 4151 | resolve | note | _(built at run time: `msg`)_ | — | 1 |
 | 4152 | resolve | note | _(built at run time: `msg`)_ | — | 1 |
-| 4200 | resolve | warning | _(built at run time: `m`)_ | — | 1 |
+| 4200 | resolve | warning | _(built at run time: `m`)_ | — | 2 |
 | 4201 | resolve | note | _(built at run time: `m`)_ | — | 1 |
 | 4203 | resolve | note | _(built at run time: `m`)_ | — | 1 |
 | 4210 | resolve | note | _(built at run time: `msg`)_ | — | 1 |
@@ -166,6 +169,8 @@ snippet and help note.
 | 4241 | resolve | note | _(built at run time: `m`)_ | — | 1 |
 | 4242 | resolve | note | _(built at run time: `m`)_ | — | 1 |
 | 4243 | resolve | error | _(built at run time: `m`)_ | — | 1 |
+| 4244 | resolve | note | _(built at run time: `mp`)_ | — | 1 |
+| 4245 | resolve | note | _(built at run time: `mp`)_ | — | 1 |
 | 4250 | resolve | warning | _(built at run time: `m`)_ | — | 1 |
 | 4251 | resolve | note | _(built at run time: `m`)_ | — | 1 |
 | 4260 | resolve | warning | _(built at run time: `m`)_ | — | 1 |

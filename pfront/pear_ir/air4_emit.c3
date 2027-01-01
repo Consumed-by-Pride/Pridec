@@ -8380,6 +8380,32 @@ fn void emit_stmt(Ctx* c, Node* e)
                 if (wt.set && wv.ty.set) { fit_to(c, wv, wt, null, e); }
                 return;
             }
+            if (e.child_count == 1 && e.children[0].kind == Nk.N_PAT_IDENT)
+            {
+                // `let mut name : T` — declared, no initialiser. AIR 4 binds
+                // every local a value at declaration, and its model of an
+                // undefined value is the zero of its type (the reading
+                // N_EXPR_POISON lowers to), so the binding names that zero.
+                // The definite-assignment pass (pfront_defassign) has already
+                // warned about every read that can still see it under the
+                // sovereign default; --refuse rejects them outright.
+                Node* pat = e.children[0];
+                char* src = c.names.text(pat.name_id);
+                if (src == null || !global_name(src)) { fail(c, pat, (char*)"unsupported let binding"); return; }
+                TyInfo exp;
+                int rc = ty_from_node(pat.type_ann, c, &exp);
+                if (rc == 2)
+                {
+                    // Same untyped-annotation reading as `let name = ...`:
+                    // a type AIR 4 does not model leaves the binding without
+                    // one, and the default width applies.
+                    rc = 1;
+                }
+                TyInfo t = rc == 0 ? exp : ty_default();
+                Val v = val_lit(0, t, false);
+                reg_var(c, src, v);
+                return;
+            }
             if (e.child_count < 2 ||
                 (e.children[0].kind != Nk.N_PAT_IDENT &&
                  e.children[0].kind != Nk.N_PAT_TUPLE))

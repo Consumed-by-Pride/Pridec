@@ -1,8 +1,10 @@
 -- REJECTED: a field that a structural row does not name.
 --
 -- A structural row `{ x : i64, .. }` is a contract at the fn signature. The
--- field table of the checker answers every access against it, and a miss is an
--- error in every mode. Before the obligation seam this one miss was reported
+-- field table of the checker answers every access against it, and a miss is
+-- refusal-gated like every other theory finding (sovereignty audit,
+-- 2026-12-30): a warning in the default build, an error under `--refuse` and
+-- `--strict-types`. Before the obligation seam this one miss was reported
 -- twice: a warning at the member name (the inferencer) and E3353 at the dot
 -- (the checker). It is now one decision, recorded as an OB_FIELD obligation and
 -- answered by the checker, with the solver's code E3705.

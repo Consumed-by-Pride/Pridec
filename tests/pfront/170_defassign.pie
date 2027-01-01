@@ -1,0 +1,25 @@
+-- Definite assignment is refusal-gated (sovereignty audit, 2026-12-30):
+-- the value of a declared-but-uninitialised `let mut` is the programmer's
+-- to define, so the sovereign default reports the read as a warning and
+-- `--refuse` makes it the error. The analysis is a must-analysis over the
+-- AST: a binder is definitely assigned at a use when every path from the
+-- function entry to that use passed an assignment to it.
+--
+-- unassigned_read: E3060 -- the read of `x` may still see the
+--   uninitialised stack slot air_low gives the declaration.
+-- compound_read:   E3061 -- `y += 1` reads the variable it is about to
+--   assign, so it carries the same requirement.
+-- AIR 4 lowers the declared-uninitialised binding at the zero of its
+-- annotated type, the reading N_EXPR_POISON already documents for an
+-- undefined value; the sovereign default therefore stays at rc 1.
+-- EXPECT: 2 errors
+fn unassigned_read : () -> i64
+  | () ->
+      let mut x : i64
+      x + 0i64
+
+fn compound_read : () -> i64
+  | () ->
+      let mut y : i64
+      y += 1i64
+      y

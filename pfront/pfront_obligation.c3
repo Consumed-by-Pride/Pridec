@@ -1328,15 +1328,29 @@ fn char* ob_fail_phrase(ObFail f)
 // allow-list and every test fixture that names it. The 36xx block is type
 // errors; 37xx is obligations specifically, so a reader can tell "the checker
 // rejected this" from "the solver could not decide".
+// Named spellings for the codes the switch hands out, so a reader can tell
+// which site emits which number without counting columns. c3c 0.8.6 rejects
+// `pub const`, so a site in another module that wants the number spells the
+// literal (the checker's two row-miss sites do, with a note) -- test-codes
+// keeps the derived index honest either way.
+const int E_OB_NOT_BOOL      = 3701;
+const int E_OB_NOT_NUMERIC   = 3702;
+const int E_OB_NOT_CALLABLE  = 3703;
+const int E_OB_NOT_INDEXABLE = 3704;
+const int E_ROW_NO_FIELD     = 3705;
+const int E_OB_FIELD_TYPE    = 3706;
+const int E_OB_ROW_ESCAPE    = 3707;
+const int E_OB_DISJOINT      = 3716;
+
 fn int ob_fail_code(ObFail f, OblKind k)
 {
     switch (f)
     {
-        case ObFail.OB_NOT_BOOL:      return 3701;
-        case ObFail.OB_NOT_NUMERIC:   return 3702;
-        case ObFail.OB_NOT_CALLABLE:  return 3703;
-        case ObFail.OB_NOT_INDEXABLE: return 3704;
-        case ObFail.OB_NO_FIELD:      return 3705;
+        case ObFail.OB_NOT_BOOL:      return E_OB_NOT_BOOL;
+        case ObFail.OB_NOT_NUMERIC:   return E_OB_NOT_NUMERIC;
+        case ObFail.OB_NOT_CALLABLE:  return E_OB_NOT_CALLABLE;
+        case ObFail.OB_NOT_INDEXABLE: return E_OB_NOT_INDEXABLE;
+        case ObFail.OB_NO_FIELD:      return E_ROW_NO_FIELD;
         case ObFail.OB_FIELD_TYPE:    return 3706;
         case ObFail.OB_ROW_ESCAPE:    return 3707;
         case ObFail.OB_DISJOINT:      return 3716;

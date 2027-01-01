@@ -117,6 +117,9 @@ declare -A EXPECT=(
   [169_reaching_copies]=0   # the shared dataflow engine's available-copies
                             # must-analysis: cross-block forwarding counts stay
                             # sound (the diverging-arms probe forwards nothing)
+  [170_defassign]=2         # definite assignment is refusal-gated: one E3060
+                            # (uninitialised read) + one E3061 (compound read)
+                            # under --refuse; sovereign default is warnings
   [164_diag_labels]=1       # field miss (E3104) refuses by default; the label and the fix are
                             # rendered with it (see diag_rich below)
                             # rendered with it (see diag_rich below)
@@ -254,7 +257,7 @@ done
 # (warnings) with no error lines when `--refuse` is not given. The same fixture
 # exits 2 under --refuse (the loop above). Fixtures with a syntax, structure or
 # const-eval error are not listed: those stay errors by default.
-SOVEREIGN=(100_field_miss_struct 101_field_scalar 102_semantic_types 102_struct_literal_unknown
+SOVEREIGN=(100_field_miss_struct 101_field_scalar 102_semantic_types 102_struct_literal_unknown 145_row_field_miss 170_defassign
   105_effect_row_undeclared 157_row_value_escape 159_row_latent_unannotated 161_clause_body_let 162_paren_row_fmt 163_row_open_tail 106_nonregular_type 164_diag_labels 165_attr_check 107_uninhabited_let 108_set_intersect_reject 148_row_extra_labels_set 149_row_field_type_mismatch
   153_row_width_up 154_row_width_down 156_row_order_type_mismatch
   113_set_negation_reject 132_struct_lit_fields 134_struct_pattern_field 40_interval_divzero

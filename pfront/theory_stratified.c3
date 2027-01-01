@@ -665,8 +665,10 @@ fn void StratChecker.verdicts(StratChecker* sc)
             char* m = sc.msgbuf();
             snprintf(m, 512, "non-regular recursive type: `%s` refers to itself at a larger instance here, so every instantiation needs a fresh one — monomorphisation cannot terminate on it (use an indirection with a non-growing argument, or a dynamic representation)",
                      sc.name(t.name));
-            // Rejected by default (Phase 2): monomorphisation runs on generic
-            // families, and this one has no finite set of instances.
+            // Refusal-gated (sovereignty): a warning in the default build;
+            // --refuse rejects, because monomorphisation over this family
+            // could not terminate. The owner who never instantiates it is
+            // not refused (fixture 106 pins the sovereign default).
             sc.diags.add(pfront_core::Severity.SEV_ERROR, pfront_core::Phase.PH_RESOLVE, 4243, inst != null ? inst.line : d.line, inst != null ? inst.col : d.col, m, null, sc.file);
             sc.n_w4243 = sc.n_w4243 + 1;
         }

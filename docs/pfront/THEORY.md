@@ -751,7 +751,8 @@ reviewer can check nothing was missed:
 | field access on a scalar (`n.x` on `i64`) | silent (no check)    | `E3100`: warning; error under `--refuse` |
 | wrong argument count (HM, `W3102`)        | `E3102` under strict | warning; error under `--strict-types` |
 | unknown field on a nominal struct         | advisory / strict-only | `E3104`: warning; error under `--refuse` |
-| unknown field on a structural row         | `E3353` (a clash: also the enum payload rule) | `E3705`: error in every mode, answered by the checker through the solver (`OB_FIELD`) |
+| unknown field on a structural row         | `E3353` (a clash: also the enum payload rule) | `E3705`: refusal-gated (sovereignty audit 2026-12-30), answered by the checker through the solver (`OB_FIELD`) |
+| read of an unassigned `let mut`           | `E3060`/`E3061` hard error (definite assignment) | refusal-gated (sovereignty audit 2026-12-30): warning by default, error under `--refuse`; the value is the programmer's to define |
 | index out of bounds on every path         | `E3360` hard error   | advisory + optimizer fact  |
 | ambiguous overload / method               | `E3340`/`E3341`      | advisory; first match used |
 | duplicate impl / missing interface method | `E3320`/`E3321`      | advisory only              |

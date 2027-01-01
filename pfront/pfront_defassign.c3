@@ -105,16 +105,6 @@ fn char* DefAssign.name(DefAssign* d, Node* binder)
     return d.it.text(binder.name_id);
 }
 
-fn void DefAssign.err(DefAssign* d, Node* at, int code, char* msg, char* hint)
-{
-    d.errors = d.errors + 1;
-    if (d.diags != null && at != null)
-    {
-        if (hint != null) { d.diags.error_hint(Phase.PH_RESOLVE, code, at.line, at.col, msg, hint, d.file); }
-        else { d.diags.error(Phase.PH_RESOLVE, code, at.line, at.col, msg, d.file); }
-    }
-}
-
 // ── the watched set ────────────────────────────────────────────────────────
 
 fn usz DefAssign.find(DefAssign* d, Node* binder)
@@ -248,7 +238,11 @@ fn void DefAssign.check_use(DefAssign* d, Node* id)
     {
         snprintf(m, 320, "use of the variable `%s` on a path where it may still be unassigned", d.name(r));
         snprintf(h, 320, "give the `let mut` an initialiser, or assign it on every path before this use");
-        d.err(id, E_DEFASSIGN_USE, m, h);
+        d.errors = d.errors + 1;
+        if (d.diags != null && id != null)
+        {
+            d.diags.error_hint(Phase.PH_RESOLVE, E_DEFASSIGN_USE, id.line, id.col, m, h, d.file);
+        }
     }
 }
 
@@ -360,7 +354,11 @@ fn void DefAssign.stmt(DefAssign* d, Node* n, int depth)
                         {
                             snprintf(m, 320, "`%s` is read by this compound assignment before it is definitely assigned", d.name(t));
                             snprintf(h, 320, "assign the variable once before compounding onto it");
-                            d.err(n, E_DEFASSIGN_RMW, m, h);
+                            d.errors = d.errors + 1;
+                            if (d.diags != null && n != null)
+                            {
+                                d.diags.error_hint(Phase.PH_RESOLVE, E_DEFASSIGN_RMW, n.line, n.col, m, h, d.file);
+                            }
                         }
                     }
                 }

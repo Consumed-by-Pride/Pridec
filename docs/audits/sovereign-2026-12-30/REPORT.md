@@ -199,3 +199,40 @@ type mismatch refusing by default, contradicts §7's own table for the
 nominal twin), and E3060/E3061 (definite assignment — a real discipline,
 currently also untested and unindexed). Per the mandate nothing was
 re-verdicted; each carries the decision note above.
+
+## Resolution (owner directive, same day: "fix those which contradict pride's goals")
+
+Applied, all verified against the built compiler:
+
+- **E3705 demoted to the gate** (`theory_refusal_code`). Default build:
+  warning; `--refuse` and `--strict-types` still reject (fixture 145
+  keeps its EXPECT=1 and STRICT=1 rows and joins SOVEREIGN, where it
+  measures rc 1 / 0 errors — and its AIR 4 lowering now succeeds, since
+  the default run no longer refuses the emit). §7's table row corrected.
+- **E3060/E3061 demoted to the gate.** Default build: warnings;
+  `--refuse` rejects. New fixture `170_defassign` (one E3060, one E3061)
+  pins both verdicts and joins SOVEREIGN. The audit's default run first
+  exposed an AIR 4 emit-side gap — the emitter refused the
+  declared-uninitialised binding, pushing the run to exit 3, outside the
+  harness contract — and that gap is closed, not worked around: AIR 4 now
+  lowers `let mut name : T` at the zero of the annotated type, the
+  reading `N_EXPR_POISON` already documents for an undefined value, and
+  the independent AIR4 checker accepts the artifact (fixture 170's
+  default run is rc 1).
+- **The diagnostic index now sees named code constants**
+  (`tools/error_index.py` resolves `E_DEFASSIGN_USE`-style spellings and
+  module-qualified ones, two-pass over the tree): 162 → 167 codes,
+  including E3060/E3061/E3705. The defassign sites call the bag directly
+  with their literal codes (the runtime-code wrapper `DefAssign.err` had
+  no second user and is gone). Known remaining gap, recorded not fixed:
+  wrapper-call sites with numeric literals (`Parser.err(1010, ...)`,
+  `p.err(1220, ...)`) are still invisible to the generator.
+- **E3230 kept as is.** It disciplines the programmer's own UB *claim*
+  (say where it hides); a whole-path `ub!` needs no wrapper, and no
+  operation is gated behind `unsafe`. Sovereignty-consistent by the code's
+  own argument.
+- Stale claims fixed: `theory_stratified.c3`'s "Rejected by default"
+  comment now states the refusal-gated truth; THEORY.md §7's E3290 and
+  E3705 rows state the gated verdicts.
+- baselines pfront 360 → 361 (fixture 170). No verdict beyond the three
+  codes moved; nothing else in the inventory changed behaviour.

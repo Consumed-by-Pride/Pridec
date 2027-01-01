@@ -494,6 +494,7 @@ tests/pfront/13_typemismatch.pie	1	0	0	0	0	0	0	0
 tests/pfront/140_for_iterable.pie	33	29	18	4	12	8	0	0
 tests/pfront/141_unary_operands.pie	13	10	3	0	0	0	0	0
 tests/pfront/144_air_refusal_not_published.pie	1	1	0	0	0	0	0	0
+tests/pfront/145_row_field_miss.pie	2	2	0	0	0	0	0	0
 tests/pfront/146_row_empty_field.pie	0	0	0	0	0	0	0	0
 tests/pfront/147_row_nonempty_field.pie	0	0	0	0	0	0	0	0
 tests/pfront/148_row_extra_labels_set.pie	0	0	0	0	0	0	0	0
@@ -519,6 +520,7 @@ tests/pfront/166_pruned_ssa.pie	5	3	1	1	2	2	0	0
 tests/pfront/167_attr_lowerings.pie	49	47	0	0	0	0	0	0
 tests/pfront/169_reaching_copies.pie	8	7	1	1	2	2	0	0
 tests/pfront/16_cast_trunc.pie	0	0	0	0	0	0	0	0
+tests/pfront/170_defassign.pie	1	0	0	0	0	0	0	0
 tests/pfront/17_recursion.pie	11	11	0	0	0	0	0	0
 tests/pfront/18_flow.pie	6	6	4	2	6	4	0	0
 tests/pfront/20_do_block.pie	3	3	3	2	5	3	0	0

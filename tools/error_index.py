@@ -30,8 +30,13 @@ DOC = ROOT / "docs/reference/ERRORS.md"
 #                      "check spelling, ...")
 # The phase enum and the code are adjacent; the message is the first string
 # literal after them (the second literal is the help note).
-SITE = re.compile(r"\.(?P<method>[a-z_]+)\(\s*[^()]*?Phase\.(?P<phase>PH_[A-Z_]+)\s*,\s*(?P<code>\d{3,4})\b")
+SITE = re.compile(r"\.(?P<method>[a-z_]+)\(\s*[^()]*?Phase\.(?P<phase>PH_[A-Z_]+)\s*,\s*(?P<code>\d{3,4}|(?:[a-z][a-z0-9_]*::)?[A-Z][A-Z0-9_]{2,})\b")
 LITERAL = re.compile(r'"((?:[^"\\]|\\.)*)"')
+# Named code constants: some sites pass `E_DEFASSIGN_USE` instead of `3060`,
+# which the first generator revision could not see -- a live refusal (definite
+# assignment) was missing from the index entirely. Resolve identifier spellings
+# through `const int NAME = 3060;` declarations scanned from the same tree.
+CONST = re.compile(r"const\s+(?:int|uint)\s+([A-Z][A-Z0-9_]{2,})\s*=\s*(\d{3,4})\b")
 # Two spellings reach the same bag: the named helpers (`error`, `warn`, `note`,
 # `advisory`) and the generic `add(severity, phase, code, line, col, msg, hint,
 # file)` that they all forward to. `add` carries the severity as its first
@@ -132,11 +137,34 @@ def site_texts(text: str, match) -> tuple:
 
 def scan() -> dict[int, dict]:
     codes: dict[int, dict] = {}
-    for path in sorted((ROOT / "pfront").rglob("*.c3")):
+    constants: dict[str, int] = {}
+    unresolved: list[str] = []
+    paths = sorted((ROOT / "pfront").rglob("*.c3"))
+    # Pass 1: the named-code table, from every file first -- a site in
+    # pfront_check.c3 may use a constant declared in pfront_obligation.c3,
+    # which sorts later.
+    for path in paths:
+        text = path.read_text(errors="replace")
+        for m in CONST.finditer(text):
+            constants.setdefault(m.group(1), int(m.group(2)))
+    # Pass 2: the diagnostic sites.
+    for path in paths:
         text = path.read_text(errors="replace")
         for m in SITE.finditer(text):
             message, help_note, carried, arguments = site_texts(text, m)
-            code = int(m.group("code"))
+            spelled = m.group("code")
+            if spelled.isdigit():
+                code = int(spelled)
+            else:
+                # A site may qualify the constant with its module
+                # (`pfront_obligation::E_ROW_NO_FIELD`); the constant table
+                # is keyed by the bare name.
+                bare = spelled.split("::")[-1]
+                if bare in constants:
+                    code = constants[bare]
+                else:
+                    unresolved.append(spelled)
+                    continue
             entry = codes.setdefault(code, {
                 "code": code,
                 "phase": m.group("phase")[3:].lower(),
@@ -150,6 +178,9 @@ def scan() -> dict[int, dict]:
                 entry["help"].append(help_note)
             where = text[:m.start()].count("\n") + 1
             entry["sites"].append(f"{path.relative_to(ROOT)}:{where}")
+    if unresolved:
+        print(f"error_index: unresolved code constants: {sorted(set(unresolved))}", file=sys.stderr)
+        sys.exit(1)
     return codes
 
 

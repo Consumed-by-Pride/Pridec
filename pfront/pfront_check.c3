@@ -1244,8 +1244,7 @@ fn void Checker.check_expr(Checker* ck, Node* e, int depth)
                     ck.obls.report_field(oid, false, true);
                     ck.errors = ck.errors + 1;
                     ck.diags.error_hint(pfront_core::Phase.PH_RESOLVE,
-                                        pfront_obligation::ob_fail_code(pfront_obligation::ObFail.OB_NO_FIELD,
-                                                                        pfront_obligation::OblKind.OB_FIELD),
+                                        3705,   // pfront_obligation's E_ROW_NO_FIELD (c3c rejects `pub const`)
                                         e.line, e.col,
                                         "no field with this name is known on the required row",
                                         "name it in the row type { x : i64, .. } at the fn signature",
@@ -1260,8 +1259,7 @@ fn void Checker.check_expr(Checker* ck, Node* e, int depth)
                     // miss here is an error even with strict mode off.
                     ck.errors = ck.errors + 1;
                     ck.diags.error_hint(pfront_core::Phase.PH_RESOLVE,
-                                        pfront_obligation::ob_fail_code(pfront_obligation::ObFail.OB_NO_FIELD,
-                                                                        pfront_obligation::OblKind.OB_FIELD),
+                                        3705,   // pfront_obligation's E_ROW_NO_FIELD (c3c rejects `pub const`)
                                         e.line, e.col,
                                         "no field with this name is known on the required row",
                                         "name it in the row type { x : i64, .. } at the fn signature",
