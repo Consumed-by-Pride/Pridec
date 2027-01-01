@@ -2469,9 +2469,17 @@ fn void Resolver.resolve_expr_inner(Resolver* r, Node* e)
             // meaning. It used to lower to a silent `trap`, so report it here.
             // `Type.Variant(x)` and `Type.f(x)` have a type name as receiver;
             // those forms are resolved by their own paths, not by this check.
+            // A BUILTIN PRIMITIVE receiver (i64::nosuch(x)) has no such other
+            // path: no variants, no inherent methods, nothing any later stage
+            // could bind. Leaving it exempt sent the call to the emitter's
+            // unresolved-call trap, which folds a silent zero into the AIR --
+            // wrong code with errors=0. Primitive receivers lose the
+            // exemption; every user-declared type keeps it.
             Node* urecv = e.child_count >= 1 ? e.children[0] : null;
-            bool recv_is_type = urecv != null && urecv.name_id != 0 && r.scopes != null
-                && r.scopes.lookup(urecv.name_id, pfront_core::NS_TYPE) != null;
+            Sym* urecv_sym = urecv != null && urecv.name_id != 0 && r.scopes != null
+                ? r.scopes.lookup(urecv.name_id, pfront_core::NS_TYPE) : null;
+            bool recv_is_type = urecv_sym != null
+                && urecv_sym.kind != pfront_core::SymKind.SYM_BUILTIN_TYPE;
             if (e.name_id != 0 && e.resolved == null && !recv_is_type
                 && !r.impl_method_named(e.name_id))
             {

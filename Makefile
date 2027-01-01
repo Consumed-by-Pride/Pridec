@@ -77,8 +77,10 @@ PFRONT    := $(wildcard pfront/*.c3)
 # them) plus the AIR 4 emitter, which is the only writer left.
 AIR_CORE  := pfront/pear_ir/air_ir.c3 pfront/pear_ir/air_text.c3 pfront/pear_ir/air_util.c3
 # The AIR 4 text emitter: THE writer (FILE.air). It imports only front-end
-# modules, never the 3.1 IR.
-AIR4_EMIT := pfront/pear_ir/air4_emit.c3
+# modules, never the 3.1 IR. The AIR 4 reader + verifier sit beside it: the
+# compiler reads its own output back and checks the interchange contract
+# before publishing it (Phase 5: AIR becomes an analysis site).
+AIR4_EMIT := pfront/pear_ir/air4_emit.c3 pfront/pear_ir/air4_read.c3 pfront/pear_ir/air4_verify.c3
 PEAR_IR   := $(AIR_CORE) $(AIR4_EMIT)
 # The theory layer is core: its modules (theory_*.c3) live directly in pfront/
 # and are picked up by PFRONT's wildcard. There is no separate theory source
@@ -159,7 +161,7 @@ c3c:
 	@$(C3C) --version >/dev/null && echo "c3c available: $(C3C)"
 
 # ── Tests ───────────────────────────────────────────────────────────────
-test: test-vision test-version test-codes test-docs test-syntax-doc test-exec-table test-stdlib test-run test-exec test-pfront test-roundtrip test-conform test-fmt test-harness test-experiments test-subtype test-subtype-tt-kinds test-bounty test-grown test-tokei test-runtime test-abi-gate test-opt-gate test-pfront-air4-coverage
+test: test-vision test-version test-codes test-docs test-syntax-doc test-exec-table test-stdlib test-run test-exec test-pfront test-roundtrip test-conform test-fmt test-harness test-experiments test-subtype test-subtype-tt-kinds test-bounty test-grown test-tokei test-runtime test-abi-gate test-opt-gate test-pfront-air4-coverage test-pfront-air4-read
 
 # The version is written down in C3 by hand and stamped into the AIR tools from
 # VERSION at build time, so the copies are compared here: a bump that misses one
@@ -302,6 +304,16 @@ test-pfront-air4: pieparser air4-checker aireval-tool
 .PHONY: test-pfront-air4-coverage
 test-pfront-air4-coverage: pieparser air4-checker
 	PIEPARSER=./pieparser PFRONTC=./$(BINARY) AIR4=$${AIR4:-./AIR/build/air4} python3 tests/pfront/air4/coverage.py
+
+# Read-back gate: every emitted artifact is read back and verified by the
+# IN-COMPILER reader (air4_read.c3 + air4_verify.c3, `pfrontc --verify-air`),
+# plus 69 hand-written probes pinning the lexer, the parser and the verifier
+# rules (BOM, NUL, version spelling, literal range, escapes, shadowing, the
+# typing matrix, join scoping, call signatures). This is Phase 5's thesis as
+# a gate: AIR becomes an analysis site the compiler itself owns.
+.PHONY: test-pfront-air4-read
+test-pfront-air4-read: $(BINARY) pieparser
+	PIEPARSER=./pieparser PFRONTC=./$(BINARY) python3 tests/pfront/air4/reader.py
 
 test-conform: $(BINARY)
 	@echo "==> conformance"

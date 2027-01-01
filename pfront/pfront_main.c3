@@ -53,6 +53,7 @@ import pfront_constfold;
 import pfront_interp;
 import pfront_sccp;
 import air4_emit;
+import air4_verify;
 import theory_subtype_tt;
 
 bool g_air_failed = false;       // AIR allocation/lowering failed; no usable .air was published
@@ -69,6 +70,9 @@ extern fn int   fork();
 extern fn int   waitpid(int pid, int* status, int options);
 extern fn void  exit(int code);
 extern fn void* fopen(char* path, char* mode);
+extern fn int   fseek(void* stream, long offset, int whence);
+extern fn long  ftell(void* stream);
+extern fn usz   fread(void* ptr, usz size, usz nmemb, void* stream);
 extern fn int   fwrite(void* ptr, usz size, usz n, void* f);
 extern fn char* fgets(char* buf, int n, void* stream);
 extern fn int   fclose(void* stream);
@@ -1477,6 +1481,7 @@ fn int main(String[] args)
     char*[16] roots;
     usz root_count = 0;
     char* input = null;
+    char* verify_air_path = null;
     bool dump_ast = false;
     bool dump_mods = false;
     bool quiet = false;
@@ -1535,6 +1540,16 @@ fn int main(String[] args)
         else if (streq(a, "--theory-metadata-selftest")) { theory_metadata_selftest = true; }
         else if (streq(a, "--no-verify")) { verify = false; }
         else if (streq(a, "--plain"))     { rich = false; }
+        else if (streq(a, "--check-air4")) { air4_emit::g_air4_check = true; }
+        // Read an existing .air artifact back through the in-compiler reader
+        // and verify the interchange contract; exits with the error count.
+        // No compilation happens: this is the standalone analysis site.
+        else if (streq(a, "--verify-air"))
+        {
+            if (i + 1 < args.len) { verify_air_path = (char*)args[i + 1].ptr; i = i + 1; }
+            else { printf("error: --verify-air requires a path\n"); return 2; }
+        }
+
         else if (streq(a, "--strict-types")) { strict_types = true; pfront_core::g_theory_refuse = true; }
         else if (streq(a, "--dead-code"))    { report_dead = true; }
         else if (streq(a, "--strict-vis"))   { strict_vis = true; }
@@ -1644,6 +1659,36 @@ fn int main(String[] args)
         }
     }
 
+    if (verify_air_path != null)
+    {
+        void* vf = fopen(verify_air_path, "rb");
+        if (vf == null)
+        {
+            printf("error: --verify-air: cannot open '%s'\n", verify_air_path);
+            return 2;
+        }
+        (void)fseek(vf, 0, 2);
+        long vsz = ftell(vf);
+        (void)fseek(vf, 0, 0);
+        if (vsz < 0)
+        {
+            fclose(vf);
+            printf("error: --verify-air: cannot size '%s'\n", verify_air_path);
+            return 2;
+        }
+        char* vbuf = (char*)malloc((usz)vsz + 1);
+        if (vbuf == null)
+        {
+            fclose(vf);
+            printf("error: --verify-air: out of memory\n");
+            return 2;
+        }
+        usz vread = (usz)fread(vbuf, (usz)1, (usz)vsz, vf);
+        fclose(vf);
+        int vres = air4_verify::air4_check_text(verify_air_path, vbuf, vread);
+        free(vbuf);
+        return vres;
+    }
     if (subtype_selftest)
     {
         int fails = theory_subtype_tt::tt_selftest();

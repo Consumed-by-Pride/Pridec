@@ -8,6 +8,8 @@
 // deletes any stale artifact, and writes nothing. This is not a replacement
 // for the AIR 3.0/3.1 paths; support grows here one family at a time.
 module air4_emit;
+
+import air4_verify;
 import pfront_core;
 import pfront_lex;
 import pfront_constfold;
@@ -191,6 +193,9 @@ struct Buf { char* data; usz len; usz cap; }
 // publish a silently truncated .air file, so emit() turns this into a lowering
 // error before anything is written. Reset at the start of every emit().
 bool g_emit_text_oom = false;
+// --check-air4: read the just-built .air text back and verify the contract
+// before it is published (Phase 5: AIR becomes an analysis site).
+bool g_air4_check = false;
 
 fn void buf_init(Buf* b)
 {
@@ -16114,6 +16119,20 @@ fn int emit(Node* root, pfront_core::Interner* names, char* source_path, char* o
         buf_free(&c.out);
         free(c);
         return 1;
+    }
+    if (g_air4_check)
+    {
+        int verr = air4_verify::air4_check_text(output_path, c.out.data != null ? c.out.data : (char*)"", c.out.len);
+        if (verr > 0)
+        {
+            // The opt-in verifier refused the artifact: the file is not
+            // published, exactly like a lowering refusal.
+            (void)remove(output_path);
+            printf("air4: verification failed; no AIR 4 file published\n");
+            buf_free(&c.out);
+            free(c);
+            return 3;
+        }
     }
     printf("air4: %d function(s) lowered -> %s\n", n, output_path);
     if (c.attr_sym_n > 0 || c.attr_cc_n > 0 || c.attr_align_n > 0 || c.attr_packed_n > 0)
