@@ -810,9 +810,11 @@ stays silent: it is not a miss.
 **Effect rows reject (E3290).** A function with a written row must list every
 effect it performs, including the effects of the functions it calls. This used
 to be checked only under `--strict-types`, so an undeclared effect was counted
-and then accepted. It is now an error in the default build. The check is
-`theory_rowinfer`'s signature check, and the fixture is
-`tests/pfront/105_effect_row_undeclared.pie` (exits 2 under `--refuse`). A function with no written
+and then accepted. It is refusal-gated like the other theory findings: a
+warning in the default build, an error under `--refuse` — fixture 105 is in
+the suite's SOVEREIGN list, which asserts the flag-less build stays at
+warnings (rc 1, no error lines). The check is `theory_rowinfer`'s signature
+check, and the fixture is `tests/pfront/105_effect_row_undeclared.pie` (exits 2 under `--refuse`). A function with no written
 row has its effects inferred, so nothing is checked for it.
 
 **Function values keep their rows (E3293).** A function value whose written row

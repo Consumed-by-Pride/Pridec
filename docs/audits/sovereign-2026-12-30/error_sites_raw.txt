@@ -1,0 +1,972 @@
+===== pfront/pfront_check.c3:1121
+ 1114|                 if (f == null || f.kind != Nk.N_DECL_FIELD) { continue; }
+ 1115|                 for (usz k = i + 1; k < d.child_count; k++)
+ 1116|                 {
+ 1117|                     Node* g = d.children[k];
+ 1118|                     if (g == null || g.kind != Nk.N_DECL_FIELD) { continue; }
+ 1119|                     if (g.name_id != f.name_id) { continue; }
+ 1120|                     ck.errors = ck.errors + 1;
+ 1121|                     ck.diags.error(pfront_core::Phase.PH_RESOLVE, 3350, g.line, g.col,
+ 1122|                                    "duplicate field name in this type", ck.file);
+ 1123|                 }
+
+===== pfront/pfront_check.c3:1140
+ 1133|                 if (v == null || v.kind != Nk.N_DECL_VARIANT) { continue; }
+ 1134|                 for (usz k = i + 1; k < d.child_count; k++)
+ 1135|                 {
+ 1136|                     Node* w = d.children[k];
+ 1137|                     if (w == null || w.kind != Nk.N_DECL_VARIANT) { continue; }
+ 1138|                     if (w.name_id != v.name_id) { continue; }
+ 1139|                     ck.errors = ck.errors + 1;
+ 1140|                     ck.diags.error(pfront_core::Phase.PH_RESOLVE, 3351, w.line, w.col,
+ 1141|                                    "duplicate variant name in this enum", ck.file);
+ 1142|                 }
+
+===== pfront/pfront_check.c3:1154
+ 1147|                 for (usz k = 0; k < v.child_count; k++)
+ 1148|                 {
+ 1149|                     Node* pay = v.children[k];
+ 1150|                     if (pay == null || !pfront_core::is_type(pay.kind)) { continue; }
+ 1151|                     if (!enum_payload_fits(ck, pay, d, 0))
+ 1152|                     {
+ 1153|                         ck.errors = ck.errors + 1;
+ 1154|                         ck.diags.error(pfront_core::Phase.PH_RESOLVE, 3353, v.line, v.col,
+ 1155|                                        "enum payload field must be a single word: enum payloads are i64-valued (a scalar, a pointer, or the enum itself) -- box an array, tuple or struct behind *T",
+ 1156|                                        ck.file);
+
+===== pfront/pfront_check.c3:1176
+ 1169|                     Node* w = d.children[k];
+ 1170|                     if (w == null || w.kind != Nk.N_DECL_VARIANT) { continue; }
+ 1171|                     if (w.p.aux != 1) { continue; }
+ 1172|                     long wd = 0;
+ 1173|                     if (!explicit_disc(w, &wd)) { continue; }
+ 1174|                     if (wd != vd) { continue; }
+ 1175|                     ck.errors = ck.errors + 1;
+ 1176|                     ck.diags.error(pfront_core::Phase.PH_RESOLVE, 3352, w.line, w.col,
+ 1177|                                    "two variants share the same discriminant", ck.file);
+ 1178|                 }
+
+===== pfront/pfront_core.c3:856
+  849| fn usz Interner.text_len(Interner* it, uint id)
+  850| {
+  851|     if (id == 0 || id > it.count) { return 0; }
+  852|     return it.len_by_id[id];
+  853| }
+  854| 
+  855| // ── Diagnostics ─────────────────────────────────────────────────────────────
+  856| enum Severity : int { SEV_ERROR, SEV_WARNING, SEV_NOTE }
+  857| 
+  858| enum Phase : int { PH_LEX, PH_PARSE, PH_RESOLVE, PH_MODULE }
+
+===== pfront/pfront_core.c3:1006
+  999| fn int DiagBag.add_labeled(DiagBag* d, Severity sev, Phase ph, int code,
+ 1000|                            int line, int col, char* msg, char* hint, char* file,
+ 1001|                            DiagLabel* labs, usz nl)
+ 1002| {
+ 1003|     if (d.suppress) { return -1; }
+ 1004|     // Sovereignty: a proven theory finding is advice unless the owner asked
+ 1005|     // for refusals (`--refuse`). See g_theory_refuse above.
+ 1006|     if (sev == Severity.SEV_ERROR && !g_theory_refuse && theory_refusal_code(code))
+ 1007|     {
+ 1008|         sev = Severity.SEV_WARNING;
+
+===== pfront/pfront_core.c3:1010
+ 1003|     if (d.suppress) { return -1; }
+ 1004|     // Sovereignty: a proven theory finding is advice unless the owner asked
+ 1005|     // for refusals (`--refuse`). See g_theory_refuse above.
+ 1006|     if (sev == Severity.SEV_ERROR && !g_theory_refuse && theory_refusal_code(code))
+ 1007|     {
+ 1008|         sev = Severity.SEV_WARNING;
+ 1009|     }
+ 1010|     if (sev == Severity.SEV_ERROR) { d.error_count = d.error_count + 1; }
+ 1011|     if (sev == Severity.SEV_WARNING) { d.warning_count = d.warning_count + 1; }
+ 1012|     if (d.count >= MAX_DIAGS) { d.overflow = true; return -1; }
+
+===== pfront/pfront_core.c3:1073
+ 1066| // mismatch. Sovereignty governs proofs the programmer did not ask to refuse; it
+ 1067| // must not silently weaken a check the programmer wrote on purpose.
+ 1068| fn void DiagBag.error_hint_firm(DiagBag* d, Phase ph, int code, int line, int col,
+ 1069|                                 char* msg, char* hint, char* file)
+ 1070| {
+ 1071|     bool saved = g_theory_refuse;
+ 1072|     g_theory_refuse = true;
+ 1073|     d.add(Severity.SEV_ERROR, ph, code, line, col, msg, hint, file);
+ 1074|     g_theory_refuse = saved;
+ 1075| }
+
+===== pfront/pfront_core.c3:1079
+ 1072|     g_theory_refuse = true;
+ 1073|     d.add(Severity.SEV_ERROR, ph, code, line, col, msg, hint, file);
+ 1074|     g_theory_refuse = saved;
+ 1075| }
+ 1076| 
+ 1077| fn void DiagBag.error(DiagBag* d, Phase ph, int code, int line, int col, char* msg, char* file)
+ 1078| {
+ 1079|     d.add(Severity.SEV_ERROR, ph, code, line, col, msg, null, file);
+ 1080| }
+ 1081| 
+
+===== pfront/pfront_core.c3:1085
+ 1078| {
+ 1079|     d.add(Severity.SEV_ERROR, ph, code, line, col, msg, null, file);
+ 1080| }
+ 1081| 
+ 1082| fn void DiagBag.error_hint(DiagBag* d, Phase ph, int code, int line, int col,
+ 1083|                            char* msg, char* hint, char* file)
+ 1084| {
+ 1085|     d.add(Severity.SEV_ERROR, ph, code, line, col, msg, hint, file);
+ 1086| }
+ 1087| 
+
+===== pfront/pfront_core.c3:1158
+ 1151|     d.add(Severity.SEV_WARNING, ph, code, line, col, msg, hint, file);
+ 1152| }
+ 1153| 
+ 1154| fn char* sev_name(Severity s)
+ 1155| {
+ 1156|     switch (s)
+ 1157|     {
+ 1158|         case SEV_ERROR:   return "error";
+ 1159|         case SEV_WARNING: return "warning";
+ 1160|         case SEV_NOTE:    return "note";
+
+===== pfront/pfront_core.c3:1181
+ 1174| 
+ 1175| fn void DiagBag.dump(DiagBag* d)
+ 1176| {
+ 1177|     for (usz i = 0; i < d.count; i++)
+ 1178|     {
+ 1179|         Diag* it = &d.items[i];
+ 1180|         char* f = it.file == null ? (char*)"<input>" : it.file;
+ 1181|         char prefix = it.sev == Severity.SEV_ERROR ? 'E' : 'W';
+ 1182|         printf("  %s:%d:%d: %s [%c%04d/%s] %s\n",
+ 1183|                f, it.line, it.col, sev_name(it.sev),
+
+===== pfront/pfront_defassign.c3:114
+  107| 
+  108| fn void DefAssign.err(DefAssign* d, Node* at, int code, char* msg, char* hint)
+  109| {
+  110|     d.errors = d.errors + 1;
+  111|     if (d.diags != null && at != null)
+  112|     {
+  113|         if (hint != null) { d.diags.error_hint(Phase.PH_RESOLVE, code, at.line, at.col, msg, hint, d.file); }
+  114|         else { d.diags.error(Phase.PH_RESOLVE, code, at.line, at.col, msg, d.file); }
+  115|     }
+  116| }
+
+===== pfront/pfront_infer.c3:419
+  412|     /*
+  413|      --strict-types was accepted, stored on the Inferencer, and NEVER READ.
+  414|      `inf.strict` had one writer and no readers, so the flag printed "report type
+  415|      mismatches as errors" in --help and changed nothing: a shape mismatch stayed
+  416|      `advisory` in every mode. That is the same defect class as a counter that
+  417|      records a rejection without ever diagnosing it.
+  418| 
+  419|      Strict mode promotes the same text to SEV_ERROR. The TEXT is unchanged,
+  420|      because the reason and the divergence path are what make the message
+  421|      useful; only the severity moves, which is exactly the distinction
+
+===== pfront/pfront_infer.c3:2740
+ 2733|             char* snm = inf.interner.text(sd.name_id);
+ 2734|             if (snm != null) { obl_copy(&lb[0], 128, &lp, snm); }
+ 2735|             obl_copy(&lb[0], 128, &lp, "` is declared here");
+ 2736|             labs[0].line = sd.p.name_line > 0 ? sd.p.name_line : sd.line;
+ 2737|             labs[0].col = sd.p.name_col > 0 ? sd.p.name_col : sd.col;
+ 2738|             labs[0].width = snm != null ? (uint)obl_len(snm) : 1;
+ 2739|             labs[0].text = &lb[0];
+ 2740|             int di = inf.diags.add_labeled(pfront_core::Severity.SEV_ERROR,
+ 2741|                                            pfront_core::Phase.PH_RESOLVE, 3104, nl, nc,
+ 2742|                                            "unknown field: no field with this name is known on the base type",
+
+===== pfront/pfront_infer.c3:3376
+ 3369|                         char* snm2 = inf.interner.text(decl.name_id);
+ 3370|                         if (snm2 != null) { obl_copy(&lb[0], 128, &lp, snm2); }
+ 3371|                         obl_copy(&lb[0], 128, &lp, "` is declared here");
+ 3372|                         labs[0].line = decl.p.name_line > 0 ? decl.p.name_line : decl.line;
+ 3373|                         labs[0].col = decl.p.name_col > 0 ? decl.p.name_col : decl.col;
+ 3374|                         labs[0].width = snm2 != null ? (uint)obl_len(snm2) : 1;
+ 3375|                         labs[0].text = &lb[0];
+ 3376|                         int di = inf.diags.add_labeled(pfront_core::Severity.SEV_ERROR,
+ 3377|                                                        pfront_core::Phase.PH_RESOLVE, 3104, fld.line, fld.col,
+ 3378|                                                        &mb[0],
+
+===== pfront/pfront_parse.c3:246
+  239|     return false;
+  240| }
+  241| 
+  242| fn void Parser.err(Parser* p, int code, char* msg)
+  243| {
+  244|     if (p.panicking) { return; }
+  245|     Tok c = p.cur();
+  246|     p.diags.error(pfront_core::Phase.PH_PARSE, code, c.line, c.col, msg, p.filename);
+  247|     p.panicking = true;
+  248| }
+
+===== pfront/pfront_parse.c3:261
+  254|     p.diags.error_hint(pfront_core::Phase.PH_PARSE, code, c.line, c.col, msg, hint, p.filename);
+  255|     p.panicking = true;
+  256| }
+  257| 
+  258| fn void Parser.err_at(Parser* p, int code, int line, int col, char* msg)
+  259| {
+  260|     if (p.panicking) { return; }
+  261|     p.diags.error(pfront_core::Phase.PH_PARSE, code, line, col, msg, p.filename);
+  262|     p.panicking = true;
+  263| }
+
+===== pfront/pfront_parse.c3:571
+  564|         // to accompany a limit hit ("expected ')' after expression") are
+  565|         // suppressed by the mechanism that exists for exactly this purpose:
+  566|         // after one real error, stop piling on.
+  567|         p.panicking = true;
+  568|         if (!p.depth_reported)
+  569|         {
+  570|             Tok c = p.cur();
+  571|             p.diags.error(pfront_core::Phase.PH_PARSE, 1001, c.line, c.col,
+  572|                           "expression nests too deeply", p.filename);
+  573|             p.depth_reported = true;
+
+===== pfront/pfront_resolve.c3:250
+  243|     if (name_id == 0) { return null; }
+  244| 
+  245|     Mod* existing = l.find_module(name_id);
+  246|     if (existing != null)
+  247|     {
+  248|         if (existing.state == pfront_core::ModState.MOD_LOADING)
+  249|         {
+  250|             l.diags.error(pfront_core::Phase.PH_MODULE, 2001, line, col,
+  251|                           "circular module dependency", requester);
+  252|             return existing;
+
+===== pfront/pfront_resolve.c3:259
+  252|             return existing;
+  253|         }
+  254|         return existing;
+  255|     }
+  256| 
+  257|     if (l.is_loading(name_id))
+  258|     {
+  259|         l.diags.error(pfront_core::Phase.PH_MODULE, 2001, line, col,
+  260|                       "circular module dependency", requester);
+  261|         return null;
+
+===== pfront/pfront_resolve.c3:289
+  282|         l.loading_depth = l.loading_depth + 1;
+  283|     }
+  284| 
+  285|     usz src_len = 0;
+  286|     char* src = l.read_file(path, &src_len);
+  287|     if (src == null)
+  288|     {
+  289|         l.diags.error(pfront_core::Phase.PH_MODULE, 2003, line, col,
+  290|                       "module file exists but could not be read", path);
+  291|         m.state = pfront_core::ModState.MOD_FAILED;
+
+===== pfront/pfront_resolve.c3:313
+  306|     m.ast = ast;
+  307| 
+  308|     // Surface lexer diagnostics through the same bag.
+  309|     int ld = lx.get_diag_count();
+  310|     for (int i = 0; i < ld; i++)
+  311|     {
+  312|         pfront_lex::Diagnostic d = lx.get_diag(i);
+  313|         l.diags.error(pfront_core::Phase.PH_LEX, 2010, d.line, d.col, d.msg, path);
+  314|     }
+  315| 
+
+===== pfront/pfront_resolve.c3:421
+  414| 
+  415| fn Mod* Loader.load_entry(Loader* l, char* path)
+  416| {
+  417|     usz src_len = 0;
+  418|     char* src = l.read_file(path, &src_len);
+  419|     if (src == null)
+  420|     {
+  421|         l.diags.error(pfront_core::Phase.PH_MODULE, 2004, 0, 0,
+  422|                       "cannot open input file", path);
+  423|         return null;
+
+===== pfront/pfront_resolve.c3:444
+  437|     ps.init(lx, l.arena, l.interner, l.diags, m, path);
+  438|     m.ast = ps.parse_program();
+  439| 
+  440|     int ld = lx.get_diag_count();
+  441|     for (int i = 0; i < ld; i++)
+  442|     {
+  443|         pfront_lex::Diagnostic d = lx.get_diag(i);
+  444|         l.diags.error(pfront_core::Phase.PH_LEX, 2010, d.line, d.col, d.msg, path);
+  445|     }
+  446|     free((void*)ps);
+
+===== pfront/pfront_resolve.c3:953
+  946|                     r.rebind(bind_as, s);
+  947|                     item.resolved = s.decl;
+  948|                     found = true;
+  949|                 }
+  950|             }
+  951|             if (!found)
+  952|             {
+  953|                 r.diags.error(pfront_core::Phase.PH_RESOLVE, 3002, item.line, item.col,
+  954|                               "this name is not exported by the imported module", r.cur_file);
+  955|             }
+
+===== pfront/pfront_resolve.c3:1944
+ 1937|                     mark_chain_resolved(e.child(0));
+ 1938|                     return true;
+ 1939|                 }
+ 1940|             }
+ 1941|             // The module exists but has no such member: report precisely here
+ 1942|             // rather than letting it fall through to a vague "unresolved name".
+ 1943|             r.unresolved_count = r.unresolved_count + 1;
+ 1944|             r.diags.error(pfront_core::Phase.PH_RESOLVE, 3004, e.line, e.col,
+ 1945|                           "this module does not export that name", r.cur_file);
+ 1946|             return true;
+
+===== pfront/pfront_resolve.c3:2206
+ 2199|         if (r.scopes != null
+ 2200|             && r.scopes.lookup(segs[0], pfront_core::NS_TYPE) != null)
+ 2201|         {
+ 2202|             Sym* first = r.scopes.lookup(segs[0], pfront_core::NS_TYPE);
+ 2203|             if (first.kind == pfront_core::SymKind.SYM_MODULE)
+ 2204|             {
+ 2205|                 r.unresolved_count = r.unresolved_count + 1;
+ 2206|                 r.diags.error(pfront_core::Phase.PH_RESOLVE, 3004,
+ 2207|                               call.line, call.col,
+ 2208|                               "this module does not export that name",
+
+===== pfront/pfront_resolve.c3:2254
+ 2247| fn void Resolver.resolve_expr(Resolver* r, Node* e)
+ 2248| {
+ 2249|     r.expr_depth = r.expr_depth + 1;
+ 2250|     if (r.expr_depth > MAX_EXPR_DEPTH)
+ 2251|     {
+ 2252|         if (!r.depth_reported)
+ 2253|         {
+ 2254|             r.diags.error(pfront_core::Phase.PH_RESOLVE, 1002,
+ 2255|                           e == null ? 0 : e.line, e == null ? 0 : e.col,
+ 2256|                           "expression nests too deeply to resolve", r.cur_file);
+
+===== pfront/pfront_resolve.c3:2533
+ 2526|                         for (usz fi = 1; fi < e.child_count; fi++)
+ 2527|                         {
+ 2528|                             r.resolve_expr(e.children[fi]);
+ 2529|                         }
+ 2530|                         break;
+ 2531|                     }
+ 2532|                     r.unresolved_count = r.unresolved_count + 1;
+ 2533|                     r.diags.error(pfront_core::Phase.PH_RESOLVE, 3006, e.line, e.col,
+ 2534|                                   "unknown struct type in literal", r.cur_file);
+ 2535|                 }
+
+===== pfront/pfront_resolve.c3:2731
+ 2724|                 // A non-generic callee given explicit type arguments accepts
+ 2725|                 // them as redundant annotation and drops them (the ledger's
+ 2726|                 // B03 repro declares `pairify : (i64, i64) -> (i64, i64)`
+ 2727|                 // and calls `pairify<i64>(...)` expecting it to run).
+ 2728|                 if (ntp != ng && !(ntp == 0 && ng > 0))
+ 2729|                 {
+ 2730|                     r.unresolved_count = r.unresolved_count + 1;
+ 2731|                     r.diags.error(pfront_core::Phase.PH_RESOLVE, 3040, e.line, e.col,
+ 2732|                                   ng > ntp ? "too many type arguments for this generic function"
+ 2733|                                            : "too few type arguments for this generic function",
+
+===== pfront/pfront_resolve.c3:2793
+ 2786|         case N_DECL_FN:
+ 2787|             r.resolve_fn(s);
+ 2788|         case N_STMT_BREAK:
+ 2789|         case N_STMT_CONTINUE:
+ 2790|         {
+ 2791|             if (r.loop_depth == 0)
+ 2792|             {
+ 2793|                 r.diags.error(pfront_core::Phase.PH_RESOLVE, 3007, s.line, s.col,
+ 2794|                               "break/continue used outside a loop", r.cur_file);
+ 2795|             }
+
+===== pfront/pfront_sema.c3:919
+  912|     usz payloads = 0;
+  913|     for (usz i = 0; i < variant.child_count; i++)
+  914|     {
+  915|         if (variant.children[i] != null) { payloads = payloads + 1; }
+  916|     }
+  917|     usz binders = pat.child_count > 0 ? pat.child_count - 1 : 0;
+  918|     if (binders == payloads) { return; }
+  919|     a.diags.error(pfront_core::Phase.PH_RESOLVE, 3354, pat.line, pat.col,
+  920|                   binders > payloads
+  921|                     ? "variant pattern has more binders than the variant has payloads (the repr holds one payload cell)"
+
+===== pfront/pfront_sema.c3:1006
+  999|             bool is_global = (a.fn_root != null && !arm_subtree_contains(a.fn_root, root.resolved, 0));
+ 1000|             // Only a write whose value is still wanted AFTER the handle is
+ 1001|             // lost. If every remaining use sits inside the handler, the arms
+ 1002|             // see the write and nothing outside can tell the difference.
+ 1003|             bool escapes = a.fn_root != null && sym_used_outside(a.fn_root, handle, root.resolved, 0);
+ 1004|             if (!is_global && escapes)
+ 1005|             {
+ 1006|                 a.diags.error(pfront_core::Phase.PH_RESOLVE, 3360, n.line, n.col,
+ 1007|                               "effect handler arm assigns an outer local: handler frames do not persist outer state (the write is dropped between performs) -- accumulate through the resume value or the computation's dataflow",
+ 1008|                               a.file);
+
+===== pfront/pfront_sema.c3:1538
+ 1531|     {
+ 1532|         Node* arr_len = n.children[1];
+ 1533|         ConstValue v = c.eval(arr_len, 0);
+ 1534|         if (v.status == ConstStatus.CONST_OK)
+ 1535|         {
+ 1536|             if (v.ival < 0)
+ 1537|             {
+ 1538|                 c.diags.error(pfront_core::Phase.PH_RESOLVE, 3030, arr_len.line, arr_len.col,
+ 1539|                               "array length must not be negative", c.file);
+ 1540|             }
+
+===== pfront/pfront_sema.c3:1550
+ 1543|                 arr_len.p.ival = (ulong)v.ival;
+ 1544|                 arr_len.flags = arr_len.flags | pfront_core::NF_TYPED;
+ 1545|                 c.folded_ok = c.folded_ok + 1;
+ 1546|             }
+ 1547|         }
+ 1548|         else if (v.status == ConstStatus.CONST_OVERFLOW)
+ 1549|         {
+ 1550|             c.diags.error(pfront_core::Phase.PH_RESOLVE, 3031, arr_len.line, arr_len.col,
+ 1551|                           "array length overflows a 64-bit integer", c.file);
+ 1552|         }
+
+===== pfront/pfront_sema.c3:1555
+ 1548|         else if (v.status == ConstStatus.CONST_OVERFLOW)
+ 1549|         {
+ 1550|             c.diags.error(pfront_core::Phase.PH_RESOLVE, 3031, arr_len.line, arr_len.col,
+ 1551|                           "array length overflows a 64-bit integer", c.file);
+ 1552|         }
+ 1553|         else if (v.status == ConstStatus.CONST_DIV_ZERO)
+ 1554|         {
+ 1555|             c.diags.error(pfront_core::Phase.PH_RESOLVE, 3032, arr_len.line, arr_len.col,
+ 1556|                           "division by zero in array length", c.file);
+ 1557|         }
+
+===== pfront/pfront_sema.c3:1574
+ 1567|             if (v.status == ConstStatus.CONST_OK)
+ 1568|             {
+ 1569|                 n.p.ival = (ulong)v.ival;
+ 1570|                 c.folded_ok = c.folded_ok + 1;
+ 1571|             }
+ 1572|             else
+ 1573|             {
+ 1574|                 c.diags.error(pfront_core::Phase.PH_RESOLVE, 3033, d.line, d.col,
+ 1575|                               "enum discriminant is not a constant expression", c.file);
+ 1576|             }
+
+===== pfront/pfront_sema.c3:1597
+ 1590|         ConstValue a = c.eval(n.child(0), 0);
+ 1591|         if (a.status == ConstStatus.CONST_OK && !a.is_float)
+ 1592|         {
+ 1593|             ConstValue b = c.eval(n.child(1), 0);
+ 1594|             if (b.status == ConstStatus.CONST_OK && !b.is_float && b.ival == 0 && !c.divz_reported(n))
+ 1595|             {
+ 1596|                 c.div_zero = c.div_zero + 1;
+ 1597|                 c.diags.error(pfront_core::Phase.PH_RESOLVE, 3034, n.child(1).line, n.child(1).col,
+ 1598|                               "division by zero in constant expression", c.file);
+ 1599|             }
+
+===== pfront/pfront_sema.c3:1612
+ 1605|         for (usz i = 0; i < n.child_count; i++)
+ 1606|         {
+ 1607|             Node* d = n.children[i];
+ 1608|             if (d == null || !pfront_core::is_expr(d.kind)) { continue; }
+ 1609|             ConstValue v = c.eval(d, 0);
+ 1610|             if (v.status == ConstStatus.CONST_OVERFLOW)
+ 1611|             {
+ 1612|                 c.diags.error(pfront_core::Phase.PH_RESOLVE, 3034, d.line, d.col,
+ 1613|                               "constant expression overflows", c.file);
+ 1614|             }
+
+===== pfront/pfront_sema.c3:1617
+ 1610|             if (v.status == ConstStatus.CONST_OVERFLOW)
+ 1611|             {
+ 1612|                 c.diags.error(pfront_core::Phase.PH_RESOLVE, 3034, d.line, d.col,
+ 1613|                               "constant expression overflows", c.file);
+ 1614|             }
+ 1615|             else if (v.status == ConstStatus.CONST_DIV_ZERO)
+ 1616|             {
+ 1617|                 c.diags.error(pfront_core::Phase.PH_RESOLVE, 3032, d.line, d.col,
+ 1618|                               "division by zero in constant expression", c.file);
+ 1619|             }
+
+===== pfront/pfront_sema.c3:1622
+ 1615|             else if (v.status == ConstStatus.CONST_DIV_ZERO)
+ 1616|             {
+ 1617|                 c.diags.error(pfront_core::Phase.PH_RESOLVE, 3032, d.line, d.col,
+ 1618|                               "division by zero in constant expression", c.file);
+ 1619|             }
+ 1620|             else if (v.status == ConstStatus.CONST_BAD_SHIFT)
+ 1621|             {
+ 1622|                 c.diags.error(pfront_core::Phase.PH_RESOLVE, 3035, d.line, d.col,
+ 1623|                               "shift amount out of range (must be 0..63)", c.file);
+ 1624|             }
+
+===== pfront/pfront_source.c3:508
+  501|     printf("\n");
+  502| }
+  503| 
+  504| fn void Renderer.render(Renderer* r, pfront_core::Diag* d, Span sp)
+  505| {
+  506|     // Errors are never hidden by the warning cap: a late error (for example E3800,
+  507|     // which takes a warning's slot when the diagnostic buffer is full) must print.
+  508|     if (r.rendered >= r.max_render && d.sev != pfront_core::Severity.SEV_ERROR)
+  509|     {
+  510|         r.suppressed = r.suppressed + 1;
+
+===== pfront/pfront_source.c3:516
+  509|     {
+  510|         r.suppressed = r.suppressed + 1;
+  511|         return;
+  512|     }
+  513|     r.rendered = r.rendered + 1;
+  514| 
+  515|     char* sev = pfront_core::sev_name(d.sev);
+  516|     char prefix = d.sev == pfront_core::Severity.SEV_ERROR ? 'E' : 'W';
+  517|     if (d.sev == pfront_core::Severity.SEV_NOTE) { prefix = 'N'; }
+  518| 
+
+===== pfront/theory_bidi.c3:764
+  757|     char[128] be;
+  758|     usz pe = 0;
+  759|     usz pg = 0;
+  760|     be[0] = 0;
+  761|     bc.mismatch_buf[0] = 0;
+  762|     bc.store.write(expected, &be[0], 128, &pe, 0);
+  763|     bc.store.write(got, &bc.mismatch_buf[0], 128, &pg, 0);
+  764|     bc.diags.add(pfront_core::Severity.SEV_ERROR, pfront_core::Phase.PH_RESOLVE,
+  765|                  3301, at.line, at.col, "modal type mismatch",
+  766|                  &bc.mismatch_buf[0], bc.file);
+
+===== pfront/theory_check.c3:906
+  899|     // (Before this, `report` printed the failure counts and exit stayed 0.)
+  900|     if (tp.reclat != null)
+  901|     {
+  902|         usz rec_bad = tp.reclat.n_cert_errors + tp.reclat.n_formula_validation_errors
+  903|                       + tp.reclat.n_type_law_errors;
+  904|         if (rec_bad > 0)
+  905|         {
+  906|             tp.diags.add(pfront_core::Severity.SEV_ERROR, pfront_core::Phase.PH_RESOLVE, 4274,
+  907|                          root.line, root.col,
+  908|                          "record certificate failed: the lattice did not verify its own laws",
+
+===== pfront/theory_cmtt.c3:465
+  458|             }
+  459|         }
+  460|     }
+  461| 
+  462|     if (inner_level.base > CMTT_MAX_LEVEL)
+  463|     {
+  464|         jc.level_errors = jc.level_errors + 1;
+  465|         jc.diags.error(pfront_core::Phase.PH_RESOLVE, 3250, quote.line, quote.col,
+  466|                        "stage level exceeds the maximum nesting depth", jc.file);
+  467|         return modal_error();
+
+===== pfront/theory_eclass.c3:175
+  168|     if (g.diags == null || g.an_reported) { return; }
+  169|     g.an_reported = true;
+  170|     char* msg = (char*)g.arena.alloc(200, 1);
+  171|     if (msg == null) { return; }
+  172|     snprintf(msg, 200, "rewrite rules equate the distinct constants %ld and %ld: the rule set is unsound, result left unrewritten", a, b);
+  173|     int line = g.site != null ? g.site.line : 0;
+  174|     int col = g.site != null ? g.site.col : 0;
+  175|     if (g.strict) { g.diags.error(pfront_core::Phase.PH_RESOLVE, 4034, line, col, msg, g.file); }
+  176|     else { g.diags.warn(pfront_core::Phase.PH_RESOLVE, 4034, line, col, msg, g.file); }
+  177| }
+
+===== pfront/theory_gate.c3:278
+  271|         /*
+  272|          Promote in place. The message, its span and its code are untouched:
+  273|          this is a change of what the finding MEANS for the build, not of what
+  274|          it says. An allow-list keyed on W4160 keeps matching, and a fixture
+  275|          that asserts the wording keeps passing -- only the severity letter and
+  276|          the summary counters move, together.
+  277|         */
+  278|         d.sev = pfront_core::Severity.SEV_ERROR;
+  279|         bag.warning_count = bag.warning_count - 1;
+  280|         bag.error_count = bag.error_count + 1;
+
+===== pfront/theory_irdl.c3:921
+  914| 
+  915| fn void DialectTable.register_one_lowering(DialectTable* dt, Node* rule)
+  916| {
+  917|     Node* head = rule.child_count > 0 ? rule.children[0] : null;
+  918|     if (head == null || head.kind != Nk.N_MODULE_PATH || head.child_count != 2)
+  919|     {
+  920|         dt.rules_rejected = dt.rules_rejected + 1;
+  921|         dt.diags.error(pfront_core::Phase.PH_RESOLVE, 3413, rule.line, rule.col,
+  922|                        "irdl rule head must be `Dialect.opcode`", dt.file);
+  923|         return;
+
+===== pfront/theory_irdl.c3:931
+  924|     }
+  925|     uint dn = head.children[0].name_id;
+  926|     uint on = head.children[1].name_id;
+  927|     int did = dt.find_dialect(dn);
+  928|     if (did < 0)
+  929|     {
+  930|         dt.rules_rejected = dt.rules_rejected + 1;
+  931|         dt.diags.error(pfront_core::Phase.PH_RESOLVE, 3413, rule.line, rule.col,
+  932|                        "unknown dialect in irdl rule: this dialect is not declared", dt.file);
+  933|         return;
+
+===== pfront/theory_irdl.c3:939
+  932|                        "unknown dialect in irdl rule: this dialect is not declared", dt.file);
+  933|         return;
+  934|     }
+  935|     int oid = dt.find_opcode(did, on);
+  936|     if (oid < 0)
+  937|     {
+  938|         dt.rules_rejected = dt.rules_rejected + 1;
+  939|         dt.diags.error(pfront_core::Phase.PH_RESOLVE, 3413, rule.line, rule.col,
+  940|                        "unknown opcode in irdl rule: this opcode is not declared in its dialect", dt.file);
+  941|         return;
+
+===== pfront/theory_irdl.c3:968
+  961|     else if (rule.child_count == 2)
+  962|     {
+  963|         action = rule.children[1];      // nullary opcode: `D.op ↦ action`
+  964|     }
+  965|     if (action == null)
+  966|     {
+  967|         dt.rules_rejected = dt.rules_rejected + 1;
+  968|         dt.diags.error(pfront_core::Phase.PH_RESOLVE, 3415, rule.line, rule.col,
+  969|                        "irdl rule has no `↦ action` template", dt.file);
+  970|         return;
+
+===== pfront/theory_irdl.c3:985
+  978|         if (binder_is_rest(b))
+  979|         {
+  980|             // `..rest` binds every operand after the named ones. It must be
+  981|             // the LAST binder: anything after it could never match.
+  982|             if (i != arity - 1)
+  983|             {
+  984|                 dt.rules_rejected = dt.rules_rejected + 1;
+  985|                 dt.diags.error(pfront_core::Phase.PH_RESOLVE, 3426, rule.line, rule.col,
+  986|                                "a `..rest` operand must be the last operand of an irdl rule", dt.file);
+  987|                 return;
+
+===== pfront/theory_irdl.c3:996
+  989|             variadic_rule = true;
+  990|             rest_idx = (int)i;
+  991|             continue;
+  992|         }
+  993|         if (!binder_is_name(b) && !binder_is_wild(b) && !binder_is_literal(b))
+  994|         {
+  995|             dt.rules_rejected = dt.rules_rejected + 1;
+  996|             dt.diags.error(pfront_core::Phase.PH_RESOLVE, 3414, rule.line, rule.col,
+  997|                            "irdl operand must be a name, `_`, or an integer/bool/char literal", dt.file);
+  998|             return;
+
+===== pfront/theory_irdl.c3:1006
+  999|         }
+ 1000|         for (usz j = 0; j < i; j++)
+ 1001|         {
+ 1002|             Node* c = binds.children[j];
+ 1003|             if (binder_is_name(b) && binder_is_name(c) && b.name_id == c.name_id)
+ 1004|             {
+ 1005|                 dt.rules_rejected = dt.rules_rejected + 1;
+ 1006|                 dt.diags.error(pfront_core::Phase.PH_RESOLVE, 3414, rule.line, rule.col,
+ 1007|                                "irdl rule binds the same operand name twice", dt.file);
+ 1008|                 return;
+
+===== pfront/theory_irdl.c3:1015
+ 1008|                 return;
+ 1009|             }
+ 1010|         }
+ 1011|     }
+ 1012|     if (!template_construct_ok(action, 0))
+ 1013|     {
+ 1014|         dt.rules_rejected = dt.rules_rejected + 1;
+ 1015|         dt.diags.error(pfront_core::Phase.PH_RESOLVE, 3415, rule.line, rule.col,
+ 1016|                        "irdl template uses a construct outside the substitutable fragment (names, literals, arithmetic, calls)",
+ 1017|                        dt.file);
+
+===== pfront/theory_irdl.c3:1029
+ 1022|     // does not define.
+ 1023|     if (variadic_rule && binds != null && binds.children[rest_idx] != null)
+ 1024|     {
+ 1025|         uint rest_name = binds.children[rest_idx].name_id;
+ 1026|         if (rest_name != 0 && !template_rest_ok(action, rest_name, 0))
+ 1027|         {
+ 1028|             dt.rules_rejected = dt.rules_rejected + 1;
+ 1029|             dt.diags.error(pfront_core::Phase.PH_RESOLVE, 3427, rule.line, rule.col,
+ 1030|                            "a `..rest` operand binds only as a call argument: write `f(a, rest)`, not `rest` alone or in a nested value",
+ 1031|                            dt.file);
+
+===== pfront/theory_irdl.c3:1044
+ 1037|     // a guard that stays undecided never fires, so an undecidable-by-shape
+ 1038|     // fragment is rejected here rather than silently dead.
+ 1039|     if (guard != null)
+ 1040|     {
+ 1041|         if (binds == null)
+ 1042|         {
+ 1043|             dt.rules_rejected = dt.rules_rejected + 1;
+ 1044|             dt.diags.error(pfront_core::Phase.PH_RESOLVE, 3424, rule.line, rule.col,
+ 1045|                            "a guard needs operands to decide over: write `D.op [x, y], guard ↦ action`", dt.file);
+ 1046|             return;
+
+===== pfront/theory_irdl.c3:1051
+ 1044|             dt.diags.error(pfront_core::Phase.PH_RESOLVE, 3424, rule.line, rule.col,
+ 1045|                            "a guard needs operands to decide over: write `D.op [x, y], guard ↦ action`", dt.file);
+ 1046|             return;
+ 1047|         }
+ 1048|         if (!guard_construct_ok(guard, 0))
+ 1049|         {
+ 1050|             dt.rules_rejected = dt.rules_rejected + 1;
+ 1051|             dt.diags.error(pfront_core::Phase.PH_RESOLVE, 3424, rule.line, rule.col,
+ 1052|                            "irdl guard uses a construct that cannot be statically decided (allowed: operand names, literals, comparisons, arithmetic, !, &&, ||)",
+ 1053|                            dt.file);
+
+===== pfront/theory_irdl.c3:1059
+ 1052|                            "irdl guard uses a construct that cannot be statically decided (allowed: operand names, literals, comparisons, arithmetic, !, &&, ||)",
+ 1053|                            dt.file);
+ 1054|             return;
+ 1055|         }
+ 1056|         if (!guard_names_ok(guard, binds, 0))
+ 1057|         {
+ 1058|             dt.rules_rejected = dt.rules_rejected + 1;
+ 1059|             dt.diags.error(pfront_core::Phase.PH_RESOLVE, 3424, rule.line, rule.col,
+ 1060|                            "irdl guard names something that is not an operand of this rule", dt.file);
+ 1061|             return;
+
+===== pfront/theory_irdl.c3:1080
+ 1073|         dt.diags.warn(pfront_core::Phase.PH_RESOLVE, 3419, rule.line, rule.col,
+ 1074|                       "irdl template calls `emit_asm`, which has no native implementation here: uses of this opcode will be rejected",
+ 1075|                       dt.file);
+ 1076|     }
+ 1077|     else if (!dt.free_names_declared(action, binds == null ? dt.empty_binds() : binds, 0))
+ 1078|     {
+ 1079|         dt.rules_rejected = dt.rules_rejected + 1;
+ 1080|         dt.diags.error(pfront_core::Phase.PH_RESOLVE, 3420, rule.line, rule.col,
+ 1081|                        "irdl template names something that is neither an operand nor a top-level declaration of this module",
+ 1082|                        dt.file);
+
+===== pfront/theory_irdl.c3:1092
+ 1085|     Opcode* op = &dt.opcodes[oid];
+ 1086|     // An exact rule must agree with earlier EXACT rules; a variadic rule
+ 1087|     // promises a minimum and coexists with exact rules (per-use validation
+ 1088|     // picks whichever rule the operand count satisfies).
+ 1089|     if (!variadic_rule && op.arity_known && op.arity != arity)
+ 1090|     {
+ 1091|         dt.rules_rejected = dt.rules_rejected + 1;
+ 1092|         dt.diags.error(pfront_core::Phase.PH_RESOLVE, 3416, rule.line, rule.col,
+ 1093|                        "irdl rule operand count differs from this opcode's earlier rules", dt.file);
+ 1094|         return;
+
+===== pfront/theory_irdl.c3:1099
+ 1092|         dt.diags.error(pfront_core::Phase.PH_RESOLVE, 3416, rule.line, rule.col,
+ 1093|                        "irdl rule operand count differs from this opcode's earlier rules", dt.file);
+ 1094|         return;
+ 1095|     }
+ 1096|     if (!dt.add_lowering(dn, on, binds == null ? dt.empty_binds() : binds, action, guard, variadic_rule))
+ 1097|     {
+ 1098|         dt.rules_rejected = dt.rules_rejected + 1;
+ 1099|         dt.diags.error(pfront_core::Phase.PH_RESOLVE, 3416, rule.line, rule.col,
+ 1100|                        "too many irdl rules for this opcode", dt.file);
+ 1101|         return;
+
+===== pfront/theory_irdl.c3:1130
+ 1123|         if (did >= 0)
+ 1124|         {
+ 1125|             dt.uses_validated = dt.uses_validated + 1;
+ 1126|             int oid = dt.find_opcode(did, on);
+ 1127|             if (oid < 0)
+ 1128|             {
+ 1129|                 dt.unknown_opcode = dt.unknown_opcode + 1;
+ 1130|                 dt.diags.error(pfront_core::Phase.PH_RESOLVE, 3210, n.line, n.col,
+ 1131|                                "unknown opcode in this dialect", dt.file);
+ 1132|             }
+
+===== pfront/theory_irdl.c3:1157
+ 1150|                         LowerRule* rr = &op.rules[ri];
+ 1151|                         ok_arity = rr.variadic ? argc >= rr.arity : argc == rr.arity;
+ 1152|                     }
+ 1153|                 }
+ 1154|                 if (!ok_arity)
+ 1155|                 {
+ 1156|                     dt.arity_mismatch = dt.arity_mismatch + 1;
+ 1157|                     dt.diags.error(pfront_core::Phase.PH_RESOLVE, 3211, n.line, n.col,
+ 1158|                                    "wrong number of operands for this dialect opcode",
+ 1159|                                    dt.file);
+
+===== pfront/theory_irdl.c3:1257
+ 1250|         {
+ 1251|             Subst s;
+ 1252|             LowerRule* r = null;
+ 1253|             int st = dt.try_rule(&dt.opcodes[oid], n, &s, &r);
+ 1254|             dt.unlowered = dt.unlowered + 1;
+ 1255|             if (st == 0)
+ 1256|             {
+ 1257|                 dt.diags.error(pfront_core::Phase.PH_RESOLVE, 3412, n.line, n.col,
+ 1258|                                "dialect opcode has no lowering rule for these operands, so it has no executable meaning",
+ 1259|                                dt.file);
+
+===== pfront/theory_irdl.c3:1263
+ 1256|             {
+ 1257|                 dt.diags.error(pfront_core::Phase.PH_RESOLVE, 3412, n.line, n.col,
+ 1258|                                "dialect opcode has no lowering rule for these operands, so it has no executable meaning",
+ 1259|                                dt.file);
+ 1260|             }
+ 1261|             else if (st == 3)
+ 1262|             {
+ 1263|                 dt.diags.error(pfront_core::Phase.PH_RESOLVE, 3419, n.line, n.col,
+ 1264|                                "this dialect opcode lowers to `emit_asm`, which has no native implementation here",
+ 1265|                                dt.file);
+
+===== pfront/theory_irdl.c3:1269
+ 1262|             {
+ 1263|                 dt.diags.error(pfront_core::Phase.PH_RESOLVE, 3419, n.line, n.col,
+ 1264|                                "this dialect opcode lowers to `emit_asm`, which has no native implementation here",
+ 1265|                                dt.file);
+ 1266|             }
+ 1267|             else if (st == 4)
+ 1268|             {
+ 1269|                 dt.diags.error(pfront_core::Phase.PH_RESOLVE, 3421, n.line, n.col,
+ 1270|                                "a name in the lowering template is shadowed by a local binder at this use",
+ 1271|                                dt.file);
+
+===== pfront/theory_irdl.c3:1276
+ 1269|                 dt.diags.error(pfront_core::Phase.PH_RESOLVE, 3421, n.line, n.col,
+ 1270|                                "a name in the lowering template is shadowed by a local binder at this use",
+ 1271|                                dt.file);
+ 1272|             }
+ 1273|             else if (st == 2)
+ 1274|             {
+ 1275|                 dt.guard_blocked = dt.guard_blocked + 1;
+ 1276|                 dt.diags.error(pfront_core::Phase.PH_RESOLVE, 3417, n.line, n.col,
+ 1277|                                "dialect lowering would duplicate, drop or reorder an operand with effects; bind it to a name first",
+ 1278|                                dt.file);
+
+===== pfront/theory_irdl.c3:1283
+ 1276|                 dt.diags.error(pfront_core::Phase.PH_RESOLVE, 3417, n.line, n.col,
+ 1277|                                "dialect lowering would duplicate, drop or reorder an operand with effects; bind it to a name first",
+ 1278|                                dt.file);
+ 1279|             }
+ 1280|             else if (st == 5)
+ 1281|             {
+ 1282|                 dt.guard_no_fire = dt.guard_no_fire + 1;
+ 1283|                 dt.diags.error(pfront_core::Phase.PH_RESOLVE, 3423, n.line, n.col,
+ 1284|                                "no irdl rule fired for this use: the rule(s) matching these operands have guards that decided false or could not be decided (a guard decides only on literal operands)",
+ 1285|                                dt.file);
+
+===== pfront/theory_irdl.c3:1289
+ 1282|                 dt.guard_no_fire = dt.guard_no_fire + 1;
+ 1283|                 dt.diags.error(pfront_core::Phase.PH_RESOLVE, 3423, n.line, n.col,
+ 1284|                                "no irdl rule fired for this use: the rule(s) matching these operands have guards that decided false or could not be decided (a guard decides only on literal operands)",
+ 1285|                                dt.file);
+ 1286|             }
+ 1287|             else
+ 1288|             {
+ 1289|                 dt.diags.error(pfront_core::Phase.PH_RESOLVE, 3418, n.line, n.col,
+ 1290|                                "dialect lowering did not reach a fixpoint within its fuel/depth limit",
+ 1291|                                dt.file);
+
+===== pfront/theory_irdlverify.c3:557
+  550|     {
+  551|         int id = v.ssa.define(n.name_id, block, n);
+  552|         if (id >= 0 && v.ssa.values[id].def_count > 1)
+  553|         {
+  554|             v.ssa_violations = v.ssa_violations + 1;
+  555|             if (v.strict)
+  556|             {
+  557|                 v.diags.error(pfront_core::Phase.PH_RESOLVE, 3310, n.line, n.col,
+  558|                               "value is assigned more than once (SSA form required)",
+  559|                               v.file);
+
+===== pfront/theory_irdlverify.c3:613
+  606|             if (a == null || first == null) { continue; }
+  607|             if (a.type_ann != null && first.type_ann != null
+  608|                 && !theory_term::term_eq(a.type_ann, first.type_ann, 0))
+  609|             {
+  610|                 v.type_mismatches = v.type_mismatches + 1;
+  611|                 if (v.strict)
+  612|                 {
+  613|                     v.diags.error(pfront_core::Phase.PH_RESOLVE, 3312, a.line, a.col,
+  614|                                   "operands of this opcode must share one type", v.file);
+  615|                 }
+
+===== pfront/theory_irdlverify.c3:633
+  626|             if (a == null) { continue; }
+  627|             if ((a.effects & pfront_core::EFF_IO) != 0
+  628|              || (a.effects & pfront_core::EFF_ALLOC) != 0)
+  629|             {
+  630|                 v.purity_violations = v.purity_violations + 1;
+  631|                 if (v.strict)
+  632|                 {
+  633|                     v.diags.error(pfront_core::Phase.PH_RESOLVE, 3313, a.line, a.col,
+  634|                                   "effectful operand passed to a Pure opcode", v.file);
+  635|                 }
+
+===== pfront/theory_msp.c3:350
+  343|                 return;
+  344|             }
+  345| 
+  346|             int next = sc.lattice.current_stage + 1;
+  347|             if (next > MSP_MAX_STAGE)
+  348|             {
+  349|                 sc.stage_overflow = sc.stage_overflow + 1;
+  350|                 sc.diags.error(pfront_core::Phase.PH_RESOLVE, 3200, n.line, n.col,
+  351|                                "quotation nesting exceeds the maximum stage level",
+  352|                                sc.file);
+
+===== pfront/theory_rwsite.c3:261
+  254|     {
+  255|         char* msg = (char*)w.arena.alloc(768, 1);
+  256|         if (msg != null)
+  257|         {
+  258|             snprintf(msg, 768,
+  259|                      "rewrite rules are not confluent: critical pair `%s` has two distinct normal forms, so the result of `|>` depends on rule order",
+  260|                      rs.first_cp_text);
+  261|             if (w.strict) { w.diags.error(ph, 4031, rs.first_cp_line, rs.first_cp_col, msg, w.file); }
+  262|             else          { w.diags.warn(ph, 4031, rs.first_cp_line, rs.first_cp_col, msg, w.file); }
+  263|         }
+
+===== pfront/theory_stratified.c3:636
+  629|                          sc.name(t.name), sc.name(sc.decls[ed.to].name));
+  630|             }
+  631|             else
+  632|             {
+  633|                 snprintf(m, 512, "type alias `%s` is defined in terms of itself: an alias is transparent, so this expands forever — make it a struct or newtype",
+  634|                          sc.name(t.name));
+  635|             }
+  636|             sc.diags.add(pfront_core::Severity.SEV_ERROR, pfront_core::Phase.PH_RESOLVE, 4240, d.line, d.col, m, null, sc.file);
+  637|             sc.n_e4240 = sc.n_e4240 + 1;
+  638|             continue;
+
+===== pfront/theory_stratified.c3:670
+  663|                 }
+  664|             }
+  665|             char* m = sc.msgbuf();
+  666|             snprintf(m, 512, "non-regular recursive type: `%s` refers to itself at a larger instance here, so every instantiation needs a fresh one — monomorphisation cannot terminate on it (use an indirection with a non-growing argument, or a dynamic representation)",
+  667|                      sc.name(t.name));
+  668|             // Rejected by default (Phase 2): monomorphisation runs on generic
+  669|             // families, and this one has no finite set of instances.
+  670|             sc.diags.add(pfront_core::Severity.SEV_ERROR, pfront_core::Phase.PH_RESOLVE, 4243, inst != null ? inst.line : d.line, inst != null ? inst.col : d.col, m, null, sc.file);
+  671|             sc.n_w4243 = sc.n_w4243 + 1;
+  672|         }
+
+===== pfront/theory_symexe.c3:788
+  781| 
+  782| fn void SymState.emit(SymState* s, int sev, int code, Node* at, char* msg)
+  783| {
+  784|     if (s.diags == null || at == null) { return; }
+  785|     if (s.diags_emitted >= SX_MAX_DIAGS) { return; }
+  786|     s.diags_emitted = s.diags_emitted + 1;
+  787|     pfront_core::Phase ph = pfront_core::Phase.PH_RESOLVE;
+  788|     if (sev == 2)      { if (s.strict) { s.diags.error(ph, code, at.line, at.col, msg, s.file); } else { s.diags.warn(ph, code, at.line, at.col, msg, s.file); } }
+  789|     else               { s.diags.note(ph, code, at.line, at.col, msg, s.file); }
+  790| }
+
+===== pfront/theory_verify.c3:134
+  127|     f.invariant = invariant;
+  128|     f.detail = detail;
+  129|     f.line = at == null ? 0 : at.line;
+  130|     f.col = at == null ? 0 : at.col;
+  131|     v.finding_count = v.finding_count + 1;
+  132|     if (v.report_all)
+  133|     {
+  134|         v.diags.error(pfront_core::Phase.PH_RESOLVE, 3270,
+  135|                       f.line, f.col, detail, v.file);
+  136|     }
+
