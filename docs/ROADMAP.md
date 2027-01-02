@@ -1050,8 +1050,15 @@ make test-pfront C3C=$HOME/.cache/c3tool/c3c086 C3C_LIB=$HOME/c3lib086
 3. **Grammar growth.** Phase 3 deliberately does *not* add constructs. If new
    constructs are wanted (an error model, `defer`, richer patterns), that is a
    separate design track and should be specified before it is coded.
-4. **Backend boundary.** `.lair → .ll` versus rewriting LLVM in Pride stays
-   with the owner and is out of scope here.
+4. **Backend boundary.** *Answered (owner, 2026-01-02): neither — the
+   backend is Pride's own code walking the verified in-memory model, calling
+   the LLVM C API of the substrate LLVM (23.1.8) directly, publishing LLVM
+   bitcode; the textual `.ll` emitter and the `.lair → .ll` framing are
+   retired. First slice: `pfrontc --emit-bc` (pfront/pear_ir/air4_llvm.c3);
+   the gate is real LLVM tools only (`opt -verify-each`, `llvm-dis` —
+   tests/pfront/air4/llvm.py), full corpus, nothing that LLVM refuses ships.
+   No other transpilation middle layers; gcc/clang are not in Pride's
+   pipeline; LLVM is substrate, not backend.*
 
 ---
 

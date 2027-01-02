@@ -72,9 +72,9 @@ fn bool ty_is_signed(AirTyp* t)
 }
 
 // `usz`/`isz` are as wide as a pointer of the target (docs/specs/AIR3.md
-// "Target"): 64 unless `emit-ll --target=` names a 32-bit triple. This is the one
-// piece of target state in the AIR layer, and it is here rather than in a backend
-// because the ANSWER is a property of the module's own triple.
+// "Target"): 64 unless the module's own triple names a 32-bit target. This
+// is the one piece of target state in the AIR layer, and it is here rather
+// than in a backend because the ANSWER is a property of the module's triple.
 int g_ptr_bits = 64;
 char* g_triple = null;
 

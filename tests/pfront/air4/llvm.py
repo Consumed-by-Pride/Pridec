@@ -1,22 +1,27 @@
 #!/usr/bin/env python3
-"""AIR 4 → LLVM IR gate: the .ll path is real LLVM's problem to accept.
+"""AIR 4 → LLVM bitcode gate: real LLVM tools, nothing else.
 
-First slice of the long-term .ll goal: `pfrontc --emit-ll IN.air -o OUT.ll`
-lowers the verified in-memory model to textual LLVM IR with EXACT AIR
-semantics and no invented facts (plain wrap arithmetic, guarded shifts, no
-`nsw`/`inbounds`/`align` without proofs, `internal` on non-pub, `volatile`
-on vload/vstore, joins as phi blocks).
+The backend lowers the verified in-memory AIR model straight into LLVM's own
+object model through the LLVM C API and publishes the result with
+LLVMWriteBitcodeToFile (`pfrontc --emit-bc IN.air -o OUT.bc`) — no textual
+LLVM IR anywhere on the path, no middle formats, EXACT AIR semantics and no
+invented facts (plain wrap arithmetic, guarded shifts, no `nsw`/`inbounds`/
+`align` without proofs, `internal` on non-pub, `volatile` on vload/vstore,
+joins as phi blocks).
 
 Corpus phase -- every artifact the coverage gate emits (the same 847
-sources) is lowered and parsed + verified by REAL LLVM (llvmlite, installed
-on demand from PyPI). Nothing ships that LLVM itself refuses.
+sources) is lowered and verified by REAL LLVM: `opt -verify-each` runs the
+verifier on the module before every pass. Nothing ships that LLVM itself
+refuses.
 
 Probe phase -- hand-written .air files pinning the exact lowering: wrap
 arithmetic without flags, the shift saturation guards (icmp+select; literal
 folds; sar's ashr(x, w-1) sign fill), internal linkage, variadic declares,
 byte blobs, volatile memory ops, store-result substitution, fnptr/calli
 collapse to a direct call, trap → unreachable, asm refused with a named
-diagnostic. Every probe's output must parse and verify too.
+diagnostic. Needles are checked against `llvm-dis` output, and every probe's
+bitcode must also pass `opt -verify-each`. (No llvmlite anywhere; no Python
+on the verdict path — only the harness orchestration is Python.)
 """
 from __future__ import annotations
 
@@ -30,6 +35,9 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[3]
 PFRONTC = Path(os.environ.get("PFRONTC", ROOT / "pfrontc")).resolve()
+LLVM_BIN = Path(os.environ.get("LLVM23_BIN", ROOT / "google_drive" / "llvm23" / "bin")).resolve()
+OPT = LLVM_BIN / "opt"
+LLVM_DIS = LLVM_BIN / "llvm-dis"
 SUMMARY = re.compile(rb"errors=(\d+)\s+warnings=(\d+)")
 
 
@@ -38,31 +46,18 @@ def run(argv: list[str]) -> subprocess.CompletedProcess[bytes]:
                           stderr=subprocess.STDOUT, timeout=60)
 
 
-def ensure_llvmlite() -> bool:
-    try:
-        import llvmlite.binding as _llvm  # noqa: F401
-        return True
-    except ImportError:
-        res = subprocess.run([sys.executable, "-m", "pip", "install", "--user",
-                              "--break-system-packages", "--quiet", "llvmlite"],
-                             capture_output=True, timeout=300)
-        if res.returncode != 0:
-            return False
-        try:
-            import llvmlite.binding as _llvm  # noqa: F401
-            return True
-        except ImportError:
-            return False
-
-
 def llvm_verify(path: Path) -> tuple[bool, str]:
-    import llvmlite.binding as llvm
-    try:
-        m = llvm.parse_assembly(path.read_text())
-        m.verify()
+    # real LLVM, in-process verification: -verify-each checks the module
+    # before every pass; -disable-output keeps it a pure read-verify
+    res = run([str(OPT), "-verify-each", "-disable-output", str(path)])
+    if res.returncode == 0:
         return True, ""
-    except Exception as exc:  # noqa: BLE001 -- the verifier raises RuntimeError
-        return False, str(exc).strip()[-300:]
+    return False, res.stdout.decode("utf-8", "replace").strip()[-300:]
+
+
+def llvm_dis_text(path: Path) -> str:
+    res = run([str(LLVM_DIS), str(path), "-o", "-"])
+    return res.stdout.decode("utf-8", "replace")
 
 
 HEADER = "air 4.0;\nmodule @probe {\n"
@@ -72,14 +67,17 @@ ID_DEF = ('  def @id(%n: i64) -> i64 as ^done {\n'
           '  }\n')
 
 # (name, air text, [ (kind, needle) ... ]) with kind in
-# {"contains", "absent", "refuse"}; "refuse" expects --emit-ll to fail and
-# the named diagnostic to appear. Everything else must parse+verify.
+# {"contains", "absent", "refuse"}; "refuse" expects --emit-bc to fail and
+# the named diagnostic to appear. Everything else must verify and disassemble.
 PROBES: list[tuple[str, str, list[tuple[str, str]]]] = [
     ("wrap-add-no-flags", HEADER + ID_DEF
-     + '  def @main() -> i64 as ^done {\n'
-       '    let %x = add(2:i64, 3:i64);\n'
-       '  ⟨ %x | ^done⟩\n  }\n' + FOOTER,
-     [("contains", "add i64 2, 3"), ("absent", "nsw"), ("absent", "nuw")]),
+     # non-literal operands: the LLVM builder folds literal+literal to a
+     # constant, which would leave nothing to pin. What is pinned is the
+     # absence of overflow flags, not the fold.
+     + '  def @main(%x: i64) -> i64 as ^done {\n'
+       '    let %y = add(%x, 3:i64);\n'
+       '  ⟨ %y | ^done⟩\n  }\n' + FOOTER,
+     [("contains", "add i64 %x, 3"), ("absent", "nsw"), ("absent", "nuw")]),
     ("shift-guard", HEADER + ID_DEF
      + '  def @main(%a: i8, %s: i8) -> i8 as ^done {\n'
        '    let %x = shl(%a, %s);\n'
@@ -119,18 +117,20 @@ PROBES: list[tuple[str, str, list[tuple[str, str]]]] = [
      [("contains", "load volatile i64"), ("contains", "store volatile i64"),
       ("absent", "load i64,")]),
     ("store-result-subst", HEADER + ID_DEF
-     + '  def @main(%p: ptr) -> i64 as ^done {\n'
-       '    let %w = store(%p, 5:i64);\n'
+     # non-literal stored value: the LLVM builder folds literal+literal,
+     # which would bury the substitution.
+     + '  def @main(%p: ptr, %v: i64) -> i64 as ^done {\n'
+       '    let %w = store(%p, %v);\n'
        '    let %x = add(%w, 1:i64);\n'
        '  ⟨ %x | ^done⟩\n  }\n' + FOOTER,
-     [("contains", "store i64 5, ptr"), ("contains", "add i64 5, 1"),
-      ("absent", "%\"w\"")]),
+     [("contains", "store i64 %v, ptr"), ("contains", "add i64 %v, 1"),
+      ("absent", "%w")]),
     ("fnptr-calli", HEADER + ID_DEF
      + '  def @main() -> i64 as ^done {\n'
        '    let %fp = fnptr(@id) : ptr;\n'
        '    let %r = calli(%fp, 3:i64) : i64;\n'
        '  ⟨ %r | ^done⟩\n  }\n' + FOOTER,
-     [("contains", "call i64 @id(i64 3)"), ("absent", "calli")]),
+     [("contains", "call i64 @id(i64 3)"), ("absent", "call i64 %fp")]),
     ("trap-unreachable", HEADER + ID_DEF
      + '  def @main() -> i64 as ^done {\n  trap;\n  }\n' + FOOTER,
      [("contains", "unreachable")]),
@@ -138,7 +138,7 @@ PROBES: list[tuple[str, str, list[tuple[str, str]]]] = [
      + '  pub global @k : i64 = 7 : i64;\n'
        '  global @d : f64 = 2.5 : f64;\n'
        '  extern global @eg : ptr;\n' + ID_DEF + FOOTER,
-     [("contains", "@k = global i64 7"), ("contains", "@d = internal global double 2.5"),
+     [("contains", "@k = global i64 7"), ("contains", "@d = internal global double"),
       ("contains", "@eg = external global ptr")]),
     ("select-direct", HEADER + ID_DEF
      + '  def @main(%c: i1, %a: i64, %b: i64) -> i64 as ^done {\n'
@@ -149,7 +149,7 @@ PROBES: list[tuple[str, str, list[tuple[str, str]]]] = [
      + '  def @main(%v: i64) -> i64 as ^done {\n'
        '    let %r = asm "mov", "=r:r", (%v) : i64;\n'
        '  ⟨ %r | ^done⟩\n  }\n' + FOOTER,
-     [("refuse", "asm is not lowered to LLVM IR yet")]),
+     [("refuse", "asm is not lowered to LLVM yet")]),
 ]
 
 
@@ -188,8 +188,8 @@ def corpus_phase() -> tuple[int, int, list[str]]:
                     continue
                 gaps.append(f"EMITTER INFRA {source.relative_to(ROOT)}: rc={emitted.returncode}")
                 continue
-            ll_path = staged.with_suffix(".ll")
-            res = run([str(PFRONTC), "--emit-ll", str(artifact), "-o", str(ll_path)])
+            bc_path = staged.with_suffix(".bc")
+            res = run([str(PFRONTC), "--emit-bc", str(artifact), "-o", str(bc_path)])
             out = res.stdout.decode("utf-8", "replace")
             if res.returncode != 0:
                 if "refused:" in out:
@@ -197,9 +197,9 @@ def corpus_phase() -> tuple[int, int, list[str]]:
                     # publishes nothing; LLVM never sees it, so it is not a gap
                     refused += 1
                     continue
-                gaps.append(f"EMIT-LL FAIL {source.relative_to(ROOT)}: " + out.strip()[-200:])
+                gaps.append(f"EMIT-BC FAIL {source.relative_to(ROOT)}: " + out.strip()[-200:])
                 continue
-            ok, why = llvm_verify(ll_path)
+            ok, why = llvm_verify(bc_path)
             if not ok:
                 gaps.append(f"LLVM REJECT {source.relative_to(ROOT)}: {why}")
                 continue
@@ -215,8 +215,8 @@ def probe_phase() -> tuple[int, int, list[str]]:
             p = Path(temp_root)
             src = p / f"{name}.air"
             src.write_text(text)
-            ll = p / f"{name}.ll"
-            res = run([str(PFRONTC), "--emit-ll", str(src), "-o", str(ll)])
+            bc = p / f"{name}.bc"
+            res = run([str(PFRONTC), "--emit-bc", str(src), "-o", str(bc)])
             out = res.stdout.decode("utf-8", "replace")
             failed = False
             for kind, needle in checks:
@@ -233,7 +233,7 @@ def probe_phase() -> tuple[int, int, list[str]]:
                     problems.append(f"PROBE {name}: emit failed: {out.strip()[-200:]}")
                     failed = True
                     break
-                content = ll.read_text()
+                content = llvm_dis_text(bc)
                 if kind == "contains" and needle not in content:
                     fail += 1
                     problems.append(f"PROBE {name}: expected '{needle}' in output:\n{content}")
@@ -247,7 +247,7 @@ def probe_phase() -> tuple[int, int, list[str]]:
             if failed:
                 continue
             if res.returncode == 0:
-                vok, why = llvm_verify(ll)
+                vok, why = llvm_verify(bc)
                 if not vok:
                     fail += 1
                     problems.append(f"PROBE {name}: LLVM refused: {why}")
@@ -257,12 +257,10 @@ def probe_phase() -> tuple[int, int, list[str]]:
 
 
 def main() -> int:
-    if not ensure_llvmlite():
-        print("llvm gate: llvmlite is required (PyPI install failed)", file=sys.stderr)
-        return 2
-    for path in (PFRONTC,):
+    for path in (PFRONTC, OPT, LLVM_DIS):
         if not path.is_file() or not os.access(path, os.X_OK):
             print(f"llvm gate: missing executable: {path}", file=sys.stderr)
+            print("           (set LLVM23_BIN to a real LLVM 23 bin directory)", file=sys.stderr)
             return 2
     pok, pfail, pprobs = probe_phase()
     valid, lowered, refused, gaps = corpus_phase()

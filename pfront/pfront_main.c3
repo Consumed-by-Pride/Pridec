@@ -1487,7 +1487,7 @@ fn int main(String[] args)
     char* input = null;
     char* verify_air_path = null;
     char* air_opt_path = null;
-    char* emit_ll_path = null;
+    char* emit_bc_path = null;
     bool dump_ast = false;
     bool dump_mods = false;
     bool quiet = false;
@@ -1563,13 +1563,14 @@ fn int main(String[] args)
             if (i + 1 < args.len) { air_opt_path = (char*)args[i + 1].ptr; i = i + 1; }
             else { printf("error: --air-opt requires a path\n"); return 2; }
         }
-        // The first slice of the LLVM path: read an .air artifact, verify it,
-        // lower it to textual LLVM IR from the in-memory model -- exact AIR
-        // semantics, no invented facts -- and publish OUT.ll.
-        else if (streq(a, "--emit-ll"))
+        // The LLVM path: read an .air artifact, verify it, lower it through
+        // the LLVM C API from the in-memory model -- exact AIR semantics, no
+        // invented facts -- and publish OUT.bc (LLVM bitcode). pfrontc links
+        // the LLVM C API directly; the textual .ll emitter is gone.
+        else if (streq(a, "--emit-bc"))
         {
-            if (i + 1 < args.len) { emit_ll_path = (char*)args[i + 1].ptr; i = i + 1; }
-            else { printf("error: --emit-ll requires a path\n"); return 2; }
+            if (i + 1 < args.len) { emit_bc_path = (char*)args[i + 1].ptr; i = i + 1; }
+            else { printf("error: --emit-bc requires a path\n"); return 2; }
         }
 
         else if (streq(a, "--strict-types")) { strict_types = true; pfront_core::g_theory_refuse = true; }
@@ -1627,13 +1628,12 @@ fn int main(String[] args)
             printf("error: '%s' was removed: AIR 4 text is written to FILE.air by default (the 2.0/3.1 writers retired to legacy/).\n", a);
             return 2;
         }
-        else if (streq(a, "--emit-bc") || streq(a, "--emit-exe"))
+        else if (streq(a, "--emit-exe"))
         {
-            // The hard split: this binary ends at `.air` and links no LLVM. The
-            // old flags fail loudly instead of being ignored, so a stale script
-            // cannot believe it built something.
-            printf("error: '%s' was removed: pfrontc stops at .air (see legacy/specs/AIR.md).\n", a);
-            printf("       native code: scripts/pie-exe.sh FILE.pie [-O2]   or   pear1c FILE.air --emit-exe\n");
+            // The exe end-to-end link is not this slice: --emit-bc publishes
+            // the bitcode, and a stale script must not believe it built an
+            // executable. It fails loudly instead.
+            printf("error: '--emit-exe' was removed: pfrontc emits LLVM bitcode with --emit-bc (see legacy/specs/AIR.md).\n");
             return 2;
         }
         else if (streq(a, "--time-passes"))  { time_passes = true; }
@@ -1681,17 +1681,17 @@ fn int main(String[] args)
         }
     }
 
-    if (emit_ll_path != null)
+    if (emit_bc_path != null)
     {
         if (out_path == null)
         {
-            printf("error: --emit-ll requires -o OUT.ll\n");
+            printf("error: --emit-bc requires -o OUT.bc\n");
             return 2;
         }
-        void* lf = fopen(emit_ll_path, "rb");
+        void* lf = fopen(emit_bc_path, "rb");
         if (lf == null)
         {
-            printf("error: --emit-ll: cannot open '%s'\n", emit_ll_path);
+            printf("error: --emit-bc: cannot open '%s'\n", emit_bc_path);
             return 2;
         }
         (void)fseek(lf, 0, 2);
@@ -1700,14 +1700,14 @@ fn int main(String[] args)
         if (lsz < 0)
         {
             fclose(lf);
-            printf("error: --emit-ll: cannot size '%s'\n", emit_ll_path);
+            printf("error: --emit-bc: cannot size '%s'\n", emit_bc_path);
             return 2;
         }
         char* lbuf = (char*)malloc((usz)lsz + 1);
         if (lbuf == null)
         {
             fclose(lf);
-            printf("error: --emit-ll: out of memory\n");
+            printf("error: --emit-bc: out of memory\n");
             return 2;
         }
         usz lread = (usz)fread(lbuf, (usz)1, (usz)lsz, lf);
@@ -1715,7 +1715,7 @@ fn int main(String[] args)
         pfront_core::Arena* la = (pfront_core::Arena*)malloc(pfront_core::Arena::size);
         if (la == null || !la.init())
         {
-            printf("error: --emit-ll: arena init failed\n");
+            printf("error: --emit-bc: arena init failed\n");
             free(lbuf);
             if (la != null) { free(la); }
             return 2;
@@ -1727,10 +1727,10 @@ fn int main(String[] args)
         lst.defs = 0; lst.exts = 0; lst.globals = 0; lst.instrs = 0; lst.ends = 0;
         if (!air4_read::air4_read_module(la, lbuf, lread, &lm, &ldiags, &ldn, &lst))
         {
-            printf("air4 llvm : %s: read failed\n", emit_ll_path);
+            printf("air4 llvm : %s: read failed\n", emit_bc_path);
             for (usz k = 0; k < ldn; k++)
             {
-                printf("air4 llvm :   %s:%d:%d: %s\n", emit_ll_path, ldiags[k].line, ldiags[k].col, ldiags[k].msg);
+                printf("air4 llvm :   %s:%d:%d: %s\n", emit_bc_path, ldiags[k].line, ldiags[k].col, ldiags[k].msg);
             }
             la.destroy();
             free(la);
@@ -1743,41 +1743,27 @@ fn int main(String[] args)
         usz llerrors = 0;
         if (!air4_verify::air4_verify_module(lm, la, &llvdiags, &llvdn, &llchecks, &llerrors))
         {
-            printf("air4 llvm : %s: verification failed (%d errors)\n", emit_ll_path, (int)llerrors);
+            printf("air4 llvm : %s: verification failed (%d errors)\n", emit_bc_path, (int)llerrors);
             for (usz k = 0; k < llvdn; k++)
             {
-                printf("air4 llvm :   %s:%d:%d: %s\n", emit_ll_path, llvdiags[k].line, llvdiags[k].col, llvdiags[k].msg);
+                printf("air4 llvm :   %s:%d:%d: %s\n", emit_bc_path, llvdiags[k].line, llvdiags[k].col, llvdiags[k].msg);
             }
             la.destroy();
             free(la);
             free(lbuf);
             return 1;
         }
-        air4_write::WBuf llbuf;
         char[192] lerr;
-        if (!air4_llvm::air4_llvm_module(lm, &llbuf, &lerr[0], 192))
+        if (!air4_llvm::air4_llvm_module(lm, out_path, &lerr[0], 192))
         {
-            printf("air4 llvm : %s: refused: %s\n", emit_ll_path, &lerr[0]);
+            printf("air4 llvm : %s: refused: %s\n", emit_bc_path, &lerr[0]);
             la.destroy();
             free(la);
             free(lbuf);
             return 1;
         }
-        void* lof = fopen(out_path, "wb");
-        if (lof == null)
-        {
-            printf("error: --emit-ll: cannot write '%s'\n", out_path);
-            air4_write::air4_write_free(&llbuf);
-            la.destroy();
-            free(la);
-            free(lbuf);
-            return 2;
-        }
-        fwrite(llbuf.data, (usz)1, llbuf.len, lof);
-        fclose(lof);
         printf("air4 llvm : %s -> %s: %d defs, %d externs, %d globals, %d checks, 0 errors\n",
-               emit_ll_path, out_path, (int)lst.defs, (int)lst.exts, (int)lst.globals, (int)llchecks);
-        air4_write::air4_write_free(&llbuf);
+               emit_bc_path, out_path, (int)lst.defs, (int)lst.exts, (int)lst.globals, (int)llchecks);
         la.destroy();
         free(la);
         free(lbuf);

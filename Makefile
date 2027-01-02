@@ -64,7 +64,6 @@ else
 LLVM_LIBDIR ?= $(LLVM23_LIBDIR)
 LLVM_LIB    ?= LLVM-23
 endif
-LDFLAGS     := -L $(LLVM_LIBDIR) -l $(LLVM_LIB)
 
 # ── Sources ──────────────────────────────────────────────────────────────
 PFRONT    := $(wildcard pfront/*.c3)
@@ -88,8 +87,7 @@ PEAR_IR   := $(AIR_CORE) $(AIR4_EMIT)
 # front-end stage.
 # The union of both sides. Only the harness builds want this: they exercise the
 # emitter and the consumer in one process on purpose. The shipped binary does
-# NOT use it -- pfrontc is PFRONT_SRC, and that is the boundary: pfrontc emits
-# AIR and nothing else.
+# NOT use it -- pfrontc is PFRONT_SRC.
 SOURCES   := $(PFRONT) $(PEAR_IR) $(THEORY)
 
 # ── Top-level targets ───────────────────────────────────────────────────
@@ -109,15 +107,34 @@ toolchain: $(BINARY) air4-checker aireval-tool pieparser
 	@./pieparser --version | head -1
 	@./pride-run --version | head -1
 
-# pfrontc ends at .air: no LLVM, no native codegen. The backend layer was
-# removed at the owner's request and is being reworked against this boundary;
-# AIR-side consumers live only in the retired airtool binary (legacy/tools/air/).
-# The compiler proper: front end + theory + the AIR it EMITS. No verifier, no
-# LLVM text printer: pfrontc ends at the .air emission, so nothing below the
-# .air boundary exists in the compiler binary.
+# pfrontc emits .air by default, and (since the 2026-01-02 re-scope) LLVM
+# bitcode on request: `--emit-bc IN.air -o OUT.bc` lowers the verified
+# in-memory model through the LLVM C API (LLVMWriteBitcodeToFile) -- no
+# textual LLVM IR, no middle formats. The compiler links the LLVM 23.1.8
+# static archives directly, staged in the workspace (never committed) at
+# LLVM23_STATIC_DIR; the LLVM tools the test gate invokes live in its bin/.
+# AIR-side consumers below .air live only in the retired airtool binary
+# (legacy/tools/air/).
+# The static LLVM archives depend on each other circularly, and the link
+# driver scans each archive in order, so the list is repeated three times --
+# anything fewer leaves undefined references (see the 2026-01-02 build).
+LLVM23_STATIC_DIR ?= google_drive/llvm23
+LLVM_TOOLS_BIN    ?= $(LLVM23_STATIC_DIR)/bin
+LLVM_CAPI       := LLVMCore LLVMBitWriter LLVMBitReader LLVMAnalysis \
+                   LLVMBinaryFormat LLVMBitstreamReader LLVMDebugInfoDWARF \
+                   LLVMDebugInfoDWARFLowLevel LLVMDemangle LLVMMC LLVMMCParser \
+                   LLVMObject LLVMProfileData LLVMRemarks LLVMSupport \
+                   LLVMTargetParser LLVMTextAPI
+LLVM_LIBS       := $(foreach l,$(LLVM_CAPI),-l $l) $(foreach l,$(LLVM_CAPI),-l $l) \
+                   $(foreach l,$(LLVM_CAPI),-l $l)
+# system zlib/zstd runtime (no -dev symlinks on this box): GNU-ld's literal
+# filename search form; the LLVM archives reference them
+LLVM_Z          := -l :libz.so.1 -l :libzstd.so.1
+
 PFRONT_SRC := $(PFRONT) $(THEORY) $(AIR_CORE) $(AIR4_EMIT)
 $(BINARY): $(PFRONT_SRC) | c3c
-	$(C3_RUNTIME_ENV) $(C3C) compile --stdlib $(C3C_LIB) $(PFRONT_SRC) $(C3_STACK_FLAG) -o $(BINARY)
+	$(C3_RUNTIME_ENV) $(C3C) compile --stdlib $(C3C_LIB) $(PFRONT_SRC) $(C3_STACK_FLAG) \
+	  -L $(LLVM23_STATIC_DIR)/lib $(LLVM_LIBS) $(LLVM_Z) -l stdc++ -o $(BINARY)
 
 # ── Bootstrap c3c if missing ────────────────────────────────────────────
 c3c:
@@ -326,16 +343,17 @@ test-pfront-air4-read: $(BINARY) pieparser
 test-pfront-air4-rewrite: $(BINARY) pieparser air4-checker
 	PIEPARSER=./pieparser PFRONTC=./$(BINARY) AIR4=$${AIR4:-./AIR/build/air4} python3 tests/pfront/air4/rewrite.py
 
-# LLVM gate: the first slice of the long-term .ll goal. Every verified
-# artifact the coverage gate emits (the same 847 sources) is lowered by
-# `pfrontc --emit-ll` and parsed + module-verified by REAL LLVM (llvmlite,
-# installed on demand from PyPI); 14 probes pin the exact lowering (flags-free
-# arithmetic, guarded shifts, internal linkage, volatile memory, blobs,
-# vararg promotion, store-result substitution, trap -> unreachable, asm
-# refused with a named diagnostic). Nothing ships that LLVM itself refuses.
+# LLVM bitcode gate: every verified artifact the coverage gate emits (the
+# same 847 sources) is lowered by `pfrontc --emit-bc` and verified by REAL
+# LLVM tools (`opt -verify-each`, `llvm-dis` for the probe needles; the
+# backend itself uses the LLVM C API, so these are the same LLVM doing the
+# checking). 14 probes pin the exact lowering (flags-free arithmetic,
+# guarded shifts, internal linkage, volatile memory, blobs, vararg promotion,
+# store-result substitution, trap -> unreachable, asm refused with a named
+# diagnostic). Nothing ships that LLVM itself refuses.
 .PHONY: test-pfront-air4-llvm
 test-pfront-air4-llvm: $(BINARY) pieparser
-	PIEPARSER=./pieparser PFRONTC=./$(BINARY) python3 tests/pfront/air4/llvm.py
+	PIEPARSER=./pieparser PFRONTC=./$(BINARY) LLVM23_BIN=$(LLVM_TOOLS_BIN) python3 tests/pfront/air4/llvm.py
 
 test-conform: $(BINARY)
 	@echo "==> conformance"

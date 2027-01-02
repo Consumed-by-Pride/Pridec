@@ -100,3 +100,14 @@ The AIR 3.1 translators and executors (`pear1c`, `airtool verify-low`, the
 `docs/dev/AIR4_NEEDS.md`. Anything in `docs/` that still shows `.low.air`,
 `airtool` or `tests/air3/gate.sh` describes that retired pipeline and is kept
 only as history.
+
+Since 2026-01-02 the boundary has a backend slice again, on the owner's
+instruction: `pfrontc --emit-bc IN.air -o OUT.bc` lowers the verified
+in-memory model through the LLVM C API (LLVM 23.1.8 substrate) and publishes
+LLVM bitcode directly — no textual LLVM IR, no llvmlite, no middle formats.
+pfrontc is what links LLVM (static archives from `google_drive/llvm23`,
+overridable via `LLVM23_STATIC_DIR`); the gate is real LLVM tools
+(`opt -verify-each`, `llvm-dis`). The `.ll` emitter and its `--emit-ll` flag
+are gone; `--emit-exe` remains removed (an end-to-end exe link is a later
+slice). The `scripts/pie-exe.sh` placeholder named by the old `--emit-bc`
+refusal message never existed and is not part of this slice.
